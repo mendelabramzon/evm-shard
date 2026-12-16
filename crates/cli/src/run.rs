@@ -157,9 +157,10 @@ pub fn run(a: &Args) {
     // from the file: the contracts it has of those watched
     let mut have: HashSet<[u8; 20]> = HashSet::new();
     if let Some(path) = &snapshot {
+        let t0 = Instant::now();
         match store::load(path, chain) {
             Ok(l) => {
-                let (t0, slots) = (Instant::now(), l.contracts.iter().map(|c| c.storage.len()).sum::<usize>());
+                let slots = l.contracts.iter().map(|c| c.storage.len()).sum::<usize>();
                 for c in l.contracts {
                     if let Some(w) = watched.iter_mut().find(|w| w.c.address == c.address) {
                         have.insert(c.address);

@@ -94,6 +94,18 @@ What the pools did in those 40 mainnet blocks: USDC/WETH 0.05% changed in 18 (4.
 the most; 24 trie nodes); WETH/USDT 0.05% in 15 (4.5 slots; 22 nodes); WBTC/WETH 0.3% in none. A swap writes four or
 five slots of a pool: price and tick, the two fee counters, the oracle's slot.
 
+**The node** (`evm-shard run`, mainnet, 2026-12-17, blocks 26,643,921 on; 372 contracts: 371 Uniswap v3 pools --
+the stablecoins' and the ETH and BTC coins' -- and the v4 PoolManager):
+
+| | |
+|---|---|
+| held | 2,492,460 slots; 590 MB of memory; whole in 15.3 s from a near node |
+| a block | applied 40-110 ms after the consensus layer gossips it (near node); 180-360 KB; 4-10 contracts and 40-110 slots change |
+| a block the chain did not keep | one in the first hour (a late block): the next block was not its child, was confirmed with the serving node by its hash, and the copy walked to it; the ring's BLOCK record says so |
+| stopped and started | SIGTERM: the state written (140 MB, 2.5 s). Started 14 blocks later: 372 of 372 contracts from the file, nothing downloaded; the first block walked what had changed (1.6 MB, 19 contracts, 462 slots) and every root was the chain's |
+| the door | `eth_getStorageAt` of the USDC/WETH pool's slot 0 and 4 answered from the copy; USDC itself (not held) refused, not zero |
+| on Hoodi (access lists) | the same node followed by the blocks' lists; its ring showed each block's changes, then the block -- the block-hash contract's new slot is the block before's hash |
+
 **Every stablecoin pool** (mainnet, blocks 26,643,443-26,643,642; `evm-shard pools`, then `watch --contracts`):
 
 | | |
@@ -302,22 +314,25 @@ tools/box.sh run relay --tree all.mainnet.ethdisco.net --network 1 --eth 68,69,7
     --peers /out/peers-mainnet.txt --pending /rings/ethereum-pending.ring --seconds 420
 ```
 
-## Next, by what it gives the bot
+## Next
 
-`docs/full-node-for-a-part.md` goes through a full node's functions one by one and through the ideas; in short:
+Done since the first day: the node itself (`run`: watch list, snapshot and restart, the ring, the door), the
+stablecoin and ETH/BTC pools found and held, the accounts by a walk, evm-shard built alone.
+`docs/full-node-for-a-part.md` goes through a full node's functions and the ideas; what is next:
 
-1. **A reader for the bot**: the stablecoin pools' state on a ring (what each block changed, with its block), prices
-   and liquidity decoded with the tokens' decimals. The pools are held and true now; nothing reads them yet.
-2. **Heads proved by consensus**, and undo: the roots already come from the beacon ring (`--heads`); missing are
-   the signatures (the proposer's at arrival, the sync committee's a slot later) and taking a block back.
-3. **Sessions that last**: a port and a record others can dial; whole transactions passed on, and the same
-   measurement again: does a session that brings transactions outlive one that does not.
-4. **The access list with the block** (mainnet from the fork, targeted 2027-01-26): read from the consensus
-   layer's gossip -- zero round trips; the proofs follow as an audit. The beacon reader has to learn the new layout.
-5. **Slots, not only contracts**: the tokens' balances of each pool (two slots of contracts with millions), kept
-   by the same walk -- a pool's reserves without holding the token.
-6. **Calls**: revm over the held state; a pending swap heard in the mempool run against the pool as it stands.
-7. v4 pools with hooks (their keys from the `Initialize` events, each checked against the proved storage); Base.
+1. **cochain reads it**: a reader in cochain that takes the ring and the door and writes pools onto its market tape
+   (price with the tokens' decimals, depth from the tick tables, fees earned by a unit of liquidity) -- cochain's
+   work, by `docs/interface.md`.
+2. **Heads proved by consensus**: the roots come from the beacon ring; missing are the signatures (the proposer's
+   at arrival, the sync committee's a slot later). And a source of heads of its own, for running without cochain.
+3. **The fork** (mainnet targeted 2027-01-26): the consensus layer's new block layout, the access list read from
+   its gossip (zero round trips), and the lists between two blocks asked for (a restart on such a chain takes
+   changed contracts whole again today).
+4. **Sessions**: several kept and the nearest used (a node 250 ms away makes a block take seconds); a port others
+   can dial; whole transactions passed on.
+5. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (revm) and the slots of big
+   contracts a call needs (a token's balance of a pool).
+6. v4 pools with hooks (keys from `Initialize` events, each checked against the proved storage); Base.
 
 ## Sources
 

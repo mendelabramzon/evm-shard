@@ -23,6 +23,10 @@ pub struct Pool {
     candidates: VecDeque<Node>,
     /// Every node ever named, in the order learned: knocked at again when the lists have no more.
     all: Vec<Node>,
+    /// The nodes of `--peers` (those that let this side in before): knocked at first, and again every minute while
+    /// a session is looked for -- a node that had no room a moment ago is the likeliest to have it soon.
+    favourites: Vec<Node>,
+    favoured: Instant,
     seen: HashSet<[u8; 33]>,
     walks: u32,
     /// Walks in a row that named no node not seen before.
@@ -52,6 +56,8 @@ impl Pool {
             tree: a.get("--tree").map(str::to_string),
             candidates: VecDeque::new(),
             all: Vec::new(),
+            favourites: Vec::new(),
+            favoured: Instant::now(),
             seen: HashSet::new(),
             walks: 0,
             dry: 0,
@@ -64,7 +70,8 @@ impl Pool {
         };
         if let Some(file) = a.get("--peers") {
             let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
-            p.add(find::from_text(&text));
+            p.favourites = find::from_text(&text);
+            p.add(p.favourites.clone());
         }
         // a chain without a DNS list (BSC, Polygon): its network walked by discv4 from its bootnodes, for --walk seconds
         if let Some(file) = a.get("--bootnodes") {
@@ -145,6 +152,12 @@ impl Pool {
         loop {
             if self.dials >= self.max_dials {
                 return None;
+            }
+            if self.favoured.elapsed() >= Duration::from_secs(60) && !self.favourites.is_empty() {
+                self.favoured = Instant::now();
+                for n in self.favourites.iter().rev() {
+                    self.candidates.push_front(n.clone());
+                }
             }
             let Some(node) = self.candidates.pop_front() else {
                 if !self.more() {
