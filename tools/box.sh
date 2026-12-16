@@ -70,6 +70,7 @@ dir=$1; image=$2; rev=$3; tree=$4
 cd "$HOME/$dir"
 exec 9>build.lock
 flock -w 1800 9 || { echo "box: another build holds the tree" >&2; exit 1; }
+tree="$HOME/$tree"    # (named from the home folder, as ssh's commands are)
 rm -rf "build/$rev" && mkdir -p "build/$rev" && tar -x -C "build/$rev" -f "$tree" && rm -f "$tree"
 cd "build/$rev"
 rc=0
