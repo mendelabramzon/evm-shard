@@ -110,7 +110,7 @@ block or two before acting on a value, as it would with any node's head.
 
 ## What it costs (mainnet, 372 contracts: 371 Uniswap v3 pools and the v4 PoolManager)
 
-2.49 million slots; 590 MB of memory; taken whole in 15 s from a near node; a block applied 40-110 ms after it is
-gossiped with a near node (3-4 s with one a quarter of a second away: a block is some fourteen round trips);
+2.49 million slots; 590 MB of memory; taken whole in 15 s from a near node; a block applied a median 172 ms after
+it is gossiped with a near node (1.2 s at the 90th percentile) (3-4 s with one a quarter of a second away: a block is some fourteen round trips);
 180-360 KB a block from the network; a snapshot of 140 MB, written in 2.5 s. Started again from the snapshot
 fourteen blocks later it asked for 1.6 MB -- what had changed -- and nothing else.

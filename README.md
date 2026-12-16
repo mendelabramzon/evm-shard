@@ -16,7 +16,8 @@ evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --contracts d
 
 On Ethereum mainnet today that is 372 contracts -- every Uniswap v3 pool of the stablecoins among themselves and of
 ETH and BTC with them, and all of Uniswap v4 -- 2.49 million slots in 590 MB of memory, taken whole in 15 seconds,
-each block applied 40 to 110 ms after the consensus layer gossips it.
+each block applied and proved a median 170 ms after the consensus layer gossips it (1.2 s at the 90th percentile:
+the wait is the serving node's import of the block, and its round trips).
 
 The question it was started to answer (2026-12-16): *can one store only a part of the chain's state snapshot and still
 read contracts' slots, verified -- a "full node for a few contracts", say the Uniswap v3/v4 pools -- light, fast, and
@@ -40,7 +41,7 @@ without trusting whoever serves the data?*
   pools and 468 v4 pools of 85 stablecoins, found by looking the pairs up in the exchanges' own proved storage --
   is held (234 contracts, 1.88 million slots, 443 MB of memory, taken whole in 12 s from a near node) and was
   followed for 39 blocks, every contract's storage root equal to the chain's after each. About 200 KB a block.
-* **The ETH and BTC pools** beside them (2026-12-17): every pool of ETH, WETH, wstETH, WBTC, cbBTC, tBTC or LBTC
+* **The ETH and BTC pools** beside them (2026-12-16): every pool of ETH, WETH, wstETH, WBTC, cbBTC, tBTC or LBTC
   with each other and with every stablecoin -- 138 v3 pools, 211 v4 pools. With them the node (`evm-shard run`)
   holds 372 contracts, 2,492,460 slots.
 
@@ -94,13 +95,13 @@ What the pools did in those 40 mainnet blocks: USDC/WETH 0.05% changed in 18 (4.
 the most; 24 trie nodes); WETH/USDT 0.05% in 15 (4.5 slots; 22 nodes); WBTC/WETH 0.3% in none. A swap writes four or
 five slots of a pool: price and tick, the two fee counters, the oracle's slot.
 
-**The node** (`evm-shard run`, mainnet, 2026-12-17, blocks 26,643,921 on; 372 contracts: 371 Uniswap v3 pools --
+**The node** (`evm-shard run`, mainnet, 2026-12-16, blocks 26,643,921 on; 372 contracts: 371 Uniswap v3 pools --
 the stablecoins' and the ETH and BTC coins' -- and the v4 PoolManager):
 
 | | |
 |---|---|
 | held | 2,492,460 slots; 590 MB of memory; whole in 15.3 s from a near node |
-| a block | applied 40-110 ms after the consensus layer gossips it (near node); 180-360 KB; 4-10 contracts and 40-110 slots change |
+| a block | applied and proved a median 172 ms after the consensus layer gossips it, 1.19 s at the 90th percentile, 2.1 s at the most (116 blocks, one near node); 260 KB (310 at p90); 4-10 contracts and 40-110 slots change |
 | a block the chain did not keep | one in the first hour (a late block): the next block was not its child, was confirmed with the serving node by its hash, and the copy walked to it; the ring's BLOCK record says so |
 | stopped and started | SIGTERM: the state written (140 MB, 2.5 s). Started 14 blocks later: 372 of 372 contracts from the file, nothing downloaded; the first block walked what had changed (1.6 MB, 19 contracts, 462 slots) and every root was the chain's |
 | the door | `eth_getStorageAt` of the USDC/WETH pool's slot 0 and 4 answered from the copy; USDC itself (not held) refused, not zero |

@@ -1,4 +1,4 @@
-# symbol	address	note -- the coins whose pools are watched beside the stablecoins' (2026-12-17). The address of all zeros is
+# symbol	address	note -- the coins whose pools are watched beside the stablecoins' (2026-12-16). The address of all zeros is
 # the chain's own coin: Uniswap v4 trades it as it is (v3 knows only the wrapped one).
 ETH	0x0000000000000000000000000000000000000000	native
 WETH	0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2	wrapped ether
