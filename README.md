@@ -22,6 +22,10 @@ without trusting whoever serves the data?*
   code hash) was equal to the one proved from the new state root. One round trip a block.
 * The whole of **Uniswap v4 on mainnet** (its PoolManager: every v4 pool's state, 1,831,961 slots, 95 MB) was
   downloaded and proved in **9.1 seconds** from one peer.
+* **Every stablecoin pool of Uniswap v3 and v4 on mainnet** that could be found without reading an event -- 233 v3
+  pools and 468 v4 pools of 85 stablecoins, found by looking the pairs up in the exchanges' own proved storage --
+  is held (234 contracts, 1.88 million slots, 443 MB of memory, taken whole in 12 s from a near node) and was
+  followed for 39 blocks, every contract's storage root equal to the chain's after each. About 200 KB a block.
 
 It is not "sharding" in the protocol's sense: Ethereum's state is one tree and nobody partitions it. It is the client
 that keeps a part. That works because the state is a Merkle tree: one hash in every block header commits to all of it,
@@ -32,7 +36,8 @@ block carries a list of exactly what it changed (EIP-7928), committed in its hea
 
 All from one machine in Tokyo (the box), as a stranger to every node: a fresh key, no reputation, outbound
 connections only. `tools/box.sh run ...` reproduces each; the runs' outputs are on the box in
-`~/scratch/evm-shard/out/` (`main1`, `main2`, `hoodi1`, `hoodi2`, `size1`, `bals1`, `peers-*`).
+`~/scratch/evm-shard/out/` (`main1`, `main2`, `hoodi1`, `hoodi2`, `size1`, `bals1`, `peers-*`, `pools1`,
+`stable1`-`stable3`, `relay1`).
 
 **A contract taken whole** (`snap` protocol; every run of slots proved against the account's storage root, the
 account against the block's state root; mainnet block 26,642,811 and after):
@@ -72,6 +77,35 @@ What the pools did in those 40 mainnet blocks: USDC/WETH 0.05% changed in 18 (4.
 the most; 24 trie nodes); WETH/USDT 0.05% in 15 (4.5 slots; 22 nodes); WBTC/WETH 0.3% in none. A swap writes four or
 five slots of a pool: price and tick, the two fee counters, the oracle's slot.
 
+**Every stablecoin pool** (mainnet, blocks 26,643,443-26,643,642; `evm-shard pools`, then `watch --contracts`):
+
+| | |
+|---|---|
+| tokens | 88 stablecoins with 3M or more on Ethereum (stablecoins.llama.fi: `data/stablecoins-ethereum.txt`); 85 are contracts on this chain (proved); 3,570 pairs |
+| v3 | the factory's storage whole (150,195 slots, 0.8 s); `getPool` found at slot 5, the fee table at slot 4; every fee under a million asked of the copy: four are enabled (0.01, 0.05, 0.3, 1%); **233 pools** trade two of the tokens -- all there are |
+| v4 | the PoolManager whole (1,832,087 slots, 8.7 s); its pools found at slot 6; 37.9 million keys tried (every pair, 1,181 fees, 9 tick spacings, no hooks) in 122 s: **468 pools**. Pools with a hooks contract or a fee off that grid are not found this way |
+| held | 234 contracts (233 v3 pools, the PoolManager), 1,881,568 slots; 443 MB; whole in 12 s from a near node, 3-4 min from far ones |
+| followed | 4 + 15 + 20 blocks in three runs, every contract equal to the chain's after each |
+| a block costs | by a proof of each account: 895 KB of proofs, 1.07 MB in all. By the walk of the account trie: **117 KB** (185 nodes; the first walk 1,539), 195 KB in all with the storage walks |
+| a block takes | near node: 0.1-0.2 s after it is gossiped (ten round trips of a millisecond); far node: 4 s |
+| read from the copy | USDC/USDT 0.01% (v3): 1.00104 USDT a USDC; USDC/USDT 0.0008% (v4): 1.00094. The registry's own price of USDT that hour: 0.99883 |
+
+In those blocks the v4 contract changed in nearly every one (about 30 slots a block), USDC/USDT 0.01% now and
+then, the other pools hardly ever: a block touches one to three of the 234.
+
+**Passing transactions on** (`evm-shard relay`, mainnet): every pending transaction cochain's listener heard was
+announced at once to a node; a node asks for an announced transaction only if nobody has given it yet.
+
+| node | for | told | asked for |
+|---|---:|---:|---:|
+| Geth 1.16.8, near | 420 s | 6,616 | 125 (1.9%; 3.6% in the first two minutes) |
+| Geth 1.14.12, far | 202 s (it left) | 3,129 | 22 (0.7%) |
+
+So from this machine, by announcements alone, about one transaction in fifty reaches a node before any of its
+other peers brought it: the share an average peer of fifty has. Why that matters is in
+`docs/full-node-for-a-part.md`: a go-ethereum node sheds a random peer every few minutes while it is full, but
+never one of the tenth that brought it most of the transactions that got into blocks.
+
 **Access lists on Hoodi** (48 blocks, each list's hash equal to its header's field): 3.3 KB a block, 50 accounts (38
 changed), 16 slots written. Hoodi is nearly empty; on mainnet the specification's own measurement is ~92 KiB a block
 compressed at a 60M gas limit. Mainnet's Geth 1.17 nodes already speak `eth/72` and `snap/2` (and `snap/1` to one
@@ -110,6 +144,16 @@ moved, the new storage trie is walked from the root down, asking only for nodes 
 held at the same place (`heal`). A block that changed four slots of 160,000 costs ~25 nodes. It needs nothing but
 two roots, so it also repairs a copy that is many blocks old, or one that sat on a block the chain left. Its cost
 is round trips: one a level of the trie. (`snap/2` removes these messages in favour of the lists.)
+
+**4. The accounts, by a walk too.** "Did this contract change?" is asked of every watched contract every block. A
+proof each is 3.7 KB; for hundreds, most of a megabyte, nearly all of it nodes that did not move. Instead the
+account trie is walked from the new state root down the watched accounts' ways, and a node is asked for only if
+its parent names it by another hash than the one remembered at that place (`accounts.rs`). A remembered hash met
+again proves everything below it unchanged. It asks for exactly the nodes that moved (the test holds it to that).
+
+**Finding what to watch** needs no indexer where the exchange keeps a table: a v3 pool is `getPool[a][b][fee]` in
+the factory, a v4 pool's state lies at the hash of its key in the PoolManager; both contracts are taken whole and
+asked (`pools.rs`). Where the tables lie in storage is found, not assumed: by looking for a pool everybody knows.
 
 Reading a slot of a held contract is a hash and a walk in memory: no network, no disk.
 
@@ -172,9 +216,13 @@ node" of May 2025.)
 ## The hard parts, said plainly
 
 1. **Getting in.** On mainnet 9 nodes in 10 are full for a stranger, and a node that lets one in may drop it minutes
-   later (the first mainnet session here lasted 28 blocks). A node that depends on this needs what cochain's listener
-   already has: a lasting identity, a port others can dial, sessions held for days. The right home for this code is
-   beside (or inside) that listener, sharing its sessions -- not a fresh stranger every run.
+   later (the first mainnet session here lasted 28 blocks). That is no judgement of us: a full node is a stranger
+   too, and gets its peers by knocking on, by being dialled, and keeps them by bringing transactions first
+   (`docs/full-node-for-a-part.md` has go-ethereum's rules, with its constants). What follows for this node: a
+   lasting identity and a port others can dial; passing on what cochain's listener hears -- as whole
+   transactions, not announcements, since a node waits half a second for anybody else before it asks an
+   announcer; and the nodes that let it in remembered (`--remember`, `--peers`): most of those that did are of
+   one network near the box, and let it in at once, every time.
 2. **Calls need more than the contract.** Reading slots needs the contract alone. *Running* its code (`eth_call`, a
    swap simulated) needs whatever the code touches: a pool's swap reads the two tokens' balances of the pool. That
    set is known for pools and small (the tokens' code, a few of their slots); for an arbitrary contract it is not
@@ -194,7 +242,9 @@ node" of May 2025.)
 crates/trie    shard-trie    proofs of one key and of a run of keys; a whole trie in memory whose root follows its changes
 crates/state   shard-state   an account; a block's access list (EIP-7928) read in place; a watched contract
 crates/net     shard-net     a devp2p session that asks: headers, accounts, storage runs, code, trie nodes, access lists
-crates/cli     evm-shard     the probes: peers, watch, bals, size; heads from cochain's beacon ring
+crates/cli     evm-shard     the probes: peers, watch, pools, relay, bals, size; heads from cochain's beacon ring
+data/                        the stablecoins looked for (a registry's list, with its date)
+docs/full-node-for-a-part.md what each function of a full node takes when a part is kept; how peers are got and kept
 tools/box.sh                 build, test and run on the box (never on the laptop)
 ```
 
@@ -213,22 +263,32 @@ tools/box.sh log main
 # (--remember FILE writes down the nodes that let the probe in; --peers FILE knocks at those first another time)
 tools/box.sh run size --tree all.mainnet.ethdisco.net --network 1 --snap 1 \
     --contract 0x000000000004444c5dc75cb358380d2e3de08a90=uniswap-v4-PoolManager
+# the stablecoin pools: found, then kept
+tools/box.sh run pools --tree all.mainnet.ethdisco.net --network 1 --peers /out/peers-mainnet.txt \
+    --tokens /out/stable-tokens.txt --out /out/stable-pools.txt
+tools/box.sh start stable watch --tree all.mainnet.ethdisco.net --network 1 --snap 1 --v3 \
+    --peers /out/peers-mainnet.txt --heads /rings/beacon.ring --contracts /out/stable-pools.txt
+# what the listener hears, passed on to a node
+tools/box.sh run relay --tree all.mainnet.ethdisco.net --network 1 --eth 68,69,70,71 \
+    --peers /out/peers-mainnet.txt --pending /rings/ethereum-pending.ring --seconds 420
 ```
 
 ## Next, by what it gives the bot
 
-1. **Heads proved by consensus**, and the copy told when a block is taken back: the roots already come from the
-   beacon ring (`--heads`); what is missing is the signatures (the proposer's at arrival, the sync committee's a slot
-   later) and the undo. Without it the rest is "true if what the gossip says is".
-2. **Sessions that last**: a listening identity, or the listener's own sessions lent to this. Mainnet is unusable
-   for a product without it.
-3. **A reader for the bot**: the watched pools' state in shared memory (a cochain ring: the slots a block changed,
-   stamped with the block and its rung of the ladder), and price/liquidity/ticks of v3 and v4 decoded from slots.
-4. **The list with the block** (mainnet from the fork): the access list read from the consensus layer's gossip as
-   the block arrives -- zero round trips; the proofs follow as an audit.
-5. **Calls**: revm over the held state, the tokens' few slots held with each pool; a pending swap heard in the
-   mempool run against the pool as it stands.
-6. Base: the same from the sequencer's blocks (and flashblocks), once its nodes' `snap` is probed.
+`docs/full-node-for-a-part.md` goes through a full node's functions one by one and through the ideas; in short:
+
+1. **A reader for the bot**: the stablecoin pools' state on a ring (what each block changed, with its block), prices
+   and liquidity decoded with the tokens' decimals. The pools are held and true now; nothing reads them yet.
+2. **Heads proved by consensus**, and undo: the roots already come from the beacon ring (`--heads`); missing are
+   the signatures (the proposer's at arrival, the sync committee's a slot later) and taking a block back.
+3. **Sessions that last**: a port and a record others can dial; whole transactions passed on, and the same
+   measurement again: does a session that brings transactions outlive one that does not.
+4. **The access list with the block** (mainnet from the fork, targeted 2027-01-26): read from the consensus
+   layer's gossip -- zero round trips; the proofs follow as an audit. The beacon reader has to learn the new layout.
+5. **Slots, not only contracts**: the tokens' balances of each pool (two slots of contracts with millions), kept
+   by the same walk -- a pool's reserves without holding the token.
+6. **Calls**: revm over the held state; a pending swap heard in the mempool run against the pool as it stands.
+7. v4 pools with hooks (their keys from the `Initialize` events, each checked against the proved storage); Base.
 
 ## Sources
 

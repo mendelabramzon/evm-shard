@@ -15,6 +15,8 @@ const SETTLE: Duration = Duration::from_millis(700);
 pub struct Pool {
     key: SecretKey,
     client: String,
+    /// The versions of `eth` offered (`--eth 68,69,70,71`: a relay speaks no announcement of 72).
+    eths: Vec<u64>,
     snaps: Vec<u64>,
     network: Option<u64>,
     tree: Option<String>,
@@ -42,6 +44,7 @@ impl Pool {
         let mut p = Pool {
             key: cochain_devp2p::ecies::new_key(),
             client: format!("evm-shard/{}", env!("CARGO_PKG_VERSION")),
+            eths: a.get("--eth").map_or(shard_net::peer::ETH_VERSIONS.to_vec(), |v| v.split(',').filter_map(|x| x.parse().ok()).collect()),
             snaps: a.get("--snap").unwrap_or("1,2").split(',').filter_map(|v| v.parse().ok()).collect(),
             network: a.get("--network").map(|_| a.num("--network", 0)),
             tree: a.get("--tree").map(str::to_string),
@@ -140,7 +143,7 @@ impl Pool {
             }
             (self.last_dial, self.dials) = (Instant::now(), self.dials + 1);
             // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
-            let dialled = Peer::dial(&node, &self.key, &self.client, &self.snaps, self.network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
+            let dialled = Peer::dial_with(&node, &self.key, &self.client, &self.eths, &self.snaps, self.network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
             match dialled {
                 Ok(p) if good(&p) => {
                     self.note("session");

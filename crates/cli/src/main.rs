@@ -12,6 +12,11 @@
 //!     the access lists of the last blocks: their sizes, and which contracts they write most
 //! evm-shard size --tree .. --network N --contract 0xADDRESS[=name] ..
 //!     how large a contract's storage is: every slot asked for and proved, counted, not kept
+//! evm-shard pools --tree .. --network 1 --tokens FILE [--out FILE]
+//!     the Uniswap v3 and v4 pools that trade two tokens of a list, found in the exchanges' own storage
+//!     (`watch --contracts FILE` then keeps them)
+//! evm-shard relay --tree .. --network 1 --eth 68,69,70,71 --pending RING [--seconds 600]
+//!     the pending transactions cochain's listener hears, passed on to a node: how many it had not got yet
 //! ```
 //! `watch --heads RING`: the blocks followed are those the consensus layer gossips (cochain's beacon ring), not
 //! those the serving node names. Candidates: `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs),
@@ -19,6 +24,7 @@
 //! nodes are knocked at. `--snap 1,2`: the versions of snap offered. `--remember FILE`: the nodes that let this side
 //! in are written there (give it as `--peers` another time). `--verbose`: every session, to stderr.
 
+mod accounts;
 mod args;
 mod bals;
 mod beacon;
@@ -27,6 +33,8 @@ mod heal;
 mod hex;
 mod peers;
 mod pool;
+mod pools;
+mod relay;
 mod sizes;
 mod sync;
 mod watch;
@@ -43,6 +51,8 @@ fn main() {
         "watch" => watch::run(&a),
         "bals" => bals::run(&a),
         "size" => sizes::run(&a),
+        "pools" => pools::run(&a),
+        "relay" => relay::run(&a),
         "--version" | "version" => println!("evm-shard {}", env!("CARGO_PKG_VERSION")),
         _ => {
             let text = include_str!("main.rs");

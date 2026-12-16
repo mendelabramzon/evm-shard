@@ -26,9 +26,9 @@ use shard_state::bal::word;
 use shard_state::{Bal, Contract};
 use std::time::{Duration, Instant};
 
-struct Watched {
-    c: Contract,
-    name: String,
+pub(crate) struct Watched {
+    pub(crate) c: Contract,
+    pub(crate) name: String,
     /// Blocks that changed its storage, slots set and cleared in them, and the trie nodes and round trips of its walks.
     changed: u32,
     slots: u64,
@@ -38,9 +38,22 @@ struct Watched {
     wrong: u32,
 }
 
+impl Watched {
+    pub(crate) fn new(address: [u8; 20], name: &str) -> Watched {
+        Watched { c: Contract::new(address), name: name.to_string(), changed: 0, slots: 0, rounds: 0, nodes: 0, wrong: 0 }
+    }
+}
+
+/// A v4 pool watched inside the PoolManager: its id, its name, and its first word (price and tick) as last seen.
+struct V4 {
+    id: [u8; 32],
+    name: String,
+    word0: [u8; 32],
+}
+
 /// Runs `f` on the session; a session that fails is left for the next node for which `good` holds, and `f` runs
 /// again there -- on six nodes at the most.
-fn with<T>(pool: &mut Pool, peer: &mut Peer, good: &dyn Fn(&Peer) -> bool, mut f: impl FnMut(&mut Peer) -> Result<T, Miss>) -> Result<T, Miss> {
+pub(crate) fn with<T>(pool: &mut Pool, peer: &mut Peer, good: &dyn Fn(&Peer) -> bool, mut f: impl FnMut(&mut Peer) -> Result<T, Miss>) -> Result<T, Miss> {
     let mut last = Miss::NoState;
     for _ in 0..6 {
         match f(peer) {
@@ -74,7 +87,17 @@ fn known_to(p: &mut Peer, b: &Block) -> Result<bool, Miss> {
 /// A Uniswap v3 pool's price as its storage says it: slot 0 packs sqrtPriceX96 (160 bits) and the tick (24 bits,
 /// signed) from the low end; slot 4 is the liquidity in range.
 fn v3(c: &Contract) -> String {
-    let (s0, s4) = (c.slot(&word(&[0])), c.slot(&word(&[4])));
+    price(&c.slot(&word(&[0])), &c.slot(&word(&[4])))
+}
+
+/// The same of a v4 pool, whose state begins at `at` in the PoolManager: its first word packs price and tick as a
+/// v3 pool's slot 0 does, the liquidity is three words on.
+fn v4(c: &Contract, id: &[u8; 32], pools_at: u8) -> String {
+    let at = crate::pools::v4_state(id, pools_at);
+    price(&c.slot(&at), &c.slot(&crate::pools::after(&at, 3)))
+}
+
+fn price(s0: &[u8; 32], s4: &[u8; 32]) -> String {
     let sqrt = s0[12..32].iter().fold(0f64, |v, b| v * 256.0 + *b as f64) / 2f64.powi(96);
     let tick = (i32::from_be_bytes([0, s0[9], s0[10], s0[11]]) << 8) >> 8;
     let liquidity = u128::from_be_bytes(s4[16..32].try_into().unwrap());
@@ -82,7 +105,7 @@ fn v3(c: &Contract) -> String {
 }
 
 /// One contract whole, at `head`: its account, its storage, its code.
-fn whole(pool: &mut Pool, peer: &mut Peer, good: &dyn Fn(&Peer) -> bool, head: &Block, w: &mut Watched, chunk: u64) -> Result<(), Miss> {
+pub(crate) fn whole(pool: &mut Pool, peer: &mut Peer, good: &dyn Fn(&Peer) -> bool, head: &Block, w: &mut Watched, chunk: u64) -> Result<(), Miss> {
     let (root, key, t0) = (head.state_root, w.c.key, Instant::now());
     let (acct, _) = with(pool, peer, good, |p| sync::account(p, &root, &key))?;
     let Some(acct) = acct else {
@@ -125,17 +148,31 @@ fn whole(pool: &mut Pool, peer: &mut Peer, good: &dyn Fn(&Peer) -> bool, head: &
 
 pub fn run(a: &Args) {
     let (mut pool, chunk, blocks) = (Pool::new(a), a.num("--chunk", 1 << 20), a.num("--blocks", 20));
-    let mut watched: Vec<Watched> = a
-        .all("--contract")
-        .iter()
-        .map(|s| {
-            let (addr, name) = s.split_once('=').unwrap_or((s, s));
-            let address: [u8; 20] = unhex(addr).unwrap_or_else(|| crate::die(&format!("--contract {addr}: an address (0x.. of 20 bytes), then =name if it has one")));
-            Watched { c: Contract::new(address), name: name.to_string(), changed: 0, slots: 0, rounds: 0, nodes: 0, wrong: 0 }
-        })
-        .collect();
+    // what is watched: --contract ADDRESS[=name], and --contracts FILE (a line each; `v4:ID=name` names a pool of the
+    // v4 PoolManager, which is then one of the contracts)
+    let mut specs: Vec<String> = a.all("--contract").iter().map(|s| s.to_string()).collect();
+    if let Some(file) = a.get("--contracts") {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+        specs.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string));
+    }
+    let (mut watched, mut v4s): (Vec<Watched>, Vec<V4>) = (Vec::new(), Vec::new());
+    for s in &specs {
+        let (what, name) = s.split_once('=').unwrap_or((s, s));
+        if let Some(id) = what.strip_prefix("v4:") {
+            let id: [u8; 32] = unhex(id).unwrap_or_else(|| crate::die(&format!("{what}: a v4 pool's id is 32 bytes")));
+            v4s.push(V4 { id, name: name.to_string(), word0: [0; 32] });
+        } else {
+            let address: [u8; 20] = unhex(what).unwrap_or_else(|| crate::die(&format!("{what}: an address (0x.. of 20 bytes), then =name if it has one")));
+            watched.push(Watched::new(address, name));
+        }
+    }
     if watched.is_empty() {
-        crate::die("--contract 0xADDRESS[=name], once or more");
+        crate::die("--contract 0xADDRESS[=name] once or more, or --contracts FILE");
+    }
+    let manager: [u8; 20] = unhex(crate::pools::V4_POOL_MANAGER).unwrap();
+    let pools_at = a.num("--v4-slot", 6) as u8;
+    if !v4s.is_empty() && !watched.iter().any(|w| w.c.address == manager) {
+        crate::die("a v4 pool is watched inside the PoolManager: it must be one of the contracts");
     }
     // the first node let in says what kind of chain this is: do its headers commit to access lists?
     let any = |p: &Peer| p.snap >= 1;
@@ -176,17 +213,26 @@ pub fn run(a: &Args) {
                 }
                 Err(m) => crate::die(&format!("{}: {m} ({})", w.name, pool.said())),
             }
-            if a.has("--v3") {
+            if a.has("--v3") && w.c.address != manager {
                 println!("    {}", v3(&w.c));
             }
         }
         break;
+    }
+    if let Some(m) = watched.iter().find(|w| w.c.address == manager) {
+        for p in v4s.iter_mut() {
+            p.word0 = m.c.slot(&crate::pools::v4_state(&p.id, pools_at));
+            if a.has("--v3") {
+                println!("    {}: {}", p.name, if p.word0 == [0; 32] { "no such pool".to_string() } else { v4(&m.c, &p.id, pools_at) });
+            }
+        }
     }
     let held: usize = watched.iter().map(|w| w.c.storage.len()).sum();
     println!("held: {} contracts, {held} slots, all of block {} -- {} from the first request\n", watched.len(), head.number, ms(t0.elapsed()));
 
     // block after block
     let keys: Vec<[u8; 32]> = watched.iter().map(|w| w.c.key).collect();
+    let (mut ways, by_proofs) = (crate::accounts::Ways::default(), a.has("--proofs"));
     let (mut done, mut total_bytes, mut total_time, mut total_trips) = (0u64, 0u64, Duration::ZERO, 0u64);
     while done < blocks {
         // the next blocks: as the consensus layer gossips them (--heads: with the time each was heard), or as the
@@ -259,7 +305,25 @@ pub fn run(a: &Args) {
             let list_of = if by_lists { b.bal_hash.map(|h| (b.hash, h)) } else { None };
             let mut asked = 1;
             let got = with(&mut pool, &mut peer, good, |p| loop {
-                match sync::block(p, &root, &keys, list_of) {
+                // the watched accounts in the new state: on a chain without access lists, by a walk of the account
+                // trie that asks only for the nodes that moved (--proofs: by a proof of each, as with lists)
+                let had = if by_lists || by_proofs {
+                    sync::block(p, &root, &keys, list_of).map(|(accounts, list)| {
+                        let bytes: u64 = accounts.iter().map(|(_, n)| *n as u64).sum();
+                        (accounts.into_iter().map(|(acct, _)| acct.unwrap_or_default()).collect::<Vec<_>>(), list, format!("{} accounts proved ({} of proofs)", keys.len(), size(bytes)))
+                    })
+                } else {
+                    let walked = crate::accounts::walk(&root, &keys, &mut ways, &mut |places| {
+                        let (before, sets) = (p.received, places.iter().map(|c| vec![c.clone()]).collect::<Vec<_>>());
+                        let nodes = p.trie_nodes(&root, &sets, WAIT)?;
+                        Ok((nodes, p.received - before))
+                    });
+                    walked.map(|w| {
+                        let said = format!("{} accounts: {} nodes of the account trie ({}) in {} round trips, the ways of {} walked to their end", keys.len(), w.nodes, size(w.bytes), w.rounds, w.reached);
+                        (ways.accounts.iter().map(|acct| acct.clone().unwrap_or_default()).collect::<Vec<_>>(), None, said)
+                    })
+                };
+                match had {
                     Err(Miss::NoState) if heard.is_some() => {
                         if asked >= 140 {
                             return Ok(None);
@@ -271,7 +335,7 @@ pub fn run(a: &Args) {
                 }
             })
             .unwrap_or_else(|m| crate::die(&format!("block {}: {m} ({})", b.number, pool.said())));
-            let Some((accounts, list)) = got else {
+            let Some((proved, list, said)) = got else {
                 // gossiped, and no node came to hold its state: not a block of the chain (or not yet): what is held stays
                 println!("{line}; the node asked {asked} times never had its state: passed over");
                 continue;
@@ -279,9 +343,8 @@ pub fn run(a: &Args) {
             if let Some(ns) = heard {
                 line += &format!("; the node had it at the {asked}. ask, {:.0} ms after it was gossiped", cochain_core::now_ns().saturating_sub(ns) as f64 / 1e6);
             }
-            let proved: Vec<_> = accounts.iter().map(|(acct, _)| acct.clone().unwrap_or_default()).collect();
             let was: Vec<[u8; 32]> = watched.iter().map(|w| w.c.account.storage_root).collect();
-            line += &format!("; {} accounts proved ({} of proofs)", proved.len(), size(accounts.iter().map(|(_, n)| *n as u64).sum()));
+            line += &format!("; {said}");
             let bal = list.as_deref().map(|raw| Bal::read(raw).unwrap_or_else(|| crate::die(&format!("block {}: the header's access list does not read here: {}", b.number, hex(&raw[..raw.len().min(64)])))));
             if let (Some(bal), Some(raw)) = (&bal, &list) {
                 line += &format!(" and the access list ({}: {} accounts, {} slots written)", size(raw.len() as u64), bal.accounts().count(), bal.accounts().map(|c| c.written()).sum::<usize>());
@@ -333,7 +396,16 @@ pub fn run(a: &Args) {
             for (w, was) in watched.iter_mut().zip(&was) {
                 if w.c.account.storage_root != *was {
                     w.changed += 1;
-                    if a.has("--v3") {
+                    if w.c.address == manager {
+                        // the v4 pools whose price moved
+                        for p in v4s.iter_mut() {
+                            let now = w.c.slot(&crate::pools::v4_state(&p.id, pools_at));
+                            if now != p.word0 {
+                                p.word0 = now;
+                                println!("    {}: {}", p.name, v4(&w.c, &p.id, pools_at));
+                            }
+                        }
+                    } else if a.has("--v3") {
                         println!("    {}: {}", w.name, v3(&w.c));
                     }
                 }

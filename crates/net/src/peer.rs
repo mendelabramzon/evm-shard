@@ -16,7 +16,9 @@ use cochain_devp2p::handshake::{make_auth, read_ack, secrets, size_of};
 use cochain_devp2p::nodes::Node;
 use cochain_devp2p::wire;
 use cochain_evm::rlp;
+use cochain_core::keccak::keccak256;
 use secp256k1::{PublicKey, SecretKey};
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -83,11 +85,11 @@ const GET_BLOCK_ACCESS_LISTS: u64 = wire::ETH + 0x12;
 const BLOCK_ACCESS_LISTS: u64 = wire::ETH + 0x13;
 const GET_CELLS: u64 = wire::ETH + 0x14;
 
-/// Hello's data: the base protocol's version 5, who we are, `eth` in every version offered and `snap` in those of
+/// Hello's data: the base protocol's version 5, who we are, `eth` in the versions of `eths` and `snap` in those of
 /// `snaps`, no listening port, our node id.
-fn hello(client: &str, snaps: &[u64], node: &[u8; 64]) -> Vec<u8> {
+fn hello(client: &str, eths: &[u64], snaps: &[u64], node: &[u8; 64]) -> Vec<u8> {
     let (mut caps, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new());
-    for (name, versions) in [(&b"eth"[..], &ETH_VERSIONS[..]), (&b"snap"[..], snaps)] {
+    for (name, versions) in [(&b"eth"[..], eths), (&b"snap"[..], snaps)] {
         for v in versions {
             let mut cap = Vec::new();
             rlp::put_bytes(name, &mut cap);
@@ -102,6 +104,19 @@ fn hello(client: &str, snaps: &[u64], node: &[u8; 64]) -> Vec<u8> {
     rlp::put_bytes(node, &mut items);
     rlp::put_list(&items, &mut out);
     out
+}
+
+/// The hashes of a `[request-id, [hash..]]` request (4,096 at the most).
+fn asked_hashes(msg: &[u8]) -> Option<Vec<[u8; 32]>> {
+    let (outer, _) = rlp::item(msg)?;
+    let mut f = outer.list.then_some(outer.body)?;
+    rlp::take(&mut f)?.uint()?;
+    let list = rlp::take(&mut f)?;
+    let (mut h, mut out) = (list.list.then_some(list.body)?, Vec::new());
+    while !h.is_empty() && out.len() < 4096 {
+        out.push(rlp::take(&mut h)?.bytes()?.try_into().ok()?);
+    }
+    Some(out)
 }
 
 /// The head a Status names: its hash and, since `eth/69`, its number (`eth/68`: `[version, network, difficulty,
@@ -136,6 +151,26 @@ pub struct Pending {
     sent: Instant,
 }
 
+/// The transactions this side passed on to a node, and what the node made of them. A node asks for a transaction
+/// it was told of only if nobody gave it first: what it asks for is what this side brought it before the rest of
+/// its peers did.
+#[derive(Default)]
+pub struct Relay {
+    held: HashMap<[u8; 32], Vec<u8>>,
+    order: VecDeque<[u8; 32]>,
+    /// Transactions announced to the node; of them, those it asked for, and those handed over.
+    pub announced: u64,
+    pub asked: u64,
+    pub served: u64,
+    /// Transactions the node announced to this side (it announces what it believes this side lacks), and of them
+    /// those this side had announced to it already.
+    pub theirs: u64,
+    pub theirs_known: u64,
+}
+
+/// Announced transactions are kept, to be handed over when asked for, up to this many.
+const RELAY_HELD: usize = 32_768;
+
 pub struct Peer {
     s: TcpStream,
     frames: Frames,
@@ -158,12 +193,18 @@ pub struct Peer {
     pub received: u64,
     pub answered: u64,
     pub waited: Duration,
+    pub relay: Relay,
 }
 
 impl Peer {
     /// A session with `node`: connected, greeted, its Status said back. `snaps`: the versions of `snap` offered.
     /// `network`: a node of another network is left.
     pub fn dial(node: &Node, key: &SecretKey, client: &str, snaps: &[u64], network: Option<u64>) -> Result<Peer, Fail> {
+        Self::dial_with(node, key, client, &ETH_VERSIONS, snaps, network)
+    }
+
+    /// The same, offering `eth` in the versions of `eths` only.
+    pub fn dial_with(node: &Node, key: &SecretKey, client: &str, eths: &[u64], snaps: &[u64], network: Option<u64>) -> Result<Peer, Fail> {
         let addr = SocketAddr::V4(node.addr);
         let mut s = TcpStream::connect_timeout(&addr, CONNECT).map_err(io)?;
         let _ = s.set_nodelay(true);
@@ -200,22 +241,23 @@ impl Peer {
             received: 0,
             answered: 0,
             waited: Duration::ZERO,
+            relay: Relay::default(),
         };
-        p.greet(key, client, snaps, network)?;
+        p.greet(key, client, eths, snaps, network)?;
         Ok(p)
     }
 
-    fn greet(&mut self, key: &SecretKey, client: &str, snaps: &[u64], network: Option<u64>) -> Result<(), Fail> {
+    fn greet(&mut self, key: &SecretKey, client: &str, eths: &[u64], snaps: &[u64], network: Option<u64>) -> Result<(), Fail> {
         let until = Instant::now() + GREET;
         let me = pub64(&PublicKey::from_secret_key(secp(), key));
-        self.send(wire::HELLO, &hello(client, snaps, &me), false)?;
+        self.send(wire::HELLO, &hello(client, eths, snaps, &me), false)?;
         loop {
             let (id, msg) = self.recv(until)?.ok_or(Fail::Timeout)?;
             match id {
                 wire::DISCONNECT => return Err(Fail::Disconnected(wire::read_disconnect(&msg).unwrap_or(0xff))),
                 wire::HELLO if !self.said_hello => {
                     let h = wire::read_hello(&msg).ok_or(Fail::Protocol("Hello does not read"))?;
-                    let Some(eth) = wire::shared_eth(&ETH_VERSIONS, &h.caps) else {
+                    let Some(eth) = wire::shared_eth(eths, &h.caps) else {
                         let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x03), true);
                         return Err(Fail::NoEth);
                     };
@@ -348,8 +390,38 @@ impl Peer {
         match id {
             wire::DISCONNECT => Err(Fail::Disconnected(wire::read_disconnect(msg).unwrap_or(0xff))),
             wire::PING => self.send(wire::PONG, &[0xc0], true),
-            // what it asks of this side: nothing is held
-            wire::GET_BLOCK_HEADERS | wire::GET_BLOCK_BODIES | wire::GET_POOLED | wire::GET_RECEIPTS | GET_BLOCK_ACCESS_LISTS | GET_CELLS => match wire::request_id(msg) {
+            // transactions this side announced, asked for: handed over (a typed one travels as a string, a legacy one
+            // as the list it is)
+            wire::GET_POOLED => {
+                let (Some(r), Some(hashes)) = (wire::request_id(msg), asked_hashes(msg)) else { return Err(Fail::Protocol("a request does not read")) };
+                let (mut txs, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new());
+                for h in &hashes {
+                    self.relay.asked += 1;
+                    if let Some(raw) = self.relay.held.get(h) {
+                        self.relay.served += 1;
+                        if raw.first().is_some_and(|b| *b < 0x80) {
+                            rlp::put_bytes(raw, &mut txs);
+                        } else {
+                            txs.extend_from_slice(raw);
+                        }
+                    }
+                }
+                rlp::put_num(r, &mut items);
+                rlp::put_list(&txs, &mut items);
+                rlp::put_list(&items, &mut out);
+                self.send(wire::POOLED, &out, true)
+            }
+            // what the node announces: counted (it tells this side what it believes this side lacks)
+            wire::NEW_POOLED => {
+                let mut told = Vec::new();
+                if wire::read_announce(msg, &mut told) {
+                    self.relay.theirs += told.len() as u64;
+                    self.relay.theirs_known += told.iter().filter(|a| self.relay.held.contains_key(&a.hash)).count() as u64;
+                }
+                Ok(())
+            }
+            // what else it asks of this side: nothing is held
+            wire::GET_BLOCK_HEADERS | wire::GET_BLOCK_BODIES | wire::GET_RECEIPTS | GET_BLOCK_ACCESS_LISTS | GET_CELLS => match wire::request_id(msg) {
                 Some(r) => self.send(id + 1, &wire::empty_reply(r), true),
                 None => Err(Fail::Protocol("a request does not read")),
             },
@@ -405,6 +477,43 @@ impl Peer {
             self.other(id, &msg)?;
         }
         Ok(())
+    }
+
+    /// Tells the node of transactions (each as it travels: a typed one its type byte and RLP, a legacy one its
+    /// RLP) -- their types, sizes and hashes -- and keeps them to hand over if it asks. One already told is not
+    /// told again. Blob transactions travel with their blobs and are not passed on here.
+    pub fn announce(&mut self, txs: &[&[u8]]) -> Result<usize, Fail> {
+        if self.eth >= 72 {
+            return Err(Fail::Protocol("an announcement of eth/72 carries more than is written here"));
+        }
+        let (mut types, mut sizes, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
+        for raw in txs {
+            let (Some(first), hash) = (raw.first(), keccak256(raw)) else { continue };
+            if *first == 3 || self.relay.held.contains_key(&hash) {
+                continue;
+            }
+            types.push(if *first < 0x80 { *first } else { 0 });
+            rlp::put_num(raw.len() as u64, &mut sizes);
+            rlp::put_bytes(&hash, &mut hashes);
+            self.relay.held.insert(hash, raw.to_vec());
+            self.relay.order.push_back(hash);
+            if self.relay.order.len() > RELAY_HELD {
+                if let Some(old) = self.relay.order.pop_front() {
+                    self.relay.held.remove(&old);
+                }
+            }
+        }
+        if types.is_empty() {
+            return Ok(0);
+        }
+        let (mut items, mut msg) = (Vec::new(), Vec::new());
+        rlp::put_bytes(&types, &mut items);
+        rlp::put_list(&sizes, &mut items);
+        rlp::put_list(&hashes, &mut items);
+        rlp::put_list(&items, &mut msg);
+        self.relay.announced += types.len() as u64;
+        self.send(wire::NEW_POOLED, &msg, true)?;
+        Ok(types.len())
     }
 
     /// Says goodbye.
@@ -676,6 +785,59 @@ mod tests {
         assert_eq!(p.codes(&[root], Duration::from_millis(200)), Err(Fail::Timeout));
         assert_eq!(p.storage_range(&root, &account, &[0u8; 32], 1 << 20, wait).map(|_| ()), Err(Fail::Disconnected(4)));
         assert_eq!((p.answered, p.sent > 0, p.received > 0), (4, true, true));
+        t.join().unwrap();
+    }
+
+    /// Transactions passed on: told of by type, size and hash; handed over when asked for; and what the node tells
+    /// this side is counted against what this side told it.
+    #[test]
+    fn transactions_are_announced_and_handed_over_when_asked_for() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let (node_key, my_key) = (new_key(), new_key());
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let (typed, legacy, blob) = (vec![0x02u8, 0xc3, 0x01, 0x02, 0x03], vec![0xc4u8, 0x01, 0x02, 0x03, 0x04], vec![0x03u8, 0xc1, 0x01]);
+        let (t2, l2) = (typed.clone(), legacy.clone());
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            let (_, hello) = p.recv();
+            // eth is offered up to 71 only: an announcement of 72 is another message
+            assert!(!wire::read_hello(&hello).unwrap().caps.contains(&("eth".to_string(), 72)));
+            p.send(wire::HELLO, &caps_hello(&[("eth", 70), ("eth", 71), ("eth", 72)]));
+            p.hello = true;
+            let status = status69(1, 9, [7; 32]);
+            p.send(wire::STATUS, &status);
+            p.recv();
+            // the announcement: two transactions (the blob one is not passed on), their types, sizes, hashes
+            let (id, ann) = p.recv();
+            assert_eq!(id, wire::NEW_POOLED);
+            let mut told = Vec::new();
+            assert!(wire::read_announce(&ann, &mut told));
+            assert_eq!(told.iter().map(|a| (a.ty, a.size, a.hash)).collect::<Vec<_>>(), [(2, 5, keccak256(&t2)), (0, 5, keccak256(&l2))]);
+            // the node tells of one of them and of one this side never told it; then asks for both of ours and a stranger
+            let (mut sizes, mut hs, mut items) = (Vec::new(), Vec::new(), Vec::new());
+            for h in [keccak256(&t2), [0x99; 32]] {
+                rlp::put_num(100, &mut sizes);
+                rlp::put_bytes(&h, &mut hs);
+            }
+            rlp::put_bytes(&[2, 2], &mut items);
+            rlp::put_list(&sizes, &mut items);
+            rlp::put_list(&hs, &mut items);
+            p.send(wire::NEW_POOLED, &list(&items));
+            p.send(wire::GET_POOLED, &wire::get_pooled(41, &[keccak256(&l2), [0x55; 32], keccak256(&t2)]));
+            let (id, got) = p.recv();
+            assert_eq!(id, wire::POOLED);
+            let mut txs = Vec::new();
+            assert_eq!(wire::read_txs(&got, true, |raw| txs.push(raw.to_vec())), Some((41, 2)));
+            assert_eq!(txs, [l2.clone(), t2.clone()]);
+            p.send(wire::DISCONNECT, &wire::disconnect(8));
+        });
+        let mut p = Peer::dial_with(&node, &my_key, "evm-shard/test", &[68, 69, 70, 71], &[], Some(1)).unwrap();
+        assert_eq!(p.eth, 71);
+        assert_eq!(p.announce(&[&typed, &legacy, &blob]), Ok(2));
+        assert_eq!(p.announce(&[&typed]), Ok(0), "told once");
+        assert_eq!(p.idle(Duration::from_secs(5)), Err(Fail::Disconnected(8)));
+        assert_eq!((p.relay.announced, p.relay.asked, p.relay.served, p.relay.theirs, p.relay.theirs_known), (2, 3, 2, 2, 1));
         t.join().unwrap();
     }
 

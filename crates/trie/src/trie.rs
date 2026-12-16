@@ -396,6 +396,16 @@ impl Trie {
         }
     }
 
+    /// The RLP of the node standing exactly at `path` (nibbles from the root), if one stands there: what a peer that
+    /// asks for a trie node by its place is given.
+    pub fn node_at(&mut self, path: &[u8]) -> Option<Vec<u8>> {
+        match self.covering(path) {
+            (0, _) => None,
+            (node, depth) if depth == path.len() => Some(self.encode(node, depth)),
+            _ => None,
+        }
+    }
+
     /// The keys that begin with `prefix` (nibbles), in order.
     pub fn keys_under(&self, prefix: &[u8]) -> Vec<Box<[u8]>> {
         let (mut out, (node, _)) = (Vec::new(), self.covering(prefix));
