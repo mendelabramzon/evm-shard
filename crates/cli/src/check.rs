@@ -131,6 +131,12 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
             std::thread::sleep(Duration::from_secs(3));
         }
         let before = number(call(&door, "eth_blockNumber", &[]));
+        if before == 0 {
+            if attempt == 59 {
+                crate::die("the door did not answer for three minutes");
+            }
+            continue; // no head yet (or no door): nothing else is asked
+        }
         let hash_before = head_hash();
         let mut got = HashMap::new();
         for p in &pools {

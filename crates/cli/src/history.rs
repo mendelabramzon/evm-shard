@@ -93,6 +93,8 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
     ring.seek_oldest();
     let mut out = Brought { number, hash, ..Default::default() };
     let (mut p, mut started, mut bounded, mut looked) = (Pending::default(), false, false, std::time::Instant::now());
+    // the contracts the last writer to begin holds (its START says), to be held to at the next block applied
+    let (mut writer, mut check_writer): (Option<HashSet<[u8; 20]>>, bool) = (None, false);
     loop {
         match ring.poll() {
             Poll::Lost(_) => {
@@ -140,6 +142,8 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                         out.dropped += p.len() as u64;
                         p = Pending::default();
                         bounded = true;
+                        writer = shard::Start::read(r.data).and_then(|s| s.held).map(|h| h.into_iter().collect());
+                        check_writer = writer.is_some();
                     }
                     shard::BLOCK => {
                         let whole_block = std::mem::replace(&mut bounded, true);
@@ -172,6 +176,9 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                             out.broke = Some(format!("block {} is of chain {}, not {chain}", b.number, b.chain));
                             return Ok(out);
                         }
+                        if !started && (b.number, b.hash) == (out.number, out.hash) {
+                            out.last = Some(b.clone()); // the state's own block, as the ring told it
+                        }
                         if (b.base_number, b.base_hash) != (out.number, out.hash) {
                             if started {
                                 out.broke = Some(format!("block {} starts from block {} ({}), not from {} ({}) where the state is", b.number, b.base_number, short(&b.base_hash), out.number, short(&out.hash)));
@@ -180,6 +187,16 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                             continue; // a block of a state before ours
                         }
                         started = true;
+                        // a writer that does not hold a contract does not carry it: from its first block on, forgotten
+                        if std::mem::take(&mut check_writer) {
+                            if let Some(w) = &writer {
+                                let gone: Vec<[u8; 20]> = held.keys().filter(|a| !w.contains(*a)).copied().collect();
+                                for a in gone {
+                                    held.remove(&a);
+                                    out.forgotten += 1;
+                                }
+                            }
+                        }
                         if let Err(why) = apply(held, &block, &b, &mut out) {
                             out.broke = Some(why);
                             return Ok(out);
@@ -315,7 +332,7 @@ mod tests {
     }
 
     fn start(at: (u64, [u8; 32])) -> rec::Start {
-        rec::Start { number: at.0, hash: at.1, chain: 1 }
+        rec::Start { number: at.0, hash: at.1, chain: 1, held: None }
     }
 
     #[test]
@@ -343,6 +360,22 @@ mod tests {
         let c = held.get_mut(&address).unwrap();
         assert_eq!(c.storage.root(), node.storage.root());
         assert!(c.storage.get(&[3; 32]).is_none(), "the unfinished block's slot is not applied");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_contract_the_writer_did_not_hold_is_forgotten() {
+        // the snapshot holds a and b; a writer that holds only a went on from it: b's changes are not on the ring
+        let p = path("writer");
+        let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
+        let (a, b, h100) = ([7u8; 20], [8u8; 20], [100u8; 32]);
+        put(&mut w, rec::START, rec::Start { number: 100, hash: h100, chain: 1, held: Some(vec![a]) }.write());
+        let mut node = Contract::new(a);
+        block(&mut w, &mut node, 101, (100, h100), 2, 2, false, false);
+        let mut held = HashMap::from([(a, Contract::new(a)), (b, Contract::new(b))]);
+        let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
+        assert!(out.held(), "{:?}", out.broke);
+        assert_eq!((out.number, out.forgotten, held.contains_key(&b), held.contains_key(&a)), (101, 1, false, true));
         let _ = std::fs::remove_file(&p);
     }
 

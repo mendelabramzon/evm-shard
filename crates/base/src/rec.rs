@@ -66,7 +66,7 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 /// HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
 /// CODE    (36) 28+  number u64 | address [20] | code (the rest)
-/// START   (37)  48  number u64 | hash [32] | chain u64
+/// START   (37) 48+  number u64 | hash [32] | chain u64 | address [20] x n (the contracts the writer holds)
 /// ```
 ///
 /// * A block's ACCOUNT and SLOT records are written BEFORE its BLOCK record: whoever reads a BLOCK record has read
@@ -84,7 +84,9 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 ///   (nothing else of the contract is in the block) -- a contract a node took whole from the network, with its first
 ///   block; and the largest contracts of a block whose records would be too many for the ring.
 /// * START: a writer began: records after the last BLOCK and before this are of a block never finished, and are not
-///   to be applied. The state is at block `number` (`hash`): the next BLOCK starts from it.
+///   to be applied. The state is at block `number` (`hash`): the next BLOCK starts from it. Its addresses are the
+///   contracts the writer holds: one a reader holds and the writer does not is not carried by the ring from here on
+///   (forgotten). A START of 48 bytes names none (an older writer's).
 /// * Every record of a block carries the block's number; a SLOT or CODE record has an ACCOUNT record of its contract
 ///   in the same block.
 pub mod shard {
@@ -100,18 +102,29 @@ pub mod shard {
         pub number: u64,
         pub hash: [u8; 32],
         pub chain: u64,
+        /// The contracts the writer holds (None: the record does not say).
+        pub held: Option<Vec<[u8; 20]>>,
     }
 
     impl Start {
         pub fn write(&self) -> Vec<u8> {
-            let mut o = Vec::with_capacity(48);
+            let n = self.held.as_ref().map_or(0, |h| h.len());
+            let mut o = Vec::with_capacity(48 + 20 * n);
             o.extend_from_slice(&self.number.to_le_bytes());
             o.extend_from_slice(&self.hash);
             o.extend_from_slice(&self.chain.to_le_bytes());
+            for a in self.held.iter().flatten() {
+                o.extend_from_slice(a);
+            }
             o
         }
         pub fn read(b: &[u8]) -> Option<Start> {
-            Some(Start { number: u64_at(b, 0)?, hash: arr(b, 8)?, chain: u64_at(b, 40)? })
+            let rest = b.get(48..)?;
+            let held = (!rest.is_empty()).then(|| rest.chunks(20).filter(|c| c.len() == 20).map(|c| c.try_into().unwrap()).collect());
+            if rest.len() % 20 != 0 {
+                return None;
+            }
+            Some(Start { number: u64_at(b, 0)?, hash: arr(b, 8)?, chain: u64_at(b, 40)?, held })
         }
     }
 
@@ -283,8 +296,10 @@ pub mod shard {
             more.extend_from_slice(&[0xff; 8]);
             assert_eq!(Slot::read(&more), Some(s.clone()));
             assert_eq!((Block::read(&b.write()[..167]), Account::read(&a.write()[..131]), Slot::read(&s.write()[..91]), Held::read(&h.write()[..67])), (None, None, None, None));
-            let st = Start { number: 7, hash: [3; 32], chain: 1 };
+            let st = Start { number: 7, hash: [3; 32], chain: 1, held: None };
             assert_eq!((Start::read(&st.write()), Start::read(&st.write()[..47])), (Some(st), None));
+            let st = Start { number: 7, hash: [3; 32], chain: 1, held: Some(vec![[1; 20], [2; 20]]) };
+            assert_eq!((Start::read(&st.write()), Start::read(&st.write()[..67])), (Some(st), None));
             let c = Code { number: 9, address: [4; 20], code: vec![0x60, 0x80] };
             assert_eq!((Code::read(&c.write()), Code::read(&c.write()[..27])), (Some(c), None));
             assert_eq!(Code::read(&Code { number: 1, address: [1; 20], code: Vec::new() }.write()).unwrap().code, Vec::<u8>::new());

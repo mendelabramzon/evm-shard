@@ -16,6 +16,8 @@ const AT_ONCE: usize = 12;
 const STALE: Duration = Duration::from_secs(5);
 /// The nodes `--remember` keeps, the newest first.
 const REMEMBERED: usize = 32;
+/// The nodes `--known` keeps of those the lists named, the newest.
+const KNOWN: usize = 3000;
 
 /// A dial's node, its end, when it ended, and when it began.
 type Dialled = (Node, Result<Peer, Fail>, Instant, Instant);
@@ -64,6 +66,9 @@ pub struct Pool {
     /// `--remember FILE`: the nodes that let this side in are written there, to be knocked at first another time
     /// (`--peers FILE`).
     remember: Option<String>,
+    /// `--known FILE`: the nodes the lists named, written after each walk and read at the start -- knocked at after
+    /// the favourites, while the list is walked again (a walk takes seconds).
+    known: Option<String>,
     last_dial: Instant,
     max_dials: u32,
     pub dials: u32,
@@ -110,6 +115,7 @@ impl Pool {
             walks: 0,
             dry: 0,
             remember: a.get("--remember").map(str::to_string),
+            known: a.get("--known").map(str::to_string),
             last_dial: Instant::now() - DIAL_EVERY,
             max_dials: a.num("--dials", 400) as u32,
             dials: 0,
@@ -124,6 +130,16 @@ impl Pool {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("pool: {file}: none yet"),
                 Err(e) => crate::die(&format!("{file}: {e}")),
+            }
+        }
+        if let Some(file) = a.get("--known") {
+            match std::fs::read_to_string(file) {
+                Ok(text) => {
+                    let n = p.add(find::from_text(&text));
+                    eprintln!("pool: {file}: {n} nodes the lists named before");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("pool: {file}: {e}"),
             }
         }
         // a chain without a DNS list (BSC, Polygon): its network walked by discv4 from its bootnodes, for --walk seconds
@@ -196,6 +212,7 @@ impl Pool {
                 let n = self.add(nodes);
                 if n > 0 {
                     self.dry = 0;
+                    self.write_known();
                 } else {
                     self.dry += 1;
                 }
@@ -231,6 +248,7 @@ impl Pool {
                     }
                     if n > 0 {
                         self.dry = 0;
+                        self.write_known();
                         return true;
                     }
                     self.dry += 1;
@@ -275,6 +293,17 @@ impl Pool {
         let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= FAVOURED_REST);
         self.candidates = self.all.iter().filter(|n| rested(n)).cloned().collect();
         (self.walks, self.dry) = (0, 0);
+    }
+
+    /// The newest `KNOWN` nodes named, written to `--known` whole (then moved into place).
+    fn write_known(&self) {
+        let Some(file) = &self.known else { return };
+        let from = self.all.len().saturating_sub(KNOWN);
+        let text: String = self.all[from..].iter().map(|n| n.enode() + "\n").collect();
+        let new = format!("{file}.new");
+        if std::fs::write(&new, text).is_ok() {
+            let _ = std::fs::rename(&new, file);
+        }
     }
 
     fn favourite(&self, n: &Node) -> bool {

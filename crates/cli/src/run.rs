@@ -356,14 +356,7 @@ pub fn run(a: &Args) {
     let (snapshot, every) = (a.get("--snapshot").map(str::to_string), Duration::from_secs(a.num("--snapshot-every", 600)));
     let status_file = a.get("--status").map(str::to_string);
     // the ring by its real path (a link to it is the same ring, and the same lock)
-    let ring_path = a.get("--ring").map(|p| {
-        let p = Path::new(p);
-        std::fs::canonicalize(p)
-            .or_else(|_| std::fs::canonicalize(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))).map(|d| d.join(p.file_name().unwrap_or_default())))
-            .unwrap_or_else(|e| crate::die(&format!("{}: {e}", p.display())))
-            .to_string_lossy()
-            .into_owned()
-    });
+    let ring_path = a.get("--ring").map(real_path);
     if a.get("--heads").is_none() {
         eprintln!("run: no --heads: the blocks, and so the roots every answer is checked against, are the serving nodes' word");
     }
@@ -406,6 +399,9 @@ pub fn run(a: &Args) {
     if ring.as_ref().is_some_and(|r| r.max_payload() < 128 << 10) {
         crate::die("--ring-mb: a ring this small cannot carry a contract's code: 1 or more");
     }
+    if ring.as_ref().is_some_and(|r| (watched.len() as u64) * 128 > r.capacity() / 8) {
+        crate::die(&format!("--ring-mb: {} contracts' HELD records would pass an eighth of the ring", watched.len()));
+    }
 
     // from the file: the contracts it has of those watched. The block the ring brought them to (if it did) is the door's
     // until the first block followed, when every contract is the file's
@@ -425,7 +421,9 @@ pub fn run(a: &Args) {
                 // again: the new ring begins with it
                 if let Some(rp) = ring_path.as_ref() {
                     match crate::history::bring(&mut contracts, chain, number, hash, rp, false, &|| true, &mut |_| {}) {
-                        Ok(b) if b.held() && b.blocks == 0 => {}
+                        Ok(b) if b.held() && b.blocks == 0 && b.forgotten == 0 => {
+                            loaded_block = b.last.as_ref().filter(|x| (x.number, x.hash) == (number, hash)).map(|x| Block { number: x.number, hash: x.hash, parent: x.parent, state_root: x.state_root, bal_hash: None, time: x.time, gas_used: 0, fields: 0 });
+                        }
                         Ok(b) if b.held() => {
                             println!("{rp}: {} blocks after the file's brought onto it: the state is block {}'s ({}), as the ring last told it{}", b.blocks, b.number, short(&b.hash), if b.forgotten > 0 { format!("; {} contracts it said HELD are taken from the network again", b.forgotten) } else { String::new() });
                             (number, hash) = (b.number, b.hash);
@@ -468,7 +466,8 @@ pub fn run(a: &Args) {
     // a writer began: what came after the ring's last block is of no block; the state is the one just taken
     if let Some(r) = ring.as_mut() {
         let (number, hash) = loaded.unwrap_or((0, [0; 32]));
-        if r.publish(rec::START, 0, shard_base::now_ns(), &[&rec::Start { number, hash, chain }.write()]).is_none() {
+        let held_now = Some(watched.iter().map(|w| w.c.address).collect());
+        if r.publish(rec::START, 0, shard_base::now_ns(), &[&rec::Start { number, hash, chain, held: held_now }.write()]).is_none() {
             crate::die("the ring took no record");
         }
     }
@@ -490,6 +489,13 @@ pub fn run(a: &Args) {
         }
     };
     let by_lists = head.bal_hash.is_some() && !a.has("--heal") && a.get("--heads").is_none();
+    // the state the file and the ring brought may be newer than the first node's head: followed on from it (a
+    // gossiped block below it is not taken)
+    if have.len() == watched.len() {
+        if let Some(lb) = loaded_block.as_ref().filter(|lb| lb.number > head.number) {
+            head = lb.clone();
+        }
+    }
     if head.bal_hash.is_some() && a.get("--heads").is_some() {
         eprintln!("run: the first node's head commits to an access list, and --heads reads the consensus layer as it was before the fork: followed by trie nodes");
     }
@@ -631,8 +637,11 @@ pub fn run(a: &Args) {
     // a block's records, at the most: an eighth of the ring (and no more than a reader takes of one block), so that a
     // block is whole on the ring long after it is written. Past it, its largest contracts are said as HELD
     let max_block_bytes = ((ring_mb << 20) / 8).min(crate::history::MAX_RECORDS / 2 * 128);
-    // blocks in a row not applied for want of a contract's code: past three, on to the newest block the nodes have
-    let mut code_failed = 0u32;
+    // blocks in a row not applied: past three (following the nodes' headers), on to the newest block they have
+    let mut blocks_failed = 0u32;
+    // where the ring's tail was at the last snapshot written by this run: the ring holds every block since, while
+    // less than half of it was written over
+    let mut tail_at_save: Option<u64> = None;
     let keys_ = Arc::new(keys.clone());
     'blocks: while !STOP.load(Relaxed) {
         let found: Vec<(Block, Option<u64>, bool)> = match jump.take() {
@@ -730,10 +739,20 @@ pub fn run(a: &Args) {
             };
             if !done {
                 // put back as it was: the head is again the last block whole
-                let mut g = held.write().unwrap();
-                undo.restore(&mut g);
-                g.head = if first { start_head.clone() } else { Some(head.clone()) };
+                {
+                    let mut g = held.write().unwrap();
+                    undo.restore(&mut g);
+                    g.head = if first { start_head.clone() } else { Some(head.clone()) };
+                }
                 eprintln!("run: block {}: not applied; the state stays block {}'s", b.number, head.number);
+                blocks_failed += 1;
+                if blocks_failed >= 3 && heard.is_none() {
+                    if let Ok(n) = newest(&crew, &b) {
+                        if n.number > b.number {
+                            jump = Some(n);
+                        }
+                    }
+                }
                 continue 'blocks;
             }
             // contracts whose code changed: their new code, by its hash -- a block is not applied without it (asked
@@ -764,9 +783,10 @@ pub fn run(a: &Args) {
                     g.head = if first { start_head.clone() } else { Some(head.clone()) };
                 }
                 eprintln!("run: block {}: a contract's new code was not had: not applied; the state stays block {}'s", b.number, head.number);
-                code_failed += 1;
-                if code_failed >= 3 {
-                    // a later block may not need it (or the nodes have it by then)
+                blocks_failed += 1;
+                // following the nodes' headers, a later block may not need it (with the gossip, the next gossiped
+                // block is tried as it comes: only the consensus layer's blocks are followed)
+                if blocks_failed >= 3 && heard.is_none() {
                     if let Ok(n) = newest(&crew, &b) {
                         if n.number > b.number {
                             jump = Some(n);
@@ -775,7 +795,7 @@ pub fn run(a: &Args) {
                 }
                 continue 'blocks;
             }
-            code_failed = 0;
+            blocks_failed = 0;
             // a contract taken again at the start: what it differs by from the file, with this first block
             if first {
                 let g = held.read().unwrap();
@@ -888,14 +908,20 @@ pub fn run(a: &Args) {
             // the state on disk, now and then
             if let (Some(path), true) = (&snapshot, written.elapsed() >= every) {
                 written = Instant::now();
-                saved_at = save(path, &held, &head).unwrap_or(saved_at);
+                if let Some(n) = save(path, &held, &head) {
+                    (saved_at, tail_at_save) = (n, ring.as_ref().map(|r| r.tail()));
+                }
             }
         }
     }
-    // told to stop: without a ring, the state (the last block applied whole) is written. With one it is not: the ring
-    // holds every block since the file was written, and the next run brings the file onto them -- so the sessions are
-    // let go at once, and the room they leave is still free when the next run knocks
-    if let (Some(path), false, true) = (&snapshot, first, ring.is_none() || a.has("--save-at-stop")) {
+    // told to stop: the state (the last block applied whole) is written -- unless a ring holds every block since this
+    // run last wrote it (less than half the ring written since): the next run brings the file onto them, so the
+    // sessions are let go at once, and the room they leave is still free when the next run knocks
+    let covered = match (ring.as_ref(), tail_at_save) {
+        (Some(r), Some(t)) => r.tail().saturating_sub(t) <= r.capacity() / 2,
+        _ => false,
+    };
+    if let (Some(path), false, false) = (&snapshot, first, covered && !a.has("--save-at-stop")) {
         save(path, &held, &head);
     }
     println!("stopped at block {} ({}): {followed} blocks followed, {between} passed between, {passed} gossiped and never held, {wrong} walked again; {}", head.number, short(&head.hash), said.lock().unwrap());
@@ -927,6 +953,22 @@ impl Undo {
             g.contracts[i].c.code = code;
         }
     }
+}
+
+/// A path as the file it names: links followed (a link to nothing too: the file it will make), the folder made
+/// absolute.
+fn real_path(p: &str) -> String {
+    let mut path = std::path::PathBuf::from(p);
+    for _ in 0..16 {
+        match std::fs::read_link(&path) {
+            Ok(to) if to.is_absolute() => path = to,
+            Ok(to) => path = path.parent().unwrap_or(Path::new(".")).join(to),
+            Err(_) => break,
+        }
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|e| crate::die(&format!("{}: {e}", dir.display())));
+    dir.join(path.file_name().unwrap_or_default()).to_string_lossy().into_owned()
 }
 
 /// `path` locked for this process (`flock`, let go when it ends): one node per ring, before the ring is looked at.

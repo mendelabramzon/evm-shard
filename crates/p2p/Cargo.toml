@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 shard-base.workspace = true
 secp256k1.workspace = true
+libc.workspace = true
 aes = "0.8"
 ctr = "0.9"
 sha2 = "0.10"

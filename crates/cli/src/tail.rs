@@ -72,7 +72,7 @@ pub fn run(a: &Args) {
                 }
                 rec::START => {
                     let Some(s) = rec::Start::read(r.data) else { continue };
-                    println!("START   a writer began, the state block {}'s ({}), chain {}: what came after the last block and before this is of no block", s.number, short(&s.hash), s.chain);
+                    println!("START   a writer began, the state block {}'s ({}), chain {}, {} contracts held: what came after the last block and before this is of no block", s.number, short(&s.hash), s.chain, s.held.as_ref().map_or("unsaid".to_string(), |h| h.len().to_string()));
                 }
                 rec::CODE => {
                     let Some(c) = rec::Code::read(r.data) else { continue };

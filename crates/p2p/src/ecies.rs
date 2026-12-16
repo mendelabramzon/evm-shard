@@ -20,10 +20,19 @@ pub fn secp() -> &'static secp256k1::Secp256k1<secp256k1::All> {
     CTX.get_or_init(secp256k1::Secp256k1::new)
 }
 
-/// Bytes nobody can guess, from the system.
+/// Bytes nobody can guess, from the system. (evm-shard's change to cochain's file: by getrandom(2), which needs no
+/// file descriptor -- opening /dev/urandom could fail with every descriptor in use, and that ended the process.)
 pub fn random(buf: &mut [u8]) {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).expect("the system's random bytes");
+    let mut at = 0;
+    while at < buf.len() {
+        // SAFETY: the kernel writes at most `buf.len() - at` bytes into the slice's remaining part
+        let n = unsafe { libc::getrandom(buf[at..].as_mut_ptr() as *mut libc::c_void, buf.len() - at, 0) };
+        if n > 0 {
+            at += n as usize;
+        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            panic!("the system gives no random bytes: {}", std::io::Error::last_os_error());
+        }
+    }
 }
 
 /// A fresh private key.

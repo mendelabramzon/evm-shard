@@ -6,6 +6,7 @@
 --sessions 3
 --peers /var/lib/evm-shard/peers-eth.txt        # the nodes that let it in before: knocked at first
 --remember /var/lib/evm-shard/peers-eth.txt
+--known /var/lib/evm-shard/known-eth.txt         # the nodes the DNS list named: knocked at next, no walk waited for
 --contracts /etc/evm-shard/pools-eth.txt
 --heads /dev/shm/cochain/beacon.ring            # cochain's consensus gossip, read only
 --ring /dev/shm/evm-shard/eth.ring

@@ -15,13 +15,14 @@ and status in `/dev/shm/evm-shard/`, its snapshot and remembered nodes in `/var/
 `127.0.0.1:8547`; it runs in `cochain.slice` with 1,500 MB at the most and is started again if it ends.
 `tools/box.sh release`, `install REV`, `svc start|stop|restart`, `status`.
 
-It stops when told to (SIGTERM, SIGINT), after the block under way. With a ring the state is not written then: the
-ring holds every block since the last snapshot, and the next start brings the snapshot onto them -- so the sessions
-are let go at once (`--save-at-stop`: written all the same). Without a ring it is written.
+It stops when told to (SIGTERM, SIGINT), after the block under way, and writes the state -- unless a ring holds every
+block since this run last wrote it (a periodic snapshot, and less than half the ring written since): then the next
+start brings the snapshot onto the ring's blocks, and the sessions are let go at once (`--save-at-stop`: written
+all the same).
 
 **A start** reads the snapshot (4 s for 2.5 million slots), brings it forward by the ring's blocks after it -- to
-exactly the state it last told -- and meanwhile knocks at the nodes that let it in before, twelve at once, the DNS
-list walked alongside. With a session, the door opens: it answers for the ring's last block until the next is
+exactly the state it last told -- and meanwhile knocks at the nodes that let it in before (`--peers`), then the nodes the DNS list named last time (`--known`),
+twelve at once, the list walked again alongside. With a session, the door opens: it answers for the ring's last block until the next is
 applied. Restarted on the box (2026-12-16, six tries): a session 3.4-7.2 s after the start, once 46 s (the nodes
 near were full); the door 3.7-7.6 s; the first new block applied 4.7-12.9 s (it waits for the chain's next block).
 
@@ -53,7 +54,8 @@ What makes it a node of a PART:
   refused (`-32003`). Nothing older is kept (the ring, kept by an archive, is the history).
 * **What is answered is all of one block.** While a block is being applied, state is refused (`-32002`) rather
   than answered half-way; applying takes a few milliseconds. Before the first block is applied: the block the ring
-  brought the snapshot to, if every contract is the snapshot's; otherwise refused until the first block.
+  brought the snapshot to (or the snapshot's own block, as the ring told it), if every contract is the snapshot's;
+  otherwise refused until the first block.
 
 Not yet behind the door: `eth_getProof` (the storage half is ready, the account half needs the trie nodes on the
 watched accounts' ways kept), `eth_call`, logs, sending transactions.
@@ -71,7 +73,7 @@ ACCOUNT (33) 132  number u64 | address [20] | nonce u64 | balance [32] | storage
 SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
 CODE    (36) 28+  number u64 | address [20] | code (the rest)
-START   (37)  48  number u64 | hash [32] | chain u64
+START   (37) 48+  number u64 | hash [32] | chain u64 | address [20] x n
 ```
 
 * **A block's records come BEFORE its BLOCK record**, each with the block's number: who reads a BLOCK record has
@@ -92,8 +94,9 @@ START   (37)  48  number u64 | hash [32] | chain u64
 * HELD: **the ring does not carry the contract at this block** -- nothing else of it is in the block. A reader
   forgets what it holds of it and asks the door. Said for a contract the node took whole from the network (with
   its first block), and for the largest contracts of a block whose records would pass an eighth of the ring.
-* START: a writer began, at the state of block `number`. Records after the last BLOCK and before it are of a block
-  never finished: dropped.
+* START: a writer began, at the state of block `number`, holding the contracts it names. Records after the last
+  BLOCK and before it are of a block never finished: dropped. A contract a reader holds and the writer does not
+  name is not carried from there on: forgotten (the door, if it is watched again later).
 * **One node writes a ring** (`PATH.lock` is held while it runs). At a start the node sets a ring aside
   (`PATH.set-aside`) that is another chain's, of another size, or whose history does not hold, and begins a new
   one at the path: **a reader that has read nothing for a few seconds checks whether the path is still the file it
@@ -134,7 +137,8 @@ ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `s
 The node keeps `--sessions` (3) sessions with serving nodes. Each question goes to the two nearest that are not
 busy, and the first answer that checks against the block's roots is taken; every sixteenth question goes to all, so
 that a node grown nearer is found. A node whose answer does not check is let go, and the slowest is let go now and
-then for another. The nodes that let it in are remembered (`--remember`, the newest 32) and knocked at first.
+then for another. The nodes that let it in are remembered (`--remember`, the newest 32) and knocked at first; the
+nodes the DNS list named (`--known`, the newest 3,000) next, so that a start does not wait for a walk of the list.
 
 ## The snapshot (`--snapshot FILE`)
 

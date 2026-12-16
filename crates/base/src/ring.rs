@@ -165,6 +165,11 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// The ring's size in bytes (evm-shard's addition).
+    pub fn capacity(&self) -> u64 {
+        self.cap
+    }
+
     /// Makes the ring at `path` (`capacity` bytes of data: a power of two, 4096 at least), or takes over one of the
     /// same capacity that a writer left: its records stay, the sequence goes on. Fails if the ring has a writer.
     pub fn create(path: &Path, capacity: usize) -> io::Result<Writer> {
