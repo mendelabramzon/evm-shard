@@ -1128,10 +1128,20 @@ fn board(b: &Book, size_usd: f64) -> String {
                 let in_range = if x.inside + x.moves > 0 { x.inside as f64 / (x.inside + x.moves) as f64 } else { f64::NAN };
                 let gas_usd = if x.moves > 0 { x.gas_eth * per_day * eth } else { 0.0 };
                 let swaps_usd = x.swap * per_day * size_usd;
-                let usd_day = size_usd * (fee - lvr) - gas_usd - swaps_usd;
+                // the position's own liquidity beside the pool's in range now: it is paid its share of what the
+                // liquidity there earns, no more (a pool with little liquidity pays a position of the size little of its
+                // rate). Not sized without the pool's dollar price: no dollars then
+                let (share, usd_day) = match u1 {
+                    Some(u) if u > 0.0 => {
+                        let ours = size_usd / (worth(root, *bp) * u);
+                        let share = ours / (ours + l.liquidity as f64);
+                        (share, size_usd * (fee * (1.0 - share) - lvr) - gas_usd - swaps_usd)
+                    }
+                    _ => (f64::NAN, f64::NAN),
+                };
                 let label = if *bp == 0.0 { "\"full\"".to_string() } else { format!("{bp}") };
                 let one = format!(
-                    "{{\"half_width_bp\":{label},\"fee_bp_day\":{},\"lvr_bp_day\":{},\"net_bp_day\":{},\"moves_day\":{},\"gas_usd_day\":{},\"rebalance_usd_day\":{},\"in_range\":{},\"usd_day\":{}}}",
+                    "{{\"half_width_bp\":{label},\"fee_bp_day\":{},\"lvr_bp_day\":{},\"net_bp_day\":{},\"moves_day\":{},\"gas_usd_day\":{},\"rebalance_usd_day\":{},\"in_range\":{},\"share\":{},\"usd_day\":{}}}",
                     n(fee * 1e4),
                     n(lvr * 1e4),
                     n((fee - lvr) * 1e4),
@@ -1139,6 +1149,7 @@ fn board(b: &Book, size_usd: f64) -> String {
                     n(gas_usd),
                     n(swaps_usd),
                     n(in_range),
+                    n(share),
                     n(usd_day)
                 );
                 if usd_day.is_finite() && best.as_ref().is_none_or(|(u, _)| usd_day > *u) {
@@ -1667,5 +1678,24 @@ mod tests {
         b.time = 1;
         let text = board(&b, 1000.0);
         assert!(text.contains("\"pools\":[]") && text.contains("\"eth_usd\":3.000000e3") && text.contains("\"base_fee_gwei\":null"), "{text}");
+        // a pool whose liquidity in range is little beside the size: the position is paid its share, not the rate
+        let (t, root) = (1_797_400_800u64, (1e12f64 / 3000.0).sqrt());
+        (b.hour, b.time) = (t, t + 1800);
+        b.cover.insert(t, 1800.0);
+        b.born.insert("p".into(), t);
+        let mut h = Hour::open(t, &last(1, t, root, 0, 1));
+        (h.records, h.bands[NB - 1].fee, h.bands[NB - 1].inside) = (1, 1e-3, 1);
+        b.open.insert("p".into(), h);
+        let share_of = |b: &Book| {
+            let text = board(b, 1000.0);
+            let at = text.find("\"half_width_bp\":\"full\"").unwrap();
+            let rest = &text[at..];
+            let s = &rest[rest.find("\"share\":").unwrap() + 8..];
+            s[..s.find(',').unwrap()].parse::<f64>().unwrap()
+        };
+        // 2^70 units of liquidity at 3,000 USDC an ETH: a $1,000 position is a small part of it
+        assert!(share_of(&b) < 1e-3, "{}", share_of(&b));
+        b.last.get_mut("p").unwrap().liquidity = 1_000;
+        assert!(share_of(&b) > 0.999, "{}", share_of(&b));
     }
 }

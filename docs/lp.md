@@ -52,7 +52,10 @@ each pool is (its tokens, their decimals, its tick spacing) and what its words w
     price.
   * A move costs 450,000 gas, at the base fee of the block it was made in plus 0.1 gwei. It also costs a swap of half
     the position at the pool's own fee, because a position out of range is all one token.
-  * A position's dollars a day at `--size-usd` = size × (fees − loss) − moves × (gas + that swap).
+  * A position's dollars a day at `--size-usd` = size × (fees × (1 − share) − loss) − moves × (gas + that swap). The
+    share is the position's own liquidity over the liquidity in range with it, at the pool's price now: a position is
+    paid its share of what the liquidity there earns, so a pool with little liquidity pays a sizable position little
+    of its rate. A pool with no dollar price (tokens not proved) is not sized: no dollars.
   * The board ranks pools by their best position's dollars a day over the last 24 hours. On cochain's perps board,
     the last day was the best guide to the next.
 * **Evidence.** For each pool the board gives:
@@ -78,8 +81,9 @@ pools: best first, each:
     the liquidity in range before each block; volume: fees over the rate its liquidity keeps -- null where that rate
     is not known: no fee, or a fee its hooks set swap by swap), fee_full_bp_day and lvr_full_bp_day (the whole
     range), vol_day_pct,
-    bands: each half_width_bp, fee_bp_day, lvr_bp_day, net_bp_day, moves_day, gas_usd_day, rebalance_usd_day,
-    in_range (the share of the pool's changes the position was in range for), usd_day,
+    bands: each half_width_bp, fee_bp_day, lvr_bp_day, net_bp_day (per unit of liquidity: as for a position small
+    beside the pool), moves_day, gas_usd_day, rebalance_usd_day, in_range (the share of the pool's changes the position
+    was in range for), share (the size's liquidity over the liquidity in range with it), usd_day,
     best (the band with the most usd_day), counters_from (block, fee_growth0, fee_growth1), counters_continuous
     (false: the pool was begun again in the window -- the counters' difference then holds growth not credited)
   counters: holder, slots, block, fee_growth0, fee_growth1 (now)
@@ -118,8 +122,8 @@ longer holds is let go, one new is begun from its words there.
 * A block the chain took back is undone in the fees (the counters' fall), not in the positions' paths: its moves and
   loss stay counted. That is a block or two a day; the node's own undo (sprint E4) will take them back whole. Across
   a stretch of blocks the ring did not say, a position is judged by its ends.
-* A position is assumed small next to the pool's liquidity. A large one would earn less per unit, because its own
-  liquidity lowers what each unit is paid.
+* A position's share of the fees is taken at the liquidity in range now; the liquidity of the window's past may
+  have been more or less.
 * A move is assumed to be made at the first block out of range, so time in range is an upper bound. Its swap is
   costed at the pool's fee, with no price impact.
 * Fees a v4 pool's hooks take for themselves do not reach the counters, so they are not in these figures. Hooks
