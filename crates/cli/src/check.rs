@@ -80,6 +80,15 @@ fn value_at(history: &VecDeque<(u64, [u8; 32])>, start: &[u8; 32], block: u64) -
 }
 
 pub fn run(a: &Args) {
+    let t0 = Instant::now();
+    let mut c = Counts::default();
+    // a node's ring run over: begun again from the door, the counts and the time going on
+    while check(a, t0, &mut c) {}
+    say(&c, t0.elapsed());
+}
+
+/// One stretch of the check, from the door's answers on. True: the node's ring was run over (begin again).
+fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
     let door = a.get("--rpc").unwrap_or("127.0.0.1:8547").to_string();
     let (ring_path, receipts_path) = (a.get("--ring").unwrap_or_else(|| crate::die("--ring PATH: the node's ring")), a.get("--receipts").unwrap_or_else(|| crate::die("--receipts RING: cochain's receipts ring")));
     let file = a.get("--contracts").unwrap_or_else(|| crate::die("--contracts FILE: the pools"));
@@ -146,8 +155,10 @@ pub fn run(a: &Args) {
     let mut followed: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
     // what the logs said, by block and by the block's hash (two blocks of one height are two blocks)
     let mut said: BTreeMap<(u64, [u8; 32]), HashMap<usize, Said>> = BTreeMap::new();
-    let mut done: BTreeMap<u64, ([u8; 32], bool)> = BTreeMap::new(); // blocks whose receipts are whole: their hash, verified
-    let (mut c, t0, mut spoke, mut node_head) = (Counts::default(), Instant::now(), Instant::now(), start_block);
+    // blocks whose receipts are whole: by number and hash, whether verified
+    let mut done: BTreeMap<(u64, [u8; 32]), bool> = BTreeMap::new();
+    let mut restart = false;
+    let (mut spoke, mut node_head) = (Instant::now(), start_block);
     while t0.elapsed() < Duration::from_secs(60 * minutes) {
         let mut busy = false;
         // the node's ring: every change of a tracked slot, and the blocks followed
@@ -162,9 +173,9 @@ pub fn run(a: &Args) {
                                     let h = history.entry((s.address, s.key)).or_default();
                                     h.push_back((s.number, s.value));
                                     if h.len() > 400 {
-                                        if let Some((n, _)) = h.pop_front() {
-                                            known_from.insert((s.address, s.key), n + 1);
-                                        }
+                                        h.pop_front();
+                                        // what held before the oldest change kept is no longer known
+                                        known_from.insert((s.address, s.key), h.front().map_or(u64::MAX, |(n, _)| *n));
                                     }
                                 }
                             }
@@ -181,7 +192,8 @@ pub fn run(a: &Args) {
                 // what was run over is not known: every value from here on is asked of the door again
                 Poll::Lost(n) => {
                     println!("-- the node's ring ran over {n} records before they were read: what it holds is asked of the door again");
-                    return run(a);
+                    restart = true;
+                    break;
                 }
                 Poll::Empty => break,
             }
@@ -225,7 +237,7 @@ pub fn run(a: &Args) {
                         }
                         "receipts" => {
                             let hash = member(line, "hash").and_then(|h| unhex::<32>(h.trim_matches('"'))).unwrap_or([0; 32]);
-                            done.insert(block, (hash, member(line, "verified") == Some("true")));
+                            done.insert((block, hash), member(line, "verified") == Some("true"));
                         }
                         "receipts_missing" => {
                             c.missing += 1;
@@ -233,17 +245,33 @@ pub fn run(a: &Args) {
                         }
                         _ => {}
                     }
+                    // kept small while the receipts come faster than they are compared
+                    while said.len() > 4000 {
+                        let first = *said.keys().next().unwrap();
+                        said.remove(&first);
+                    }
+                    while done.len() > 4000 {
+                        let first = *done.keys().next().unwrap();
+                        done.remove(&first);
+                    }
                 }
-                Poll::Lost(n) => println!("-- the receipts ring ran over {n} records before they were read"),
+                // a block whose receipts were half read is not compared
+                Poll::Lost(n) => {
+                    println!("-- the receipts ring ran over {n} records before they were read: the blocks under way are not compared");
+                    said.clear();
+                    done.clear();
+                }
                 Poll::Empty => break,
             }
         }
+        if restart {
+            break;
+        }
         // every block whose receipts are whole and that the node has passed: compared
-        let ready: Vec<u64> = done.keys().copied().filter(|b| *b <= node_head).collect();
-        for b in ready {
-            let (hash, verified) = done.remove(&b).unwrap();
+        let ready: Vec<(u64, [u8; 32])> = done.keys().copied().filter(|(b, _)| *b <= node_head).collect();
+        for (b, hash) in ready {
+            let verified = done.remove(&(b, hash)).unwrap();
             let logs = said.remove(&(b, hash)).unwrap_or_default();
-            said.retain(|(n, _), _| *n != b);
             if b <= start_block {
                 c.before_start += 1;
                 continue;
@@ -254,6 +282,7 @@ pub fn run(a: &Args) {
                     continue;
                 }
                 Some(h) if *h != hash || !verified => {
+                    // (another block at this height: the node followed the one whose hash it gave)
                     c.other_block += 1;
                     continue;
                 }
@@ -320,14 +349,14 @@ pub fn run(a: &Args) {
         }
         if spoke.elapsed() >= say_every {
             spoke = Instant::now();
-            say(&c, t0.elapsed());
+            say(c, t0.elapsed());
         }
         if !busy {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    say(&c, t0.elapsed());
     let _ = short(&[0u8; 4]);
+    restart
 }
 
 fn say(c: &Counts, took: Duration) {

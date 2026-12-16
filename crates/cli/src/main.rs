@@ -48,6 +48,7 @@ mod chain;
 mod check;
 mod crew;
 mod heal;
+mod history;
 mod hex;
 mod peers;
 mod pool;

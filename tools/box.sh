@@ -93,6 +93,9 @@ install_rev() {
     rev=$1; name "$rev"
     $SSH "$BOX" "sh -eu -s -- $DIR $rev" <<'REMOTE'
 dir=$1; rev=$2
+# under the builds' lock: no release of this revision rebuilds it while it is put in place
+exec 9>"$HOME/$dir/build.lock"
+flock -w 1800 9 || { echo "box: a build holds the lock" >&2; exit 1; }
 b="$HOME/$dir/build/$rev"
 [ -f "$b/release.ok" ] || { echo "box: no tested build of $rev: tools/box.sh release" >&2; exit 1; }
 [ "$(sha256sum "$b/target/release/evm-shard" | cut -d' ' -f1)" = "$(cat "$b/release.ok")" ] || { echo "box: the binary is not the one tested" >&2; exit 1; }
@@ -183,7 +186,7 @@ release) release ;;
 install) install_rev "${1:-}" ;;
 unit) unit ;;
 seed) seed ;;
-svc) case "${1:-}" in start | stop | restart) $SSH "$BOX" "sudo systemctl $1 evm-shard-eth.service && systemctl is-active evm-shard-eth.service" ;; *) die "svc start|stop|restart" ;; esac ;;
+svc) case "${1:-}" in start | stop | restart) $SSH "$BOX" "sudo systemctl $1 evm-shard-eth.service; systemctl is-active evm-shard-eth.service || true" ;; *) die "svc start|stop|restart" ;; esac ;;
 status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo" ;;
 *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

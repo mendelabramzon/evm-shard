@@ -27,6 +27,8 @@ pub struct Pool {
     /// a session is looked for -- a node that had no room a moment ago is the likeliest to have it soon.
     favourites: Vec<Node>,
     favoured: Instant,
+    /// When each node was last knocked at.
+    knocked: std::collections::HashMap<[u8; 33], Instant>,
     /// Set: no more is dialled once it is.
     stop: Option<&'static std::sync::atomic::AtomicBool>,
     seen: HashSet<[u8; 33]>,
@@ -61,6 +63,7 @@ impl Pool {
             all: Vec::new(),
             favourites: Vec::new(),
             favoured: Instant::now(),
+            knocked: std::collections::HashMap::new(),
             stop: None,
             seen: HashSet::new(),
             walks: 0,
@@ -120,7 +123,8 @@ impl Pool {
         // a walk takes its way through the list at random: one that names nobody new is not yet the list's end
         while self.walks < 40 && self.dry < 4 {
             self.walks += 1;
-            match find::from_tree(&tree, 400) {
+            let stop = self.stop;
+        match find::from_tree(&tree, 400, &|| stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))) {
                 Ok(nodes) => {
                     let n = self.add(nodes);
                     if self.verbose {
@@ -180,11 +184,13 @@ impl Pool {
             if self.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
                 return None;
             }
-            // the favourites again, at the front -- those not already waiting there, and no more than a few dozen
+            // the favourites again, at the front, once a minute -- those not waiting there already and not knocked at in
+            // the last two minutes, eight at a time: whatever else waits still has its turns
             if self.favoured.elapsed() >= Duration::from_secs(60) && !self.favourites.is_empty() {
                 self.favoured = Instant::now();
                 let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
-                let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize())).take(48).cloned().collect();
+                let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+                let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize()) && rested(n)).take(8).cloned().collect();
                 for n in again.into_iter().rev() {
                     self.candidates.push_front(n);
                 }
@@ -200,6 +206,10 @@ impl Pool {
                 std::thread::sleep(DIAL_EVERY - since);
             }
             (self.last_dial, self.dials) = (Instant::now(), self.dials + 1);
+            self.knocked.insert(node.key.serialize(), Instant::now());
+            if self.knocked.len() > 20_000 {
+                self.knocked.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+            }
             // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
             let dialled = Peer::dial_with(&node, &self.key, &self.client, &self.eths, &self.snaps, self.network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
             match dialled {

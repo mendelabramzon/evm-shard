@@ -5,11 +5,15 @@
 
 use shard_p2p::nodes::{self, Node};
 
-/// Up to `want` nodes of the list at `tree` (`enrtree://<key>@<name>`, or the name alone), in a random order.
-pub fn from_tree(tree: &str, want: usize) -> std::io::Result<Vec<Node>> {
+/// Up to `want` nodes of the list at `tree` (`enrtree://<key>@<name>`, or the name alone), in a random order. The walk
+/// ends early (with what it found) once `stop` says so.
+pub fn from_tree(tree: &str, want: usize, stop: &dyn Fn() -> bool) -> std::io::Result<Vec<Node>> {
     let (name, resolvers, mut out) = (nodes::tree_name(tree).unwrap_or(tree), nodes::resolvers(), Vec::new());
-    nodes::walk(name, want, 3 * want + 50, &mut |x| nodes::txt(x, &resolvers), &mut |n| out.push(n))?;
-    Ok(out)
+    let walked = nodes::walk(name, want, 3 * want + 50, &mut |x| if stop() { Err(std::io::ErrorKind::Interrupted.into()) } else { nodes::txt(x, &resolvers) }, &mut |n| out.push(n));
+    match walked {
+        Err(e) if e.kind() != std::io::ErrorKind::Interrupted || out.is_empty() && !stop() => Err(e),
+        _ => Ok(out),
+    }
 }
 
 /// The nodes a text names, one a line: `enode://` URLs and `enr:` records. A line that reads as neither is passed.

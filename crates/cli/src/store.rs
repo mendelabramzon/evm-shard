@@ -158,9 +158,7 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
     let (next, out) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Vec::with_capacity(read.len())));
     let work: Vec<std::sync::Mutex<Option<(usize, (Contract, Leaves))>>> = read.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
+    let build = || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(slot) = work.get(i) else { break };
                 let (at, (mut c, leaves)) = slot.lock().unwrap().take().unwrap();
@@ -176,8 +174,12 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
                         None => false,
                     };
                 out.lock().unwrap().push((at, c, held));
-            });
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            let _ = std::thread::Builder::new().spawn_scoped(s, build);
         }
+        build();
     });
     let (mut contracts, mut broken, mut out) = (Vec::new(), 0, out.into_inner().unwrap());
     out.sort_by_key(|(at, _, _)| *at);

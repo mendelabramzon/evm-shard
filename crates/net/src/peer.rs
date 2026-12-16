@@ -407,10 +407,10 @@ impl Peer {
                 let (mut txs, mut items, mut out, mut given) = (Vec::new(), Vec::new(), Vec::new(), std::collections::HashSet::new());
                 for h in &hashes {
                     self.relay.asked += 1;
-                    if txs.len() >= MAX_SERVED || !given.insert(*h) {
+                    if !given.insert(*h) {
                         continue;
                     }
-                    if let Some(raw) = self.relay.held.get(h) {
+                    if let Some(raw) = self.relay.held.get(h).filter(|raw| txs.len() + raw.len() + 9 <= MAX_SERVED) {
                         self.relay.served += 1;
                         if raw.first().is_some_and(|b| *b < 0x80) {
                             rlp::put_bytes(raw, &mut txs);
@@ -503,7 +503,8 @@ impl Peer {
         let (mut types, mut sizes, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
         for raw in txs {
             let (Some(first), hash) = (raw.first(), keccak256(raw)) else { continue };
-            if *first == 3 || self.relay.held.contains_key(&hash) {
+            // a blob transaction travels with its blobs; one larger than a node's pool takes is no one's to pass on
+            if *first == 3 || raw.len() > 128 << 10 || self.relay.held.contains_key(&hash) {
                 continue;
             }
             types.push(if *first < 0x80 { *first } else { 0 });

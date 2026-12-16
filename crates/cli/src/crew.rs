@@ -138,7 +138,10 @@ impl<S: Session> Shared<S> {
         let (alive, retire, busy) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (id, tag) = (self.next_id.fetch_add(1, Relaxed), s.tag());
         let (a, r, stop) = (alive.clone(), retire.clone(), self.stop);
-        std::thread::Builder::new().name(format!("session-{id}")).spawn(move || serve(s, rx, a, r, stop)).expect("a thread for a session");
+        if std::thread::Builder::new().name(format!("session-{id}")).spawn(move || serve(s, rx, a, r, stop)).is_err() {
+            eprintln!("crew: no thread for a session: it is not taken");
+            return;
+        }
         self.joined.fetch_add(1, Relaxed);
         self.members.lock().unwrap().push(Member { id, tag, tx, alive, retire, busy, rtt: None, wins: 0, since: Instant::now() });
     }
@@ -171,7 +174,7 @@ impl<S: Session> Crew<S> {
             shared.add(s);
         }
         let keeper = shared.clone();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("crew".into())
             .spawn(move || {
                 let mut culled_at = Instant::now();
@@ -198,8 +201,10 @@ impl<S: Session> Crew<S> {
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-            })
-            .expect("a thread for the crew");
+            });
+        if started.is_err() {
+            crate::die("no thread for the crew");
+        }
         Crew { shared }
     }
 

@@ -60,7 +60,8 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// than a reader knows is read (fields are added at the end), a shorter one is not.
 ///
 /// ```text
-/// BLOCK   (32) 128  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32 | changed u32
+/// BLOCK   (32) 168  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32 | changed u32
+///                   | base_number u64 | base_hash [32]
 /// ACCOUNT (33) 132  number u64 | address [20] | nonce u64 | balance [32] | storage_root [32] | code_hash [32]
 /// SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 /// HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
@@ -69,9 +70,11 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 ///
 /// * A block's ACCOUNT and SLOT records are written BEFORE its BLOCK record: whoever reads a BLOCK record has read
 ///   everything the block changed in what is held. `changed`: how many held contracts it changed.
-/// * BLOCK `flags` bit 0: the block was learned from the consensus layer's gossip (else: from the node that serves
-///   the state). Bit 1: it is not the child of the block before it on this ring -- blocks between were not followed,
-///   or the chain turned; what is held is that block's all the same (the records before it say what differs).
+/// * BLOCK `base`: the block the state was at before this block's records -- the block before it on this ring, or,
+///   after a start, the block the node's state came from. The records say every slot that differs from that state:
+///   a reader whose state is `base` applies them and is at this block. Bit 1 of `flags` says `base` is not `parent`
+///   (blocks between were not followed, or the chain turned). Bit 0: the block was learned from the consensus layer's
+///   gossip (else: from the node that serves the state).
 /// * SLOT: `key` is the slot as the chain keys it, Keccak-256 of its number; `value` zero: the slot holds nothing.
 /// * HELD: a contract is held whole as of that block. Its slots are not on the ring: they are asked for (the RPC
 ///   door) or read from the snapshot; the ring then says every change.
@@ -97,6 +100,8 @@ pub mod shard {
         pub state_root: [u8; 32],
         pub flags: u32,
         pub changed: u32,
+        pub base_number: u64,
+        pub base_hash: [u8; 32],
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,10 +173,23 @@ pub mod shard {
             }
             o.extend_from_slice(&self.flags.to_le_bytes());
             o.extend_from_slice(&self.changed.to_le_bytes());
+            o.extend_from_slice(&self.base_number.to_le_bytes());
+            o.extend_from_slice(&self.base_hash);
             o
         }
         pub fn read(b: &[u8]) -> Option<Block> {
-            Some(Block { chain: u64_at(b, 0)?, number: u64_at(b, 8)?, time: u64_at(b, 16)?, hash: arr(b, 24)?, parent: arr(b, 56)?, state_root: arr(b, 88)?, flags: u32_at(b, 120)?, changed: u32_at(b, 124)? })
+            Some(Block {
+                chain: u64_at(b, 0)?,
+                number: u64_at(b, 8)?,
+                time: u64_at(b, 16)?,
+                hash: arr(b, 24)?,
+                parent: arr(b, 56)?,
+                state_root: arr(b, 88)?,
+                flags: u32_at(b, 120)?,
+                changed: u32_at(b, 124)?,
+                base_number: u64_at(b, 128)?,
+                base_hash: arr(b, 136)?,
+            })
         }
     }
 
@@ -225,17 +243,17 @@ pub mod shard {
 
         #[test]
         fn records_are_written_and_read_back_and_one_cut_short_is_not_read() {
-            let b = Block { chain: 1, number: 26_643_443, time: 1_797_500_000, hash: [1; 32], parent: [2; 32], state_root: [3; 32], flags: FROM_GOSSIP | NOT_THE_CHILD, changed: 7 };
+            let b = Block { chain: 1, number: 26_643_443, time: 1_797_500_000, hash: [1; 32], parent: [2; 32], state_root: [3; 32], flags: FROM_GOSSIP | NOT_THE_CHILD, changed: 7, base_number: 26_643_440, base_hash: [5; 32] };
             let a = Account { number: 9, address: [4; 20], nonce: 5, balance: [6; 32], storage_root: [7; 32], code_hash: [8; 32] };
             let s = Slot { number: 9, address: [4; 20], key: [9; 32], value: [0; 32] };
             let h = Held { number: 9, address: [4; 20], slots: 1_832_087, storage_root: [7; 32] };
-            assert_eq!((b.write().len(), a.write().len(), s.write().len(), h.write().len()), (128, 132, 92, 68));
+            assert_eq!((b.write().len(), a.write().len(), s.write().len(), h.write().len()), (168, 132, 92, 68));
             assert_eq!((Block::read(&b.write()), Account::read(&a.write()), Slot::read(&s.write()), Held::read(&h.write())), (Some(b.clone()), Some(a.clone()), Some(s.clone()), Some(h.clone())));
             // longer is read, shorter is not
             let mut more = s.write();
             more.extend_from_slice(&[0xff; 8]);
             assert_eq!(Slot::read(&more), Some(s.clone()));
-            assert_eq!((Block::read(&b.write()[..127]), Account::read(&a.write()[..131]), Slot::read(&s.write()[..91]), Held::read(&h.write()[..67])), (None, None, None, None));
+            assert_eq!((Block::read(&b.write()[..167]), Account::read(&a.write()[..131]), Slot::read(&s.write()[..91]), Held::read(&h.write()[..67])), (None, None, None, None));
             let c = Code { number: 9, address: [4; 20], code: vec![0x60, 0x80] };
             assert_eq!((Code::read(&c.write()), Code::read(&c.write()[..27])), (Some(c), None));
             assert_eq!(Code::read(&Code { number: 1, address: [1; 20], code: Vec::new() }.write()).unwrap().code, Vec::<u8>::new());
