@@ -66,6 +66,7 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 /// HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
 /// CODE    (36) 28+  number u64 | address [20] | code (the rest)
+/// START   (37)  48  number u64 | hash [32] | chain u64
 /// ```
 ///
 /// * A block's ACCOUNT and SLOT records are written BEFORE its BLOCK record: whoever reads a BLOCK record has read
@@ -79,12 +80,39 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// * HELD: a contract is held whole as of that block. Its slots are not on the ring: they are asked for (the RPC
 ///   door) or read from the snapshot; the ring then says every change.
 /// * CODE: a held contract's code changed (the ACCOUNT record of the same block names its hash).
+/// * HELD: a reader forgets what it holds of the contract and asks the door for it (its slots are not on the ring) --
+///   at a node's first block, and where a block's changes would be too many records.
+/// * START: a writer began: records after the last BLOCK and before this are of a block never finished, and are not
+///   to be applied. The state is at block `number` (`hash`): the next BLOCK starts from it.
+/// * Every record of a block carries the block's number; a SLOT or CODE record has an ACCOUNT record of its contract
+///   in the same block.
 pub mod shard {
     pub const BLOCK: u16 = 32;
     pub const ACCOUNT: u16 = 33;
     pub const SLOT: u16 = 34;
     pub const HELD: u16 = 35;
     pub const CODE: u16 = 36;
+    pub const START: u16 = 37;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Start {
+        pub number: u64,
+        pub hash: [u8; 32],
+        pub chain: u64,
+    }
+
+    impl Start {
+        pub fn write(&self) -> Vec<u8> {
+            let mut o = Vec::with_capacity(48);
+            o.extend_from_slice(&self.number.to_le_bytes());
+            o.extend_from_slice(&self.hash);
+            o.extend_from_slice(&self.chain.to_le_bytes());
+            o
+        }
+        pub fn read(b: &[u8]) -> Option<Start> {
+            Some(Start { number: u64_at(b, 0)?, hash: arr(b, 8)?, chain: u64_at(b, 40)? })
+        }
+    }
 
     /// BLOCK's flags.
     pub const FROM_GOSSIP: u32 = 1;
@@ -254,6 +282,8 @@ pub mod shard {
             more.extend_from_slice(&[0xff; 8]);
             assert_eq!(Slot::read(&more), Some(s.clone()));
             assert_eq!((Block::read(&b.write()[..167]), Account::read(&a.write()[..131]), Slot::read(&s.write()[..91]), Held::read(&h.write()[..67])), (None, None, None, None));
+            let st = Start { number: 7, hash: [3; 32], chain: 1 };
+            assert_eq!((Start::read(&st.write()), Start::read(&st.write()[..47])), (Some(st), None));
             let c = Code { number: 9, address: [4; 20], code: vec![0x60, 0x80] };
             assert_eq!((Code::read(&c.write()), Code::read(&c.write()[..27])), (Some(c), None));
             assert_eq!(Code::read(&Code { number: 1, address: [1; 20], code: Vec::new() }.write()).unwrap().code, Vec::<u8>::new());

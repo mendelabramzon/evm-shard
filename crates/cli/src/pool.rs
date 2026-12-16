@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const DIAL_EVERY: Duration = Duration::from_millis(350);
+/// The nodes that let this side in before are put at the front again this often, those not knocked at for this long.
+const FAVOURED_EVERY: Duration = Duration::from_secs(15);
+const FAVOURED_REST: Duration = Duration::from_secs(30);
 /// How long a node that has let this side in is listened to before it is taken for a session.
 const SETTLE: Duration = Duration::from_millis(700);
 
@@ -29,6 +32,8 @@ pub struct Pool {
     favoured: Instant,
     /// When each node was last knocked at.
     knocked: std::collections::HashMap<[u8; 33], Instant>,
+    /// Nodes other than favourites knocked at since the favourites were last put at the front.
+    others: u32,
     /// Set: no more is dialled once it is.
     stop: Option<&'static std::sync::atomic::AtomicBool>,
     seen: HashSet<[u8; 33]>,
@@ -64,6 +69,7 @@ impl Pool {
             favourites: Vec::new(),
             favoured: Instant::now(),
             knocked: std::collections::HashMap::new(),
+            others: 0,
             stop: None,
             seen: HashSet::new(),
             walks: 0,
@@ -113,6 +119,12 @@ impl Pool {
                 self.all.push(n.clone());
                 self.candidates.push_back(n);
             }
+        }
+        // what is remembered of the nodes named: the newest twenty thousand
+        if self.all.len() > 20_000 {
+            let cut = self.all.len() - 10_000;
+            self.all.drain(..cut);
+            self.seen = self.all.iter().map(|n| n.key.serialize()).collect();
         }
         self.candidates.len() - before
     }
@@ -165,10 +177,16 @@ impl Pool {
         }
     }
 
-    /// Every node ever named is a candidate again, and the lists may be walked anew.
+    /// Every node named (and not knocked at in the last half minute) is a candidate again, and the lists may be walked
+    /// anew.
     pub fn again(&mut self) {
-        self.candidates = self.all.iter().cloned().collect();
+        let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= FAVOURED_REST);
+        self.candidates = self.all.iter().filter(|n| rested(n)).cloned().collect();
         (self.walks, self.dry) = (0, 0);
+    }
+
+    fn favourite(&self, n: &Node) -> bool {
+        self.favourites.iter().any(|f| f.key == n.key)
     }
 
     fn note(&mut self, kind: &str) {
@@ -184,12 +202,14 @@ impl Pool {
             if self.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
                 return None;
             }
-            // the favourites again, at the front, once a minute -- those not waiting there already and not knocked at in
-            // the last two minutes, eight at a time: whatever else waits still has its turns
-            if self.favoured.elapsed() >= Duration::from_secs(60) && !self.favourites.is_empty() {
+            // the favourites again, at the front, every quarter minute -- those not waiting there already and not knocked
+            // at in the last half minute, eight at a time: a node that let this side in before is the likeliest to have
+            // room again soon, and whatever else waits still has its turns between
+            if self.favoured.elapsed() >= FAVOURED_EVERY && !self.favourites.is_empty() && (self.others >= 8 || self.candidates.iter().all(|n| self.favourite(n))) {
+                self.others = 0;
                 self.favoured = Instant::now();
                 let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
-                let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+                let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= FAVOURED_REST);
                 let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize()) && rested(n)).take(8).cloned().collect();
                 for n in again.into_iter().rev() {
                     self.candidates.push_front(n);
@@ -206,6 +226,9 @@ impl Pool {
                 std::thread::sleep(DIAL_EVERY - since);
             }
             (self.last_dial, self.dials) = (Instant::now(), self.dials + 1);
+            if !self.favourite(&node) {
+                self.others += 1;
+            }
             self.knocked.insert(node.key.serialize(), Instant::now());
             if self.knocked.len() > 20_000 {
                 self.knocked.retain(|_, t| t.elapsed() < Duration::from_secs(120));

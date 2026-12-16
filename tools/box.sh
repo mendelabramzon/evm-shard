@@ -186,7 +186,7 @@ release) release ;;
 install) install_rev "${1:-}" ;;
 unit) unit ;;
 seed) seed ;;
-svc) case "${1:-}" in start | stop | restart) $SSH "$BOX" "sudo systemctl $1 evm-shard-eth.service; systemctl is-active evm-shard-eth.service || true" ;; *) die "svc start|stop|restart" ;; esac ;;
+svc) case "${1:-}" in start | stop | restart) $SSH "$BOX" "rc=0; sudo systemctl $1 evm-shard-eth.service || rc=\$?; systemctl is-active evm-shard-eth.service || true; exit \$rc" ;; *) die "svc start|stop|restart" ;; esac ;;
 status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo" ;;
 *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

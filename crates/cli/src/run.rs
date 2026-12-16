@@ -143,7 +143,16 @@ fn newest(crew: &Crew<Peer>, from: &Block) -> Result<Block, Miss> {
     let mut best = from.clone();
     for _ in 0..32 {
         let next = best.number.saturating_add(1);
-        let raws = crew.race(1, false, Arc::new(move |p: &mut Peer| p.headers(Start::Number(next), 192, false, WAIT)), &mut |r: Vec<Vec<u8>>| Ok(r))?;
+        let got = crew.race(2, false, Arc::new(move |p: &mut Peer| p.headers(Start::Number(next), 192, false, WAIT)), &mut |r: Vec<Vec<u8>>| match r.first().map(|h| chain::read(h)) {
+            None => Err(Miss::NoState),
+            Some(Some(h)) if h.number == next => Ok(r),
+            Some(_) => Err(Miss::Bad("headers that do not begin where they were asked to")),
+        });
+        let raws = match got {
+            Ok(r) => r,
+            Err(Miss::NoState) => break,
+            Err(m) => return Err(m),
+        };
         let Some(last) = raws.last() else { break };
         let b = chain::read(last).ok_or(Miss::Bad("a header that does not read"))?;
         if b.number <= best.number {
@@ -165,7 +174,7 @@ fn newest(crew: &Crew<Peer>, from: &Block) -> Result<Block, Miss> {
 fn known(crew: &Crew<Peer>, b: &Block) -> Option<Block> {
     let (hash, until) = (b.hash, Instant::now() + KNOWN_WAIT);
     while Instant::now() < until && !STOP.load(Relaxed) {
-        let r = crew.race(2, true, Arc::new(move |p: &mut Peer| p.headers(Start::Hash(hash), 1, false, WAIT)), &mut |raws: Vec<Vec<u8>>| match raws.first().map(|r| chain::read(r)) {
+        let r = crew.race(2, true, Arc::new(move |p: &mut Peer| p.headers(Start::Hash(hash), 1, false, Duration::from_secs(3))), &mut |raws: Vec<Vec<u8>>| match raws.first().map(|r| chain::read(r)) {
             Some(Some(h)) if h.hash == hash => Ok(h),
             Some(_) => Err(Miss::Bad("a header that is not the one asked for")),
             None => Err(Miss::NoState),
@@ -177,6 +186,9 @@ fn known(crew: &Crew<Peer>, b: &Block) -> Option<Block> {
     }
     None
 }
+
+/// A block's records of slots, at the most: past this its largest contracts are said as HELD instead.
+const MAX_BLOCK_SLOTS: usize = 1_000_000;
 
 /// How long a gossiped block is asked of the nodes before it is passed over (they run it a fraction of a second, at
 /// times a few seconds, after it is gossiped).
@@ -221,7 +233,7 @@ fn whole(crew: &Crew<Peer>, head: &Block, w: &mut Watched, chunk: u64) -> Result
         };
         // the nearest node first; what it has not, every node held
         let got = match ask(1) {
-            Err(Miss::NoState) => ask(8),
+            Err(Miss::NoState) => ask(usize::MAX),
             other => other,
         };
         let (run, more) = match got {
@@ -350,32 +362,64 @@ pub fn run(a: &Args) {
         crate::die("--contract 0xADDRESS[=name] once or more, or --contracts FILE");
     }
 
+    // the ring, taken for writing first (one writer: no other process can add to it while its history is read) -- one
+    // of another chain, or of another size, set aside
+    let ring_mb = a.num("--ring-mb", 64) as usize;
+    let mut ring: Option<Writer> = ring_path.as_ref().map(|p| {
+        if crate::history::chain_of(p).is_some_and(|c| c != chain) {
+            set_aside(p, "it is another chain's");
+        }
+        Writer::create(Path::new(p), ring_mb << 20).unwrap_or_else(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                crate::die(&format!("{p}: {e}"));
+            }
+            set_aside(p, &e.to_string());
+            Writer::create(Path::new(p), ring_mb << 20).unwrap_or_else(|e| crate::die(&format!("{p}: {e}")))
+        })
+    });
+    if ring.as_ref().is_some_and(|r| r.max_payload() < 128 << 10) {
+        crate::die("--ring-mb: a ring this small cannot carry a contract's code: 1 or more");
+    }
+
     // from the file: the contracts it has of those watched
-    let (mut have, mut loaded): (HashSet<[u8; 20]>, Option<(u64, [u8; 32])>) = (HashSet::new(), None);
+    let (mut have, mut loaded, mut file_block): (HashSet<[u8; 20]>, Option<(u64, [u8; 32])>, u64) = (HashSet::new(), None, 0);
     if let Some(path) = &snapshot {
         let t0 = Instant::now();
         match store::load(path, chain) {
             Ok(l) => {
                 let slots = l.contracts.iter().map(|c| c.storage.len()).sum::<usize>();
-                let (mut number, mut hash) = (l.number, l.hash);
+                let (mut number, mut hash, broken) = (l.number, l.hash, l.broken);
+                file_block = l.number;
+                println!("{path}: the state of block {} ({}, state root {}): {} contracts, {slots} slots{} [{}]", l.number, short(&l.hash), short(&l.state_root), l.contracts.len(), if broken > 0 { format!("; {broken} whose slots or code were not their account's, left out") } else { String::new() }, ms(t0.elapsed()));
                 let mut contracts: HashMap<[u8; 20], Contract> = l.contracts.into_iter().map(|c| (c.address, c)).collect();
                 // what the ring told after the file was written: brought onto it, so that the node goes on from the
-                // state it last told (a ring whose history does not hold is not taken: the file's state is, and the
-                // first block says it starts from there)
-                if let Some(rp) = a.get("--ring").filter(|rp| Path::new(rp).exists()) {
-                    match crate::history::bring(&mut contracts, chain, number, hash, rp, false, &|| true, &mut |_, _| {}) {
-                        Ok(b) if b.blocks == 0 => {}
-                        Ok(b) if b.differ == 0 && b.short == 0 && !b.lost && b.broke.is_none() => {
+                // state it last told. A ring whose history does not hold is set aside, and the file's state is taken
+                // again: the new ring begins with it
+                if let Some(rp) = ring_path.as_ref() {
+                    match crate::history::bring(&mut contracts, chain, number, hash, rp, false, &|| true, &mut |_| {}) {
+                        Ok(b) if b.whole() && b.blocks == 0 => {}
+                        Ok(b) if b.whole() => {
                             println!("{rp}: {} blocks after the file's brought onto it: the state is block {}'s ({}), as the ring last told it", b.blocks, b.number, short(&b.hash));
                             (number, hash) = (b.number, b.hash);
                         }
                         other => {
-                            // the file's state again, as it was
-                            match &other {
-                                Ok(b) => println!("{rp}: what it told after the file does not hold ({} differ, {} short{}{}): the file's state is taken, and the first block says so", b.differ, b.short, b.broke.clone().map_or(String::new(), |w| format!(", {w}")), if b.lost { ", run over" } else { "" }),
-                                Err(e) => println!("{rp}: {e}: the file's state is taken"),
-                            }
-                            contracts = store::load(path, chain).map(|l| l.contracts.into_iter().map(|c| (c.address, c)).collect()).unwrap_or_default();
+                            let why = match &other {
+                                Ok(b) => format!("what it told after the file does not hold ({})", b.broke.clone().unwrap_or_else(|| "it was run over while read".to_string())),
+                                Err(e) => e.to_string(),
+                            };
+                            drop(ring.take());
+                            set_aside(rp, &why);
+                            ring = Some(Writer::create(Path::new(rp), ring_mb << 20).unwrap_or_else(|e| crate::die(&format!("{rp}: {e}"))));
+                            // the file's state again, as it was (what was brought onto it let go first)
+                            drop(contracts);
+                            contracts = match store::load(path, chain) {
+                                Ok(l) if (l.number, l.hash) == (number, hash) => l.contracts.into_iter().map(|c| (c.address, c)).collect(),
+                                _ => {
+                                    println!("{path}: not read again as it was: everything is taken from the network");
+                                    file_block = 0;
+                                    HashMap::new()
+                                }
+                            };
                         }
                     }
                 }
@@ -385,11 +429,20 @@ pub fn run(a: &Args) {
                         w.c = c;
                     }
                 }
-                loaded = Some((number, hash));
-                println!("{path}: the state of block {} ({}, state root {}): {} of the {} watched contracts, {slots} slots{} [{}]", l.number, short(&l.hash), short(&l.state_root), have.len(), watched.len(), if l.broken > 0 { format!("; {} whose slots or code were not their account's, left out", l.broken) } else { String::new() }, ms(t0.elapsed()));
+                if !have.is_empty() {
+                    loaded = Some((number, hash));
+                }
+                println!("held from the file: {} of the {} watched contracts", have.len(), watched.len());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => println!("{path}: {e}: everything is taken from the network"),
+        }
+    }
+    // a writer began: what came after the ring's last block is of no block; the state is the one just taken
+    if let Some(r) = ring.as_mut() {
+        let (number, hash) = loaded.unwrap_or((0, [0; 32]));
+        if r.publish(rec::START, 0, shard_base::now_ns(), &[&rec::Start { number, hash, chain }.write()]).is_none() {
+            crate::die("the ring took no record");
         }
     }
 
@@ -412,6 +465,10 @@ pub fn run(a: &Args) {
         eprintln!("run: the first node's head commits to an access list, and --heads reads the consensus layer as it was before the fork: followed by trie nodes");
     }
     let good: Arc<dyn Fn(&Peer) -> bool + Send + Sync> = if by_lists { Arc::new(|p: &Peer| p.snap >= 1 && p.has_access_lists()) } else { Arc::new(|p: &Peer| p.snap == 1) };
+    if !by_lists {
+        // a walk needs trie nodes: snap/1's (a node offered both agrees on snap/2 and gives none)
+        pool.offer(a, &shard_net::peer::ETH_VERSIONS, &[1]);
+    }
     let first = if good(&first) {
         Some(first)
     } else {
@@ -519,11 +576,6 @@ pub fn run(a: &Args) {
 
     let keys: Vec<[u8; 32]> = watched.iter().map(|w| w.c.key).collect();
     let by_address = watched.iter().enumerate().map(|(i, w)| (w.c.address, i)).collect();
-    // the ring, written from here on (after its own history was read)
-    let mut ring = ring_path.as_ref().map(|p| Writer::create(Path::new(p), (a.num("--ring-mb", 64) as usize) << 20).unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))));
-    if ring.as_ref().is_some_and(|r| r.max_payload() < 256 << 10) {
-        crate::die("--ring-mb: a ring this small cannot carry a contract's code: 1 or more");
-    }
     let publish = |ring: &mut Writer, kind: u16, now: u64, data: &[u8]| {
         if ring.publish(kind, 0, now, &[data]).is_none() {
             crate::die("the ring took no record: what it says would not be whole");
@@ -537,11 +589,12 @@ pub fn run(a: &Args) {
     // block after block
     let (mut ways, started) = (Ways::default(), shard_base::now_ns() / 1_000_000_000);
     let (mut followed, mut between, mut wrong, mut passed, mut first, mut written) = (0u64, 0u64, 0u64, 0u64, true, Instant::now());
-    let mut saved_at = loaded.map_or(0, |(n, _)| n);
+    let mut saved_at = file_block;
     let _ = downloaded;
     // the state the ring's next block starts from: the file's block (brought forward by the ring), or none (0)
     let mut base: (u64, [u8; 32]) = loaded.unwrap_or((0, [0; 32]));
     let mut jump: Option<Block> = None;
+    let (mut code_failures, mut code_missing): (u32, HashSet<usize>) = (0, HashSet::new());
     let keys_ = Arc::new(keys.clone());
     'blocks: while !STOP.load(Relaxed) {
         let found: Vec<(Block, Option<u64>, bool)> = match jump.take() {
@@ -645,17 +698,26 @@ pub fn run(a: &Args) {
                 eprintln!("run: block {}: not applied; the state stays block {}'s", b.number, head.number);
                 continue 'blocks;
             }
-            // contracts whose code changed: their new code, by its hash -- a block is not applied without it
-            let mut coded = true;
+            // contracts whose code changed (and those still without it): their code, by its hash. A block is not applied
+            // without it -- for ten blocks; then it is, and the door does not answer that code until it is had
+            code_due.extend(code_missing.iter().copied());
+            code_due.sort_unstable();
+            code_due.dedup();
+            let (mut coded, mut not_had) = (true, Vec::new());
             for i in code_due {
                 let (hash, has, was_code) = {
                     let g = held.read().unwrap();
                     (g.contracts[i].c.account.code_hash, g.contracts[i].c.account.has_code(), g.contracts[i].c.code.clone())
                 };
                 let Some(code) = (if has { code_of(&crew, hash) } else { Some(Vec::new()) }) else {
-                    coded = false;
-                    break;
+                    not_had.push(i);
+                    if code_failures < 10 {
+                        coded = false;
+                        break;
+                    }
+                    continue;
                 };
+                code_missing.remove(&i);
                 let mut g = held.write().unwrap();
                 let w = &mut g.contracts[i];
                 undo.codes.push((i, was_code));
@@ -666,11 +728,18 @@ pub fn run(a: &Args) {
                 }
             }
             if !coded {
+                code_failures += 1;
                 let mut g = held.write().unwrap();
                 undo.restore(&mut g);
                 g.head = (!first).then(|| head.clone());
                 eprintln!("run: block {}: a contract's new code was not had: not applied; the state stays block {}'s", b.number, head.number);
                 continue 'blocks;
+            }
+            if not_had.is_empty() {
+                code_failures = 0;
+            } else {
+                eprintln!("run: block {}: {} contracts' code not had for ten blocks: applied without it; the door does not answer their code until it is had", b.number, not_had.len());
+                code_missing.extend(not_had);
             }
             // a contract taken again at the start: what it differs by from the file, with this first block
             if first {
@@ -710,6 +779,29 @@ pub fn run(a: &Args) {
                             publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
                         }
                     }
+                    // a block whose changes are too many records (a long stretch walked at once): its largest contracts
+                    // are said as HELD instead -- a reader asks the door for them
+                    let mut too_many: HashSet<[u8; 20]> = HashSet::new();
+                    let mut total: usize = changed.iter().map(|c| c.slots.len()).sum();
+                    if total > MAX_BLOCK_SLOTS {
+                        let mut by_size: Vec<&Changed> = changed.iter().collect();
+                        by_size.sort_by_key(|c| std::cmp::Reverse(c.slots.len()));
+                        for c in by_size {
+                            if total <= MAX_BLOCK_SLOTS {
+                                break;
+                            }
+                            total -= c.slots.len();
+                            too_many.insert(c.address);
+                        }
+                    }
+                    for c in changed.iter().filter(|c| too_many.contains(&c.address)) {
+                        if let Some(w) = g.contracts.iter().find(|w| w.c.address == c.address) {
+                            if !first {
+                                publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
+                            }
+                        }
+                    }
+                    changed.retain(|c| !too_many.contains(&c.address));
                     for c in &changed {
                         if let Some(acct) = &c.account {
                             publish(ring, rec::ACCOUNT, now, &rec::Account { number: b.number, address: c.address, nonce: acct.nonce, balance: word(&acct.balance), storage_root: acct.storage_root, code_hash: acct.code_hash }.write());
@@ -735,12 +827,13 @@ pub fn run(a: &Args) {
                     .collect();
                 let (joined, culled) = crew.counts();
                 g.status = format!(
-                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"blocks_followed\":{followed},\"blocks_between\":{between},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}}}",
+                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"code_missing\":{},\"blocks_followed\":{followed},\"blocks_between\":{between},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}}}",
                     b.number,
                     hex(&b.hash),
                     hex(&b.state_root),
                     b.time,
                     g.contracts.len(),
+                    code_missing.len(),
                     if by_lists { "access lists" } else { "trie nodes" },
                     if heads.is_some() { "gossip" } else { "node" },
                     sessions.join(","),
@@ -804,6 +897,17 @@ impl Undo {
         for (i, code) in self.codes.into_iter().rev() {
             g.contracts[i].c.code = code;
         }
+    }
+}
+
+/// A ring that cannot be gone on with (another chain's, another size, a history that does not hold) moved aside, so
+/// that a new one begins at its place (one set aside before is let go).
+fn set_aside(path: &str, why: &str) {
+    let aside = format!("{path}.set-aside");
+    match std::fs::rename(path, &aside) {
+        Ok(()) => println!("{path}: set aside as {aside}: {why}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::die(&format!("{path}: {why}, and it could not be set aside: {e}")),
     }
 }
 

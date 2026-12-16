@@ -122,9 +122,11 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
     let mut receipts = Reader::open(Path::new(receipts_path)).unwrap_or_else(|e| crate::die(&format!("{receipts_path}: {e}")));
     let number = |r: Result<String, String>| -> u64 { r.ok().and_then(|x| word_of(&x)).map_or(0, |w| u64::from_be_bytes(w[24..].try_into().unwrap())) };
     let ask = |holder: &[u8; 20], slot: &[u8; 32]| -> Option<[u8; 32]> { call(&door, "eth_getStorageAt", &[format!("\"0x{}\"", hex(holder)), format!("\"0x{}\"", hex(slot))]).ok().and_then(|r| word_of(&r)) };
-    let (mut start, mut start_block) = (HashMap::new(), 0u64);
+    let head_hash = || call(&door, "eth_getBlockByNumber", &["\"latest\"".to_string(), "false".to_string()]).ok().and_then(|b| member(&b, "hash").and_then(|h| unhex::<32>(h.trim_matches('"'))));
+    let (mut start, mut start_block, mut start_hash) = (HashMap::new(), 0u64, [0u8; 32]);
     for attempt in 0..10 {
         let before = number(call(&door, "eth_blockNumber", &[]));
+        let hash_before = head_hash();
         let mut got = HashMap::new();
         for p in &pools {
             for slot in [p.slot0, p.liquidity] {
@@ -134,8 +136,8 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
             }
         }
         let after_ = number(call(&door, "eth_blockNumber", &[]));
-        if before != 0 && before == after_ && got.len() == pools.len() * 2 {
-            (start, start_block) = (got, before);
+        if let (true, Some(h)) = (before != 0 && before == after_ && got.len() == pools.len() * 2 && hash_before == head_hash(), hash_before) {
+            (start, start_block, start_hash) = (got, before, h);
             break;
         }
         if attempt == 9 {
@@ -159,7 +161,12 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
     let mut done: BTreeMap<(u64, [u8; 32]), bool> = BTreeMap::new();
     let mut restart = false;
     let (mut spoke, mut node_head) = (Instant::now(), start_block);
-    while t0.elapsed() < Duration::from_secs(60 * minutes) {
+    // the node's state as the checker follows it, and the changes of the block under way (its BLOCK not yet read)
+    let (mut state, mut pending): ((u64, [u8; 32]), Vec<shard::Slot>) = ((start_block, start_hash), Vec::new());
+    // after a run of receipts lost: blocks up to this one are not compared (their logs may be half read)
+    let (mut distrust_upto, mut receipts_seen) = (0u64, 0u64);
+    let limit = Duration::from_secs(60 * minutes);
+    while t0.elapsed() < Duration::from_secs(60 * minutes) && !restart {
         let mut busy = false;
         // the node's ring: every change of a tracked slot, and the blocks followed
         loop {
@@ -169,24 +176,47 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
                     match r.kind {
                         shard::SLOT => {
                             if let Some(s) = shard::Slot::read(r.data) {
-                                if s.number > start_block && start.contains_key(&(s.address, s.key)) {
-                                    let h = history.entry((s.address, s.key)).or_default();
-                                    h.push_back((s.number, s.value));
-                                    if h.len() > 400 {
-                                        h.pop_front();
-                                        // what held before the oldest change kept is no longer known
-                                        known_from.insert((s.address, s.key), h.front().map_or(u64::MAX, |(n, _)| *n));
-                                    }
+                                if pending.first().is_some_and(|p| p.number != s.number) {
+                                    pending.clear(); // a block never finished
+                                }
+                                if start.contains_key(&(s.address, s.key)) {
+                                    pending.push(s);
                                 }
                             }
                         }
+                        shard::START => pending.clear(),
                         shard::BLOCK => {
-                            if let Some(b) = shard::Block::read(r.data) {
-                                followed.insert(b.number, b.hash);
-                                node_head = node_head.max(b.number);
+                            let Some(b) = shard::Block::read(r.data) else { continue };
+                            if (b.base_number, b.base_hash) != state {
+                                if b.number <= state.0 && state == (start_block, start_hash) {
+                                    pending.clear(); // a block before the door's
+                                    continue;
+                                }
+                                println!("-- the node's block {} starts from block {}, not from {} where the checker is: what it holds is asked of the door again", b.number, b.base_number, state.0);
+                                restart = true;
+                                break;
+                            }
+                            for s in pending.drain(..).filter(|s| s.number == b.number) {
+                                let h = history.entry((s.address, s.key)).or_default();
+                                h.push_back((s.number, s.value));
+                                if h.len() > 400 {
+                                    h.pop_front();
+                                    // what held before the oldest change kept is no longer known
+                                    known_from.insert((s.address, s.key), h.front().map_or(u64::MAX, |(n, _)| *n));
+                                }
+                            }
+                            state = (b.number, b.hash);
+                            followed.insert(b.number, b.hash);
+                            node_head = node_head.max(b.number);
+                            while followed.len() > 3000 {
+                                let first = *followed.keys().next().unwrap();
+                                followed.remove(&first);
                             }
                         }
                         _ => {}
+                    }
+                    if t0.elapsed() >= limit {
+                        break;
                     }
                 }
                 // what was run over is not known: every value from here on is asked of the door again
@@ -208,6 +238,7 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
                     }
                     let Ok(line) = std::str::from_utf8(r.data) else { continue };
                     let (Some(kind), Some(block)) = (member(line, "kind"), member(line, "block").and_then(|b| b.parse::<u64>().ok())) else { continue };
+                    receipts_seen = receipts_seen.max(block);
                     match kind.trim_matches('"') {
                         "receipt" => {
                             let (i, Some(logs)) = (member(line, "i").and_then(|x| x.parse::<u64>().ok()).unwrap_or(0), member(line, "logs")) else { continue };
@@ -237,13 +268,22 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
                         }
                         "receipts" => {
                             let hash = member(line, "hash").and_then(|h| unhex::<32>(h.trim_matches('"'))).unwrap_or([0; 32]);
-                            done.insert((block, hash), member(line, "verified") == Some("true"));
+                            if block > distrust_upto {
+                                done.insert((block, hash), member(line, "verified") == Some("true"));
+                            } else {
+                                said.remove(&(block, hash));
+                            }
                         }
                         "receipts_missing" => {
                             c.missing += 1;
-                            said.retain(|(n, _), _| *n != block);
+                            let hash = member(line, "hash").and_then(|h| unhex::<32>(h.trim_matches('"'))).unwrap_or([0; 32]);
+                            said.remove(&(block, hash));
+                            done.remove(&(block, hash));
                         }
                         _ => {}
+                    }
+                    if t0.elapsed() >= limit {
+                        break;
                     }
                     // kept small while the receipts come faster than they are compared
                     while said.len() > 4000 {
@@ -255,11 +295,12 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
                         done.remove(&first);
                     }
                 }
-                // a block whose receipts were half read is not compared
+                // a block whose receipts were half read is not compared: none up to the next after those seen
                 Poll::Lost(n) => {
                     println!("-- the receipts ring ran over {n} records before they were read: the blocks under way are not compared");
                     said.clear();
                     done.clear();
+                    distrust_upto = receipts_seen + 1;
                 }
                 Poll::Empty => break,
             }
