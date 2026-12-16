@@ -368,7 +368,7 @@ impl Pool {
         let (key, client, eths, snaps, network, tx) = (self.key, self.client.clone(), self.eths.clone(), self.snaps.clone(), self.network, self.tx.clone());
         let dial = move |n: Node| {
             let began = Instant::now();
-            let r = Peer::dial_with(&n, &key, &client, &eths, &snaps, network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Peer::dial_with(&n, &key, &client, &eths, &snaps, network).and_then(|mut p| p.idle(SETTLE).map(|_| p)))).unwrap_or(Err(Fail::Protocol("the dial failed")));
             let _ = tx.send((n, r, Instant::now(), began));
         };
         let (n, dial_) = (node.clone(), dial.clone());

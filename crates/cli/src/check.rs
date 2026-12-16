@@ -125,7 +125,11 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
     let ask = |holder: &[u8; 20], slot: &[u8; 32]| -> Option<[u8; 32]> { call(&door, "eth_getStorageAt", &[format!("\"0x{}\"", hex(holder)), format!("\"0x{}\"", hex(slot))]).ok().and_then(|r| word_of(&r)) };
     let head_hash = || call(&door, "eth_getBlockByNumber", &["\"latest\"".to_string(), "false".to_string()]).ok().and_then(|b| member(&b, "hash").and_then(|h| unhex::<32>(h.trim_matches('"'))));
     let (mut start, mut start_block, mut start_hash) = (HashMap::new(), 0u64, [0u8; 32]);
-    for attempt in 0..10 {
+    // (a node just started opens its door when it has a session: waited for, three minutes at the most)
+    for attempt in 0..60 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(3));
+        }
         let before = number(call(&door, "eth_blockNumber", &[]));
         let hash_before = head_hash();
         let mut got = HashMap::new();
@@ -141,8 +145,8 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
             (start, start_block, start_hash) = (got, before, h);
             break;
         }
-        if attempt == 9 {
-            crate::die("the door did not answer for one block's slots ten times running");
+        if attempt == 59 {
+            crate::die("the door did not answer for one block's slots for three minutes");
         }
     }
     println!("the door at block {start_block}: {} slots", start.len());

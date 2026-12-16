@@ -21,6 +21,9 @@ pub fn run(a: &Args) {
         println!("{snapshot}: {} contracts whose slots or code are not their account's: left out (their records are not checked)", l.broken);
     }
     let broken = l.broken;
+    if broken > 0 && a.has("--follow") {
+        crate::die("a snapshot with contracts left out cannot be vouched for");
+    }
     let (from, from_hash) = (l.number, l.hash);
     let mut held: HashMap<[u8; 20], shard_state::Contract> = l.contracts.into_iter().map(|c| (c.address, c)).collect();
     println!("{snapshot}: block {from} ({}), {} contracts [{}]", short(&from_hash), held.len(), ms(t0.elapsed()));

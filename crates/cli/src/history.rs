@@ -82,7 +82,7 @@ impl Pending {
 
 /// Records a block may have before its BLOCK record: more is no block of a node's (which says such a block's
 /// contracts as HELD instead).
-const MAX_RECORDS: usize = 4_000_000;
+pub const MAX_RECORDS: usize = 4_000_000;
 
 /// Brings `held` (the state of block `number`, `hash`, of `chain`) forward by the ring at `path`, from its oldest
 /// record to its last whole block. `follow`: then on, as blocks come (until `until` says stop). `say`: each block.
@@ -187,7 +187,7 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                         (out.number, out.hash, out.blocks) = (b.number, b.hash, out.blocks + 1);
                         out.last = Some(b);
                         say(&out);
-                        if follow && out.forgotten > 0 {
+                        if follow && (out.forgotten > 0 || out.unknown > 0) {
                             return Ok(out); // what is followed is no longer all of it
                         }
                     }
@@ -247,15 +247,13 @@ fn apply(held: &mut HashMap<[u8; 20], Contract>, p: &Pending, b: &shard::Block, 
         }
         out.equal += 1;
     }
-    // a contract HELD: as the record says, or -- the ring does not bring it there (its changes were too many records)
-    // -- no longer held: a reader asks the door for it
+    // a contract HELD: the ring does not carry it at this block (taken fresh, or its changes too many records): no
+    // longer held -- a reader asks the door for it
     for x in &p.held {
-        if let Some(c) = held.get_mut(&x.address) {
-            if c.storage.root() != x.storage_root {
-                println!("block {}: 0x{} is HELD at {}: the ring does not bring it there; it is left (a reader asks the door)", b.number, hex(&x.address), short(&x.storage_root));
-                held.remove(&x.address);
-                out.forgotten += 1;
-            }
+        if held.remove(&x.address).is_some() {
+            out.forgotten += 1;
+        } else {
+            out.unknown += 1;
         }
     }
     Ok(())
@@ -345,6 +343,24 @@ mod tests {
         let c = held.get_mut(&address).unwrap();
         assert_eq!(c.storage.root(), node.storage.root());
         assert!(c.storage.get(&[3; 32]).is_none(), "the unfinished block's slot is not applied");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_contract_said_held_is_forgotten_and_the_others_go_on() {
+        let p = path("held");
+        let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
+        let (a, b, h100) = ([7u8; 20], [8u8; 20], [100u8; 32]);
+        put(&mut w, rec::START, start((100, h100)).write());
+        let mut node = Contract::new(a);
+        // block 101 changes a; b is said HELD (the ring does not carry it there)
+        put(&mut w, rec::HELD, rec::Held { number: 101, address: b, slots: 9, storage_root: [9; 32] }.write());
+        let h101 = block(&mut w, &mut node, 101, (100, h100), 2, 2, false, false);
+        let mut held = HashMap::from([(a, Contract::new(a)), (b, Contract::new(b))]);
+        let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
+        assert!(out.held() && !out.whole(), "{:?}", out.broke);
+        assert_eq!((out.number, out.hash, out.forgotten, held.contains_key(&b)), (101, h101, 1, false));
+        assert_eq!(held.get_mut(&a).unwrap().storage.root(), node.storage.root());
         let _ = std::fs::remove_file(&p);
     }
 

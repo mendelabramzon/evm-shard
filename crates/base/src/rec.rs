@@ -80,8 +80,9 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// * HELD: a contract is held whole as of that block. Its slots are not on the ring: they are asked for (the RPC
 ///   door) or read from the snapshot; the ring then says every change.
 /// * CODE: a held contract's code changed (the ACCOUNT record of the same block names its hash).
-/// * HELD: a reader forgets what it holds of the contract and asks the door for it (its slots are not on the ring) --
-///   at a node's first block, and where a block's changes would be too many records.
+/// * HELD: the ring does not carry the contract at this block: a reader forgets what it holds of it and asks the door
+///   (nothing else of the contract is in the block) -- a contract a node took whole from the network, with its first
+///   block; and the largest contracts of a block whose records would be too many for the ring.
 /// * START: a writer began: records after the last BLOCK and before this are of a block never finished, and are not
 ///   to be applied. The state is at block `number` (`hash`): the next BLOCK starts from it.
 /// * Every record of a block carries the block's number; a SLOT or CODE record has an ACCOUNT record of its contract

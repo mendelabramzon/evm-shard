@@ -151,7 +151,7 @@ fn newest(crew: &Crew<Peer>, from: &Block) -> Result<Block, Miss> {
                 let h = chain::read(raw).ok_or(Miss::Bad("a header that does not read"))?;
                 match &last {
                     None if h.number != next => return Err(Miss::Bad("headers that do not begin where they were asked to")),
-                    Some(l) if h.number != l.number + 1 || h.parent != l.hash => return Err(Miss::Bad("headers that are not a chain")),
+                    Some(l) if l.number.checked_add(1) != Some(h.number) || h.parent != l.hash => return Err(Miss::Bad("headers that are not a chain")),
                     _ => {}
                 }
                 last = Some(h);
@@ -338,6 +338,9 @@ pub fn run(a: &Args) {
     // --heads (the consensus layer as it is before the fork): a walk asks for trie nodes, snap/1's -- a node that agrees
     // on snap/2 gives none. Without: both offered, and the chain's first head says which is wanted
     pool.offer(a, &shard_net::peer::ETH_VERSIONS, if a.get("--heads").is_some() { &[1] } else { &[1, 2] });
+    if a.get("--heads").is_some() {
+        pool.snaps(&[1]); // followed by trie nodes: snap/1's, whatever --snap said
+    }
     // the first session looked for while the state is read from disk (and the list walked meanwhile): the sooner the
     // nodes are knocked at, the likelier the room this node's last run left is still free
     pool.walk_ahead();
@@ -352,7 +355,15 @@ pub fn run(a: &Args) {
     let (chain, chunk) = (a.num("--network", 1), a.num("--chunk", 2 << 20));
     let (snapshot, every) = (a.get("--snapshot").map(str::to_string), Duration::from_secs(a.num("--snapshot-every", 600)));
     let status_file = a.get("--status").map(str::to_string);
-    let ring_path = a.get("--ring").map(str::to_string);
+    // the ring by its real path (a link to it is the same ring, and the same lock)
+    let ring_path = a.get("--ring").map(|p| {
+        let p = Path::new(p);
+        std::fs::canonicalize(p)
+            .or_else(|_| std::fs::canonicalize(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))).map(|d| d.join(p.file_name().unwrap_or_default())))
+            .unwrap_or_else(|e| crate::die(&format!("{}: {e}", p.display())))
+            .to_string_lossy()
+            .into_owned()
+    });
     if a.get("--heads").is_none() {
         eprintln!("run: no --heads: the blocks, and so the roots every answer is checked against, are the serving nodes' word");
     }
@@ -447,9 +458,7 @@ pub fn run(a: &Args) {
                         w.c = c;
                     }
                 }
-                if !have.is_empty() {
-                    loaded = Some((number, hash));
-                }
+                loaded = Some((number, hash));
                 println!("held from the file: {} of the {} watched contracts", have.len(), watched.len());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -594,6 +603,9 @@ pub fn run(a: &Args) {
         }
     }
 
+    // contracts taken whole from the network with nothing of them on the ring: said HELD with the first block (a
+    // reader asks the door for them). The rest go on from the state the ring last told, by the first block's records
+    let fresh: HashSet<[u8; 20]> = watched.iter().map(|w| w.c.address).filter(|a| !have.contains(a) && !first_diffs.contains_key(a)).collect();
     let keys: Vec<[u8; 32]> = watched.iter().map(|w| w.c.key).collect();
     let by_address = watched.iter().enumerate().map(|(i, w)| (w.c.address, i)).collect();
     let publish = |ring: &mut Writer, kind: u16, now: u64, data: &[u8]| {
@@ -616,9 +628,11 @@ pub fn run(a: &Args) {
     // the state the ring's next block starts from: the file's block (brought forward by the ring), or none (0)
     let mut base: (u64, [u8; 32]) = loaded.unwrap_or((0, [0; 32]));
     let mut jump: Option<Block> = None;
-    // a block's records of slots, at the most: an eighth of the ring (a SLOT record is 120 bytes and a little more),
-    // so that a block is whole on the ring long after it is written. Past it, its largest contracts are said as HELD
-    let max_block_slots = (ring_mb << 20) / 8 / 128;
+    // a block's records, at the most: an eighth of the ring (and no more than a reader takes of one block), so that a
+    // block is whole on the ring long after it is written. Past it, its largest contracts are said as HELD
+    let max_block_bytes = ((ring_mb << 20) / 8).min(crate::history::MAX_RECORDS / 2 * 128);
+    // blocks in a row not applied for want of a contract's code: past three, on to the newest block the nodes have
+    let mut code_failed = 0u32;
     let keys_ = Arc::new(keys.clone());
     'blocks: while !STOP.load(Relaxed) {
         let found: Vec<(Block, Option<u64>, bool)> = match jump.take() {
@@ -744,12 +758,24 @@ pub fn run(a: &Args) {
                 }
             }
             if !coded {
-                let mut g = held.write().unwrap();
-                undo.restore(&mut g);
-                g.head = if first { start_head.clone() } else { Some(head.clone()) };
+                {
+                    let mut g = held.write().unwrap();
+                    undo.restore(&mut g);
+                    g.head = if first { start_head.clone() } else { Some(head.clone()) };
+                }
                 eprintln!("run: block {}: a contract's new code was not had: not applied; the state stays block {}'s", b.number, head.number);
+                code_failed += 1;
+                if code_failed >= 3 {
+                    // a later block may not need it (or the nodes have it by then)
+                    if let Ok(n) = newest(&crew, &b) {
+                        if n.number > b.number {
+                            jump = Some(n);
+                        }
+                    }
+                }
                 continue 'blocks;
             }
+            code_failed = 0;
             // a contract taken again at the start: what it differs by from the file, with this first block
             if first {
                 let g = held.read().unwrap();
@@ -783,34 +809,27 @@ pub fn run(a: &Args) {
                 }
                 g.head = Some(b.clone());
                 if let Some(ring) = ring.as_mut() {
-                    if first {
-                        for w in &g.contracts {
-                            publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
-                        }
-                    }
-                    // a block whose changes are too many records (a long stretch walked at once): its largest contracts
-                    // are said as HELD instead -- a reader asks the door for them
-                    let mut too_many: HashSet<[u8; 20]> = HashSet::new();
-                    let mut total: usize = changed.iter().map(|c| c.slots.len()).sum();
-                    if total > max_block_slots {
-                        let mut by_size: Vec<&Changed> = changed.iter().collect();
-                        by_size.sort_by_key(|c| std::cmp::Reverse(c.slots.len()));
+                    // HELD: the ring does not carry the contract at this block (a reader forgets it and asks the door) --
+                    // a contract taken fresh, with the first block; and a block whose records would be too many for the
+                    // ring (a long stretch walked at once): its largest contracts, nothing else of them
+                    let bytes = |c: &Changed| c.slots.len() * 128 + c.code.as_ref().map_or(0, |x| x.len()) + 192;
+                    let mut held_now: HashSet<[u8; 20]> = if first { fresh.clone() } else { HashSet::new() };
+                    let mut total: usize = changed.iter().filter(|c| !held_now.contains(&c.address)).map(bytes).sum();
+                    if total > max_block_bytes {
+                        let mut by_size: Vec<&Changed> = changed.iter().filter(|c| !held_now.contains(&c.address)).collect();
+                        by_size.sort_by_key(|c| std::cmp::Reverse(bytes(c)));
                         for c in by_size {
-                            if total <= max_block_slots {
+                            if total <= max_block_bytes {
                                 break;
                             }
-                            total -= c.slots.len();
-                            too_many.insert(c.address);
+                            total -= bytes(c);
+                            held_now.insert(c.address);
                         }
                     }
-                    for c in changed.iter().filter(|c| too_many.contains(&c.address)) {
-                        if let Some(w) = g.contracts.iter().find(|w| w.c.address == c.address) {
-                            if !first {
-                                publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
-                            }
-                        }
+                    for w in g.contracts.iter().filter(|w| held_now.contains(&w.c.address)) {
+                        publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
                     }
-                    changed.retain(|c| !too_many.contains(&c.address));
+                    changed.retain(|c| !held_now.contains(&c.address));
                     for c in &changed {
                         if let Some(acct) = &c.account {
                             publish(ring, rec::ACCOUNT, now, &rec::Account { number: b.number, address: c.address, nonce: acct.nonce, balance: word(&acct.balance), storage_root: acct.storage_root, code_hash: acct.code_hash }.write());
