@@ -115,8 +115,8 @@ impl Walk<'_> {
 
 /// Brings `ways` to the state under `root` for the accounts at `keys` (the same keys, in the same order, as every
 /// walk before). `fetch` hands over the trie nodes standing at the places asked (compact paths), those it has, in
-/// the order asked.
-pub fn walk(root: &[u8; 32], keys: &[[u8; 32]], ways: &mut Ways, fetch: &mut dyn FnMut(&[Vec<u8>]) -> Result<(Vec<Vec<u8>>, u64), Miss>) -> Result<Walked, Miss> {
+/// the order asked; it is told the hash each must have.
+pub fn walk(root: &[u8; 32], keys: &[[u8; 32]], ways: &mut Ways, fetch: &mut dyn FnMut(&[Vec<u8>], &[[u8; 32]]) -> Result<(Vec<Vec<u8>>, u64), Miss>) -> Result<Walked, Miss> {
     let mut w = Walk { keys, old: &ways.known, visited: Vec::new(), found: Vec::new(), next: Vec::new() };
     let (mut done, first) = (Walked::default(), ways.accounts.len() != keys.len());
     if !first && ways.known.get(&[][..]) == Some(root) {
@@ -132,7 +132,8 @@ pub fn walk(root: &[u8; 32], keys: &[[u8; 32]], ways: &mut Ways, fetch: &mut dyn
     while !level.is_empty() {
         let take = level.len().min(BATCH);
         let asked: Vec<Vec<u8>> = level[..take].iter().map(|s| compact(&s.path, false)).collect();
-        let (got, bytes) = fetch(&asked)?;
+        let hashes: Vec<[u8; 32]> = level[..take].iter().map(|s| s.hash).collect();
+        let (got, bytes) = fetch(&asked, &hashes)?;
         (done.rounds, done.bytes) = (done.rounds + 1, done.bytes + bytes);
         // what came is set against what was asked by its hash, in order: a node the peer lacks leaves a gap
         let (mut i, mut had, mut missed) = (0, 0, Vec::new());
@@ -241,11 +242,11 @@ mod tests {
         keys.extend((0..5).map(|_| rng.key()));
         let truth = |t: &Trie, keys: &[[u8; 32]]| -> Vec<Option<Account>> { keys.iter().map(|k| t.get(k).map(|v| Account::read(v).unwrap())).collect() };
         let mut ways = Ways::default();
-        let first = walk(&t.root(), &keys, &mut ways, &mut |asked| serve(&mut t, asked)).unwrap();
+        let first = walk(&t.root(), &keys, &mut ways, &mut |asked, _| serve(&mut t, asked)).unwrap();
         assert_eq!(ways.accounts, truth(&t, &keys));
         assert_eq!(first.reached, 85);
         // the same root again: nothing is asked
-        assert_eq!(walk(&t.root(), &keys, &mut ways, &mut |_| panic!("nothing moved")), Ok(Walked::default()));
+        assert_eq!(walk(&t.root(), &keys, &mut ways, &mut |_, _| panic!("nothing moved")), Ok(Walked::default()));
         let (mut asked_before, mut stood) = (first.nodes, on_the_ways(&mut t, &keys));
         assert_eq!(first.nodes as usize, stood.len(), "a first walk asks for every node on the watched ways");
         for round in 0..40 {
@@ -277,7 +278,7 @@ mod tests {
             // a walk cut short after its first answer changes nothing of what is remembered ...
             if round % 4 == 0 {
                 let (mut calls, before) = (0, ways.accounts.clone());
-                let cut = walk(&root, &keys, &mut ways, &mut |asked| {
+                let cut = walk(&root, &keys, &mut ways, &mut |asked, _| {
                     calls += 1;
                     if calls > 1 {
                         return Err(Miss::NoState);
@@ -288,12 +289,20 @@ mod tests {
                 assert_eq!(ways.accounts, before);
             }
             // ... and the whole walk brings every watched account to the new state, asking far less than a first walk
-            let w = walk(&root, &keys, &mut ways, &mut |asked| serve(&mut t, asked)).unwrap();
+            let w = walk(&root, &keys, &mut ways, &mut |asked, hashes| {
+                // the hashes told are the hashes of the nodes at the places asked
+                let got = serve(&mut t, asked)?;
+                for (n, h) in got.0.iter().zip(hashes) {
+                    assert_eq!(keccak256(n), *h);
+                }
+                Ok(got)
+            })
+            .unwrap();
             assert_eq!(ways.accounts, truth(&t, &keys), "round {round}");
             assert!(w.nodes < first.nodes, "round {round}: {} nodes against {} at first", w.nodes, first.nodes);
             // nothing that did not move is asked for: a walk straight after asks for nothing, and this one asked for
             // exactly the nodes on the watched ways that are not what stood at their place before
-            assert_eq!(walk(&root, &keys, &mut ways, &mut |_| panic!("nothing moved")), Ok(Walked::default()));
+            assert_eq!(walk(&root, &keys, &mut ways, &mut |_, _| panic!("nothing moved")), Ok(Walked::default()));
             let now = on_the_ways(&mut t, &keys);
             let moved = now.iter().filter(|(path, hash)| stood.get(*path) != Some(*hash)).count();
             assert_eq!(w.nodes as usize, moved, "round {round}: the nodes asked for are the nodes that moved");
@@ -304,9 +313,9 @@ mod tests {
         // a node that gives nothing, twice: the state is not held there
         let mut other = Trie::new();
         other.insert(&keys[0], &rng.account().rlp());
-        assert_eq!(walk(&other.root(), &keys, &mut ways, &mut |_| Ok((Vec::new(), 0))), Err(Miss::NoState));
+        assert_eq!(walk(&other.root(), &keys, &mut ways, &mut |_, _| Ok((Vec::new(), 0))), Err(Miss::NoState));
         // a node that was not asked for
-        assert_eq!(walk(&other.root(), &keys, &mut ways, &mut |_| Ok((vec![vec![0xc1, 0x80]], 2))), Err(Miss::Bad("a trie node that was not asked for")));
+        assert_eq!(walk(&other.root(), &keys, &mut ways, &mut |_, _| Ok((vec![vec![0xc1, 0x80]], 2))), Err(Miss::Bad("a trie node that was not asked for")));
         assert_eq!(ways.accounts, truth(&t, &keys));
     }
 }

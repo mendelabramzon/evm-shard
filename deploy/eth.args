@@ -1,0 +1,16 @@
+# evm-shard-eth.service's flags (installed as /etc/evm-shard/eth.args: a change takes effect at the next restart,
+# with no change to the unit). docs/interface.md says what each gives.
+--network 1
+--tree all.mainnet.ethdisco.net
+--snap 1                                        # trie nodes are snap/1's (until the fork, then the access lists)
+--sessions 3
+--peers /var/lib/evm-shard/peers-eth.txt        # the nodes that let it in before: knocked at first
+--remember /var/lib/evm-shard/peers-eth.txt
+--contracts /etc/evm-shard/pools-eth.txt
+--heads /dev/shm/cochain/beacon.ring            # cochain's consensus gossip, read only
+--ring /dev/shm/evm-shard/eth.ring
+--ring-mb 64
+--status /dev/shm/evm-shard/eth.status
+--snapshot /var/lib/evm-shard/eth.snap
+--snapshot-every 600
+--rpc 127.0.0.1:8547

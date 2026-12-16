@@ -1,5 +1,8 @@
 # evm-shard on the Tokyo box: Ethereum mainnet, the watch list of /etc/evm-shard/pools-eth.txt.
 # Installed by tools/box.sh unit; the binary by tools/box.sh install REV (a tested build of a pushed commit).
+# On that box no daemon-reload is done (it puts back the swap of Docker's containers that should have none): the unit
+# is enabled with --no-reload and started by name, and a change to THIS file waits for the next reload the box's
+# owner makes. Flags change in eth.args instead.
 [Unit]
 Description=evm-shard eth: the Uniswap v3/v4 pools of stablecoins, ETH and BTC on Ethereum, held whole and kept true block after block
 Documentation=https://github.com/mendelabramzon/evm-shard/blob/main/docs/interface.md
@@ -10,16 +13,13 @@ Wants=network-online.target
 User=evm-shard
 Group=evm-shard
 Slice=cochain.slice
-ExecStart=/opt/evm-shard/bin/evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --sessions 3 \
-    --peers /var/lib/evm-shard/peers-eth.txt --remember /var/lib/evm-shard/peers-eth.txt \
-    --contracts /etc/evm-shard/pools-eth.txt --heads /dev/shm/cochain/beacon.ring \
-    --ring /dev/shm/evm-shard/eth.ring --ring-mb 64 --status /dev/shm/evm-shard/eth.status \
-    --snapshot /var/lib/evm-shard/eth.snap --snapshot-every 600 --rpc 127.0.0.1:8547
+# its flags are in /etc/evm-shard/eth.args (the repository's deploy/eth.args): a change there needs a restart only
+ExecStart=/opt/evm-shard/bin/evm-shard run --args /etc/evm-shard/eth.args
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
 MemoryMax=1500M
-TasksMax=64
+TasksMax=256
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

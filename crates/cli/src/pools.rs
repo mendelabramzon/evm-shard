@@ -224,7 +224,9 @@ pub fn run(a: &Args) {
 /// keys are not on the grid `pools` tries -- a hooks contract, a fee of its own -- found from their ids, which
 /// whoever saw them created has (cochain keeps them: a line a pool, `chain id currency0 currency1`). A pool of two
 /// listed tokens is taken if the node's door says the PoolManager holds it (its first word is not zero). Its fee is
-/// read from that word. Each found is printed as a `v4:ID=name` line (`--out FILE`: written there).
+/// read from that word. Each found is printed as a `v4:ID=name` line (`--out FILE`: written there). The ids file is
+/// taken at its word for which two tokens a pool trades (a pool's key cannot be read back from its id); a door that
+/// does not answer stops it, and nothing is written.
 pub fn v4_ids(a: &Args) {
     let door = a.get("--rpc").unwrap_or("127.0.0.1:8547");
     let file = a.get("--ids").unwrap_or_else(|| crate::die("--ids FILE: v4 pools by id (chain, id, currency0, currency1)"));
@@ -252,8 +254,8 @@ pub fn v4_ids(a: &Args) {
         }
         asked += 1;
         let slot = format!("\"0x{}\"", hex(&v4_state(&id, 6)));
-        let Ok(word) = crate::rpc::call(door, "eth_getStorageAt", &[manager.clone(), slot]) else { continue };
-        let Some(w) = unhex::<32>(word.trim_matches('"').trim_start_matches("0x")) else { continue };
+        let word = crate::rpc::call(door, "eth_getStorageAt", &[manager.clone(), slot]).unwrap_or_else(|e| crate::die(&format!("the door: {e}")));
+        let Some(w) = unhex::<32>(word.trim_matches('"').trim_start_matches("0x")) else { crate::die(&format!("the door's answer is not a word: {word}")) };
         if w == [0u8; 32] {
             continue;
         }

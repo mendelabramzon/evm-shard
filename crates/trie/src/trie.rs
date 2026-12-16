@@ -32,7 +32,12 @@ pub struct Trie {
     len: usize,
     /// Built by [`Trie::from_sorted`] and not changed since: every subtree lies in one run of the nodes.
     fresh: bool,
+    /// While a change is under way ([`Trie::begin`]): every key changed, with what it held before (None: nothing).
+    journal: Option<Vec<(Box<[u8]>, Option<Box<[u8]>>)>>,
 }
+
+/// What [`Trie::diff`] finds: a key, and what the other trie holds there (None: nothing).
+pub type Difference = (Box<[u8]>, Option<Box<[u8]>>);
 
 impl Default for Trie {
     fn default() -> Self {
@@ -42,7 +47,40 @@ impl Default for Trie {
 
 impl Trie {
     pub fn new() -> Trie {
-        Trie { slots: vec![Slot { kind: Kind::Free, link: None }], free: Vec::new(), root: 0, len: 0, fresh: false }
+        Trie { slots: vec![Slot { kind: Kind::Free, link: None }], free: Vec::new(), root: 0, len: 0, fresh: false, journal: None }
+    }
+
+    /// From now on every change is remembered, until [`Trie::commit`] forgets them or [`Trie::rollback`] undoes them.
+    pub fn begin(&mut self) {
+        self.journal = Some(Vec::new());
+    }
+
+    /// The changes since [`Trie::begin`] are kept.
+    pub fn commit(&mut self) {
+        self.journal = None;
+    }
+
+    /// The changes since [`Trie::begin`] are undone: the trie holds again what it held then (and so has its root).
+    pub fn rollback(&mut self) {
+        if let Some(j) = self.journal.take() {
+            for (key, old) in j.into_iter().rev() {
+                match old {
+                    Some(v) => {
+                        self.put_root(&key, &v);
+                    }
+                    None => {
+                        self.cut_root(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn note(&mut self, key: &[u8]) {
+        if self.journal.is_some() {
+            let old = self.get(key).map(Box::from);
+            self.journal.as_mut().unwrap().push((key.into(), old));
+        }
     }
 
     /// A trie of `leaves` -- keys of one length, rising, none twice, no value empty (else `None`) -- built at once
@@ -95,9 +133,10 @@ impl Trie {
         }
     }
 
-    /// [`Trie::root`], the subtrees below the first branch hashed on threads of their own -- for a trie fresh from
-    /// [`Trie::from_sorted`] and large enough to be worth it; any other: [`Trie::root`].
-    pub fn root_parallel(&mut self) -> [u8; 32] {
+    /// [`Trie::root`], the subtrees below the first branch hashed on (at most `threads`) threads of their own -- for a
+    /// trie fresh from [`Trie::from_sorted`] and large enough to be worth it; any other: [`Trie::root`]. A thread that
+    /// cannot be had leaves its subtrees to be hashed here.
+    pub fn root_parallel(&mut self, threads: usize) -> [u8; 32] {
         if !self.fresh || self.len < 50_000 || !self.free.is_empty() {
             return self.root();
         }
@@ -116,13 +155,52 @@ impl Trie {
             runs.push((at_, run));
             (rest, at_) = (tail, end + 1);
         }
+        // the runs dealt to the threads in turn
+        let threads = threads.clamp(1, 16);
+        let mut groups: Vec<Vec<(u32, &mut [Slot])>> = (0..threads).map(|_| Vec::new()).collect();
+        for (i, r) in runs.into_iter().enumerate() {
+            groups[i % threads].push(r);
+        }
         std::thread::scope(|s| {
-            for (base, run) in runs {
-                let last = base + run.len() as u32 - 1;
-                s.spawn(move || link_in(run, base, last, depth + 1));
+            for group in groups {
+                let _ = std::thread::Builder::new().spawn_scoped(s, move || {
+                    for (base, run) in group {
+                        let last = base + run.len() as u32 - 1;
+                        link_in(run, base, last, depth + 1);
+                    }
+                });
             }
         });
         self.root()
+    }
+
+    /// Whether a branch stands exactly at `path` (nibbles from the root).
+    pub fn branch_at(&self, path: &[u8]) -> bool {
+        match self.covering(path) {
+            (0, _) => false,
+            (node, depth) => depth == path.len() && matches!(self.slots[node as usize].kind, Kind::Branch { .. }),
+        }
+    }
+
+    /// The keys that begin with `prefix` (nibbles), each with its value, in order.
+    pub fn entries_under(&self, prefix: &[u8]) -> Vec<(Box<[u8]>, Box<[u8]>)> {
+        let (mut out, (node, _)) = (Vec::new(), self.covering(prefix));
+        self.walk(node, &mut |k, v| {
+            if starts_with(k, 0, prefix) {
+                out.push((k.into(), v.into()))
+            }
+        });
+        out
+    }
+
+    /// Every key whose value is not the same in `self` and `other` (keys of one length), with what `other` holds there
+    /// (None: nothing). Where the two name a subtree alike, it is passed over: only where they differ is walked.
+    pub fn diff(&mut self, other: &mut Trie) -> Vec<Difference> {
+        self.root();
+        other.root();
+        let mut out = Vec::new();
+        diff_at(self, other, &mut Vec::new(), &mut out);
+        out
     }
 
     /// How many keys it holds.
@@ -191,6 +269,11 @@ impl Trie {
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> bool {
         assert!(!value.is_empty(), "a trie holds no empty value");
         self.fresh = false;
+        self.note(key);
+        self.put_root(key, value)
+    }
+
+    fn put_root(&mut self, key: &[u8], value: &[u8]) -> bool {
         let (root, changed) = self.put(self.root, key, 0, value);
         self.root = root;
         changed
@@ -269,6 +352,13 @@ impl Trie {
     /// Removes `key`. Returns whether the trie held it.
     pub fn remove(&mut self, key: &[u8]) -> bool {
         self.fresh = false;
+        if self.get(key).is_some() {
+            self.note(key);
+        }
+        self.cut_root(key)
+    }
+
+    fn cut_root(&mut self, key: &[u8]) -> bool {
         let (root, changed) = self.cut(self.root, key, 0);
         self.root = root;
         changed
@@ -581,13 +671,58 @@ impl Trie {
     }
 
     /// Removes every key that begins with `prefix` (nibbles) except those that also begin with `keep`. Returns the
-    /// keys that went.
+    /// keys that went. (A change under way remembers each, as [`Trie::remove`] does.)
     pub fn remove_under(&mut self, prefix: &[u8], keep: Option<&[u8]>) -> Vec<Box<[u8]>> {
         let gone: Vec<Box<[u8]>> = self.keys_under(prefix).into_iter().filter(|k| !keep.is_some_and(|q| starts_with(k, 0, q))).collect();
         for k in &gone {
             self.remove(k);
         }
         gone
+    }
+}
+
+fn diff_at(a: &Trie, b: &Trie, path: &mut Vec<u8>, out: &mut Vec<Difference>) {
+    let (la, lb) = (a.link_at_ro(path), b.link_at_ro(path));
+    if !la.is_none() && la == lb {
+        return;
+    }
+    if path.len() < 64 && a.branch_at(path) && b.branch_at(path) {
+        for n in 0..16u8 {
+            path.push(n);
+            diff_at(a, b, path, out);
+            path.pop();
+        }
+        return;
+    }
+    // the two differ here in shape too: every key under the place, both sides
+    let (ea, eb) = (a.entries_under(path), b.entries_under(path));
+    let (mut i, mut j) = (0, 0);
+    while i < ea.len() || j < eb.len() {
+        match (ea.get(i), eb.get(j)) {
+            (Some(x), Some(y)) if x.0 == y.0 => {
+                if x.1 != y.1 {
+                    out.push((y.0.clone(), Some(y.1.clone())));
+                }
+                (i, j) = (i + 1, j + 1);
+            }
+            (Some(x), Some(y)) if x.0 < y.0 => {
+                out.push((x.0.clone(), None));
+                i += 1;
+            }
+            (Some(_), Some(y)) => {
+                out.push((y.0.clone(), Some(y.1.clone())));
+                j += 1;
+            }
+            (Some(x), None) => {
+                out.push((x.0.clone(), None));
+                i += 1;
+            }
+            (None, Some(y)) => {
+                out.push((y.0.clone(), Some(y.1.clone())));
+                j += 1;
+            }
+            (None, None) => break,
+        }
     }
 }
 
@@ -706,7 +841,7 @@ mod tests {
             let leaves: Vec<(Box<[u8]>, Box<[u8]>)> = kv.iter().map(|(k, v)| (k.clone().into_boxed_slice(), v.clone().into_boxed_slice())).collect();
             let mut at_once = Trie::from_sorted(leaves.clone()).unwrap();
             assert_eq!((at_once.len(), at_once.nodes()), (one.len(), one.nodes()), "n {n}");
-            assert_eq!(at_once.root_parallel(), one.root(), "n {n}");
+            assert_eq!(at_once.root_parallel(4), one.root(), "n {n}");
             assert_eq!(Trie::from_sorted(leaves).unwrap().root(), one.root(), "n {n}: and hashed on one thread");
             // and it goes on as any trie: changed, removed from, its root the root of its keys
             if n > 2 {
@@ -714,7 +849,7 @@ mod tests {
                 assert!(at_once.remove(&k) && one.remove(&k));
                 at_once.insert(&kv[0].0, b"changed");
                 one.insert(&kv[0].0, b"changed");
-                assert_eq!(at_once.root_parallel(), one.root());
+                assert_eq!(at_once.root_parallel(4), one.root());
             }
         }
         // what it refuses: out of order, a key twice, keys of two lengths, an empty value
@@ -724,6 +859,82 @@ mod tests {
         assert!(Trie::from_sorted(vec![l(&[1, 0], b"a"), l(&[1, 0, 0], b"b")]).is_none());
         assert!(Trie::from_sorted(vec![l(&[1, 0], b"")]).is_none());
         assert_eq!(Trie::from_sorted(Vec::new()).unwrap().root(), EMPTY_ROOT);
+    }
+
+    #[test]
+    fn a_change_undone_leaves_the_trie_as_it_was_and_two_tries_say_how_they_differ() {
+        let (mut rng, mut t) = (Rng(41), Trie::new());
+        let keys: Vec<[u8; 32]> = (0..2_000).map(|_| rng.key()).collect();
+        for k in &keys {
+            t.insert(k, &rng.value());
+        }
+        let before = t.root();
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        t.each(&mut |k, v| {
+            model.insert(k.to_vec(), v.to_vec());
+        });
+        // a change: keys set, set twice, removed, added, a whole prefix removed -- then undone
+        t.begin();
+        for k in keys.iter().take(50) {
+            t.insert(k, b"new");
+            t.insert(k, b"newer");
+        }
+        for k in keys.iter().skip(50).take(50) {
+            t.remove(k);
+        }
+        for _ in 0..50 {
+            t.insert(&rng.key(), b"added");
+        }
+        t.remove_under(&[3], None);
+        assert_ne!(t.root(), before);
+        // the other trie: the changed one, kept apart; the two differ exactly where the change was
+        let mut changed = Trie::new();
+        t.each(&mut |k, v| {
+            changed.insert(k, v);
+        });
+        t.rollback();
+        assert_eq!(t.root(), before, "undone");
+        let mut again = BTreeMap::new();
+        t.each(&mut |k, v| {
+            again.insert(k.to_vec(), v.to_vec());
+        });
+        assert_eq!(again, model);
+        let mut later = BTreeMap::new();
+        changed.each(&mut |k, v| {
+            later.insert(k.to_vec(), v.to_vec());
+        });
+        let mut want: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        for (k, v) in &model {
+            match later.get(k) {
+                Some(w) if w == v => {}
+                Some(w) => want.push((k.clone(), Some(w.clone()))),
+                None => want.push((k.clone(), None)),
+            }
+        }
+        for (k, w) in &later {
+            if !model.contains_key(k) {
+                want.push((k.clone(), Some(w.clone())));
+            }
+        }
+        want.sort();
+        let mut got: Vec<(Vec<u8>, Option<Vec<u8>>)> = t.diff(&mut changed).into_iter().map(|(k, v)| (k.to_vec(), v.map(|v| v.to_vec()))).collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert!(t.diff(&mut t_clone(&t)).is_empty(), "a trie and its copy do not differ");
+        // committed: kept
+        t.begin();
+        t.insert(&keys[0], b"kept");
+        t.commit();
+        t.rollback();
+        assert_eq!(t.get(&keys[0]), Some(&b"kept"[..]));
+    }
+
+    fn t_clone(t: &Trie) -> Trie {
+        let mut c = Trie::new();
+        t.each(&mut |k, v| {
+            c.insert(k, v);
+        });
+        c
     }
 
     #[test]

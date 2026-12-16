@@ -118,7 +118,7 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
     }
     let (number, hash, state_root, n) = (f.u64()?, f.arr()?, f.arr()?, u32::from_le_bytes(f.arr()?));
     type Leaves = Vec<(Box<[u8]>, Box<[u8]>)>;
-    let mut read: Vec<(Contract, Leaves)> = Vec::with_capacity(n as usize);
+    let mut read: Vec<(Contract, Leaves)> = Vec::with_capacity((n as usize).min(4096));
     for _ in 0..n {
         let mut c = Contract::new(f.arr()?);
         let nonce = f.u64()?;
@@ -134,7 +134,7 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
         if count > 1 << 32 {
             return Err(bad("more slots than any contract has"));
         }
-        let mut leaves: Leaves = Vec::with_capacity(count as usize);
+        let mut leaves: Leaves = Vec::with_capacity((count as usize).min(1 << 16));
         for _ in 0..count {
             let key = f.take(32)?.into_boxed_slice();
             let len = f.arr::<1>()?[0] as usize;
@@ -148,6 +148,10 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
     if said != digest {
         return Err(bad("the file does not end in its own hash: cut short, or changed"));
     }
+    let mut more = [0u8; 1];
+    if f.r.read(&mut more)? != 0 {
+        return Err(bad("something after the file's hash"));
+    }
     // the tries: the largest first, each on whichever thread is free (and then back in the file's order)
     let mut read: Vec<(usize, (Contract, Leaves))> = read.into_iter().enumerate().collect();
     read.sort_by_key(|(_, (_, l))| std::cmp::Reverse(l.len()));
@@ -160,14 +164,17 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(slot) = work.get(i) else { break };
                 let (at, (mut c, leaves)) = slot.lock().unwrap().take().unwrap();
-                let held = match shard_trie::Trie::from_sorted(leaves) {
-                    Some(mut t) => {
-                        let ok = t.root_parallel() == c.account.storage_root;
-                        c.storage = t;
-                        ok
-                    }
-                    None => false,
-                };
+                // its code must be the code its account names, its slots the storage its account names
+                let code_ok = if c.code.is_empty() { !c.account.has_code() } else { shard_base::keccak::keccak256(&c.code) == c.account.code_hash };
+                let held = code_ok
+                    && match shard_trie::Trie::from_sorted(leaves) {
+                        Some(mut t) => {
+                            let ok = t.root_parallel(4) == c.account.storage_root;
+                            c.storage = t;
+                            ok
+                        }
+                        None => false,
+                    };
                 out.lock().unwrap().push((at, c, held));
             });
         }
@@ -197,7 +204,7 @@ mod tests {
         for n in 0..300u16 {
             a.set_slot(&word(&n.to_be_bytes()), &[1 + (n % 200) as u8, 7, 7]);
         }
-        a.account = Account { nonce: 3, balance: vec![9, 9], storage_root: a.root(), code_hash: [5; 32] };
+        a.account = Account { nonce: 3, balance: vec![9, 9], storage_root: a.root(), code_hash: shard_base::keccak::keccak256(&[0x60, 0x80]) };
         a.code = vec![0x60, 0x80];
         let mut b = Contract::new([0x22; 20]);
         b.account = Account::default();
@@ -218,11 +225,22 @@ mod tests {
         bytes[n / 2] ^= 1;
         std::fs::write(path, &bytes[..n - 40]).unwrap();
         assert!(load(path, 1).is_err());
-        // a contract whose account names another storage root than its slots make: left out, the rest read
+        // something after the file's hash: not read
+        save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes.push(0);
+        std::fs::write(path, &bytes).unwrap();
+        assert!(load(path, 1).is_err());
+        // a contract whose account names another storage root than its slots make, or other code than it holds: left
+        // out, the rest read
         a.account.storage_root = [0xee; 32];
         save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap();
         let got = load(path, 1).unwrap();
         assert_eq!((got.contracts.len(), got.broken, got.contracts[0].address), (1, 1, [0x22; 20]));
+        a.account.storage_root = a.root();
+        a.code = vec![0x60, 0x81];
+        save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap();
+        assert_eq!(load(path, 1).unwrap().broken, 1, "code that is not the account's");
         let _ = std::fs::remove_file(path);
     }
 }

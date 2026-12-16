@@ -27,6 +27,8 @@ pub struct Pool {
     /// a session is looked for -- a node that had no room a moment ago is the likeliest to have it soon.
     favourites: Vec<Node>,
     favoured: Instant,
+    /// Set: no more is dialled once it is.
+    stop: Option<&'static std::sync::atomic::AtomicBool>,
     seen: HashSet<[u8; 33]>,
     walks: u32,
     /// Walks in a row that named no node not seen before.
@@ -43,7 +45,8 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs, node records: knocked at first), `--bootnodes
+    /// `--network N` (1: Ethereum mainnet, unless said). `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs,
+    /// node records: knocked at first; a file not there yet is none), `--bootnodes
     /// FILE` (a discv4 walk from them, `--walk` seconds); `--network N`; `--dials N`; `--snap 1,2` (the versions of
     /// snap offered); `--remember FILE` (the nodes that let this side in, written there for another time).
     pub fn new(a: &Args) -> Pool {
@@ -52,12 +55,13 @@ impl Pool {
             client: format!("evm-shard/{}", env!("CARGO_PKG_VERSION")),
             eths: a.get("--eth").map_or(shard_net::peer::ETH_VERSIONS.to_vec(), |v| v.split(',').filter_map(|x| x.parse().ok()).collect()),
             snaps: a.get("--snap").unwrap_or("1,2").split(',').filter_map(|v| v.parse().ok()).collect(),
-            network: a.get("--network").map(|_| a.num("--network", 0)),
+            network: Some(a.num("--network", 1)),
             tree: a.get("--tree").map(str::to_string),
             candidates: VecDeque::new(),
             all: Vec::new(),
             favourites: Vec::new(),
             favoured: Instant::now(),
+            stop: None,
             seen: HashSet::new(),
             walks: 0,
             dry: 0,
@@ -69,9 +73,14 @@ impl Pool {
             verbose: a.has("--verbose"),
         };
         if let Some(file) = a.get("--peers") {
-            let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
-            p.favourites = find::from_text(&text);
-            p.add(p.favourites.clone());
+            match std::fs::read_to_string(file) {
+                Ok(text) => {
+                    p.favourites = find::from_text(&text);
+                    p.add(p.favourites.clone());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("pool: {file}: none yet"),
+                Err(e) => crate::die(&format!("{file}: {e}")),
+            }
         }
         // a chain without a DNS list (BSC, Polygon): its network walked by discv4 from its bootnodes, for --walk seconds
         if let Some(file) = a.get("--bootnodes") {
@@ -137,6 +146,21 @@ impl Pool {
         self.max_dials = u32::MAX;
     }
 
+    /// No more is dialled once `stop` is set.
+    pub fn stop_on(&mut self, stop: &'static std::sync::atomic::AtomicBool) {
+        self.stop = Some(stop);
+    }
+
+    /// The versions of `eth` and `snap` offered, where the command line does not say (`--eth`, `--snap`).
+    pub fn offer(&mut self, a: &Args, eths: &[u64], snaps: &[u64]) {
+        if !a.has("--eth") {
+            self.eths = eths.to_vec();
+        }
+        if !a.has("--snap") {
+            self.snaps = snaps.to_vec();
+        }
+    }
+
     /// Every node ever named is a candidate again, and the lists may be walked anew.
     pub fn again(&mut self) {
         self.candidates = self.all.iter().cloned().collect();
@@ -153,10 +177,16 @@ impl Pool {
             if self.dials >= self.max_dials {
                 return None;
             }
+            if self.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                return None;
+            }
+            // the favourites again, at the front -- those not already waiting there, and no more than a few dozen
             if self.favoured.elapsed() >= Duration::from_secs(60) && !self.favourites.is_empty() {
                 self.favoured = Instant::now();
-                for n in self.favourites.iter().rev() {
-                    self.candidates.push_front(n.clone());
+                let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
+                let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize())).take(48).cloned().collect();
+                for n in again.into_iter().rev() {
+                    self.candidates.push_front(n);
                 }
             }
             let Some(node) = self.candidates.pop_front() else {

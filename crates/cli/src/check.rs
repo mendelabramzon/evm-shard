@@ -44,7 +44,10 @@ struct Said {
 #[derive(Default)]
 struct Counts {
     blocks: u64,
+    /// Pools that swapped in a block compared (the last swap of each), and the swaps themselves.
     pools: u64,
+    swaps: u64,
+    too_old: u64,
     price_equal: u64,
     tick_equal: u64,
     liquidity_compared: u64,
@@ -90,11 +93,14 @@ pub fn run(a: &Args) {
         let (what, name) = l.split_once('=').unwrap_or((l, l));
         if let Some(id) = what.strip_prefix("v4:") {
             let Some(id) = unhex::<32>(id) else { continue };
+            if v4_index.contains_key(&id) {
+                continue;
+            }
             let s = v4_state(&id, 6);
             v4_index.insert(id, pools.len());
             pools.push(Pool { name: name.to_string(), holder: manager, slot0: s, liquidity: after(&s, 3) });
         } else if let Some(addr) = unhex::<20>(what) {
-            if addr != manager {
+            if addr != manager && !v3_index.contains_key(&addr) {
                 v3_index.insert(addr, pools.len());
                 pools.push(Pool { name: name.to_string(), holder: addr, slot0: shard_state::bal::word(&[0]), liquidity: shard_state::bal::word(&[4]) });
             }
@@ -135,8 +141,11 @@ pub fn run(a: &Args) {
     let (v3_mint, v3_burn, v4_modify) = (sig("Mint(address,address,int24,int24,uint128,uint256,uint256)"), sig("Burn(address,int24,int24,uint128,uint256,uint256)"), sig("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)"));
 
     let mut history: HashMap<([u8; 20], [u8; 32]), VecDeque<(u64, [u8; 32])>> = HashMap::new();
+    // a key whose oldest changes were forgotten: its value is known only from this block on
+    let mut known_from: HashMap<([u8; 20], [u8; 32]), u64> = HashMap::new();
     let mut followed: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
-    let mut said: BTreeMap<u64, HashMap<usize, Said>> = BTreeMap::new();
+    // what the logs said, by block and by the block's hash (two blocks of one height are two blocks)
+    let mut said: BTreeMap<(u64, [u8; 32]), HashMap<usize, Said>> = BTreeMap::new();
     let mut done: BTreeMap<u64, ([u8; 32], bool)> = BTreeMap::new(); // blocks whose receipts are whole: their hash, verified
     let (mut c, t0, mut spoke, mut node_head) = (Counts::default(), Instant::now(), Instant::now(), start_block);
     while t0.elapsed() < Duration::from_secs(60 * minutes) {
@@ -153,7 +162,9 @@ pub fn run(a: &Args) {
                                     let h = history.entry((s.address, s.key)).or_default();
                                     h.push_back((s.number, s.value));
                                     if h.len() > 400 {
-                                        h.pop_front();
+                                        if let Some((n, _)) = h.pop_front() {
+                                            known_from.insert((s.address, s.key), n + 1);
+                                        }
                                     }
                                 }
                             }
@@ -167,7 +178,11 @@ pub fn run(a: &Args) {
                         _ => {}
                     }
                 }
-                Poll::Lost(n) => println!("-- the node's ring ran over {n} records before they were read"),
+                // what was run over is not known: every value from here on is asked of the door again
+                Poll::Lost(n) => {
+                    println!("-- the node's ring ran over {n} records before they were read: what it holds is asked of the door again");
+                    return run(a);
+                }
                 Poll::Empty => break,
             }
         }
@@ -184,6 +199,7 @@ pub fn run(a: &Args) {
                     match kind.trim_matches('"') {
                         "receipt" => {
                             let (i, Some(logs)) = (member(line, "i").and_then(|x| x.parse::<u64>().ok()).unwrap_or(0), member(line, "logs")) else { continue };
+                            let block_hash = member(line, "block_hash").and_then(|h| unhex::<32>(h.trim_matches('"'))).unwrap_or([0; 32]);
                             for (j, log) in elements(logs).into_iter().enumerate() {
                                 let (Some(addr), Some(topics), Some(data)) = (member(log, "address").and_then(|x| unhex::<20>(x.trim_matches('"'))), member(log, "topics"), member(log, "data").and_then(bytes_of)) else { continue };
                                 let topics: Vec<[u8; 32]> = elements(topics).into_iter().filter_map(|t| unhex::<32>(t.trim_matches('"'))).collect();
@@ -193,8 +209,9 @@ pub fn run(a: &Args) {
                                 let Some(p) = pool else { continue };
                                 let is_swap = (*t0_ == v3_swap && addr != manager) || (*t0_ == v4_swap && addr == manager);
                                 let is_liquidity = (addr != manager && (*t0_ == v3_mint || *t0_ == v3_burn)) || (addr == manager && *t0_ == v4_modify);
-                                let e = said.entry(block).or_default().entry(p).or_default();
+                                let e = said.entry((block, block_hash)).or_default().entry(p).or_default();
                                 if is_swap && data.len() >= 160 {
+                                    c.swaps += 1;
                                     let price: [u8; 20] = data[64 + 12..96].try_into().unwrap();
                                     let liquidity = u128::from_be_bytes(data[96 + 16..128].try_into().unwrap());
                                     let tick = tick_of(&data[128..160]);
@@ -212,7 +229,7 @@ pub fn run(a: &Args) {
                         }
                         "receipts_missing" => {
                             c.missing += 1;
-                            said.remove(&block);
+                            said.retain(|(n, _), _| *n != block);
                         }
                         _ => {}
                     }
@@ -225,7 +242,8 @@ pub fn run(a: &Args) {
         let ready: Vec<u64> = done.keys().copied().filter(|b| *b <= node_head).collect();
         for b in ready {
             let (hash, verified) = done.remove(&b).unwrap();
-            let logs = said.remove(&b).unwrap_or_default();
+            let logs = said.remove(&(b, hash)).unwrap_or_default();
+            said.retain(|(n, _), _| *n != b);
             if b <= start_block {
                 c.before_start += 1;
                 continue;
@@ -247,6 +265,10 @@ pub fn run(a: &Args) {
                 let pool = &pools[p];
                 let key0 = (pool.holder, keccak256(&pool.slot0));
                 let key1 = (pool.holder, keccak256(&pool.liquidity));
+                if known_from.get(&key0).is_some_and(|n| b < *n) || known_from.get(&key1).is_some_and(|n| b < *n) {
+                    c.too_old += 1;
+                    continue;
+                }
                 let empty = VecDeque::new();
                 let s0 = value_at(history.get(&key0).unwrap_or(&empty), &start[&key0], b);
                 let held_liquidity = u128::from_be_bytes(value_at(history.get(&key1).unwrap_or(&empty), &start[&key1], b)[16..].try_into().unwrap());
@@ -282,13 +304,17 @@ pub fn run(a: &Args) {
                     );
                 }
             }
-            // what is no longer needed is forgotten
-            while followed.len() > 2000 {
-                let first = *followed.keys().next().unwrap();
-                followed.remove(&first);
-            }
         }
-        while said.len() > 600 {
+        // what is no longer needed is forgotten, whichever side stopped
+        while followed.len() > 2000 {
+            let first = *followed.keys().next().unwrap();
+            followed.remove(&first);
+        }
+        while done.len() > 2000 {
+            let first = *done.keys().next().unwrap();
+            done.remove(&first);
+        }
+        while said.len() > 2000 {
             let first = *said.keys().next().unwrap();
             said.remove(&first);
         }
@@ -306,9 +332,10 @@ pub fn run(a: &Args) {
 
 fn say(c: &Counts, took: Duration) {
     println!(
-        "{} min: {} blocks compared, {} swaps of watched pools: price equal {}, tick equal {}, liquidity equal {} of {} compared (the rest changed after the swap); DIFFER {}; blocks not compared: {} not followed by the node, {} another block at that height or unverified, {} receipts missing, {} before the start",
+        "{} min: {} blocks compared; {} swaps of watched pools, the last of each pool in its block compared ({}): price equal {}, tick equal {}, liquidity equal {} of {} compared (the rest changed after the swap); DIFFER {}; not compared: {} blocks not followed by the node, {} another block at that height or unverified, {} receipts missing, {} before the start, {} pools whose slots' history was forgotten",
         took.as_secs() / 60,
         c.blocks,
+        c.swaps,
         c.pools,
         c.price_equal,
         c.tick_equal,
@@ -318,6 +345,7 @@ fn say(c: &Counts, took: Duration) {
         c.not_followed,
         c.other_block,
         c.missing,
-        c.before_start
+        c.before_start,
+        c.too_old
     );
 }

@@ -93,6 +93,22 @@ fn request(body: &str) -> Option<Request> {
     Some(Request { id, method, params })
 }
 
+/// A string as JSON writes one.
+fn text(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
 /// A quantity as nodes write one: hex without leading zeros.
 fn quantity(n: u64) -> String {
     format!("\"0x{n:x}\"")
@@ -152,7 +168,13 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
         }
         "eth_getCode" => {
             tagged(1)?;
-            Ok(data(&contract(0)?.c.code))
+            let c = &contract(0)?.c;
+            // the code is answered only where it is the code the account names
+            let held = if c.code.is_empty() { !c.account.has_code() } else { shard_base::keccak::keccak256(&c.code) == c.account.code_hash };
+            if !held {
+                return refuse(-32004, "this contract's code is not held at this moment");
+            }
+            Ok(data(&c.code))
         }
         "eth_getBalance" => {
             tagged(1)?;
@@ -165,7 +187,8 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
         }
         "shard_status" => Ok(if g.status.is_empty() { "null".to_string() } else { g.status.clone() }),
         "shard_held" => {
-            let all: Vec<String> = g.contracts.iter().map(|w| format!("{{\"address\":{},\"name\":\"{}\",\"slots\":{},\"storageRoot\":{}}}", data(&w.c.address), w.name.replace(['"', '\\'], ""), w.c.storage.len(), data(&w.c.account.storage_root))).collect();
+            head()?;
+            let all: Vec<String> = g.contracts.iter().map(|w| format!("{{\"address\":{},\"name\":{},\"slots\":{},\"storageRoot\":{}}}", data(&w.c.address), text(&w.name), w.c.storage.len(), data(&w.c.account.storage_root))).collect();
             Ok(format!("[{}]", all.join(",")))
         }
         m => refuse(-32601, &format!("{m}: not a method of this node")),
@@ -177,7 +200,7 @@ fn reply(body: &str, held: &RwLock<Held>) -> String {
         None => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a request\"}}".to_string(),
         Some(r) => match answer(&r, held) {
             Ok(result) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}", r.id),
-            Err((code, why)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{code},\"message\":\"{}\"}}}}", r.id, why.replace(['"', '\\'], "")),
+            Err((code, why)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{code},\"message\":{}}}}}", r.id, text(&why)),
         },
     }
 }
@@ -214,16 +237,25 @@ fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(String, bool)> {
     Some((body, head.lines().any(|l| l.starts_with("connection:") && l.contains("close"))))
 }
 
+/// Connections answered at once: one more is closed at its first word.
+const MAX_CONNECTIONS: usize = 32;
+
 /// Answers at `addr` (`127.0.0.1:8547`) on threads of its own, for as long as the process lives.
 pub fn serve(addr: &str, held: Arc<RwLock<Held>>) {
     let listener = TcpListener::bind(addr).unwrap_or_else(|e| crate::die(&format!("--rpc {addr}: {e}")));
     println!("the door: http://{addr}");
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
-            let held = held.clone();
-            std::thread::spawn(move || {
+            if open.load(std::sync::atomic::Ordering::Relaxed) >= MAX_CONNECTIONS {
+                continue; // dropped: closed
+            }
+            let (held, open_) = (held.clone(), open.clone());
+            open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let spawned = std::thread::Builder::new().spawn(move || {
                 let (mut s, mut buf) = (s, Vec::new());
-                let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
                 let _ = s.set_nodelay(true);
                 while let Some((body, close)) = body_of(&mut s, &mut buf) {
                     let out = reply(&body, &held);
@@ -231,7 +263,11 @@ pub fn serve(addr: &str, held: Arc<RwLock<Held>>) {
                         break;
                     }
                 }
+                open_.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
+            if spawned.is_err() {
+                open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     });
 }
@@ -311,7 +347,13 @@ mod tests {
         assert!(ask("eth_getStorageAt", &[pool, "0x0", "0x1968a33"]).contains("0102"), "the head by its number");
         assert!(ask("eth_getStorageAt", &[pool, "0x0", "0x10"]).contains("-32003"), "nothing older is kept");
         assert!(ask("eth_getStorageAt", &[pool, "0x0", "finalized"]).contains("-32003"));
+        assert!(ask("eth_getCode", &[pool]).contains("-32004"), "code that is not the account's code is not answered");
+        {
+            let mut g = h.write().unwrap();
+            g.contracts[0].c.account.code_hash = shard_base::keccak::keccak256(&[0x60, 0x80]);
+        }
         assert_eq!(ask("eth_getCode", &[pool]), r#"{"jsonrpc":"2.0","id":1,"result":"0x6080"}"#);
+        assert_eq!(text("a\tb\"c\\"), "\"a\\u0009b\\\"c\\\\\"");
         assert_eq!(ask("eth_getBalance", &[pool, "latest"]), r#"{"jsonrpc":"2.0","id":1,"result":"0xde0"}"#);
         assert_eq!(ask("eth_getTransactionCount", &[pool]), r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#);
         assert!(ask("eth_getBlockByNumber", &["latest"]).contains(&format!("\"stateRoot\":\"0x{}\"", "03".repeat(32))));

@@ -1,4 +1,6 @@
 //! The command line: a command, then `--name value` pairs (a name alone is a switch; a name may come again).
+//! `--args FILE` stands for the words of FILE (`#` to the end of a line is a comment): a service's flags live in a
+//! file, so that changing them needs no change to its unit.
 
 pub struct Args {
     pub cmd: String,
@@ -7,7 +9,23 @@ pub struct Args {
 
 impl Args {
     pub fn read() -> Args {
-        Self::of(std::env::args().skip(1))
+        let mut words: Vec<String> = Vec::new();
+        let mut argv = std::env::args().skip(1);
+        while let Some(w) = argv.next() {
+            if w == "--args" {
+                let file = argv.next().unwrap_or_else(|| crate::die("--args FILE"));
+                let text = std::fs::read_to_string(&file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+                words.extend(Self::words(&text));
+            } else {
+                words.push(w);
+            }
+        }
+        Self::of(words.into_iter())
+    }
+
+    /// The words of a file of flags.
+    pub fn words(text: &str) -> Vec<String> {
+        text.lines().map(|l| l.split('#').next().unwrap_or("")).flat_map(|l| l.split_whitespace().map(str::to_string)).collect()
     }
 
     pub fn of(words: impl Iterator<Item = String>) -> Args {
@@ -43,5 +61,18 @@ impl Args {
             None => default,
             Some(v) => v.replace('_', "").parse().unwrap_or_else(|_| crate::die(&format!("{name} {v}: not a number"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_are_read_from_a_file_and_the_command_line_alike() {
+        let words = Args::words("# the service's flags\n--network 1   # mainnet\n--sessions 3 --snap 1\n\n--heads /dev/shm/cochain/beacon.ring\n");
+        assert_eq!(words, ["--network", "1", "--sessions", "3", "--snap", "1", "--heads", "/dev/shm/cochain/beacon.ring"]);
+        let a = Args::of(["run".to_string()].into_iter().chain(words));
+        assert_eq!((a.cmd.as_str(), a.num("--network", 0), a.num("--sessions", 0), a.get("--heads")), ("run", 1, 3, Some("/dev/shm/cochain/beacon.ring")));
     }
 }

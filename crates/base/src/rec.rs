@@ -64,6 +64,7 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// ACCOUNT (33) 132  number u64 | address [20] | nonce u64 | balance [32] | storage_root [32] | code_hash [32]
 /// SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 /// HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
+/// CODE    (36) 28+  number u64 | address [20] | code (the rest)
 /// ```
 ///
 /// * A block's ACCOUNT and SLOT records are written BEFORE its BLOCK record: whoever reads a BLOCK record has read
@@ -74,11 +75,13 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// * SLOT: `key` is the slot as the chain keys it, Keccak-256 of its number; `value` zero: the slot holds nothing.
 /// * HELD: a contract is held whole as of that block. Its slots are not on the ring: they are asked for (the RPC
 ///   door) or read from the snapshot; the ring then says every change.
+/// * CODE: a held contract's code changed (the ACCOUNT record of the same block names its hash).
 pub mod shard {
     pub const BLOCK: u16 = 32;
     pub const ACCOUNT: u16 = 33;
     pub const SLOT: u16 = 34;
     pub const HELD: u16 = 35;
+    pub const CODE: u16 = 36;
 
     /// BLOCK's flags.
     pub const FROM_GOSSIP: u32 = 1;
@@ -112,6 +115,26 @@ pub mod shard {
         pub address: [u8; 20],
         pub key: [u8; 32],
         pub value: [u8; 32],
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Code {
+        pub number: u64,
+        pub address: [u8; 20],
+        pub code: Vec<u8>,
+    }
+
+    impl Code {
+        pub fn write(&self) -> Vec<u8> {
+            let mut o = Vec::with_capacity(28 + self.code.len());
+            o.extend_from_slice(&self.number.to_le_bytes());
+            o.extend_from_slice(&self.address);
+            o.extend_from_slice(&self.code);
+            o
+        }
+        pub fn read(b: &[u8]) -> Option<Code> {
+            Some(Code { number: u64_at(b, 0)?, address: arr(b, 8)?, code: b.get(28..)?.to_vec() })
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +236,9 @@ pub mod shard {
             more.extend_from_slice(&[0xff; 8]);
             assert_eq!(Slot::read(&more), Some(s.clone()));
             assert_eq!((Block::read(&b.write()[..127]), Account::read(&a.write()[..131]), Slot::read(&s.write()[..91]), Held::read(&h.write()[..67])), (None, None, None, None));
+            let c = Code { number: 9, address: [4; 20], code: vec![0x60, 0x80] };
+            assert_eq!((Code::read(&c.write()), Code::read(&c.write()[..27])), (Some(c), None));
+            assert_eq!(Code::read(&Code { number: 1, address: [1; 20], code: Vec::new() }.write()).unwrap().code, Vec::<u8>::new());
         }
     }
 }

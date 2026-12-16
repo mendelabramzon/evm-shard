@@ -13,7 +13,9 @@
 # The service (Ethereum mainnet, deploy/evm-shard-eth.service):
 #   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- built and tested there from its tree alone
 #   tools/box.sh install REV       # that tested binary put in place (/opt/evm-shard/bin), the service restarted
-#   tools/box.sh unit              # the service's user, folders, unit, watch list; enabled and started (once, or again)
+#   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
+#   tools/box.sh seed              # the research node's state and the nodes that let it in -> the service's (stopped)
+#   tools/box.sh svc start|stop|restart
 #   tools/box.sh status            # what the service says of itself
 #
 # Everything runs in containers of the research slice (~/bin/rrun there: capped CPU and memory, below the live
@@ -55,15 +57,20 @@ REMOTE
 release() {
     git diff --quiet HEAD -- || die "the working tree has changes: a release is a commit"
     git fetch -q origin main || die "GitHub's main was not fetched"
-    git merge-base --is-ancestor HEAD origin/main || die "HEAD is not on GitHub's main: push it first"
-    rev=$(git rev-parse --short=12 HEAD)
-    $SSH "$BOX" "rm -rf $DIR/build/$rev && mkdir -p $DIR/build/$rev"
-    git archive --format=tar HEAD | $SSH "$BOX" "tar -x -C $DIR/build/$rev -f -"
-    $SSH "$BOX" "sh -eu -s -- $DIR $IMAGE $rev" <<'REMOTE'
-dir=$1; image=$2; rev=$3
+    # one commit, named once: what is archived is what the binary will say
+    sha=$(git rev-parse HEAD)
+    git merge-base --is-ancestor "$sha" origin/main || die "HEAD is not on GitHub's main: push it first"
+    rev=$(printf '%s' "$sha" | cut -c1-12)
+    # the tree, whole, beside the build; opened under the build's lock
+    spot=$($SSH "$BOX" "mkdir -p $DIR/build && mktemp $DIR/build/tree.XXXXXXXX") || die "the box gave no place for the tree"
+    case "$spot" in "$DIR"/build/tree.????????) ;; *) die "the box's place for the tree does not read" ;; esac
+    git archive --format=tar "$sha" | $SSH "$BOX" "cat >$spot" || die "the tree did not reach the box"
+    $SSH "$BOX" "sh -eu -s -- $DIR $IMAGE $rev $spot" <<'REMOTE'
+dir=$1; image=$2; rev=$3; tree=$4
 cd "$HOME/$dir"
 exec 9>build.lock
 flock -w 1800 9 || { echo "box: another build holds the tree" >&2; exit 1; }
+rm -rf "build/$rev" && mkdir -p "build/$rev" && tar -x -C "build/$rev" -f "$tree" && rm -f "$tree"
 cd "build/$rev"
 rc=0
 ~/bin/rrun --rm --name "evm-shard-release-$$" -m 3g --cpus 2 --user "$(id -u):$(id -g)" \
@@ -89,8 +96,8 @@ b="$HOME/$dir/build/$rev"
 [ -f "$b/release.ok" ] || { echo "box: no tested build of $rev: tools/box.sh release" >&2; exit 1; }
 [ "$(sha256sum "$b/target/release/evm-shard" | cut -d' ' -f1)" = "$(cat "$b/release.ok")" ] || { echo "box: the binary is not the one tested" >&2; exit 1; }
 sudo install -D -m 0755 "$b/target/release/evm-shard" "/opt/evm-shard/bin/evm-shard-$rev"
-sudo ln -sfn "evm-shard-$rev" /opt/evm-shard/bin/evm-shard.new
-sudo mv -T /opt/evm-shard/bin/evm-shard.new /opt/evm-shard/bin/evm-shard
+sudo ln -sfn "evm-shard-$rev" "/opt/evm-shard/bin/evm-shard.new.$$"
+sudo mv -T "/opt/evm-shard/bin/evm-shard.new.$$" /opt/evm-shard/bin/evm-shard
 /opt/evm-shard/bin/evm-shard --version
 if systemctl cat evm-shard-eth.service >/dev/null 2>&1; then sudo systemctl restart evm-shard-eth.service && echo "evm-shard-eth restarted"; fi
 REMOTE
@@ -101,6 +108,7 @@ REMOTE
 unit() {
     $SSH "$BOX" "mkdir -p $DIR/deploy"
     rsync -a -e "$SSH" deploy/ data/pools-ethereum.txt "${BOX}:$DIR/deploy/"
+
     $SSH "$BOX" "sh -eu -s -- $DIR" <<'REMOTE'
 dir=$1
 d="$HOME/$dir/deploy"
@@ -109,11 +117,34 @@ getent passwd evm-shard >/dev/null || sudo useradd --system --no-create-home --h
 sudo install -m 0644 "$d/evm-shard.tmpfiles" /etc/tmpfiles.d/evm-shard.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/evm-shard.conf
 sudo install -D -m 0644 "$d/pools-ethereum.txt" /etc/evm-shard/pools-eth.txt
+sudo install -D -m 0644 "$d/eth.args" /etc/evm-shard/eth.args
 sudo install -d -m 0750 -o evm-shard -g evm-shard /var/lib/evm-shard
+# no daemon-reload on this box (it gives Docker's containers back the swap they should not have): a unit new to
+# systemd is read when it is first named; one it has read already keeps its old text until the box's next reload
+if [ -f /etc/systemd/system/evm-shard-eth.service ] && ! cmp -s "$d/evm-shard-eth.service" /etc/systemd/system/evm-shard-eth.service; then
+    echo "box: the unit's text changed: it takes effect at the box's next daemon-reload (not done here)" >&2
+fi
 sudo install -m 0644 "$d/evm-shard-eth.service" /etc/systemd/system/evm-shard-eth.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now evm-shard-eth.service
-systemctl is-active evm-shard-eth.service
+sudo systemctl enable --no-reload evm-shard-eth.service
+sudo test -e /var/lib/evm-shard/eth.snap || echo "box: the service has no snapshot: it would take everything from the network (tools/box.sh seed)"
+if systemctl is-active -q evm-shard-eth.service; then
+    echo "box: the service runs: its watch list and flags are read at start (tools/box.sh svc restart)"
+else
+    echo "box: enabled; tools/box.sh svc start"
+fi
+REMOTE
+}
+
+# the research node's state and the nodes that let it in, given to the service (stopped) to start from
+seed() {
+    $SSH "$BOX" "sh -eu -s -- $DIR" <<'REMOTE'
+dir=$1
+o="$HOME/$dir/out"
+[ -f "$o/eth.snap" ] || { echo "box: no research snapshot ($o/eth.snap)" >&2; exit 1; }
+if systemctl is-active -q evm-shard-eth.service; then echo "box: the service runs: tools/box.sh svc stop" >&2; exit 1; fi
+sudo install -m 0640 -o evm-shard -g evm-shard "$o/eth.snap" /var/lib/evm-shard/eth.snap
+if [ -f "$o/peers-mainnet.txt" ]; then sudo install -m 0640 -o evm-shard -g evm-shard "$o/peers-mainnet.txt" /var/lib/evm-shard/peers-eth.txt; fi
+sudo ls -la /var/lib/evm-shard
 REMOTE
 }
 
@@ -150,6 +181,8 @@ ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Sta
 release) release ;;
 install) install_rev "${1:-}" ;;
 unit) unit ;;
+seed) seed ;;
+svc) case "${1:-}" in start | stop | restart) $SSH "$BOX" "sudo systemctl $1 evm-shard-eth.service && systemctl is-active evm-shard-eth.service" ;; *) die "svc start|stop|restart" ;; esac ;;
 status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo" ;;
 *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

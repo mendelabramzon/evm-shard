@@ -67,6 +67,14 @@ const MAX_MESSAGE: usize = 16 << 20;
 const MAX_STATUS: usize = 2048;
 /// An answer may be this much larger than the bytes asked for (a proof's nodes, the one item past the limit).
 const SLACK: usize = 256 << 10;
+/// An account asked for alone: its proof (a dozen nodes) and the account.
+const ACCOUNT_ANSWER: usize = 64 << 10;
+/// Answers waited for together are held up to this, all of them.
+const MAX_HELD: usize = 128 << 20;
+/// Transactions handed over in one answer: no more bytes than this (the nodes' own soft limit).
+const MAX_SERVED: usize = 2 << 20;
+/// Transactions kept to hand over if asked: no more bytes than this.
+const MAX_KEPT: usize = 64 << 20;
 
 /// The versions of `eth` offered, and how many message ids each takes.
 pub const ETH_VERSIONS: [u64; 5] = [68, 69, 70, 71, 72];
@@ -158,6 +166,8 @@ pub struct Pending {
 pub struct Relay {
     held: HashMap<[u8; 32], Vec<u8>>,
     order: VecDeque<[u8; 32]>,
+    /// The bytes of `held`.
+    bytes: usize,
     /// Transactions announced to the node; of them, those it asked for, and those handed over.
     pub announced: u64,
     pub asked: u64,
@@ -394,9 +404,12 @@ impl Peer {
             // as the list it is)
             wire::GET_POOLED => {
                 let (Some(r), Some(hashes)) = (wire::request_id(msg), asked_hashes(msg)) else { return Err(Fail::Protocol("a request does not read")) };
-                let (mut txs, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut txs, mut items, mut out, mut given) = (Vec::new(), Vec::new(), Vec::new(), std::collections::HashSet::new());
                 for h in &hashes {
                     self.relay.asked += 1;
+                    if txs.len() >= MAX_SERVED || !given.insert(*h) {
+                        continue;
+                    }
                     if let Some(raw) = self.relay.held.get(h) {
                         self.relay.served += 1;
                         if raw.first().is_some_and(|b| *b < 0x80) {
@@ -445,13 +458,14 @@ impl Peer {
     /// its request stands in `pending`. Several requests sent and then waited for together cost one round trip.
     pub fn finish(&mut self, pending: &[Pending], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
         let Some(first) = pending.iter().map(|p| p.sent).min() else { return Ok(Vec::new()) };
-        let (until, mut out, mut left) = (Instant::now() + wait, vec![None; pending.len()], pending.len());
+        let (until, mut out, mut left, mut held) = (Instant::now() + wait, vec![None; pending.len()], pending.len(), 0usize);
         while left > 0 {
             let (got, m) = self.recv(until)?.ok_or(Fail::Timeout)?;
             let request = wire::request_id(&m);
             match pending.iter().position(|p| p.answer == got && Some(p.request) == request) {
                 Some(i) if out[i].is_none() => {
-                    if m.len() > pending[i].max {
+                    held += m.len();
+                    if m.len() > pending[i].max || held > MAX_HELD {
                         return Err(Fail::Protocol("an answer larger than was asked for"));
                     }
                     out[i] = Some(m);
@@ -497,9 +511,11 @@ impl Peer {
             rlp::put_bytes(&hash, &mut hashes);
             self.relay.held.insert(hash, raw.to_vec());
             self.relay.order.push_back(hash);
-            if self.relay.order.len() > RELAY_HELD {
-                if let Some(old) = self.relay.order.pop_front() {
-                    self.relay.held.remove(&old);
+            self.relay.bytes += raw.len();
+            while self.relay.order.len() > RELAY_HELD || self.relay.bytes > MAX_KEPT {
+                let Some(old) = self.relay.order.pop_front() else { break };
+                if let Some(gone) = self.relay.held.remove(&old) {
+                    self.relay.bytes -= gone.len();
                 }
             }
         }
@@ -572,7 +588,8 @@ impl Peer {
             return Err(Fail::Protocol("the node does not speak snap"));
         }
         let base = self.snap_base();
-        self.begin(base + snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), base + snap::ACCOUNT_RANGE, (bytes as usize).saturating_add(SLACK))
+        let max = if origin == limit { ACCOUNT_ANSWER } else { (bytes as usize).saturating_add(SLACK) };
+        self.begin(base + snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), base + snap::ACCOUNT_RANGE, max)
     }
 
     /// [`Peer::access_lists`]'s request, sent and not waited for: its answer is read by [`snap::read_access_lists`].

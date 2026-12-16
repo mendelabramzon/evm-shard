@@ -108,7 +108,7 @@ struct Job<'a> {
 /// them, so the round trips are those of the deepest walk, not the sum of all.
 pub fn plan_all(p: &mut Peer, root: &[u8; 32], contracts: &[(&Contract, [u8; 32])]) -> Result<Vec<(Vec<Op>, Healed)>, Miss> {
     plan_with(
-        &mut |sets| {
+        &mut |sets, _| {
             let before = p.received;
             let got = p.trie_nodes(root, &sets, WAIT)?;
             Ok((got, p.received - before))
@@ -118,8 +118,8 @@ pub fn plan_all(p: &mut Peer, root: &[u8; 32], contracts: &[(&Contract, [u8; 32]
 }
 
 /// The trie nodes at the places asked (a set an account: its hash, then the compact places in its storage trie),
-/// those the node has, in the order asked; and the bytes they took.
-pub type Fetch<'a> = &'a mut dyn FnMut(Vec<Vec<Vec<u8>>>) -> Result<(Vec<Vec<u8>>, u64), Miss>;
+/// those the node has, in the order asked; and the bytes they took. Told the hash each node must have, in order.
+pub type Fetch<'a> = &'a mut dyn FnMut(Vec<Vec<Vec<u8>>>, Vec<[u8; 32]>) -> Result<(Vec<Vec<u8>>, u64), Miss>;
 
 /// [`plan_all`], the nodes asked for by `fetch` (a session, or several raced).
 pub fn plan_with(fetch: Fetch, contracts: &[(&Contract, [u8; 32])]) -> Result<Vec<(Vec<Op>, Healed)>, Miss> {
@@ -153,7 +153,8 @@ pub fn plan_with(fetch: Fetch, contracts: &[(&Contract, [u8; 32])]) -> Result<Ve
         if asked.is_empty() {
             break;
         }
-        let (got, bytes) = fetch(sets)?;
+        let hashes: Vec<[u8; 32]> = asked.iter().map(|(_, _, h)| *h).collect();
+        let (got, bytes) = fetch(sets, hashes)?;
         // what came is set against what was asked by its hash, in order: a node the peer lacks leaves a gap
         let (mut i, mut had, mut seen) = (0, 0u32, vec![false; jobs.len()]);
         for raw in got.iter().filter(|r| !r.is_empty()) {

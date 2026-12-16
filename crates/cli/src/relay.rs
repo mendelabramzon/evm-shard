@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 pub fn run(a: &Args) {
     let mut pool = Pool::new(a);
+    pool.offer(a, &[68, 69, 70, 71], &[1, 2]);
     let path = a.get("--pending").unwrap_or_else(|| crate::die("--pending RING: the listener's ring of pending transactions"));
     let (chain, seconds, sessions) = (a.num("--network", 1), a.num("--seconds", 600), a.num("--sessions", 1));
     let mut ring = Reader::open(Path::new(path)).unwrap_or_else(|e| crate::die(&format!("{path}: {e}")));

@@ -55,6 +55,8 @@ struct Member<S> {
     tx: Sender<Work<S>>,
     alive: Arc<AtomicBool>,
     retire: Arc<AtomicBool>,
+    /// Questions given to it and not yet answered: one that has `BUSY` waiting is not given more.
+    busy: Arc<AtomicU64>,
     /// Small answers' round trips, averaged (ms). None: none measured yet.
     rtt: Option<f64>,
     wins: u64,
@@ -98,6 +100,8 @@ const EXPLORE: u64 = 16;
 const ANSWER_WAIT: Duration = Duration::from_secs(40);
 /// No session at all: one is waited for this long before the question fails.
 const SESSION_WAIT: Duration = Duration::from_secs(60);
+/// A session with this many questions waiting is not given more (a slow one cannot pile them up).
+const BUSY: u64 = 2;
 
 fn serve<S: Session>(mut s: S, rx: std::sync::mpsc::Receiver<Work<S>>, alive: Arc<AtomicBool>, retire: Arc<AtomicBool>, stop: &'static AtomicBool) {
     loop {
@@ -131,12 +135,25 @@ fn serve<S: Session>(mut s: S, rx: std::sync::mpsc::Receiver<Work<S>>, alive: Ar
 impl<S: Session> Shared<S> {
     fn add(&self, s: S) {
         let (tx, rx) = channel::<Work<S>>();
-        let (alive, retire) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let (alive, retire, busy) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (id, tag) = (self.next_id.fetch_add(1, Relaxed), s.tag());
         let (a, r, stop) = (alive.clone(), retire.clone(), self.stop);
         std::thread::Builder::new().name(format!("session-{id}")).spawn(move || serve(s, rx, a, r, stop)).expect("a thread for a session");
         self.joined.fetch_add(1, Relaxed);
-        self.members.lock().unwrap().push(Member { id, tag, tx, alive, retire, rtt: None, wins: 0, since: Instant::now() });
+        self.members.lock().unwrap().push(Member { id, tag, tx, alive, retire, busy, rtt: None, wins: 0, since: Instant::now() });
+    }
+
+    /// An answer's time, noted on the session's thread: a small answer's is its round trip (and the node's own wait for
+    /// the block, which is what counts); no answer in time, as slow as the wait.
+    fn timed<T>(&self, id: u64, took: Duration, small: bool, r: &Result<T, Fail>) {
+        let mut m = self.members.lock().unwrap();
+        let Some(x) = m.iter_mut().find(|x| x.id == id) else { return };
+        let ms = took.as_secs_f64() * 1e3;
+        match r {
+            Ok(_) if small => x.rtt = Some(x.rtt.map_or(ms, |r| 0.8 * r + 0.2 * ms)),
+            Err(Fail::Timeout) => x.rtt = Some(x.rtt.map_or(ms, |r| r.max(ms))),
+            _ => {}
+        }
     }
 
     fn live(&self) -> usize {
@@ -186,17 +203,18 @@ impl<S: Session> Crew<S> {
         Crew { shared }
     }
 
-    /// Up to `n` live sessions, the nearest first (every `EXPLORE`th time all of them). Waits for one if there is none.
-    fn pick(&self, n: usize) -> Vec<(u64, Sender<Work<S>>)> {
+    /// Up to `n` live sessions that are not busy, the nearest first (every `EXPLORE`th time all of them). Waits for
+    /// one if there is none.
+    fn pick(&self, n: usize) -> Vec<(u64, Sender<Work<S>>, Arc<AtomicU64>)> {
         let (until, explore) = (Instant::now() + SESSION_WAIT, self.shared.races.fetch_add(1, Relaxed) % EXPLORE == EXPLORE - 1);
         loop {
             {
                 let m = self.shared.members.lock().unwrap();
-                let mut live: Vec<&Member<S>> = m.iter().filter(|x| x.alive.load(Relaxed) && !x.retire.load(Relaxed)).collect();
+                let mut live: Vec<&Member<S>> = m.iter().filter(|x| x.alive.load(Relaxed) && !x.retire.load(Relaxed) && x.busy.load(Relaxed) < BUSY).collect();
                 if !live.is_empty() {
                     live.sort_by(|a, b| a.rtt.unwrap_or(UNKNOWN_RTT).partial_cmp(&b.rtt.unwrap_or(UNKNOWN_RTT)).unwrap());
                     let take = if explore { live.len() } else { n.max(1).min(live.len()) };
-                    return live[..take].iter().map(|x| (x.id, x.tx.clone())).collect();
+                    return live[..take].iter().map(|x| (x.id, x.tx.clone(), x.busy.clone())).collect();
                 }
             }
             if Instant::now() >= until || self.shared.stop.load(Relaxed) {
@@ -206,17 +224,10 @@ impl<S: Session> Crew<S> {
         }
     }
 
-    fn note(&self, id: u64, took: Duration, small: bool, ok: Option<bool>, bad: bool, won: bool) {
+    /// What the asker found of an answer: it did not check (the session is let go), or it was the one taken.
+    fn judge(&self, id: u64, bad: bool, won: bool) {
         let mut m = self.shared.members.lock().unwrap();
         let Some(x) = m.iter_mut().find(|x| x.id == id) else { return };
-        let ms = took.as_secs_f64() * 1e3;
-        match ok {
-            // a small answer's time is its round trip (and the node's own wait for the block, which is what counts)
-            Some(true) if small => x.rtt = Some(x.rtt.map_or(ms, |r| 0.8 * r + 0.2 * ms)),
-            // no answer in time: as slow as the wait
-            None => x.rtt = Some(x.rtt.map_or(ms, |r| r.max(ms))),
-            _ => {}
-        }
         if bad {
             x.retire.store(true, Relaxed);
             self.shared.culled.fetch_add(1, Relaxed);
@@ -231,20 +242,27 @@ impl<S: Session> Crew<S> {
     /// round trip (and is counted as one).
     pub fn race<T: Send + 'static, R>(&self, n: usize, small: bool, fetch: Arc<dyn Fn(&mut S) -> Result<T, Fail> + Send + Sync>, accept: &mut dyn FnMut(T) -> Result<R, Miss>) -> Result<R, Miss> {
         let picked = self.pick(n);
-        let (rtx, rrx) = channel::<(u64, Duration, Result<T, Fail>)>();
+        let (rtx, rrx) = channel::<(u64, Result<T, Fail>)>();
         let mut sent = 0;
-        for (id, tx) in picked {
-            let (f, rtx) = (fetch.clone(), rtx.clone());
+        for (id, tx, busy) in picked {
+            let (f, rtx, shared) = (fetch.clone(), rtx.clone(), self.shared.clone());
+            busy.fetch_add(1, Relaxed);
+            let b = busy.clone();
             let work: Work<S> = Box::new(move |s: &mut S| {
                 let t0 = Instant::now();
                 let r = f(s);
+                b.fetch_sub(1, Relaxed);
+                // the time of every answer is noted here, whether its race is over or not
+                shared.timed(id, t0.elapsed(), small, &r);
                 // a session that only took too long goes on (a late answer is read as nobody's); any other failure ends it
                 let keep = matches!(r, Ok(_) | Err(Fail::Timeout));
-                let _ = rtx.send((id, t0.elapsed(), r));
+                let _ = rtx.send((id, r));
                 keep
             });
             if tx.send(work).is_ok() {
                 sent += 1;
+            } else {
+                busy.fetch_sub(1, Relaxed);
             }
         }
         drop(rtx);
@@ -254,21 +272,18 @@ impl<S: Session> Crew<S> {
         let mut last = Miss::NoState;
         loop {
             match rrx.recv_timeout(ANSWER_WAIT) {
-                Ok((id, took, r)) => match r {
+                Ok((id, r)) => match r {
                     Ok(t) => match accept(t) {
                         Ok(x) => {
-                            self.note(id, took, small, Some(true), false, true);
+                            self.judge(id, false, true);
                             return Ok(x);
                         }
                         Err(m) => {
-                            self.note(id, took, small, Some(true), matches!(m, Miss::Bad(_)), false);
+                            self.judge(id, matches!(m, Miss::Bad(_)), false);
                             last = m;
                         }
                     },
-                    Err(f) => {
-                        self.note(id, took, small, if f == Fail::Timeout { None } else { Some(false) }, false, false);
-                        last = Miss::Peer(f);
-                    }
+                    Err(f) => last = Miss::Peer(f),
                 },
                 // every question answered (or its session gone), and none taken
                 Err(RecvTimeoutError::Disconnected) => return Err(last),
@@ -352,8 +367,9 @@ mod tests {
         assert_eq!(crew.race(2, true, ask(), &mut |(a, who)| if a == 1 { Err(Miss::NoState) } else { Ok(who) }), Ok("slow"));
         // none checks: the last word is said
         assert_eq!(crew.race(2, true, ask(), &mut |_: (u32, &str)| Err::<(), _>(Miss::NoState)), Err(Miss::NoState));
-        // measured: the fast one is the nearer, and a question for one goes to it
-        std::thread::sleep(Duration::from_millis(400));
+        // measured -- the slow one's answers too, though their races were over: the fast one is the nearer, and a
+        // question for one goes to it
+        std::thread::sleep(Duration::from_millis(700));
         let seen = crew.seen();
         assert_eq!(seen[0].tag.addr, "fast");
         assert!(seen[0].rtt_ms.unwrap() < seen[1].rtt_ms.unwrap());
@@ -369,6 +385,21 @@ mod tests {
         let left: Vec<String> = crew.seen().into_iter().map(|s| s.tag.addr).collect();
         assert_eq!(left, ["honest"], "the liar was let go, the one that failed ended");
         assert_eq!(crew.counts(), (3, 1));
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
+    fn a_session_with_questions_waiting_is_given_no_more() {
+        let (crew, stop) = crew_of(vec![fake("stuck", 400, Ok(9)), fake("free", 5, Ok(1))]);
+        // the stuck one takes two questions and is busy: the next races go to the free one alone
+        for _ in 0..2 {
+            assert_eq!(crew.race(2, true, ask(), &mut |(_, who)| Ok(who)), Ok("free"));
+        }
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            assert_eq!(crew.race(2, true, ask(), &mut |(_, who)| Ok(who)), Ok("free"));
+        }
+        assert!(t0.elapsed() < Duration::from_millis(300), "nothing waits behind the stuck one");
         stop.store(true, Relaxed);
     }
 

@@ -313,7 +313,7 @@ pub fn run(a: &Args) {
                         (accounts.into_iter().map(|(acct, _)| acct.unwrap_or_default()).collect::<Vec<_>>(), list, format!("{} accounts proved ({} of proofs)", keys.len(), size(bytes)))
                     })
                 } else {
-                    let walked = crate::accounts::walk(&root, &keys, &mut ways, &mut |places| {
+                    let walked = crate::accounts::walk(&root, &keys, &mut ways, &mut |places, _| {
                         let (before, sets) = (p.received, places.iter().map(|c| vec![c.clone()]).collect::<Vec<_>>());
                         let nodes = p.trie_nodes(&root, &sets, WAIT)?;
                         Ok((nodes, p.received - before))
