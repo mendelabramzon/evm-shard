@@ -194,7 +194,8 @@ pub fn run(a: &Args) {
         let found: Vec<(Block, Option<u64>)> = match heads.as_mut() {
             Some(h) => {
                 let Some(s) = h.next() else {
-                    if peer.idle(Duration::from_millis(40)).is_err() {
+                    if let Err(f) = peer.idle(Duration::from_millis(40)) {
+                        eprintln!("watch: {} ({}): {f}: another node is looked for", peer.addr, peer.client.chars().take(32).collect::<String>());
                         peer = pool.session(good).unwrap_or_else(|| crate::die(&format!("no node left ({})", pool.said())));
                     }
                     continue;
@@ -233,7 +234,8 @@ pub fn run(a: &Args) {
                     Err(m) => crate::die(&format!("headers: {m} ({})", pool.said())),
                 };
                 if blocks_read.is_empty() {
-                    if peer.idle(Duration::from_millis(400)).is_err() {
+                    if let Err(f) = peer.idle(Duration::from_millis(400)) {
+                        eprintln!("watch: {} ({}): {f}: another node is looked for", peer.addr, peer.client.chars().take(32).collect::<String>());
                         peer = pool.session(good).unwrap_or_else(|| crate::die(&format!("no node left ({})", pool.said())));
                     }
                     continue;

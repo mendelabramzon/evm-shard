@@ -210,6 +210,7 @@ tools/box.sh start hoodi watch --tree all.hoodi.ethdisco.net --network 560048 --
 tools/box.sh start main watch --tree all.mainnet.ethdisco.net --network 1 --snap 1 --dials 5000 --v3 \
     --heads /rings/beacon.ring --contract 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640=v3-USDC-WETH-0.05
 tools/box.sh log main
+# (--remember FILE writes down the nodes that let the probe in; --peers FILE knocks at those first another time)
 tools/box.sh run size --tree all.mainnet.ethdisco.net --network 1 --snap 1 \
     --contract 0x000000000004444c5dc75cb358380d2e3de08a90=uniswap-v4-PoolManager
 ```

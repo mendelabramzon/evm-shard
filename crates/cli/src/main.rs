@@ -16,7 +16,8 @@
 //! `watch --heads RING`: the blocks followed are those the consensus layer gossips (cochain's beacon ring), not
 //! those the serving node names. Candidates: `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs),
 //! `--bootnodes FILE` (a discv4 walk from them). `--dials N` (400): no more
-//! nodes are knocked at. `--snap 1,2`: the versions of snap offered. `--verbose`: every session, to stderr.
+//! nodes are knocked at. `--snap 1,2`: the versions of snap offered. `--remember FILE`: the nodes that let this side
+//! in are written there (give it as `--peers` another time). `--verbose`: every session, to stderr.
 
 mod args;
 mod bals;

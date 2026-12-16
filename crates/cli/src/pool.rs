@@ -21,6 +21,11 @@ pub struct Pool {
     candidates: VecDeque<Node>,
     seen: HashSet<[u8; 33]>,
     walks: u32,
+    /// Walks in a row that named no node not seen before.
+    dry: u32,
+    /// `--remember FILE`: the nodes that let this side in are written there, to be knocked at first another time
+    /// (`--peers FILE`).
+    remember: Option<String>,
     last_dial: Instant,
     max_dials: u32,
     pub dials: u32,
@@ -30,8 +35,9 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs, node records), `--bootnodes FILE` (a discv4 walk
-    /// from them, `--walk` seconds); `--network N`; `--dials N`; `--snap 1,2` (the versions of snap offered).
+    /// `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs, node records: knocked at first), `--bootnodes
+    /// FILE` (a discv4 walk from them, `--walk` seconds); `--network N`; `--dials N`; `--snap 1,2` (the versions of
+    /// snap offered); `--remember FILE` (the nodes that let this side in, written there for another time).
     pub fn new(a: &Args) -> Pool {
         let mut p = Pool {
             key: cochain_devp2p::ecies::new_key(),
@@ -42,6 +48,8 @@ impl Pool {
             candidates: VecDeque::new(),
             seen: HashSet::new(),
             walks: 0,
+            dry: 0,
+            remember: a.get("--remember").map(str::to_string),
             last_dial: Instant::now() - DIAL_EVERY,
             max_dials: a.num("--dials", 400) as u32,
             dials: 0,
@@ -86,23 +94,28 @@ impl Pool {
     /// Another walk of the list: more candidates, if it has any this side has not seen.
     fn more(&mut self) -> bool {
         let Some(tree) = self.tree.clone() else { return false };
-        if self.walks >= 12 {
-            return false;
-        }
-        self.walks += 1;
-        match find::from_tree(&tree, 400) {
-            Ok(nodes) => {
-                let n = self.add(nodes);
-                if self.verbose {
-                    eprintln!("pool: walk {} of {tree}: {n} new candidates", self.walks);
+        // a walk takes its way through the list at random: one that names nobody new is not yet the list's end
+        while self.walks < 40 && self.dry < 4 {
+            self.walks += 1;
+            match find::from_tree(&tree, 400) {
+                Ok(nodes) => {
+                    let n = self.add(nodes);
+                    if self.verbose {
+                        eprintln!("pool: walk {} of {tree}: {n} new candidates", self.walks);
+                    }
+                    if n > 0 {
+                        self.dry = 0;
+                        return true;
+                    }
+                    self.dry += 1;
                 }
-                n > 0
-            }
-            Err(e) => {
-                eprintln!("pool: {tree}: {e}");
-                false
+                Err(e) => {
+                    eprintln!("pool: {tree}: {e}");
+                    return false;
+                }
             }
         }
+        false
     }
 
     fn note(&mut self, kind: &str) {
@@ -133,6 +146,14 @@ impl Pool {
                     self.note("session");
                     if self.verbose {
                         eprintln!("pool: {} {} eth/{} snap/{}", p.addr, p.client, p.eth, p.snap);
+                    }
+                    if let Some(file) = &self.remember {
+                        use std::io::Write;
+                        let line = format!("{}\n", node.enode());
+                        let known = std::fs::read_to_string(file).is_ok_and(|t| t.contains(line.trim_end()));
+                        if !known {
+                            let _ = std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| f.write_all(line.as_bytes()));
+                        }
                     }
                     return Some(p);
                 }
