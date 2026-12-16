@@ -60,7 +60,6 @@ binary_there() {
 dir=$1; image=$2; how=$3; shift 3
 cd "$HOME/$dir"
 [ -x src/evm-shard/target/release/evm-shard ] || { echo "box: no binary there: tools/box.sh build" >&2; exit 1; }
-# shellcheck disable=SC2086
 # (cochain's rings, where the box has them: read only -- a reader never touches a ring but to load from it)
 rings=; [ -d /dev/shm/cochain ] && rings="-v /dev/shm/cochain:/rings:ro"
 # shellcheck disable=SC2086

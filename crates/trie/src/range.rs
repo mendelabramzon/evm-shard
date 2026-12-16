@@ -137,6 +137,10 @@ mod tests {
         kv.iter().map(|(k, v)| Leaf { key: k, value: v }).collect()
     }
 
+    fn short(run: &[(Vec<u8>, Vec<u8>)]) -> Vec<Leaf<'_>> {
+        run.iter().map(|(k, v)| Leaf { key: k, value: v }).collect()
+    }
+
     /// A trie of `n` keys, and its keys in order with their values.
     fn trie(rng: &mut Rng, n: usize) -> (Trie, Kv) {
         let mut t = Trie::new();
@@ -218,6 +222,73 @@ mod tests {
             if n > 1 {
                 assert_eq!(verify(&root, &[0u8; 32], &leaves(&kv[..n - 1]), &[]), Err(Bad::RootMismatch));
             }
+        }
+    }
+
+    /// Keys of three bytes with a value of one: leaves, and whole branches of them, are under 32 bytes and are held
+    /// inside their parents instead of being named by a hash.
+    #[test]
+    fn nodes_held_inside_their_parents_are_walked_like_any_other() {
+        let mut rng = Rng(21);
+        for n in [2usize, 5, 30, 300] {
+            let (mut t, mut kv): (Trie, Vec<(Vec<u8>, Vec<u8>)>) = (Trie::new(), Vec::new());
+            while kv.len() < n {
+                // (few first nibbles: long shared beginnings, so runs of nibbles too)
+                let mut k = rng.key()[..3].to_vec();
+                k[0] &= 0x13;
+                if !kv.iter().any(|(x, _)| *x == k) {
+                    kv.push((k, vec![1 + rng.below(100) as u8]));
+                }
+            }
+            kv.sort();
+            for (k, v) in &kv {
+                t.insert(k, v);
+            }
+            let root = t.root();
+            let of = |run: &[(Vec<u8>, Vec<u8>)]| -> Vec<(Vec<u8>, Vec<u8>)> { run.to_vec() };
+            for (k, v) in &kv {
+                assert_eq!(crate::proof::get(&root, k, &t.prove(k)), Ok(Some(v.clone())));
+            }
+            for round in 0..120 {
+                let origin: Vec<u8> = match round % 4 {
+                    0 => kv[rng.below(n)].0.clone(),
+                    1 => rng.key()[..3].to_vec(),
+                    2 => vec![0, 0, 0],
+                    _ => vec![0xff; 3],
+                };
+                let run: Vec<(Vec<u8>, Vec<u8>)> = kv.iter().filter(|(k, _)| *k >= origin).take(1 + rng.below(n + 1)).cloned().collect();
+                let mut proof = t.prove(&origin);
+                if let Some((last, _)) = run.last() {
+                    proof.extend(t.prove(last));
+                }
+                let left = kv.iter().filter(|(k, _)| *k >= origin).count();
+                assert_eq!(verify(&root, &origin, &short(&run), &proof), Ok(left > run.len()), "n {n} round {round}");
+                assert_eq!(crate::proof::get(&root, &origin, &t.prove(&origin)), Ok(kv.iter().find(|(k, _)| *k == origin).map(|(_, v)| v.clone())));
+                if run.len() >= 3 {
+                    let mut cut = of(&run);
+                    cut.remove(run.len() / 2);
+                    assert!(verify(&root, &origin, &short(&cut), &proof).is_err(), "n {n} round {round}: a key left out");
+                    let mut first = of(&run);
+                    first.remove(0);
+                    assert!(verify(&root, &origin, &short(&first), &proof).is_err(), "n {n} round {round}: the first left out");
+                }
+                if !run.is_empty() {
+                    let mut forged = of(&run);
+                    let i = rng.below(run.len());
+                    forged[i].1[0] ^= 0x80;
+                    assert!(verify(&root, &origin, &short(&forged), &proof).is_err(), "n {n} round {round}: a value changed");
+                    // a key slipped in beside one of the run
+                    let mut k = run[i].0.clone();
+                    k[2] ^= 0x01;
+                    if !kv.iter().any(|(x, _)| *x == k) && k >= origin {
+                        let mut extra = of(&run);
+                        extra.push((k, vec![7]));
+                        extra.sort();
+                        assert!(verify(&root, &origin, &short(&extra), &proof).is_err(), "n {n} round {round}: a key slipped in");
+                    }
+                }
+            }
+            assert_eq!(verify(&root, &[0u8; 3], &short(&kv), &[]), Ok(false));
         }
     }
 
