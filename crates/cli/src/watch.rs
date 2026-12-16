@@ -17,7 +17,7 @@ use crate::args::Args;
 use crate::chain::{self, Block};
 use crate::heal;
 use crate::hex::{hex, ms, short, size, unhex};
-use crate::peers::head_of;
+use crate::peers::{head_of, newest_of};
 use crate::pool::Pool;
 use crate::sync::{self, Miss, WAIT};
 use shard_net::peer::Start;
@@ -56,6 +56,19 @@ fn with<T>(pool: &mut Pool, peer: &mut Peer, good: &dyn Fn(&Peer) -> bool, mut f
         }
     }
     Err(last)
+}
+
+/// Whether the node knows a header of the hash a gossiped block names, saying of it what the gossip said (its
+/// number, its state root). A block just gossiped may not have reached the node yet: asked for a few seconds.
+fn known_to(p: &mut Peer, b: &Block) -> Result<bool, Miss> {
+    for _ in 0..50 {
+        let raws = p.headers(Start::Hash(b.hash), 1, false, WAIT)?;
+        if let Some(h) = raws.first().and_then(|raw| chain::read(raw)) {
+            return Ok(h.hash == b.hash && h.number == b.number && h.state_root == b.state_root && h.parent == b.parent);
+        }
+        p.idle(Duration::from_millis(80))?;
+    }
+    Ok(false)
 }
 
 /// A Uniswap v3 pool's price as its storage says it: slot 0 packs sqrtPriceX96 (160 bits) and the tick (24 bits,
@@ -145,14 +158,20 @@ pub fn run(a: &Args) {
     }
 
     // every contract whole, at one head
-    let t0 = Instant::now();
+    let (t0, mut again) = (Instant::now(), 0);
     'whole: loop {
         for w in watched.iter_mut() {
             match whole(&mut pool, &mut peer, good, &head, w, chunk) {
                 Ok(()) => {}
                 Err(Miss::NoState) => {
-                    eprintln!("watch: the head went out of the nodes' reach during the download: again, at a newer one");
-                    head = with(&mut pool, &mut peer, good, head_of).unwrap_or_else(|m| crate::die(&format!("no head: {m}")));
+                    // (the session's Status names the head of its first moment: the newest is asked for)
+                    again += 1;
+                    let newer = with(&mut pool, &mut peer, good, |p| newest_of(p, &head)).unwrap_or_else(|m| crate::die(&format!("no head: {m}")));
+                    if again > 5 || newer.number == head.number {
+                        crate::die(&format!("{}: no node reached holds a state for as long as its download takes ({})", w.name, pool.said()));
+                    }
+                    eprintln!("watch: block {} went out of the nodes' reach during the download: again, at block {}", head.number, newer.number);
+                    head = newer;
                     continue 'whole;
                 }
                 Err(m) => crate::die(&format!("{}: {m} ({})", w.name, pool.said())),
@@ -173,58 +192,90 @@ pub fn run(a: &Args) {
         // the next blocks: as the consensus layer gossips them (--heads: with the time each was heard), or as the
         // node that serves the state names them
         let found: Vec<(Block, Option<u64>)> = match heads.as_mut() {
-            Some(h) => match h.next() {
-                Some(s) if s.number > head.number => vec![(Block { number: s.number, hash: s.hash, parent: s.parent, state_root: s.state_root, bal_hash: None, time: s.time, gas_used: 0, fields: 0 }, Some(s.heard_ns))],
-                Some(_) => continue,
-                None => {
+            Some(h) => {
+                let Some(s) = h.next() else {
                     if peer.idle(Duration::from_millis(40)).is_err() {
                         peer = pool.session(good).unwrap_or_else(|| crate::die(&format!("no node left ({})", pool.said())));
                     }
                     continue;
+                };
+                // what the gossip says is not yet checked by a signature: a block is taken as the next only where
+                // it fits what is held, or where the node that serves the state knows it too
+                let b = Block { number: s.number, hash: s.hash, parent: s.parent, state_root: s.state_root, bal_hash: None, time: s.time, gas_used: 0, fields: 0 };
+                if s.parent == head.hash {
+                    if s.number != head.number.saturating_add(1) {
+                        println!("a gossiped block ({}) names block {} as its parent and itself number {}: passed over", short(&s.hash), head.number, s.number);
+                        continue;
+                    }
+                } else if s.number == head.number && s.hash != head.hash {
+                    println!("#{} ({}) was gossiped too: a second block at this height -- which of the two the chain keeps, the next block says", s.number, short(&s.hash));
+                    continue;
+                } else if s.number > head.number && s.number - head.number <= 512 {
+                    // not the child of what is held: blocks between were not heard, or the chain turned
+                    let known = with(&mut pool, &mut peer, good, |p| known_to(p, &b));
+                    if !matches!(known, Ok(true)) {
+                        println!("a gossiped block {} ({}) is not the child of block {} and the node asked does not know it: passed over", s.number, short(&s.hash), head.number);
+                        continue;
+                    }
+                } else {
+                    continue;
                 }
-            },
+                vec![(b, Some(s.heard_ns))]
+            }
             None => {
-                let next = head.number + 1;
-                let raws = match with(&mut pool, &mut peer, good, |p| p.headers(Start::Number(next), 8, false, WAIT).map_err(Miss::from)) {
+                let next = head.number.saturating_add(1);
+                let read = with(&mut pool, &mut peer, good, |p| {
+                    let raws = p.headers(Start::Number(next), 8, false, WAIT)?;
+                    raws.iter().map(|raw| chain::read(raw).ok_or(Miss::Bad("a header that does not read"))).collect::<Result<Vec<Block>, Miss>>()
+                });
+                let blocks_read = match read {
                     Ok(r) => r,
                     Err(m) => crate::die(&format!("headers: {m} ({})", pool.said())),
                 };
-                if raws.is_empty() {
+                if blocks_read.is_empty() {
                     if peer.idle(Duration::from_millis(400)).is_err() {
                         peer = pool.session(good).unwrap_or_else(|| crate::die(&format!("no node left ({})", pool.said())));
                     }
                     continue;
                 }
-                raws.iter().map(|raw| (chain::read(raw).unwrap_or_else(|| crate::die("a header that does not read")), None)).collect()
+                blocks_read.into_iter().map(|b| (b, None)).collect()
             }
         };
         for (b, heard) in found {
-            if heard.is_none() && b.number != head.number + 1 {
+            if heard.is_none() && b.number != head.number.saturating_add(1) {
                 break;
             }
             let lag = heard.unwrap_or_else(cochain_core::now_ns) as f64 / 1e9 - b.time as f64;
             let (t_block, bytes_before, trips_before, root) = (Instant::now(), peer.received, peer.answered, b.state_root);
             let mut line = format!("#{} ({}) {} {lag:.2} s after its time", b.number, short(&b.hash), if heard.is_some() { "gossiped" } else { "seen" });
             if b.parent != head.hash {
-                line += if b.number == head.number + 1 { " -- NOT the child of the block before: the chain turned" } else { " -- blocks between were not heard" };
+                line += if b.number == head.number.saturating_add(1) { " -- NOT the child of the block before: the chain turned" } else { " -- blocks between were not heard" };
             }
             // one round trip: every watched account proved against the new state root, and with them -- where the
             // chain has them -- the block's access list, its hash the header's. A block just gossiped is not yet in the
             // node asked: it says so, and is asked again
             let list_of = if by_lists { b.bal_hash.map(|h| (b.hash, h)) } else { None };
             let mut asked = 1;
-            let (accounts, list) = with(&mut pool, &mut peer, good, |p| loop {
+            let got = with(&mut pool, &mut peer, good, |p| loop {
                 match sync::block(p, &root, &keys, list_of) {
-                    Err(Miss::NoState) if heard.is_some() && asked < 100 => {
+                    Err(Miss::NoState) if heard.is_some() => {
+                        if asked >= 140 {
+                            return Ok(None);
+                        }
                         asked += 1;
                         p.idle(Duration::from_millis(60))?;
                     }
-                    other => return other,
+                    other => return other.map(Some),
                 }
             })
             .unwrap_or_else(|m| crate::die(&format!("block {}: {m} ({})", b.number, pool.said())));
+            let Some((accounts, list)) = got else {
+                // gossiped, and no node came to hold its state: not a block of the chain (or not yet): what is held stays
+                println!("{line}; the node asked {asked} times never had its state: passed over");
+                continue;
+            };
             if let Some(ns) = heard {
-                line += &format!("; the node had it at the {asked}. ask, {:.0} ms after it was gossiped", (cochain_core::now_ns() - ns) as f64 / 1e6);
+                line += &format!("; the node had it at the {asked}. ask, {:.0} ms after it was gossiped", cochain_core::now_ns().saturating_sub(ns) as f64 / 1e6);
             }
             let proved: Vec<_> = accounts.iter().map(|(acct, _)| acct.clone().unwrap_or_default()).collect();
             let was: Vec<[u8; 32]> = watched.iter().map(|w| w.c.account.storage_root).collect();

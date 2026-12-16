@@ -32,6 +32,26 @@ pub fn head_of(p: &mut Peer) -> Result<Block, Miss> {
     Ok(b)
 }
 
+/// The newest block the node has, looked for from `from` on: a session's Status names the head of the session's
+/// first moment only.
+pub fn newest_of(p: &mut Peer, from: &Block) -> Result<Block, Miss> {
+    let mut best = from.clone();
+    for _ in 0..32 {
+        let raws = p.headers(Start::Number(best.number.saturating_add(1)), 192, false, WAIT)?;
+        let Some(last) = raws.last() else { break };
+        let b = chain::read(last).ok_or(Miss::Bad("a header that does not read"))?;
+        if b.number <= best.number {
+            return Err(Miss::Bad("headers that do not go on"));
+        }
+        let more = raws.len() >= 192;
+        best = b;
+        if !more {
+            break;
+        }
+    }
+    Ok(best)
+}
+
 fn family(client: &str) -> String {
     client.split(['/', ' ']).next().unwrap_or("?").to_ascii_lowercase()
 }
@@ -51,7 +71,7 @@ pub fn run(a: &Args) {
         match head_of(&mut p) {
             Err(m) => line += &format!("\n    head: {m}"),
             Ok(b) => {
-                let age = cochain_core::now_ns() as i64 / 1_000_000_000 - b.time as i64;
+                let age = (cochain_core::now_ns() / 1_000_000_000) as i64 - b.time.min(i64::MAX as u64) as i64;
                 line += &format!("\n    head {} ({}, {age} s old, {} header fields)", b.number, short(&b.hash), b.fields);
                 if p.snap > 0 {
                     let t0 = Instant::now();

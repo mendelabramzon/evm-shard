@@ -11,7 +11,7 @@ use crate::pool::Pool;
 use crate::sync::{self, after, Miss, WAIT};
 use cochain_core::keccak::keccak256;
 use shard_net::Peer;
-use shard_trie::{range, Leaf};
+use shard_trie::{range, Leaf, EMPTY_ROOT};
 use std::time::Instant;
 
 pub fn run(a: &Args) {
@@ -23,7 +23,7 @@ pub fn run(a: &Args) {
         let (addr, name) = spec.split_once('=').unwrap_or((spec, spec));
         let address: [u8; 20] = unhex(addr).unwrap_or_else(|| crate::die(&format!("--contract {addr}: an address")));
         let (key, t0, mut cursor) = (keccak256(&address), Instant::now(), [0u8; 32]);
-        let (mut slots, mut data, mut wire, mut requests, mut states, mut said) = (0u64, 0u64, 0u64, 0u32, 0u32, Instant::now());
+        let (mut slots, mut data, mut wire, mut requests, mut states, mut said, mut empty) = (0u64, 0u64, 0u64, 0u32, 0u32, Instant::now(), 0u32);
         'state: loop {
             // a state the node holds, and the account in it
             let at = head_of(&mut peer).and_then(|head| sync::account(&mut peer, &head.state_root, &key).map(|(acct, _)| (head, acct)));
@@ -39,11 +39,25 @@ pub fn run(a: &Args) {
                     continue;
                 }
             };
+            if acct.storage_root == EMPTY_ROOT {
+                println!("{name}: an account without storage");
+                break;
+            }
             states += 1;
             loop {
                 let before = peer.received;
                 let run = match peer.storage_range(&head.state_root, &key, &cursor, chunk, WAIT) {
-                    Ok(run) if run.items.is_empty() && run.proof.is_empty() => continue 'state, // that state is out of the node's reach now
+                    // that state is out of this node's reach now. A session's Status names the head of its first moment
+                    // only: another node is asked, whose head is newer -- so many times and no more
+                    Ok(run) if run.items.is_empty() && run.proof.is_empty() => {
+                        empty += 1;
+                        if empty > 6 {
+                            println!("{name}: no node reached gives its storage ({slots} slots counted before)");
+                            break 'state;
+                        }
+                        peer = next(&mut pool);
+                        continue 'state;
+                    }
                     Ok(run) => run,
                     Err(f) => {
                         eprintln!("size: {} ({}): {}", peer.addr, peer.client.chars().take(32).collect::<String>(), Miss::Peer(f));
@@ -57,7 +71,7 @@ pub fn run(a: &Args) {
                     peer = next(&mut pool);
                     continue 'state;
                 };
-                (slots, requests, wire) = (slots + run.items.len() as u64, requests + 1, wire + peer.received - before);
+                (slots, requests, wire, empty) = (slots + run.items.len() as u64, requests + 1, wire + peer.received - before, 0);
                 data += run.items.iter().map(|(_, v)| 32 + v.len() as u64).sum::<u64>();
                 if said.elapsed().as_secs() >= 20 {
                     eprintln!("  {name}: {slots} slots so far ({} of the key space), {}", short(&cursor), size(wire));

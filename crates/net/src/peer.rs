@@ -61,6 +61,10 @@ const GREET: Duration = Duration::from_secs(8);
 /// A frame, and a message once inflated, larger than this ends the session (the nodes' own bound is 10 MiB).
 const MAX_FRAME: usize = 16 << 20;
 const MAX_MESSAGE: usize = 16 << 20;
+/// A Status is a couple of hundred bytes. One larger is not a Status, and is not said back.
+const MAX_STATUS: usize = 2048;
+/// An answer may be this much larger than the bytes asked for (a proof's nodes, the one item past the limit).
+const SLACK: usize = 256 << 10;
 
 /// The versions of `eth` offered, and how many message ids each takes.
 pub const ETH_VERSIONS: [u64; 5] = [68, 69, 70, 71, 72];
@@ -127,6 +131,8 @@ pub enum Start {
 pub struct Pending {
     request: u64,
     answer: u64,
+    /// The answer is taken up to this size: what was asked for bounds what is held.
+    max: usize,
     sent: Instant,
 }
 
@@ -220,6 +226,9 @@ impl Peer {
                 wire::PING => self.send(wire::PONG, &[0xc0], true)?,
                 // its own Status, said back: the same network, genesis, fork and head -- by construction
                 wire::STATUS => {
+                    if msg.len() > MAX_STATUS {
+                        return Err(Fail::Protocol("a Status too large to be one"));
+                    }
                     let net = wire::status_network(&msg).ok_or(Fail::Protocol("a Status does not read"))?;
                     if network.is_some_and(|n| n != net) {
                         let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x03), true);
@@ -249,8 +258,12 @@ impl Peer {
     }
 
     fn send(&mut self, id: u64, data: &[u8], compress: bool) -> Result<(), Fail> {
-        let mut out = Vec::with_capacity(data.len() / 2 + 64);
-        self.frames.write(&wire::message(id, data, compress), &mut out);
+        let msg = wire::message(id, data, compress);
+        if msg.len() > cochain_devp2p::frame::MAX_DATA {
+            return Err(Fail::Protocol("a message larger than a frame holds"));
+        }
+        let mut out = Vec::with_capacity(msg.len() + 64);
+        self.frames.write(&msg, &mut out);
         self.sent += out.len() as u64;
         self.s.write_all(&out).map_err(io)
     }
@@ -303,8 +316,16 @@ impl Peer {
         let mut body: Vec<u8> = self.buf.drain(..total).collect();
         self.frame = None;
         let data = self.frames.read_body(&mut body, size).ok_or(Fail::Protocol("a frame does not authenticate"))?;
-        // (before Hello nothing is compressed -- but a node that is full may say goodbye either way)
-        let parsed = wire::parse_within(data, self.said_hello, MAX_MESSAGE).or_else(|| if self.said_hello { None } else { wire::parse_within(data, true, MAX_MESSAGE) });
+        let mut parsed = wire::parse_within(data, self.said_hello, MAX_MESSAGE);
+        if !self.said_hello {
+            // before Hello nothing is compressed -- but a node that is full may say goodbye either way, and a
+            // compressed goodbye reads, uncompressed, as a goodbye with another reason: the compressed reading is
+            // taken wherever it holds (a goodbye is a few bytes; an uncompressed one does not inflate)
+            let packed = wire::parse_within(data, true, 64).filter(|(id, _)| *id == wire::DISCONNECT);
+            if packed.is_some() && parsed.as_ref().is_none_or(|(id, _)| *id == wire::DISCONNECT) {
+                parsed = packed;
+            }
+        }
         parsed.map(Some).ok_or(Fail::Protocol("a message does not read"))
     }
 
@@ -338,14 +359,14 @@ impl Peer {
 
     /// Sends the request `id` (`rest`: its items after the request id) and does not wait: what [`Peer::finish`] is
     /// handed to wait for its answer, the message `answer` bearing its request id.
-    fn begin(&mut self, id: u64, rest: &[u8], answer: u64) -> Result<Pending, Fail> {
+    fn begin(&mut self, id: u64, rest: &[u8], answer: u64, max: usize) -> Result<Pending, Fail> {
         self.request += 1;
         let (request, mut items, mut msg) = (self.request, Vec::with_capacity(rest.len() + 9), Vec::with_capacity(rest.len() + 18));
         rlp::put_num(request, &mut items);
         items.extend_from_slice(rest);
         rlp::put_list(&items, &mut msg);
         self.send(id, &msg, true)?;
-        Ok(Pending { request, answer, sent: Instant::now() })
+        Ok(Pending { request, answer, max: max.min(MAX_MESSAGE), sent: Instant::now() })
     }
 
     /// Waits for the answers of requests already sent, all of them, in whatever order they come: each answer where
@@ -358,6 +379,9 @@ impl Peer {
             let request = wire::request_id(&m);
             match pending.iter().position(|p| p.answer == got && Some(p.request) == request) {
                 Some(i) if out[i].is_none() => {
+                    if m.len() > pending[i].max {
+                        return Err(Fail::Protocol("an answer larger than was asked for"));
+                    }
                     out[i] = Some(m);
                     left -= 1;
                     self.answered += 1;
@@ -369,8 +393,8 @@ impl Peer {
         Ok(out.into_iter().map(|m| m.unwrap()).collect())
     }
 
-    fn ask(&mut self, id: u64, rest: &[u8], answer: u64, wait: Duration) -> Result<Vec<u8>, Fail> {
-        let p = self.begin(id, rest, answer)?;
+    fn ask(&mut self, id: u64, rest: &[u8], answer: u64, max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
+        let p = self.begin(id, rest, answer, max)?;
         Ok(self.finish(&[p], wait)?.pop().unwrap())
     }
 
@@ -399,30 +423,32 @@ impl Peer {
         rlp::put_num(0, &mut q);
         rlp::put_num(reverse as u64, &mut q);
         rlp::put_list(&q, &mut rest);
-        let msg = self.ask(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, wait)?;
+        let msg = self.ask(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, (amount as usize).saturating_mul(2048).saturating_add(SLACK), wait)?;
         let items = cochain_evm::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
         Ok(items.into_iter().map(|h| h.to_vec()).collect())
     }
 
-    fn snap_ask(&mut self, id: u64, rest: &[u8], wait: Duration) -> Result<Vec<u8>, Fail> {
+    fn snap_ask(&mut self, id: u64, rest: &[u8], max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
         if self.snap == 0 {
             return Err(Fail::Protocol("the node does not speak snap"));
         }
         let base = self.snap_base();
-        self.ask(base + id, rest, base + id + 1, wait)
+        self.ask(base + id, rest, base + id + 1, max, wait)
     }
 
     /// The accounts of the state under `root` from `origin` to `limit` (one at the least, if any follows `origin`),
     /// with the proof of the run. Empty, proofless: the node does not hold that state.
     pub fn account_range(&mut self, root: &[u8; 32], origin: &[u8; 32], limit: &[u8; 32], bytes: u64, wait: Duration) -> Result<snap::Run, Fail> {
-        let msg = self.snap_ask(snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), wait)?;
+        let msg = self.snap_ask(snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), (bytes as usize).saturating_add(SLACK), wait)?;
         snap::read_account_range(&msg).ok_or(Fail::Protocol("an account range does not read"))
     }
 
     /// One account's slots (by its hash) in the state under `root`, from `origin` on, with the run's proof (none
     /// when the run is the whole storage).
     pub fn storage_range(&mut self, root: &[u8; 32], account: &[u8; 32], origin: &[u8; 32], bytes: u64, wait: Duration) -> Result<snap::Run, Fail> {
-        let msg = self.snap_ask(snap::GET_STORAGE_RANGES, &snap::get_storage_ranges(root, &[*account], origin, &[0xff; 32], bytes), wait)?;
+        // (the nodes go a tenth past the bytes asked, and add the proof)
+        let max = (bytes as usize).saturating_mul(2).saturating_add(SLACK);
+        let msg = self.snap_ask(snap::GET_STORAGE_RANGES, &snap::get_storage_ranges(root, &[*account], origin, &[0xff; 32], bytes), max, wait)?;
         let (mut runs, proof) = snap::read_storage_ranges(&msg).ok_or(Fail::Protocol("storage ranges do not read"))?;
         if runs.len() > 1 {
             return Err(Fail::Protocol("more accounts' storage than was asked"));
@@ -437,16 +463,16 @@ impl Peer {
             return Err(Fail::Protocol("the node does not speak snap"));
         }
         let base = self.snap_base();
-        self.begin(base + snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), base + snap::ACCOUNT_RANGE)
+        self.begin(base + snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), base + snap::ACCOUNT_RANGE, (bytes as usize).saturating_add(SLACK))
     }
 
     /// [`Peer::access_lists`]'s request, sent and not waited for: its answer is read by [`snap::read_access_lists`].
     pub fn begin_access_lists(&mut self, blocks: &[[u8; 32]]) -> Result<Pending, Fail> {
         if self.eth >= 71 {
-            self.begin(GET_BLOCK_ACCESS_LISTS, &snap::eth_get_access_lists(blocks), BLOCK_ACCESS_LISTS)
+            self.begin(GET_BLOCK_ACCESS_LISTS, &snap::eth_get_access_lists(blocks), BLOCK_ACCESS_LISTS, MAX_MESSAGE)
         } else if self.snap >= 2 {
             let base = self.snap_base();
-            self.begin(base + snap::GET_ACCESS_LISTS, &snap::get_access_lists(blocks, 2 << 20), base + snap::ACCESS_LISTS)
+            self.begin(base + snap::GET_ACCESS_LISTS, &snap::get_access_lists(blocks, 2 << 20), base + snap::ACCESS_LISTS, MAX_MESSAGE)
         } else {
             Err(Fail::Protocol("the node gives no access lists"))
         }
@@ -454,7 +480,7 @@ impl Peer {
 
     /// Contract codes by their hashes: those the node has, in the order asked.
     pub fn codes(&mut self, hashes: &[[u8; 32]], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
-        let msg = self.snap_ask(snap::GET_BYTE_CODES, &snap::get_byte_codes(hashes, 4 << 20), wait)?;
+        let msg = self.snap_ask(snap::GET_BYTE_CODES, &snap::get_byte_codes(hashes, 4 << 20), 8 << 20, wait)?;
         snap::read_strings(&msg).ok_or(Fail::Protocol("codes do not read"))
     }
 
@@ -463,7 +489,7 @@ impl Peer {
         if self.snap != 1 {
             return Err(Fail::Protocol("trie nodes are snap/1's"));
         }
-        let msg = self.snap_ask(snap::GET_TRIE_NODES, &snap::get_trie_nodes(root, paths, 2 << 20), wait)?;
+        let msg = self.snap_ask(snap::GET_TRIE_NODES, &snap::get_trie_nodes(root, paths, 2 << 20), 4 << 20, wait)?;
         snap::read_strings(&msg).ok_or(Fail::Protocol("trie nodes do not read"))
     }
 
@@ -476,9 +502,9 @@ impl Peer {
     /// where the node has none. Fewer than asked: the answer was cut.
     pub fn access_lists(&mut self, blocks: &[[u8; 32]], wait: Duration) -> Result<Vec<Option<Vec<u8>>>, Fail> {
         let msg = if self.eth >= 71 {
-            self.ask(GET_BLOCK_ACCESS_LISTS, &snap::eth_get_access_lists(blocks), BLOCK_ACCESS_LISTS, wait)?
+            self.ask(GET_BLOCK_ACCESS_LISTS, &snap::eth_get_access_lists(blocks), BLOCK_ACCESS_LISTS, MAX_MESSAGE, wait)?
         } else if self.snap >= 2 {
-            self.snap_ask(snap::GET_ACCESS_LISTS, &snap::get_access_lists(blocks, 2 << 20), wait)?
+            self.snap_ask(snap::GET_ACCESS_LISTS, &snap::get_access_lists(blocks, 2 << 20), MAX_MESSAGE, wait)?
         } else {
             return Err(Fail::Protocol("the node gives no access lists"));
         };
@@ -687,6 +713,47 @@ mod tests {
             assert_eq!(p.recv(), (wire::DISCONNECT, wire::disconnect(3)));
         });
         assert_eq!(Peer::dial(&node, &me, "x", &[1], None).err(), Some(Fail::NoEth));
+        t.join().unwrap();
+        // a Status no Status is as large as: not said back (said back, it would not fit a frame)
+        let (node, t) = serve(|p| {
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            let (mut b, mut st) = (Vec::new(), Vec::new());
+            rlp::put_num(69, &mut b);
+            rlp::put_num(1, &mut b);
+            rlp::put_bytes(&vec![0x5a; 3000], &mut b);
+            rlp::put_list(&b, &mut st);
+            p.send(wire::STATUS, &st);
+        });
+        assert_eq!(Peer::dial(&node, &me, "x", &[1], Some(1)).err(), Some(Fail::Protocol("a Status too large to be one")));
+        t.join().unwrap();
+        // full, and its goodbye compressed although no Hello was said: the reason is still read
+        let (node, t) = serve(|p| {
+            p.hello = true;
+            p.send(wire::DISCONNECT, &wire::disconnect(4));
+        });
+        assert_eq!(Peer::dial(&node, &me, "x", &[1], None).err(), Some(Fail::Disconnected(4)));
+        t.join().unwrap();
+        // an answer far larger than what was asked for is not held
+        let (node, t) = serve(|p| {
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            let status = status69(1, 5, [7; 32]);
+            p.send(wire::STATUS, &status);
+            p.recv();
+            let (id, q) = p.recv();
+            assert_eq!(id, 0x22 + snap::GET_ACCOUNT_RANGE);
+            let (mut a, mut proof) = (Vec::new(), Vec::new());
+            rlp::put_num(wire::request_id(&q).unwrap(), &mut a);
+            a.push(0xc0);
+            rlp::put_bytes(&vec![0x11; 600 << 10], &mut proof);
+            rlp::put_list(&proof, &mut a);
+            p.send(0x22 + snap::ACCOUNT_RANGE, &list(&a));
+        });
+        let mut p = Peer::dial(&node, &me, "x", &[1], Some(1)).unwrap();
+        assert_eq!(p.account_range(&[1; 32], &[2; 32], &[2; 32], 4096, Duration::from_secs(5)), Err(Fail::Protocol("an answer larger than was asked for")));
         t.join().unwrap();
         // the Status of eth/68 names its head without a number
         let mut b = Vec::new();

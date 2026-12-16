@@ -117,13 +117,20 @@ Reading a slot of a held contract is a hash and a walk in memory: no network, no
 
 Proved, against a block header: every account, every slot, the code, the completeness of every run, every access
 list. A peer can refuse or stall; it cannot make a wrong value pass (the tests in `shard-trie` try: one slot dropped
-from the middle, the first, the last, one value changed, one key slipped in).
+from the middle, the first, the last, one value changed, one key slipped in -- with the state's 32-byte keys, and
+with keys so short that nodes sit inside their parents). A second, independent read of the code looked for an input
+that passes a wrong value and found none; what it did find was fixed the same day: a node could end the process
+with one oversized Status, two loops had no end, an answer could be far larger than what was asked for.
 
 **Not yet proved: that the root is the chain's.** By default the probes take headers from the peer that serves the
 state; a peer that invented a header could serve a state consistent with it. `watch --heads RING` takes the state
 roots from somewhere else instead: the beacon blocks cochain's listener hears from its two dozen consensus peers
-(`beacon.rs`). The serving peer is then asked for proofs against a root it did not choose. What is still missing is
-the signature check, and it uses what cochain already runs:
+(`beacon.rs`). The serving peer is then asked for proofs against a root it did not choose. Until signatures are
+checked, a gossiped block is taken as the next only where it fits: the child of the block held, with the next
+number -- or, when blocks between were missed or the chain turned, one the serving node knows too by its hash. A
+second block at a height already held is reported and not followed (the next block says which the chain kept); one
+whose state no node comes to hold is passed over. What is still missing is the signature check, and it uses what
+cochain already runs:
 
 * Ethereum: the beacon chain. A block is signed by its proposer; a slot later the sync committee (512 validators)
   signs its root, and one BLS check ties an execution block (state root, block hash) to two thirds of them (the
