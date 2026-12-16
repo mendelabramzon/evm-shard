@@ -1,8 +1,22 @@
 # evm-shard
 
-A node that keeps a chosen PART of an EVM chain's state -- some contracts, every storage slot of them -- and keeps
-that part true block after block, each block's result set against the chain's own state root. No full node behind it,
-no RPC provider: it asks the network's peers for pieces and takes none of them on their word.
+A node for a PART of an EVM chain. It holds the contracts it is told to watch -- every storage slot of them -- keeps
+them true block after block, each block's result set against the chain's own state root, and gives them to whoever
+asks: a door that answers as a node does (`eth_getStorageAt` and its kin), a ring that says every change, a file the
+state is kept in. No full node behind it, no RPC provider: it asks the network's peers for pieces and takes none of
+them on their word.
+
+It is a product of its own, built alone (`cargo build`: it needs no other repository). cochain is its first user:
+`docs/interface.md` says what a user is given and how to take it.
+
+```sh
+evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --contracts data/pools-ethereum.txt \
+    --heads /dev/shm/cochain/beacon.ring --ring eth.ring --status eth.status --snapshot eth.snap --rpc 127.0.0.1:8547
+```
+
+On Ethereum mainnet today that is 372 contracts -- every Uniswap v3 pool of the stablecoins among themselves and of
+ETH and BTC with them, and all of Uniswap v4 -- 2.49 million slots in 590 MB of memory, taken whole in 15 seconds,
+each block applied 40 to 110 ms after the consensus layer gossips it.
 
 The question it was started to answer (2026-12-16): *can one store only a part of the chain's state snapshot and still
 read contracts' slots, verified -- a "full node for a few contracts", say the Uniswap v3/v4 pools -- light, fast, and
@@ -26,6 +40,9 @@ without trusting whoever serves the data?*
   pools and 468 v4 pools of 85 stablecoins, found by looking the pairs up in the exchanges' own proved storage --
   is held (234 contracts, 1.88 million slots, 443 MB of memory, taken whole in 12 s from a near node) and was
   followed for 39 blocks, every contract's storage root equal to the chain's after each. About 200 KB a block.
+* **The ETH and BTC pools** beside them (2026-12-17): every pool of ETH, WETH, wstETH, WBTC, cbBTC, tBTC or LBTC
+  with each other and with every stablecoin -- 138 v3 pools, 211 v4 pools. With them the node (`evm-shard run`)
+  holds 372 contracts, 2,492,460 slots.
 
 It is not "sharding" in the protocol's sense: Ethereum's state is one tree and nobody partitions it. It is the client
 that keeps a part. That works because the state is a Merkle tree: one hash in every block header commits to all of it,
@@ -239,20 +256,32 @@ node" of May 2025.)
 ## The code
 
 ```
+crates/base    shard-base    Keccak, RLP, a header's fields, the shared-memory ring and its records (cochain's files, copied)
+crates/p2p     shard-p2p     the RLPx transport, eth's wire, DNS lists and discv4 (cochain's files, copied)
 crates/trie    shard-trie    proofs of one key and of a run of keys; a whole trie in memory whose root follows its changes
 crates/state   shard-state   an account; a block's access list (EIP-7928) read in place; a watched contract
 crates/net     shard-net     a devp2p session that asks: headers, accounts, storage runs, code, trie nodes, access lists
-crates/cli     evm-shard     the probes: peers, watch, pools, relay, bals, size; heads from cochain's beacon ring
+crates/cli     evm-shard     the node (run: the follow loop, the door, the ring, the snapshot; ask, tail) and the
+                             probes it grew from (peers, watch, pools, relay, bals, size)
 data/                        the stablecoins looked for (a registry's list, with its date)
+docs/interface.md            what a user of the node is given: the door, the ring's records, the status, the snapshot
 docs/full-node-for-a-part.md what each function of a full node takes when a part is kept; how peers are got and kept
 tools/box.sh                 build, test and run on the box (never on the laptop)
 ```
 
-The transport (RLPx, `eth`'s wire, discovery), RLP and Keccak are cochain's: `../cochain/crates/{devp2p,evm,core}`,
-used as they are at a commit (`tools/box.sh` sends that commit's tree, never the working tree).
+The transport (RLPx, `eth`'s wire, discovery), RLP, Keccak and the ring are cochain's files, copied into
+`crates/base` and `crates/p2p` (each says from which commit): evm-shard is built alone, and the ring it writes is
+read by cochain's own reader.
 
 ```sh
 tools/box.sh test                       # everything, on the box
+# the node: started, asked, read, stopped (its state is written and read back at the next start)
+tools/box.sh start main-run run --tree all.mainnet.ethdisco.net --network 1 --snap 1 --peers /out/peers-mainnet.txt \
+    --remember /out/peers-mainnet.txt --heads /rings/beacon.ring --contracts /out/pools-all.txt \
+    --ring /out/eth.ring --status /out/eth.status --snapshot /out/eth.snap --rpc 127.0.0.1:8547
+tools/box.sh log main-run
+tools/box.sh stop main-run
+# the probes
 tools/box.sh run peers --tree all.hoodi.ethdisco.net --network 560048
 tools/box.sh run bals  --tree all.hoodi.ethdisco.net --network 560048 --blocks 48
 tools/box.sh start hoodi watch --tree all.hoodi.ethdisco.net --network 560048 --blocks 25 \

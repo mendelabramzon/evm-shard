@@ -1,0 +1,65 @@
+//! `evm-shard tail --ring PATH`: what the node's ring says, a line a record -- as cochain, or anything else, reads it.
+//!
+//! `--from oldest`: from the oldest record the ring still holds (default: what is written from now on).
+//! `--blocks N`: until N blocks were read. A reader the ring ran over is told how many records it missed.
+
+use crate::args::Args;
+use crate::hex::{hex, short};
+use shard_base::rec::shard as rec;
+use shard_base::ring::{Poll, Reader};
+use std::path::Path;
+use std::time::Duration;
+
+pub fn run(a: &Args) {
+    let path = a.get("--ring").unwrap_or_else(|| crate::die("--ring PATH"));
+    let mut ring = Reader::open(Path::new(path)).unwrap_or_else(|e| crate::die(&format!("{path}: {e}")));
+    if a.get("--from") == Some("oldest") {
+        ring.seek_oldest();
+    }
+    let (want, mut blocks, mut slots, mut accounts) = (a.num("--blocks", u64::MAX), 0u64, 0u64, 0u64);
+    while blocks < want {
+        match ring.poll() {
+            Poll::Empty => std::thread::sleep(Duration::from_millis(20)),
+            Poll::Lost(n) => println!("-- {n} records were run over before they were read"),
+            Poll::Rec(r) => match r.kind {
+                rec::BLOCK => {
+                    let Some(b) = rec::Block::read(r.data) else { continue };
+                    blocks += 1;
+                    println!(
+                        "BLOCK   {} {} state {} time {}: {} held contracts changed{}{} (written {:.2} s after its time)",
+                        b.number,
+                        short(&b.hash),
+                        short(&b.state_root),
+                        b.time,
+                        b.changed,
+                        if b.flags & rec::FROM_GOSSIP != 0 { ", from the gossip" } else { "" },
+                        if b.flags & rec::NOT_THE_CHILD != 0 { ", NOT the child of the block before" } else { "" },
+                        r.ts_ns as f64 / 1e9 - b.time as f64
+                    );
+                }
+                rec::SLOT => {
+                    let Some(s) = rec::Slot::read(r.data) else { continue };
+                    slots += 1;
+                    if a.has("--slots") {
+                        println!("SLOT    {} 0x{} {} = 0x{}", s.number, hex(&s.address), short(&s.key), hex(&s.value));
+                    }
+                }
+                rec::ACCOUNT => {
+                    let Some(x) = rec::Account::read(r.data) else { continue };
+                    accounts += 1;
+                    if a.has("--slots") {
+                        println!("ACCOUNT {} 0x{} nonce {} storage {}", x.number, hex(&x.address), x.nonce, short(&x.storage_root));
+                    }
+                }
+                rec::HELD => {
+                    let Some(h) = rec::Held::read(r.data) else { continue };
+                    if a.has("--slots") {
+                        println!("HELD    {} 0x{} {} slots, storage {}", h.number, hex(&h.address), h.slots, short(&h.storage_root));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    println!("{blocks} blocks, {slots} slot changes, {accounts} account changes read");
+}

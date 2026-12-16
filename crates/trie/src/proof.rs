@@ -64,6 +64,7 @@ mod tests {
         let root = t.root();
         for k in keys.iter().take(40) {
             let proof = t.prove(k);
+            assert_eq!(t.prove_ro(k), proof, "a reader's proof is the same");
             assert_eq!(get(&root, k, &proof), Ok(t.get(k).map(|v| v.to_vec())));
             // in any order, with strangers among them
             let mut mixed: Vec<Vec<u8>> = proof.iter().rev().cloned().collect();

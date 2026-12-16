@@ -1,6 +1,14 @@
 //! `evm-shard`: a node that keeps a chosen part of an EVM chain's state, and the probes that measure what it costs.
 //!
 //! ```text
+//! evm-shard run --tree .. --network 1 --snap 1 --contracts FILE --heads RING --snapshot FILE --ring PATH
+//!               --status FILE --rpc 127.0.0.1:8547
+//!     the node: the contracts held and kept true for as long as it runs; every change on a ring, a door that
+//!     answers as a node does for what is held, its state in a file and read back at the next start
+//! evm-shard ask --rpc ADDR --method eth_getStorageAt --param 0xADDRESS --param 0x0     one question at the door
+//! evm-shard tail --ring PATH [--from oldest] [--blocks N] [--slots]                    what the ring says
+//!
+//! and the probes it grew from:
 //! evm-shard peers --tree all.mainnet.ethdisco.net --network 1 [--want 12] [--probe 0xADDRESS]
 //!     who lets a stranger in, what each speaks (eth, snap), and whether it hands over a proved account and a
 //!     block's access list
@@ -35,8 +43,12 @@ mod peers;
 mod pool;
 mod pools;
 mod relay;
+mod rpc;
+mod run;
 mod sizes;
+mod store;
 mod sync;
+mod tail;
 mod watch;
 
 pub fn die(why: &str) -> ! {
@@ -53,6 +65,9 @@ fn main() {
         "size" => sizes::run(&a),
         "pools" => pools::run(&a),
         "relay" => relay::run(&a),
+        "run" => run::run(&a),
+        "ask" => rpc::ask(&a),
+        "tail" => tail::run(&a),
         "--version" | "version" => println!("evm-shard {}", env!("CARGO_PKG_VERSION")),
         _ => {
             let text = include_str!("main.rs");

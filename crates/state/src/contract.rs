@@ -72,9 +72,19 @@ impl Contract {
     /// What a block's access list says of this account, applied: its slots, balance, nonce and code after the block.
     /// The storage root the account names is set to the storage's own afterwards ([`Contract::root`]).
     pub fn apply(&mut self, changes: &Changes) -> Applied {
+        self.apply_told(changes, &mut |_, _| {})
+    }
+
+    /// [`Contract::apply`], and every slot that changed is told: its key as the chain keys it (the hash of its
+    /// number) and its value after (empty: cleared).
+    pub fn apply_told(&mut self, changes: &Changes, each: &mut dyn FnMut([u8; 32], &[u8])) -> Applied {
         let mut a = Applied::default();
         for (slot, value) in changes.writes() {
-            match (self.set_slot(&slot, value), value.is_empty()) {
+            let changed = self.set_slot(&slot, value);
+            if changed {
+                each(keccak256(&slot), value);
+            }
+            match (changed, value.is_empty()) {
                 (false, _) => a.same += 1,
                 (true, true) => a.cleared += 1,
                 (true, false) => a.set += 1,

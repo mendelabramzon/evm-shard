@@ -16,4 +16,5 @@ shard-trie.workspace = true
 shard-state.workspace = true
 shard-net.workspace = true
 secp256k1.workspace = true
+libc.workspace = true
 snap = "1"

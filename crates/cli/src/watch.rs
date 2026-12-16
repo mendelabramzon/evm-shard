@@ -73,7 +73,7 @@ pub(crate) fn with<T>(pool: &mut Pool, peer: &mut Peer, good: &dyn Fn(&Peer) -> 
 
 /// Whether the node knows a header of the hash a gossiped block names, saying of it what the gossip said (its
 /// number, its state root). A block just gossiped may not have reached the node yet: asked for a few seconds.
-fn known_to(p: &mut Peer, b: &Block) -> Result<bool, Miss> {
+pub(crate) fn known_to(p: &mut Peer, b: &Block) -> Result<bool, Miss> {
     for _ in 0..50 {
         let raws = p.headers(Start::Hash(b.hash), 1, false, WAIT)?;
         if let Some(h) = raws.first().and_then(|raw| chain::read(raw)) {

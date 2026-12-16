@@ -1,0 +1,195 @@
+//! What is held, kept in a file: a restart begins from it instead of from the network.
+//!
+//! The file is one state: every held contract as of one block -- its account, its code, every slot. However old it
+//! is when read back, it is brought to the chain's head by the same walk that follows blocks, which needs nothing but
+//! the two roots: what changed since is asked for, the rest is already here.
+//!
+//! ```text
+//! "EVMSHARD1\n" | chain u64 | number u64 | hash [32] | state_root [32] | contracts u32
+//! a contract:  address [20] | nonce u64 | balance_len u8 | balance | storage_root [32] | code_hash [32]
+//!              | code_len u32 | code | slots u64 | slots x ( key [32] | value_len u8 | value )
+//! at the end:  Keccak-256 of all that came before
+//! ```
+//! Little endian. A slot's key and value are the trie's own (the hash of its number; its value's RLP). The file is
+//! written beside its place and moved there whole; one that does not end in its own hash is not read, and a contract
+//! whose slots do not make its storage root is left out (it is taken from the network again).
+
+use crate::chain::Block;
+use shard_base::keccak::Keccak;
+use shard_state::{Account, Contract};
+use std::io::{BufReader, BufWriter, Read, Write};
+
+const MAGIC: &[u8; 10] = b"EVMSHARD1\n";
+
+struct Hashed<W: Write> {
+    w: W,
+    h: Keccak,
+}
+
+impl<W: Write> Hashed<W> {
+    fn put(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.h.update(b);
+        self.w.write_all(b)
+    }
+}
+
+/// Writes the state: `contracts` as of `head`.
+pub fn save<'a>(path: &str, chain: u64, head: &Block, contracts: impl Iterator<Item = &'a Contract>, count: usize) -> std::io::Result<u64> {
+    let tmp = format!("{path}.tmp");
+    let mut f = Hashed { w: BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?), h: Keccak::new() };
+    f.put(MAGIC)?;
+    f.put(&chain.to_le_bytes())?;
+    f.put(&head.number.to_le_bytes())?;
+    f.put(&head.hash)?;
+    f.put(&head.state_root)?;
+    f.put(&(count as u32).to_le_bytes())?;
+    let mut slots = 0u64;
+    for c in contracts {
+        f.put(&c.address)?;
+        f.put(&c.account.nonce.to_le_bytes())?;
+        f.put(&[c.account.balance.len() as u8])?;
+        f.put(&c.account.balance)?;
+        f.put(&c.account.storage_root)?;
+        f.put(&c.account.code_hash)?;
+        f.put(&(c.code.len() as u32).to_le_bytes())?;
+        f.put(&c.code)?;
+        f.put(&(c.storage.len() as u64).to_le_bytes())?;
+        let mut err = Ok(());
+        c.storage.each(&mut |k, v| {
+            if err.is_ok() {
+                err = f.put(k).and_then(|_| f.put(&[v.len() as u8])).and_then(|_| f.put(v));
+            }
+        });
+        err?;
+        slots += c.storage.len() as u64;
+    }
+    let digest = f.h.digest();
+    f.w.write_all(&digest)?;
+    f.w.flush()?;
+    f.w.get_ref().sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(slots)
+}
+
+struct Reading<R: Read> {
+    r: R,
+    h: Keccak,
+}
+
+impl<R: Read> Reading<R> {
+    fn take(&mut self, n: usize) -> std::io::Result<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        self.r.read_exact(&mut b)?;
+        self.h.update(&b);
+        Ok(b)
+    }
+    fn arr<const N: usize>(&mut self) -> std::io::Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().unwrap())
+    }
+    fn u64(&mut self) -> std::io::Result<u64> {
+        Ok(u64::from_le_bytes(self.arr()?))
+    }
+}
+
+/// What a file held: the block it was written at (number, hash, state root) and its contracts.
+pub struct Loaded {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub contracts: Vec<Contract>,
+    /// Contracts whose slots did not make their storage root: left out.
+    pub broken: usize,
+}
+
+fn bad(why: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string())
+}
+
+/// Reads the state a file holds (of `chain`). Every contract's storage is rebuilt and held to its own root.
+pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
+    let mut f = Reading { r: BufReader::with_capacity(1 << 20, std::fs::File::open(path)?), h: Keccak::new() };
+    if f.take(MAGIC.len())? != MAGIC {
+        return Err(bad("not a state of evm-shard's"));
+    }
+    if f.u64()? != chain {
+        return Err(bad("the state of another chain"));
+    }
+    let (number, hash, state_root, n) = (f.u64()?, f.arr()?, f.arr()?, u32::from_le_bytes(f.arr()?));
+    let (mut contracts, mut broken) = (Vec::with_capacity(n as usize), 0);
+    for _ in 0..n {
+        let mut c = Contract::new(f.arr()?);
+        let nonce = f.u64()?;
+        let len = f.arr::<1>()?[0] as usize;
+        let balance = f.take(len)?;
+        c.account = Account { nonce, balance, storage_root: f.arr()?, code_hash: f.arr()? };
+        let code_len = u32::from_le_bytes(f.arr()?) as usize;
+        if code_len > 1 << 24 {
+            return Err(bad("a contract's code larger than any"));
+        }
+        c.code = f.take(code_len)?;
+        for _ in 0..f.u64()? {
+            let key: [u8; 32] = f.arr()?;
+            let len = f.arr::<1>()?[0] as usize;
+            let value = f.take(len)?;
+            if value.is_empty() {
+                return Err(bad("a slot without a value"));
+            }
+            c.storage.insert(&key, &value);
+        }
+        if c.storage.root() == c.account.storage_root {
+            contracts.push(c);
+        } else {
+            broken += 1;
+        }
+    }
+    let digest = f.h.digest();
+    let mut said = [0u8; 32];
+    f.r.read_exact(&mut said)?;
+    if said != digest {
+        return Err(bad("the file does not end in its own hash: cut short, or changed"));
+    }
+    Ok(Loaded { number, hash, state_root, contracts, broken })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shard_state::bal::word;
+
+    #[test]
+    fn a_state_is_written_and_read_back_whole_or_not_at_all() {
+        let path = std::env::temp_dir().join(format!("evm-shard-store-test-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let mut a = Contract::new([0x11; 20]);
+        for n in 0..300u16 {
+            a.set_slot(&word(&n.to_be_bytes()), &[1 + (n % 200) as u8, 7, 7]);
+        }
+        a.account = Account { nonce: 3, balance: vec![9, 9], storage_root: a.root(), code_hash: [5; 32] };
+        a.code = vec![0x60, 0x80];
+        let mut b = Contract::new([0x22; 20]);
+        b.account = Account::default();
+        let head = Block { number: 77, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 5, gas_used: 0, fields: 21 };
+        assert_eq!(save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap(), 300);
+        let mut got = load(path, 1).unwrap();
+        assert_eq!((got.number, got.hash, got.state_root, got.contracts.len(), got.broken), (77, [1; 32], [3; 32], 2, 0));
+        let back = &mut got.contracts[0];
+        assert_eq!((back.address, back.account.clone(), back.code.clone(), back.storage.len(), back.root()), ([0x11; 20], a.account.clone(), vec![0x60, 0x80], 300, a.account.storage_root));
+        assert_eq!(back.slot(&word(&[0, 9])), a.slot(&word(&[0, 9])));
+        assert!(load(path, 5).is_err(), "another chain's");
+        // one byte changed, or the end cut off: not read
+        let mut bytes = std::fs::read(path).unwrap();
+        let n = bytes.len();
+        bytes[n / 2] ^= 1;
+        std::fs::write(path, &bytes).unwrap();
+        assert!(load(path, 1).is_err());
+        bytes[n / 2] ^= 1;
+        std::fs::write(path, &bytes[..n - 40]).unwrap();
+        assert!(load(path, 1).is_err());
+        // a contract whose account names another storage root than its slots make: left out, the rest read
+        a.account.storage_root = [0xee; 32];
+        save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap();
+        let got = load(path, 1).unwrap();
+        assert_eq!((got.contracts.len(), got.broken, got.contracts[0].address), (1, 1, [0x22; 20]));
+        let _ = std::fs::remove_file(path);
+    }
+}

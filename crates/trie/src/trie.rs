@@ -406,6 +406,69 @@ impl Trie {
         }
     }
 
+    /// [`Trie::link_at`] for one who may not change the trie (a reader beside a writer's lock): names remembered are
+    /// used, one not remembered is worked out and not kept. After [`Trie::root`] every name is remembered.
+    pub fn link_at_ro(&self, path: &[u8]) -> Link {
+        match self.covering(path) {
+            (0, _) => Link::None,
+            (node, depth) if depth == path.len() => self.link_ro(node, depth),
+            _ => Link::None,
+        }
+    }
+
+    fn link_ro(&self, node: u32, depth: usize) -> Link {
+        if let Some(l) = &self.slots[node as usize].link {
+            return l.clone();
+        }
+        Link::of(self.encode_ro(node, depth))
+    }
+
+    fn encode_ro(&self, node: u32, depth: usize) -> Vec<u8> {
+        match &self.slots[node as usize].kind {
+            Kind::Free => unreachable!("a freed node is named by nobody"),
+            Kind::Leaf { key, value } => leaf(&tail(key, depth), value),
+            Kind::Ext { path, child } => ext(path, &self.link_ro(*child, depth + path.len())),
+            Kind::Branch { kids } => {
+                let mut links: [Link; 16] = Default::default();
+                for (n, k) in kids.iter().enumerate() {
+                    if *k != 0 {
+                        links[n] = self.link_ro(*k, depth + 1);
+                    }
+                }
+                branch(&links)
+            }
+        }
+    }
+
+    /// The proof of what the trie holds at `key`, as [`Trie::prove`] gives it, by one who may not change the trie.
+    pub fn prove_ro(&self, key: &[u8]) -> Vec<Vec<u8>> {
+        let (mut out, mut node, mut depth) = (Vec::new(), self.root, 0);
+        while node != 0 {
+            let rlp = self.encode_ro(node, depth);
+            if depth == 0 || rlp.len() >= 32 {
+                out.push(rlp);
+            }
+            match &self.slots[node as usize].kind {
+                Kind::Free | Kind::Leaf { .. } => break,
+                Kind::Ext { path, child } => {
+                    if !starts_with(key, depth, path) {
+                        break;
+                    }
+                    depth += path.len();
+                    node = *child;
+                }
+                Kind::Branch { kids } => {
+                    if depth >= key.len() * 2 {
+                        break;
+                    }
+                    node = kids[at(key, depth) as usize];
+                    depth += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// The keys that begin with `prefix` (nibbles), in order.
     pub fn keys_under(&self, prefix: &[u8]) -> Vec<Box<[u8]>> {
         let (mut out, (node, _)) = (Vec::new(), self.covering(prefix));
@@ -433,14 +496,14 @@ impl Trie {
         self.walk(self.root, each)
     }
 
-    /// Removes every key that begins with `prefix` (nibbles) except those that also begin with `keep`. Returns how
-    /// many went.
-    pub fn remove_under(&mut self, prefix: &[u8], keep: Option<&[u8]>) -> usize {
+    /// Removes every key that begins with `prefix` (nibbles) except those that also begin with `keep`. Returns the
+    /// keys that went.
+    pub fn remove_under(&mut self, prefix: &[u8], keep: Option<&[u8]>) -> Vec<Box<[u8]>> {
         let gone: Vec<Box<[u8]>> = self.keys_under(prefix).into_iter().filter(|k| !keep.is_some_and(|q| starts_with(k, 0, q))).collect();
         for k in &gone {
             self.remove(k);
         }
-        gone.len()
+        gone
     }
 }
 
@@ -540,6 +603,7 @@ mod tests {
                 // a node stands at the path exactly when its name there is the name of the subtree of those keys
                 let leaves: Vec<Leaf> = under.iter().map(|x| Leaf { key: x, value: &model[x] }).collect();
                 let link = t.link_at(&prefix);
+                assert_eq!(t.link_at_ro(&prefix), link, "a reader's name for it is the same");
                 if !link.is_none() {
                     assert_eq!(link, subtree(&leaves, n), "the node at {n} nibbles");
                 }
@@ -554,11 +618,11 @@ mod tests {
         let prefix = nibbles(&first, 1);
         let under = model.keys().filter(|x| starts_with(x, 0, &prefix)).count();
         assert!(under > 1);
-        assert_eq!(t.remove_under(&prefix, Some(&nibbles(&first, 64))), under - 1);
+        assert_eq!(t.remove_under(&prefix, Some(&nibbles(&first, 64))).len(), under - 1);
         assert_eq!(t.keys_under(&prefix).iter().map(|x| x.to_vec()).collect::<Vec<_>>(), [first.clone()]);
         model.retain(|k, _| !starts_with(k, 0, &prefix) || *k == first);
         assert_eq!(t.root(), canonical(&model));
-        assert_eq!(t.remove_under(&prefix, None), 1);
+        assert_eq!(t.remove_under(&prefix, None), vec![first.clone().into_boxed_slice()]);
         assert_eq!(t.keys_under(&prefix).len(), 0);
         assert_eq!(t.link_at(&prefix), Link::None);
     }

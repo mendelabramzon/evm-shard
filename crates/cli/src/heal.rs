@@ -35,19 +35,31 @@ pub struct Healed {
 
 type Wanted = Vec<(Vec<u8>, [u8; 32])>;
 
+/// One thing a walk found must be done to a contract's storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Every slot whose key begins with `under` (nibbles) goes, but those that also begin with `keep`.
+    Clear { under: Vec<u8>, keep: Option<Vec<u8>> },
+    /// The slot at `key` holds `value`.
+    Set { key: [u8; 32], value: Vec<u8> },
+}
+
+/// A slot's key (as the chain keys it: the hash of its number) and what it holds now (`None`: nothing).
+pub type Change = ([u8; 32], Option<Vec<u8>>);
+
 /// What the newer trie names at `at` (nibbles from the root), set against what is held there.
-fn link(c: &mut Contract, at: &[u8], l: &Link, next: &mut Wanted, h: &mut Healed) -> Result<(), Miss> {
+fn link(c: &Contract, at: &[u8], l: &Link, next: &mut Wanted, ops: &mut Vec<Op>) -> Result<(), Miss> {
     match l {
-        Link::None => h.removed += c.storage.remove_under(at, None) as u32,
-        _ if c.storage.link_at(at) == *l => {}
+        Link::None => ops.push(Op::Clear { under: at.to_vec(), keep: None }),
+        _ if c.storage.link_at_ro(at) == *l => {}
         Link::Hash(hash) => next.push((at.to_vec(), *hash)),
-        Link::Raw(raw) => node(c, at, raw, next, h)?,
+        Link::Raw(raw) => node(c, at, raw, next, ops)?,
     }
     Ok(())
 }
 
-/// A node of the newer trie, standing at `at`, made true of the copy.
-fn node(c: &mut Contract, at: &[u8], raw: &[u8], next: &mut Wanted, h: &mut Healed) -> Result<(), Miss> {
+/// A node of the newer trie, standing at `at`: what it asks of the copy.
+fn node(c: &Contract, at: &[u8], raw: &[u8], next: &mut Wanted, ops: &mut Vec<Op>) -> Result<(), Miss> {
     match decode(raw).ok_or(Miss::Bad("a trie node that does not read"))? {
         Node::Leaf { path, value } => {
             let full = [at, &path[..]].concat();
@@ -55,16 +67,16 @@ fn node(c: &mut Contract, at: &[u8], raw: &[u8], next: &mut Wanted, h: &mut Heal
                 return Err(Miss::Bad("a leaf that is not a slot's"));
             }
             // the one key the newer trie has under here
-            h.removed += c.storage.remove_under(at, Some(&full)) as u32;
-            h.set += c.storage.insert(&pack(&full), &value) as u32;
+            ops.push(Op::Clear { under: at.to_vec(), keep: Some(full.clone()) });
+            ops.push(Op::Set { key: pack(&full).try_into().unwrap(), value });
         }
         Node::Ext { path, child } => {
             let below = [at, &path[..]].concat();
             if below.len() >= 64 {
                 return Err(Miss::Bad("a run of nibbles past a slot's key"));
             }
-            h.removed += c.storage.remove_under(at, Some(&below)) as u32;
-            link(c, &below, &child, next, h)?;
+            ops.push(Op::Clear { under: at.to_vec(), keep: Some(below.clone()) });
+            link(c, &below, &child, next, ops)?;
         }
         Node::Branch(kids) => {
             if at.len() >= 64 {
@@ -74,7 +86,7 @@ fn node(c: &mut Contract, at: &[u8], raw: &[u8], next: &mut Wanted, h: &mut Heal
             below.push(0);
             for (n, kid) in kids.iter().enumerate() {
                 *below.last_mut().unwrap() = n as u8;
-                link(c, &below, kid, next, h)?;
+                link(c, &below, kid, next, ops)?;
             }
         }
     }
@@ -83,23 +95,24 @@ fn node(c: &mut Contract, at: &[u8], raw: &[u8], next: &mut Wanted, h: &mut Heal
 
 /// One contract's walk: the nodes of the level being asked for, and those of the level below found so far.
 struct Job<'a> {
-    c: &'a mut Contract,
-    want: [u8; 32],
+    c: &'a Contract,
     left: Wanted,
     next: Wanted,
+    ops: Vec<Op>,
     h: Healed,
 }
 
-/// Brings each contract's storage to the storage root beside it (the one its account names in the state under
-/// `root`). All contracts are walked together: a request carries the nodes wanted of every one of them, so the
-/// round trips are those of the deepest walk, not the sum of all.
-pub fn heal_all(p: &mut Peer, root: &[u8; 32], contracts: Vec<(&mut Contract, [u8; 32])>) -> Result<Vec<Healed>, Miss> {
-    let mut jobs: Vec<Job> = contracts.into_iter().map(|(c, want)| Job { c, want, left: Wanted::new(), next: Wanted::new(), h: Healed::default() }).collect();
-    for j in jobs.iter_mut() {
-        if j.want == EMPTY_ROOT {
-            j.h.removed = j.c.storage.remove_under(&[], None) as u32;
-        } else if j.c.storage.root() != j.want {
-            j.next.push((Vec::new(), j.want));
+/// What must be done to each contract's storage to bring it to the storage root beside it (the one its account
+/// names in the state under `root`) -- found by walking, changing nothing: whoever reads the contracts meanwhile
+/// reads them as they were. All contracts are walked together: a request carries the nodes wanted of every one of
+/// them, so the round trips are those of the deepest walk, not the sum of all.
+pub fn plan_all(p: &mut Peer, root: &[u8; 32], contracts: &[(&Contract, [u8; 32])]) -> Result<Vec<(Vec<Op>, Healed)>, Miss> {
+    let mut jobs: Vec<Job> = contracts.iter().map(|(c, _)| Job { c, left: Wanted::new(), next: Wanted::new(), ops: Vec::new(), h: Healed::default() }).collect();
+    for (j, (_, want)) in jobs.iter_mut().zip(contracts) {
+        if *want == EMPTY_ROOT {
+            j.ops.push(Op::Clear { under: Vec::new(), keep: None });
+        } else if j.c.storage.link_at_ro(&[]) != Link::Hash(*want) {
+            j.next.push((Vec::new(), *want));
         }
     }
     let mut empty_handed = 0;
@@ -138,7 +151,7 @@ pub fn heal_all(p: &mut Peer, root: &[u8; 32], contracts: Vec<(&mut Contract, [u
             }
             let (ji, at, _) = asked[i].clone();
             let j = &mut jobs[ji];
-            node(j.c, &at, raw, &mut j.next, &mut j.h)?;
+            node(j.c, &at, raw, &mut j.next, &mut j.ops)?;
             (j.h.nodes, had, i, seen[ji]) = (j.h.nodes + 1, had + 1, i + 1, true);
         }
         for (ji, at, hash) in asked.drain(i..) {
@@ -154,10 +167,45 @@ pub fn heal_all(p: &mut Peer, root: &[u8; 32], contracts: Vec<(&mut Contract, [u
             return Err(Miss::NoState);
         }
     }
-    for j in jobs.iter_mut() {
-        if j.c.storage.root() != j.want {
-            return Err(Miss::Bad("healed, and the root is another"));
+    Ok(jobs.into_iter().map(|j| (j.ops, j.h)).collect())
+}
+
+/// Does to a contract's storage what a walk found, and holds the result to the storage root `want`. Returns the
+/// slots that changed. (A result that is not the root leaves the storage as it came out: the next walk mends it.)
+pub fn apply(c: &mut Contract, ops: &[Op], want: [u8; 32], h: &mut Healed) -> Result<Vec<Change>, Miss> {
+    let mut changes = Vec::new();
+    for op in ops {
+        match op {
+            Op::Clear { under, keep } => {
+                for k in c.storage.remove_under(under, keep.as_deref()) {
+                    h.removed += 1;
+                    changes.push((k[..].try_into().unwrap(), None));
+                }
+            }
+            Op::Set { key, value } => {
+                if c.storage.insert(key, value) {
+                    h.set += 1;
+                    changes.push((*key, Some(value.clone())));
+                }
+            }
         }
     }
-    Ok(jobs.into_iter().map(|j| j.h).collect())
+    if c.storage.root() != want {
+        return Err(Miss::Bad("healed, and the root is another"));
+    }
+    Ok(changes)
+}
+
+/// Brings each contract's storage to the storage root beside it: [`plan_all`], then [`apply`] to each.
+pub fn heal_all(p: &mut Peer, root: &[u8; 32], mut contracts: Vec<(&mut Contract, [u8; 32])>) -> Result<Vec<Healed>, Miss> {
+    let plans = {
+        let read: Vec<(&Contract, [u8; 32])> = contracts.iter().map(|(c, want)| (&**c, *want)).collect();
+        plan_all(p, root, &read)?
+    };
+    let mut done = Vec::with_capacity(plans.len());
+    for ((c, want), (ops, mut h)) in contracts.iter_mut().zip(plans) {
+        apply(c, &ops, *want, &mut h)?;
+        done.push(h);
+    }
+    Ok(done)
 }

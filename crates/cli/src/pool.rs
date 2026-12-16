@@ -21,6 +21,8 @@ pub struct Pool {
     network: Option<u64>,
     tree: Option<String>,
     candidates: VecDeque<Node>,
+    /// Every node ever named, in the order learned: knocked at again when the lists have no more.
+    all: Vec<Node>,
     seen: HashSet<[u8; 33]>,
     walks: u32,
     /// Walks in a row that named no node not seen before.
@@ -49,6 +51,7 @@ impl Pool {
             network: a.get("--network").map(|_| a.num("--network", 0)),
             tree: a.get("--tree").map(str::to_string),
             candidates: VecDeque::new(),
+            all: Vec::new(),
             seen: HashSet::new(),
             walks: 0,
             dry: 0,
@@ -88,6 +91,7 @@ impl Pool {
         let before = self.candidates.len();
         for n in nodes {
             if self.seen.insert(n.key.serialize()) {
+                self.all.push(n.clone());
                 self.candidates.push_back(n);
             }
         }
@@ -119,6 +123,17 @@ impl Pool {
             }
         }
         false
+    }
+
+    /// No limit to the dials: a node that runs for days knocks for days (as politely as ever).
+    pub fn unbounded(&mut self) {
+        self.max_dials = u32::MAX;
+    }
+
+    /// Every node ever named is a candidate again, and the lists may be walked anew.
+    pub fn again(&mut self) {
+        self.candidates = self.all.iter().cloned().collect();
+        (self.walks, self.dry) = (0, 0);
     }
 
     fn note(&mut self, kind: &str) {
