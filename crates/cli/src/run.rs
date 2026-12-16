@@ -10,7 +10,8 @@
 //!   raced to the two nearest and the first answer that checks is taken ([`crate::crew`]).
 //! * **What it gives**: every change on a ring (`--ring PATH`: `shard_base::rec::shard` says the records), a door
 //!   that answers as a node does for what is held (`--rpc ADDR`), its state in a line of JSON (`--status FILE`),
-//!   and the snapshot, written every `--snapshot-every` seconds (600) and when it is told to stop.
+//!   and the snapshot, written every `--snapshot-every` seconds (600), and when it is told to stop if it keeps no ring
+//!   (`--save-at-stop`: even then; a ring holds every block since the snapshot, brought onto it at the next start).
 //!
 //! It does not end because a node left or none lets it in: it knocks on. It ends when told to (SIGTERM, SIGINT),
 //! and says where it stood.
@@ -337,6 +338,17 @@ pub fn run(a: &Args) {
     // --heads (the consensus layer as it is before the fork): a walk asks for trie nodes, snap/1's -- a node that agrees
     // on snap/2 gives none. Without: both offered, and the chain's first head says which is wanted
     pool.offer(a, &shard_net::peer::ETH_VERSIONS, if a.get("--heads").is_some() { &[1] } else { &[1, 2] });
+    // the first session looked for while the state is read from disk (and the list walked meanwhile): the sooner the
+    // nodes are knocked at, the likelier the room this node's last run left is still free
+    pool.walk_ahead();
+    let t_dial = Instant::now();
+    let early = std::thread::Builder::new()
+        .name("first".into())
+        .spawn(move || {
+            let s = session(&mut pool, &|p: &Peer| p.snap >= 1);
+            (pool, s)
+        })
+        .unwrap_or_else(|_| crate::die("no thread to look for the first session on"));
     let (chain, chunk) = (a.num("--network", 1), a.num("--chunk", 2 << 20));
     let (snapshot, every) = (a.get("--snapshot").map(str::to_string), Duration::from_secs(a.num("--snapshot-every", 600)));
     let status_file = a.get("--status").map(str::to_string);
@@ -452,7 +464,9 @@ pub fn run(a: &Args) {
     // a first node says what kind of chain this is: do its headers commit to access lists? (With --heads the blocks
     // come as the consensus layer had them before the fork: no lists.)
     let any = |p: &Peer| p.snap >= 1;
-    let Some(mut first) = session(&mut pool, &any) else { return };
+    let (mut pool, got) = early.join().unwrap_or_else(|_| crate::die("the first session's thread failed"));
+    let Some(mut first) = got else { return };
+    println!("the first session: {} {} -- {} after the first knock ({})", first.addr, first.client, ms(t_dial.elapsed()), pool.said());
     let mut head = loop {
         match head_of(&mut first) {
             Ok(b) => break b,
@@ -854,8 +868,10 @@ pub fn run(a: &Args) {
             }
         }
     }
-    // told to stop: the state (the last block applied whole) is written, and where it stood is said
-    if let (Some(path), false) = (&snapshot, first) {
+    // told to stop: without a ring, the state (the last block applied whole) is written. With one it is not: the ring
+    // holds every block since the file was written, and the next run brings the file onto them -- so the sessions are
+    // let go at once, and the room they leave is still free when the next run knocks
+    if let (Some(path), false, true) = (&snapshot, first, ring.is_none() || a.has("--save-at-stop")) {
         save(path, &held, &head);
     }
     println!("stopped at block {} ({}): {followed} blocks followed, {between} passed between, {passed} gossiped and never held, {wrong} walked again; {}", head.number, short(&head.hash), said.lock().unwrap());

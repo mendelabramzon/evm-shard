@@ -69,6 +69,8 @@ pub struct Pool {
     /// How the dials ended, by kind.
     pub ends: BTreeMap<String, u32>,
     pub verbose: bool,
+    /// The list's first walk, under way on a thread of its own.
+    ahead: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<Node>>>>,
     /// Dials under way, and where they end.
     in_flight: usize,
     tx: std::sync::mpsc::Sender<Dialled>,
@@ -84,6 +86,7 @@ impl Pool {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut p = Pool {
             in_flight: 0,
+            ahead: None,
             tx,
             rx,
             key: shard_p2p::ecies::new_key(),
@@ -157,8 +160,60 @@ impl Pool {
         self.candidates.len() - before
     }
 
+    /// The list walked on a thread of its own from now on, while the favourites are knocked at: its nodes are
+    /// candidates as soon as they are had.
+    pub fn walk_ahead(&mut self) {
+        let Some(tree) = self.tree.clone() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = self.stop;
+        let walk = move || {
+            let _ = tx.send(find::from_tree(&tree, 400, &|| stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))));
+        };
+        if std::thread::Builder::new().name("walk".into()).spawn(walk).is_ok() {
+            self.ahead = Some(rx);
+        }
+    }
+
+    /// The walk under way, if it ended (`wait`: once it ends): whether it named nodes not seen before.
+    fn take_ahead(&mut self, wait: bool) -> bool {
+        let Some(rx) = &self.ahead else { return false };
+        let got = match if wait { rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected) } else { rx.try_recv() } {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ahead = None;
+                return false;
+            }
+        };
+        self.ahead = None;
+        self.walks += 1;
+        match got {
+            Ok(nodes) => {
+                let n = self.add(nodes);
+                if n > 0 {
+                    self.dry = 0;
+                } else {
+                    self.dry += 1;
+                }
+                n > 0
+            }
+            Err(e) => {
+                eprintln!("pool: {}: {e}", self.tree.as_deref().unwrap_or(""));
+                false
+            }
+        }
+    }
+
+    /// Whether the list has nothing more to name (or there is none).
+    fn walked_out(&self) -> bool {
+        self.tree.is_none() || self.walks >= 40 || self.dry >= 4
+    }
+
     /// Another walk of the list: more candidates, if it has any this side has not seen.
     fn more(&mut self) -> bool {
+        if self.ahead.is_some() && self.take_ahead(true) {
+            return true;
+        }
         let Some(tree) = self.tree.clone() else { return false };
         // a walk takes its way through the list at random: one that names nobody new is not yet the list's end
         while self.walks < 40 && self.dry < 4 {
@@ -231,6 +286,7 @@ impl Pool {
     /// kept for the next call.
     pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
         loop {
+            self.take_ahead(false);
             while let Ok(d) = self.rx.try_recv() {
                 self.in_flight -= 1;
                 if let Some(p) = self.judge(d, good) {
@@ -271,17 +327,14 @@ impl Pool {
     }
 
     /// The favourites again, at the front, every `FAVOURED_EVERY` -- those not waiting there already and not knocked
-    /// at for `FAVOURED_REST`, eight at a time -- once eight other nodes had their turns (or no other waits). A node
-    /// that let this side in before is the likeliest to have room again soon. When nothing but favourites waits (and
-    /// each was knocked at once), the list is walked for others first.
+    /// at for `FAVOURED_REST`, eight at a time -- once eight other nodes had their turns (or none waits, and the list
+    /// has no more to name: until then an empty queue has the list walked). A node that let this side in before is
+    /// the likeliest to have room again soon.
     fn favour(&mut self) {
         if self.favourites.is_empty() {
             return;
         }
-        if self.dials as usize >= self.favourites.len() && self.candidates.iter().all(|n| self.favourite(n)) {
-            self.more();
-        }
-        if self.favoured.elapsed() >= FAVOURED_EVERY && (self.others >= 8 || self.candidates.iter().all(|n| self.favourite(n))) {
+        if self.favoured.elapsed() >= FAVOURED_EVERY && (self.others >= 8 || (self.walked_out() && self.ahead.is_none() && self.candidates.iter().all(|n| self.favourite(n)))) {
             self.others = 0;
             self.favoured = Instant::now();
             let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
