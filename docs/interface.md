@@ -10,7 +10,20 @@ evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --peers peers
     --ring eth.ring --ring-mb 64 --status eth.status --snapshot eth.snap --rpc 127.0.0.1:8547
 ```
 
-It stops when told to (SIGTERM, SIGINT): the state is written to the snapshot, and the next start reads it.
+On the box it is the system service `evm-shard-eth` (`deploy/`): its flags are `/etc/evm-shard/eth.args`, its ring
+and status in `/dev/shm/evm-shard/`, its snapshot and remembered nodes in `/var/lib/evm-shard/`, the door on
+`127.0.0.1:8547`; it runs in `cochain.slice` with 1,500 MB at the most and is started again if it ends.
+`tools/box.sh release`, `install REV`, `svc start|stop|restart`, `status`.
+
+It stops when told to (SIGTERM, SIGINT), after the block under way. With a ring the state is not written then: the
+ring holds every block since the last snapshot, and the next start brings the snapshot onto them -- so the sessions
+are let go at once (`--save-at-stop`: written all the same). Without a ring it is written.
+
+**A start** reads the snapshot (4 s for 2.5 million slots), brings it forward by the ring's blocks after it -- to
+exactly the state it last told -- and meanwhile knocks at the nodes that let it in before, twelve at once, the DNS
+list walked alongside. With a session, the door opens: it answers for the ring's last block until the next is
+applied. Restarted on the box (2026-12-16, six tries): a session 3.4-7.2 s after the start, once 46 s (the nodes
+near were full); the door 3.7-7.6 s; the first new block applied 4.7-12.9 s (it waits for the chain's next block).
 
 ## What is watched
 
@@ -38,8 +51,9 @@ What makes it a node of a PART:
   the contract is held whole.
 * **The state is the head's.** A block tag may be left out, be `latest`, or be the head's own number; any other is
   refused (`-32003`). Nothing older is kept (the ring, kept by an archive, is the history).
-* **What is answered is all of one block.** While a block is being applied, and before the first one is, state is
-  refused (`-32002`) rather than answered half-way. Applying takes a few milliseconds.
+* **What is answered is all of one block.** While a block is being applied, state is refused (`-32002`) rather
+  than answered half-way; applying takes a few milliseconds. Before the first block is applied: the block the ring
+  brought the snapshot to, if every contract is the snapshot's; otherwise refused until the first block.
 
 Not yet behind the door: `eth_getProof` (the storage half is ready, the account half needs the trie nodes on the
 watched accounts' ways kept), `eth_call`, logs, sending transactions.
@@ -51,25 +65,45 @@ each at its own pace; `shard_base::ring::Reader`, or cochain's `cochain_core::ri
 records (`shard_base::rec::shard`), little endian:
 
 ```text
-BLOCK   (32) 128  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32 | changed u32
+BLOCK   (32) 168  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32
+                  | changed u32 | base_number u64 | base_hash [32]
 ACCOUNT (33) 132  number u64 | address [20] | nonce u64 | balance [32] | storage_root [32] | code_hash [32]
 SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
+CODE    (36) 28+  number u64 | address [20] | code (the rest)
+START   (37)  48  number u64 | hash [32] | chain u64
 ```
 
-* **A block's ACCOUNT and SLOT records come BEFORE its BLOCK record.** Who reads a BLOCK record has read everything
-  that block changed in what is held; `changed` says in how many contracts.
+* **A block's records come BEFORE its BLOCK record**, each with the block's number: who reads a BLOCK record has
+  read everything that block changed in what is held. `changed` is how many ACCOUNT records it has; a SLOT or CODE
+  record has its contract's ACCOUNT record in the same block.
+* **`base_number`, `base_hash`: the state the block's records start from** -- the block before it on the ring, or
+  (after a start) the state the node started from. A reader whose state is that block applies the records; one
+  whose state is another asks the door again. This is the rule that keeps a reader true across gaps, restarts and
+  blocks the chain took back.
 * **SLOT `key` is the slot as the chain keys it: Keccak-256 of its number** (32 bytes, big endian). A reader hashes
   the slots it cares for once and matches on (address, key). `value` zero: the slot holds nothing.
-* **Values are what holds AFTER the block, never differences.** So a reader that missed records, or a block the
-  chain took back, is put right by the next record of the same slot.
-* BLOCK `flags` bit 0: the block was learned from the consensus layer's gossip. Bit 1: it is NOT the child of the
-  block before it on the ring -- blocks between were not followed, or the chain turned. What is held is this block's
-  all the same: the SLOT records before it say every slot that differs from what was held.
-* HELD: the contract is held whole as of that block. Its slots are not on the ring. A reader that starts asks the
-  door for the slots it cares for and then applies the ring from the door's block number on (a SLOT record whose
-  `number` is not above the block the door answered for is already in the answer).
-* `evm-shard tail --ring PATH --slots` prints it.
+* **Values are what holds AFTER the block, never differences.**
+* BLOCK `flags` bit 0: the block was learned from the consensus layer's gossip. Bit 1: it is NOT the child of its
+  base -- blocks between were not followed, or the chain turned. What is held is this block's all the same: the
+  SLOT records before it say every slot that differs from the base.
+* ACCOUNT: a held contract's account after the block (its storage root is the root the block's slots bring it to);
+  CODE: its code changed (the ACCOUNT record names the new code's hash).
+* HELD: **the ring does not carry the contract at this block** -- nothing else of it is in the block. A reader
+  forgets what it holds of it and asks the door. Said for a contract the node took whole from the network (with
+  its first block), and for the largest contracts of a block whose records would pass an eighth of the ring.
+* START: a writer began, at the state of block `number`. Records after the last BLOCK and before it are of a block
+  never finished: dropped.
+* **One node writes a ring** (`PATH.lock` is held while it runs). At a start the node sets a ring aside
+  (`PATH.set-aside`) that is another chain's, of another size, or whose history does not hold, and begins a new
+  one at the path: **a reader that has read nothing for a few seconds checks whether the path is still the file it
+  opened (its inode), and opens the new one** (`evm-shard tail` does).
+* Reading: open the ring, ask the door for the block it answers for (`eth_getBlockByNumber`: number and hash) and
+  the slots wanted, then apply each BLOCK whose base is the state held -- from the first whose base is the door's
+  block -- with the records read since the BLOCK or START before it. A block whose base is another, a ring run
+  over, a HELD contract wanted, a ring set aside: the door again. `evm-shard check-swaps` reads it this way.
+* `evm-shard tail --ring PATH --slots` prints it; `evm-shard replay --snapshot FILE --ring PATH` brings a snapshot
+  forward by it and checks every root.
 
 ### Reading a pool from it
 
@@ -87,19 +121,28 @@ The key on the ring is `keccak(slot)`: for a v3 pool `keccak(0)`, `keccak(4)`; f
 
 ## The status (`--status FILE`, `shard_status`)
 
-One line of JSON, rewritten every block: `head`, `hash`, `state_root`, `head_time`; `contracts`, `slots`;
+One line of JSON, rewritten every block: `chain`, `head`, `hash`, `state_root`, `head_time`; `contracts`, `slots`;
 `blocks_followed`; `blocks_between` (blocks passed over between two followed ones: a gap is walked over, not lost);
 `gossiped_never_held` (blocks the gossip named and no node came to hold); `walked_again` (a walk that came out with
 another root than the chain's and was done again: should stay 0); `last_block_ms`, `last_block_bytes`; `by` (trie
-nodes, or access lists); `heads` (gossip, or the serving node); `node`; `snapshot_block`; `started`, `at`.
+nodes, or access lists); `heads` (gossip, or the serving node); `sessions` (each: `node`, `client`, `eth`, `snap`,
+`lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`, `sessions_let_go` (slow
+ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`.
+
+## Sessions
+
+The node keeps `--sessions` (3) sessions with serving nodes. Each question goes to the two nearest that are not
+busy, and the first answer that checks against the block's roots is taken; every sixteenth question goes to all, so
+that a node grown nearer is found. A node whose answer does not check is let go, and the slowest is let go now and
+then for another. The nodes that let it in are remembered (`--remember`, the newest 32) and knocked at first.
 
 ## The snapshot (`--snapshot FILE`)
 
-The whole held state as of one block, written every `--snapshot-every` seconds (600) and at a stop:
-`crates/cli/src/store.rs` says the format. It ends in its own hash; a file cut short is not read. A node started
-from it does not ask the network for what it holds: it walks from the chain's head down to what changed since,
-however old the file is. (On a chain followed by access lists the lists between are not asked for yet: contracts
-that changed since the file are taken whole again.)
+The whole held state as of one block, written every `--snapshot-every` seconds (600) -- and at a stop when there is
+no ring: `crates/cli/src/store.rs` says the format. It ends in its own hash; a file cut short is not read. A node
+started from it brings it forward by its ring, then walks from the chain's head down to what changed since,
+however old it is. (On a chain followed by access lists the lists between are not asked for yet: contracts that
+changed since the file are taken whole again.)
 
 ## What it proves, and what it takes on trust
 
@@ -110,7 +153,7 @@ block or two before acting on a value, as it would with any node's head.
 
 ## What it costs (mainnet, 372 contracts: 371 Uniswap v3 pools and the v4 PoolManager)
 
-2.49 million slots; 590 MB of memory; taken whole in 15 s from a near node; a block applied a median 172 ms after
-it is gossiped with a near node (1.2 s at the 90th percentile) (3-4 s with one a quarter of a second away: a block is some fourteen round trips);
-180-360 KB a block from the network; a snapshot of 140 MB, written in 2.5 s. Started again from the snapshot
-fourteen blocks later it asked for 1.6 MB -- what had changed -- and nothing else.
+2.49 million slots; 619 MB resident as a service (656 MB at the most); six threads; taken whole in 15 s from a near
+node; a block applied a median 172 ms after it is gossiped with a near node (1.2 s at the 90th percentile; 3-4 s
+with one a quarter of a second away: a block is some fourteen round trips); 180-360 KB a block from the network; a
+snapshot of 140 MB, written in 1.4-1.7 s and read in 3.6-4.4 s.

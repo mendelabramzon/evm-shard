@@ -1,5 +1,5 @@
-//! Sessions from a list of candidates: most nodes of a network are full, so many are knocked at -- six at once at the
-//! most, each node once in half a minute -- before one lets a stranger in.
+//! Sessions from a list of candidates: most nodes of a network are full, so many are knocked at -- twelve at once at
+//! the most, each node once in half a minute -- before one lets a stranger in.
 
 use crate::args::Args;
 use shard_p2p::nodes::Node;
@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 /// Between the starts of two dials.
 const DIAL_EVERY: Duration = Duration::from_millis(60);
-/// Dials under way together, at the most.
-const AT_ONCE: usize = 6;
+/// Dials under way together, at the most (go-ethereum's own dialer runs sixteen).
+const AT_ONCE: usize = 12;
 /// A session that waited this long for its turn is asked whether it is still there.
 const STALE: Duration = Duration::from_secs(5);
 /// The nodes `--remember` keeps, the newest first.

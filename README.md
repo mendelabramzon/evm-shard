@@ -103,9 +103,20 @@ the stablecoins' and the ETH and BTC coins' -- and the v4 PoolManager):
 | held | 2,492,460 slots; 590 MB of memory; whole in 15.3 s from a near node |
 | a block | applied and proved a median 172 ms after the consensus layer gossips it, 1.19 s at the 90th percentile, 2.1 s at the most (116 blocks, one near node); 260 KB (310 at p90); 4-10 contracts and 40-110 slots change |
 | a block the chain did not keep | one in the first hour (a late block): the next block was not its child, was confirmed with the serving node by its hash, and the copy walked to it; the ring's BLOCK record says so |
-| stopped and started | SIGTERM: the state written (140 MB, 2.5 s). Started 14 blocks later: 372 of 372 contracts from the file, nothing downloaded; the first block walked what had changed (1.6 MB, 19 contracts, 462 slots) and every root was the chain's |
+| stopped and started | Started 14 blocks after its snapshot: 372 of 372 contracts from the file, nothing downloaded; the first block walked what had changed (1.6 MB, 19 contracts, 462 slots) and every root was the chain's |
 | the door | `eth_getStorageAt` of the USDC/WETH pool's slot 0 and 4 answered from the copy; USDC itself (not held) refused, not zero |
 | on Hoodi (access lists) | the same node followed by the blocks' lists; its ring showed each block's changes, then the block -- the block-hash contract's new slot is the block before's hash |
+
+**The node as a service** (`evm-shard-eth` on the box since 2026-12-16 18:15 UTC, in `cochain.slice`; `deploy/`,
+`docs/interface.md`):
+
+| | |
+|---|---|
+| its own answers, against cochain's | `check-swaps`: every swap of a watched pool in cochain's receipts (whose roots cochain proved) set against the node's ring and door, block after block. First hour: 285 blocks, 3,020 pool swaps -- price and tick equal in 3,020, liquidity in 3,012 of 3,012 (the rest changed after the swap in the same block); **0 differ** |
+| its history | `replay`: a snapshot brought forward by nothing but the ring, through a hard kill (`docker kill`) and a start -- 19 blocks, 1,239 slots, 129 storage roots equal to the ones the node proved, 0 differ |
+| killed, started | it brought its snapshot onto its own ring (8 blocks) and went on from exactly the state it had told; its next block says so (its base) |
+| restarted | a session 3.4-7.2 s after the start in five of six tries (46 s once: the near nodes full); the door answering 3.7-7.6 s; the next block applied 4.7-12.9 s (it waits for the chain's next block) |
+| costs | 619 MB resident (656 MB at the most); six threads; 3 sessions, the nearest asked first |
 
 **Every stablecoin pool** (mainnet, blocks 26,643,443-26,643,642; `evm-shard pools`, then `watch --contracts`):
 
@@ -279,7 +290,8 @@ crates/cli     evm-shard     the node (run: the follow loop, the door, the ring,
 data/                        the stablecoins looked for (a registry's list, with its date)
 docs/interface.md            what a user of the node is given: the door, the ring's records, the status, the snapshot
 docs/full-node-for-a-part.md what each function of a full node takes when a part is kept; how peers are got and kept
-tools/box.sh                 build, test and run on the box (never on the laptop)
+deploy/                      the system service: its unit, its flags (eth.args), its folder in /dev/shm
+tools/box.sh                 build, test and run on the box (never on the laptop); release, install, the service
 ```
 
 The transport (RLPx, `eth`'s wire, discovery), RLP, Keccak and the ring are cochain's files, copied into
@@ -288,6 +300,12 @@ read by cochain's own reader.
 
 ```sh
 tools/box.sh test                       # everything, on the box
+# the service: a release (a commit on origin/main, built and tested on the box), put in place, restarted
+tools/box.sh release && tools/box.sh install REV && tools/box.sh status
+# what it holds and tells, against cochain's receipts, and its history
+HOSTNET=1 tools/box.sh start check check-swaps --rpc 127.0.0.1:8547 --ring /shard/eth.ring \
+    --receipts /rings/ethereum-receipts.ring --contracts /out/pools-all.txt --minutes 360
+tools/box.sh run replay --snapshot /out/base.snap --ring /shard/eth.ring
 # the node: started, asked, read, stopped (its state is written and read back at the next start)
 tools/box.sh start main-run run --tree all.mainnet.ethdisco.net --network 1 --snap 1 --peers /out/peers-mainnet.txt \
     --remember /out/peers-mainnet.txt --heads /rings/beacon.ring --contracts /out/pools-all.txt \
@@ -318,7 +336,9 @@ tools/box.sh run relay --tree all.mainnet.ethdisco.net --network 1 --eth 68,69,7
 ## Next
 
 Done since the first day: the node itself (`run`: watch list, snapshot and restart, the ring, the door), the
-stablecoin and ETH/BTC pools found and held, the accounts by a walk, evm-shard built alone.
+stablecoin and ETH/BTC pools found and held, the accounts by a walk, evm-shard built alone; and (E1) a service on
+the box, kept by several sessions at once, its ring a history a reader can trust across restarts, set against
+cochain's receipts.
 `docs/full-node-for-a-part.md` goes through a full node's functions and the ideas; what is next:
 
 1. **cochain reads it**: a reader in cochain that takes the ring and the door and writes pools onto its market tape
@@ -329,8 +349,8 @@ stablecoin and ETH/BTC pools found and held, the accounts by a walk, evm-shard b
 3. **The fork** (mainnet targeted 2027-01-26): the consensus layer's new block layout, the access list read from
    its gossip (zero round trips), and the lists between two blocks asked for (a restart on such a chain takes
    changed contracts whole again today).
-4. **Sessions**: several kept and the nearest used (a node 250 ms away makes a block take seconds); a port others
-   can dial; whole transactions passed on.
+4. **Sessions**: a port others can dial (the nodes near are full more often than not); whole transactions passed
+   on.
 5. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (revm) and the slots of big
    contracts a call needs (a token's balance of a pool).
 6. v4 pools with hooks (keys from `Initialize` events, each checked against the proved storage); Base.
