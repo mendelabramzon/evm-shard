@@ -1,0 +1,323 @@
+//! `evm-shard check-swaps`: what the node holds of its pools, set against what another path says of them.
+//!
+//! Every Swap a watched pool logged is read from cochain's receipts ring, where each block's receipts were checked
+//! against the receipts root its header commits to. A swap's event says the pool's price and tick after it, and its
+//! liquidity in range. After the block the node's slots must say the same: the price and tick of the block's last
+//! swap, and its liquidity -- unless liquidity was added or taken after that swap in the same block. Logs and storage
+//! are two roads to one truth; where they agree block after block, the node's copy is the chain's.
+//!
+//! The node is read as any user reads it: its door (`--rpc`) for the slots at the start, its ring (`--ring`) for
+//! every change after. `--contracts FILE`: the pools (a line an address, and `v4:ID` lines for pools inside the v4
+//! PoolManager). `--receipts RING`: cochain's. Runs `--minutes` (360), saying where it stands every `--say-every`
+//! seconds (300).
+
+use crate::args::Args;
+use crate::hex::{hex, short, unhex};
+use crate::pools::{after, v4_state, V4_POOL_MANAGER};
+use crate::rpc::{call, elements, member};
+use shard_base::keccak::keccak256;
+use shard_base::rec;
+use shard_base::rec::shard;
+use shard_base::ring::{Poll, Reader};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// A pool: a v3 pool (its own contract) or a v4 pool (an id inside the PoolManager), and where its two slots lie.
+struct Pool {
+    name: String,
+    /// The contract that holds its slots, and their keys as the chain keys them (keccak of the slot's number).
+    holder: [u8; 20],
+    slot0: [u8; 32],
+    liquidity: [u8; 32],
+}
+
+/// What a block's logs said of a pool: its last swap (price, tick, liquidity after it), and whether liquidity was
+/// added or taken after that swap.
+#[derive(Clone, Copy, Default)]
+struct Said {
+    swap: Option<([u8; 20], i32, u128)>,
+    order: (u64, u64),
+    liquidity_after: bool,
+}
+
+#[derive(Default)]
+struct Counts {
+    blocks: u64,
+    pools: u64,
+    price_equal: u64,
+    tick_equal: u64,
+    liquidity_compared: u64,
+    liquidity_equal: u64,
+    differ: u64,
+    not_followed: u64,
+    other_block: u64,
+    missing: u64,
+    before_start: u64,
+}
+
+fn word_of(s: &str) -> Option<[u8; 32]> {
+    let h = s.trim_matches('"').strip_prefix("0x")?;
+    unhex(&format!("{h:0>64}"))
+}
+
+fn bytes_of(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    shard_base::put::unhex(s.trim_matches('"').as_bytes(), &mut out).then_some(out)
+}
+
+fn tick_of(w: &[u8]) -> i32 {
+    // the low three bytes, signed
+    (i32::from_be_bytes([0, w[w.len() - 3], w[w.len() - 2], w[w.len() - 1]]) << 8) >> 8
+}
+
+/// The value of `key` held after `block`: the last change at or before it, else what the door said at the start.
+fn value_at(history: &VecDeque<(u64, [u8; 32])>, start: &[u8; 32], block: u64) -> [u8; 32] {
+    history.iter().rev().find(|(n, _)| *n <= block).map_or(*start, |(_, v)| *v)
+}
+
+pub fn run(a: &Args) {
+    let door = a.get("--rpc").unwrap_or("127.0.0.1:8547").to_string();
+    let (ring_path, receipts_path) = (a.get("--ring").unwrap_or_else(|| crate::die("--ring PATH: the node's ring")), a.get("--receipts").unwrap_or_else(|| crate::die("--receipts RING: cochain's receipts ring")));
+    let file = a.get("--contracts").unwrap_or_else(|| crate::die("--contracts FILE: the pools"));
+    let (minutes, say_every) = (a.num("--minutes", 360), Duration::from_secs(a.num("--say-every", 300)));
+    let manager: [u8; 20] = unhex(V4_POOL_MANAGER).unwrap();
+
+    // the pools
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+    let (mut pools, mut v3_index, mut v4_index) = (Vec::new(), HashMap::new(), HashMap::new());
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (what, name) = l.split_once('=').unwrap_or((l, l));
+        if let Some(id) = what.strip_prefix("v4:") {
+            let Some(id) = unhex::<32>(id) else { continue };
+            let s = v4_state(&id, 6);
+            v4_index.insert(id, pools.len());
+            pools.push(Pool { name: name.to_string(), holder: manager, slot0: s, liquidity: after(&s, 3) });
+        } else if let Some(addr) = unhex::<20>(what) {
+            if addr != manager {
+                v3_index.insert(addr, pools.len());
+                pools.push(Pool { name: name.to_string(), holder: addr, slot0: shard_state::bal::word(&[0]), liquidity: shard_state::bal::word(&[4]) });
+            }
+        }
+    }
+    println!("{} pools: {} v3, {} v4", pools.len(), v3_index.len(), v4_index.len());
+
+    // the rings at their tails, then the slots as the door has them at one block
+    let mut ring = Reader::open(Path::new(ring_path)).unwrap_or_else(|e| crate::die(&format!("{ring_path}: {e}")));
+    let mut receipts = Reader::open(Path::new(receipts_path)).unwrap_or_else(|e| crate::die(&format!("{receipts_path}: {e}")));
+    let number = |r: Result<String, String>| -> u64 { r.ok().and_then(|x| word_of(&x)).map_or(0, |w| u64::from_be_bytes(w[24..].try_into().unwrap())) };
+    let ask = |holder: &[u8; 20], slot: &[u8; 32]| -> Option<[u8; 32]> { call(&door, "eth_getStorageAt", &[format!("\"0x{}\"", hex(holder)), format!("\"0x{}\"", hex(slot))]).ok().and_then(|r| word_of(&r)) };
+    let (mut start, mut start_block) = (HashMap::new(), 0u64);
+    for attempt in 0..10 {
+        let before = number(call(&door, "eth_blockNumber", &[]));
+        let mut got = HashMap::new();
+        for p in &pools {
+            for slot in [p.slot0, p.liquidity] {
+                if let Some(v) = ask(&p.holder, &slot) {
+                    got.insert((p.holder, keccak256(&slot)), v);
+                }
+            }
+        }
+        let after_ = number(call(&door, "eth_blockNumber", &[]));
+        if before != 0 && before == after_ && got.len() == pools.len() * 2 {
+            (start, start_block) = (got, before);
+            break;
+        }
+        if attempt == 9 {
+            crate::die("the door did not answer for one block's slots ten times running");
+        }
+    }
+    println!("the door at block {start_block}: {} slots", start.len());
+
+    // the event signatures
+    let sig = |s: &str| keccak256(s.as_bytes());
+    let (v3_swap, v4_swap) = (sig("Swap(address,address,int256,int256,uint160,uint128,int24)"), sig("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"));
+    let (v3_mint, v3_burn, v4_modify) = (sig("Mint(address,address,int24,int24,uint128,uint256,uint256)"), sig("Burn(address,int24,int24,uint128,uint256,uint256)"), sig("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)"));
+
+    let mut history: HashMap<([u8; 20], [u8; 32]), VecDeque<(u64, [u8; 32])>> = HashMap::new();
+    let mut followed: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+    let mut said: BTreeMap<u64, HashMap<usize, Said>> = BTreeMap::new();
+    let mut done: BTreeMap<u64, ([u8; 32], bool)> = BTreeMap::new(); // blocks whose receipts are whole: their hash, verified
+    let (mut c, t0, mut spoke, mut node_head) = (Counts::default(), Instant::now(), Instant::now(), start_block);
+    while t0.elapsed() < Duration::from_secs(60 * minutes) {
+        let mut busy = false;
+        // the node's ring: every change of a tracked slot, and the blocks followed
+        loop {
+            match ring.poll() {
+                Poll::Rec(r) => {
+                    busy = true;
+                    match r.kind {
+                        shard::SLOT => {
+                            if let Some(s) = shard::Slot::read(r.data) {
+                                if s.number > start_block && start.contains_key(&(s.address, s.key)) {
+                                    let h = history.entry((s.address, s.key)).or_default();
+                                    h.push_back((s.number, s.value));
+                                    if h.len() > 400 {
+                                        h.pop_front();
+                                    }
+                                }
+                            }
+                        }
+                        shard::BLOCK => {
+                            if let Some(b) = shard::Block::read(r.data) {
+                                followed.insert(b.number, b.hash);
+                                node_head = node_head.max(b.number);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Poll::Lost(n) => println!("-- the node's ring ran over {n} records before they were read"),
+                Poll::Empty => break,
+            }
+        }
+        // cochain's receipts: the watched pools' swaps and liquidity changes, block by block
+        loop {
+            match receipts.poll() {
+                Poll::Rec(r) => {
+                    busy = true;
+                    if r.kind != rec::EVENT_LINE {
+                        continue;
+                    }
+                    let Ok(line) = std::str::from_utf8(r.data) else { continue };
+                    let (Some(kind), Some(block)) = (member(line, "kind"), member(line, "block").and_then(|b| b.parse::<u64>().ok())) else { continue };
+                    match kind.trim_matches('"') {
+                        "receipt" => {
+                            let (i, Some(logs)) = (member(line, "i").and_then(|x| x.parse::<u64>().ok()).unwrap_or(0), member(line, "logs")) else { continue };
+                            for (j, log) in elements(logs).into_iter().enumerate() {
+                                let (Some(addr), Some(topics), Some(data)) = (member(log, "address").and_then(|x| unhex::<20>(x.trim_matches('"'))), member(log, "topics"), member(log, "data").and_then(bytes_of)) else { continue };
+                                let topics: Vec<[u8; 32]> = elements(topics).into_iter().filter_map(|t| unhex::<32>(t.trim_matches('"'))).collect();
+                                let Some(t0_) = topics.first() else { continue };
+                                // which watched pool, and what happened
+                                let pool = if addr == manager { topics.get(1).and_then(|id| v4_index.get(id)).copied() } else { v3_index.get(&addr).copied() };
+                                let Some(p) = pool else { continue };
+                                let is_swap = (*t0_ == v3_swap && addr != manager) || (*t0_ == v4_swap && addr == manager);
+                                let is_liquidity = (addr != manager && (*t0_ == v3_mint || *t0_ == v3_burn)) || (addr == manager && *t0_ == v4_modify);
+                                let e = said.entry(block).or_default().entry(p).or_default();
+                                if is_swap && data.len() >= 160 {
+                                    let price: [u8; 20] = data[64 + 12..96].try_into().unwrap();
+                                    let liquidity = u128::from_be_bytes(data[96 + 16..128].try_into().unwrap());
+                                    let tick = tick_of(&data[128..160]);
+                                    if (i, j as u64) >= e.order {
+                                        (e.swap, e.order, e.liquidity_after) = (Some((price, tick, liquidity)), (i, j as u64), false);
+                                    }
+                                } else if is_liquidity && e.swap.is_some() && (i, j as u64) > e.order {
+                                    e.liquidity_after = true;
+                                }
+                            }
+                        }
+                        "receipts" => {
+                            let hash = member(line, "hash").and_then(|h| unhex::<32>(h.trim_matches('"'))).unwrap_or([0; 32]);
+                            done.insert(block, (hash, member(line, "verified") == Some("true")));
+                        }
+                        "receipts_missing" => {
+                            c.missing += 1;
+                            said.remove(&block);
+                        }
+                        _ => {}
+                    }
+                }
+                Poll::Lost(n) => println!("-- the receipts ring ran over {n} records before they were read"),
+                Poll::Empty => break,
+            }
+        }
+        // every block whose receipts are whole and that the node has passed: compared
+        let ready: Vec<u64> = done.keys().copied().filter(|b| *b <= node_head).collect();
+        for b in ready {
+            let (hash, verified) = done.remove(&b).unwrap();
+            let logs = said.remove(&b).unwrap_or_default();
+            if b <= start_block {
+                c.before_start += 1;
+                continue;
+            }
+            match followed.get(&b) {
+                None => {
+                    c.not_followed += 1;
+                    continue;
+                }
+                Some(h) if *h != hash || !verified => {
+                    c.other_block += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            c.blocks += 1;
+            for (p, s) in logs {
+                let Some((price, tick, liquidity)) = s.swap else { continue };
+                let pool = &pools[p];
+                let key0 = (pool.holder, keccak256(&pool.slot0));
+                let key1 = (pool.holder, keccak256(&pool.liquidity));
+                let empty = VecDeque::new();
+                let s0 = value_at(history.get(&key0).unwrap_or(&empty), &start[&key0], b);
+                let held_liquidity = u128::from_be_bytes(value_at(history.get(&key1).unwrap_or(&empty), &start[&key1], b)[16..].try_into().unwrap());
+                let (held_price, held_tick): ([u8; 20], i32) = (s0[12..].try_into().unwrap(), tick_of(&s0[..12]));
+                c.pools += 1;
+                let mut same = true;
+                if held_price == price {
+                    c.price_equal += 1;
+                } else {
+                    same = false;
+                }
+                if held_tick == tick {
+                    c.tick_equal += 1;
+                } else {
+                    same = false;
+                }
+                if !s.liquidity_after {
+                    c.liquidity_compared += 1;
+                    if held_liquidity == liquidity {
+                        c.liquidity_equal += 1;
+                    } else {
+                        same = false;
+                    }
+                }
+                if !same {
+                    c.differ += 1;
+                    println!(
+                        "DIFFERS block {b} {}: the swap says price 0x{} tick {tick} liquidity {liquidity}{}; held: price 0x{} tick {held_tick} liquidity {held_liquidity}",
+                        pool.name,
+                        hex(&price),
+                        if s.liquidity_after { " (liquidity changed after it)" } else { "" },
+                        hex(&held_price)
+                    );
+                }
+            }
+            // what is no longer needed is forgotten
+            while followed.len() > 2000 {
+                let first = *followed.keys().next().unwrap();
+                followed.remove(&first);
+            }
+        }
+        while said.len() > 600 {
+            let first = *said.keys().next().unwrap();
+            said.remove(&first);
+        }
+        if spoke.elapsed() >= say_every {
+            spoke = Instant::now();
+            say(&c, t0.elapsed());
+        }
+        if !busy {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    say(&c, t0.elapsed());
+    let _ = short(&[0u8; 4]);
+}
+
+fn say(c: &Counts, took: Duration) {
+    println!(
+        "{} min: {} blocks compared, {} swaps of watched pools: price equal {}, tick equal {}, liquidity equal {} of {} compared (the rest changed after the swap); DIFFER {}; blocks not compared: {} not followed by the node, {} another block at that height or unverified, {} receipts missing, {} before the start",
+        took.as_secs() / 60,
+        c.blocks,
+        c.pools,
+        c.price_equal,
+        c.tick_equal,
+        c.liquidity_equal,
+        c.liquidity_compared,
+        c.differ,
+        c.not_followed,
+        c.other_block,
+        c.missing,
+        c.before_start
+    );
+}

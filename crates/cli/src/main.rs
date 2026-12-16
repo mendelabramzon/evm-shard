@@ -8,6 +8,14 @@
 //! evm-shard ask --rpc ADDR --method eth_getStorageAt --param 0xADDRESS --param 0x0     one question at the door
 //! evm-shard tail --ring PATH [--from oldest] [--blocks N] [--slots]                    what the ring says
 //!
+//! and the checks of what it holds:
+//! evm-shard check-swaps --rpc ADDR --ring PATH --receipts RING --contracts FILE [--minutes 360]
+//!     every Swap of a watched pool (cochain's receipts) set against the node's slots after its block
+//! evm-shard replay --snapshot FILE --ring PATH
+//!     a snapshot brought forward by the ring alone: every changed contract's root must be the one proved
+//! evm-shard v4-ids --rpc ADDR --ids FILE --tokens FILE [--majors FILE --only-majors] [--known FILE] [--out FILE]
+//!     v4 pools by id (hooks, fees off the grid): those the PoolManager holds
+//!
 //! and the probes it grew from:
 //! evm-shard peers --tree all.mainnet.ethdisco.net --network 1 [--want 12] [--probe 0xADDRESS]
 //!     who lets a stranger in, what each speaks (eth, snap), and whether it hands over a proved account and a
@@ -37,12 +45,15 @@ mod args;
 mod bals;
 mod beacon;
 mod chain;
+mod check;
+mod crew;
 mod heal;
 mod hex;
 mod peers;
 mod pool;
 mod pools;
 mod relay;
+mod replay;
 mod rpc;
 mod run;
 mod sizes;
@@ -50,6 +61,12 @@ mod store;
 mod sync;
 mod tail;
 mod watch;
+
+/// What build this is: the commit it was built from (`EVM_SHARD_REV` at build time), or "dev".
+pub const BUILD: &str = match option_env!("EVM_SHARD_REV") {
+    Some(r) => r,
+    None => "dev",
+};
 
 pub fn die(why: &str) -> ! {
     eprintln!("evm-shard: {why}");
@@ -67,8 +84,11 @@ fn main() {
         "relay" => relay::run(&a),
         "run" => run::run(&a),
         "ask" => rpc::ask(&a),
+        "check-swaps" => check::run(&a),
+        "replay" => replay::run(&a),
+        "v4-ids" => pools::v4_ids(&a),
         "tail" => tail::run(&a),
-        "--version" | "version" => println!("evm-shard {}", env!("CARGO_PKG_VERSION")),
+        "--version" | "version" => println!("evm-shard {} ({BUILD})", env!("CARGO_PKG_VERSION")),
         _ => {
             let text = include_str!("main.rs");
             for l in text.lines().skip(2).take_while(|l| l.starts_with("//!")) {

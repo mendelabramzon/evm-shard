@@ -13,6 +13,9 @@ pub const EVM_TX_HEAD: usize = 16;
 /// The `stage` of a transaction heard pending.
 pub const STAGE_PENDING: u8 = 1;
 
+/// cochain's: a line of JSON (what its decoders write: a block's receipts, a joined event).
+pub const EVENT_LINE: u16 = 3;
+
 /// cochain's: a message of a network's gossip, raw -- [`GOSSIP_HEAD`] bytes of header (`net` u64 LE, `topic` u16 LE,
 /// `enc` u8, five bytes zero, `slot` u64 LE), then the message's data.
 pub const GOSSIP: u16 = 4;

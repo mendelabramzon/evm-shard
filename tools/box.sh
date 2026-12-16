@@ -10,6 +10,12 @@
 #   tools/box.sh stop NAME         # that container stopped
 #   tools/box.sh ps                # what of evm-shard runs there
 #
+# The service (Ethereum mainnet, deploy/evm-shard-eth.service):
+#   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- built and tested there from its tree alone
+#   tools/box.sh install REV       # that tested binary put in place (/opt/evm-shard/bin), the service restarted
+#   tools/box.sh unit              # the service's user, folders, unit, watch list; enabled and started (once, or again)
+#   tools/box.sh status            # what the service says of itself
+#
 # Everything runs in containers of the research slice (~/bin/rrun there: capped CPU and memory, below the live
 # services). The machine is named in tools/box.env (not in the repository):
 #   BOX=user@host        SSH="ssh -o BatchMode=yes ..."        DIR=scratch/evm-shard (under the home directory there)
@@ -45,15 +51,84 @@ flock -w 1800 9 || { echo "box: another build holds the tree" >&2; exit 1; }
 REMOTE
 }
 
+# a release: the tree of HEAD, built and tested there, its binary's checksum written beside it only if every test passed
+release() {
+    git diff --quiet HEAD -- || die "the working tree has changes: a release is a commit"
+    git fetch -q origin main || die "GitHub's main was not fetched"
+    git merge-base --is-ancestor HEAD origin/main || die "HEAD is not on GitHub's main: push it first"
+    rev=$(git rev-parse --short=12 HEAD)
+    $SSH "$BOX" "rm -rf $DIR/build/$rev && mkdir -p $DIR/build/$rev"
+    git archive --format=tar HEAD | $SSH "$BOX" "tar -x -C $DIR/build/$rev -f -"
+    $SSH "$BOX" "sh -eu -s -- $DIR $IMAGE $rev" <<'REMOTE'
+dir=$1; image=$2; rev=$3
+cd "$HOME/$dir"
+exec 9>build.lock
+flock -w 1800 9 || { echo "box: another build holds the tree" >&2; exit 1; }
+cd "build/$rev"
+rc=0
+~/bin/rrun --rm --name "evm-shard-release-$$" -m 3g --cpus 2 --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never -e RUSTFLAGS='-C target-cpu=x86-64-v3' -e EVM_SHARD_REV="$rev" \
+    -v "$PWD:/w" -v "$HOME/$dir/cargo:/cargo" -w /w "$image" sh -ec '
+        nice -n 10 cargo build --release -j 2
+        nice -n 10 cargo test --release -j 2
+        ./target/release/evm-shard --version' >build.log 2>&1 || rc=$?
+grep -E '^(error|warning: unused|test result)|FAILED|panicked|^evm-shard ' build.log || true
+[ "$rc" = 0 ] || { echo "box: the build or its tests failed: $HOME/$dir/build/$rev/build.log" >&2; exit 1; }
+case "$(./target/release/evm-shard --version)" in *"($rev)") ;; *) echo "box: the binary does not say $rev" >&2; exit 1 ;; esac
+sha256sum target/release/evm-shard | cut -d' ' -f1 >release.ok
+echo "release $rev: sha256 $(cat release.ok), every test passed"
+REMOTE
+}
+
+# the binary of a tested release put in place, and the service (if it is there) restarted on it
+install_rev() {
+    rev=$1; name "$rev"
+    $SSH "$BOX" "sh -eu -s -- $DIR $rev" <<'REMOTE'
+dir=$1; rev=$2
+b="$HOME/$dir/build/$rev"
+[ -f "$b/release.ok" ] || { echo "box: no tested build of $rev: tools/box.sh release" >&2; exit 1; }
+[ "$(sha256sum "$b/target/release/evm-shard" | cut -d' ' -f1)" = "$(cat "$b/release.ok")" ] || { echo "box: the binary is not the one tested" >&2; exit 1; }
+sudo install -D -m 0755 "$b/target/release/evm-shard" "/opt/evm-shard/bin/evm-shard-$rev"
+sudo ln -sfn "evm-shard-$rev" /opt/evm-shard/bin/evm-shard.new
+sudo mv -T /opt/evm-shard/bin/evm-shard.new /opt/evm-shard/bin/evm-shard
+/opt/evm-shard/bin/evm-shard --version
+if systemctl cat evm-shard-eth.service >/dev/null 2>&1; then sudo systemctl restart evm-shard-eth.service && echo "evm-shard-eth restarted"; fi
+REMOTE
+}
+
+# the service: its user, folders, unit and watch list -- what is there already is left as it is, but for the unit and
+# the watch list, which are the repository's
+unit() {
+    $SSH "$BOX" "mkdir -p $DIR/deploy"
+    rsync -a -e "$SSH" deploy/ data/pools-ethereum.txt "${BOX}:$DIR/deploy/"
+    $SSH "$BOX" "sh -eu -s -- $DIR" <<'REMOTE'
+dir=$1
+d="$HOME/$dir/deploy"
+[ -x /opt/evm-shard/bin/evm-shard ] || { echo "box: no binary in place: tools/box.sh install REV" >&2; exit 1; }
+getent passwd evm-shard >/dev/null || sudo useradd --system --no-create-home --home-dir /var/lib/evm-shard --shell /usr/sbin/nologin evm-shard
+sudo install -m 0644 "$d/evm-shard.tmpfiles" /etc/tmpfiles.d/evm-shard.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/evm-shard.conf
+sudo install -D -m 0644 "$d/pools-ethereum.txt" /etc/evm-shard/pools-eth.txt
+sudo install -d -m 0750 -o evm-shard -g evm-shard /var/lib/evm-shard
+sudo install -m 0644 "$d/evm-shard-eth.service" /etc/systemd/system/evm-shard-eth.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now evm-shard-eth.service
+systemctl is-active evm-shard-eth.service
+REMOTE
+}
+
 # the built binary there: `how` is what docker run is told of its life (--rm -i, or -d with a name)
 binary_there() {
     how=$1; shift
-    $SSH "$BOX" "sh -eu -s -- $DIR $IMAGE '$how'$(quoted "$@")" <<'REMOTE'
+    $SSH "$BOX" "HOSTNET=${HOSTNET:-} sh -eu -s -- $DIR $IMAGE '$how'$(quoted "$@")" <<'REMOTE'
 dir=$1; image=$2; how=$3; shift 3
 cd "$HOME/$dir"
 [ -x src/evm-shard/target/release/evm-shard ] || { echo "box: no binary there: tools/box.sh build" >&2; exit 1; }
 # (cochain's rings, where the box has them: read only -- a reader never touches a ring but to load from it)
 rings=; [ -d /dev/shm/cochain ] && rings="-v /dev/shm/cochain:/rings:ro"
+[ -d /dev/shm/evm-shard ] && rings="$rings -v /dev/shm/evm-shard:/shard:ro"
+# HOSTNET=1: the host's network (to reach the service's door on 127.0.0.1)
+[ "${HOSTNET:-}" = 1 ] && rings="$rings --network host"
 # shellcheck disable=SC2086
 ~/bin/rrun $how $rings -m 2g --cpus 1.5 --user "$(id -u):$(id -g)" -e HOME=/tmp \
     -v "$PWD/src/evm-shard/target/release:/bin-shard:ro" -v "$PWD/out:/out" -w /out "$image" "$@"
@@ -71,6 +146,10 @@ start)
     binary_there "-d --rm --name evm-shard-$n" sh -c 'exec "$@" >"/out/$0.log" 2>&1' "$n" /bin-shard/evm-shard "$@" ;;
 log) n=${1:-}; name "$n"; lines=${2:-40}; name "$lines"; $SSH "$BOX" "tail -n $lines $DIR/out/$n.log" ;;
 stop) n=${1:-}; name "$n"; $SSH "$BOX" "docker stop evm-shard-$n" ;;
-ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Status}}'" ;;
+ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Status}}'; systemctl is-active evm-shard-eth.service 2>/dev/null | sed 's/^/evm-shard-eth.service\t/'" ;;
+release) release ;;
+install) install_rev "${1:-}" ;;
+unit) unit ;;
+status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo" ;;
 *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

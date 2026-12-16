@@ -40,6 +40,11 @@ pub const WAIT: Duration = Duration::from_secs(15);
 /// proof.
 pub fn account(p: &mut Peer, root: &[u8; 32], key: &[u8; 32]) -> Result<(Option<Account>, usize), Miss> {
     let run = p.account_range(root, key, key, 4096, WAIT)?;
+    account_in(root, key, &run)
+}
+
+/// What an `AccountRange` asked for one account (`key`) proves of it in the state under `root`.
+pub fn account_in(root: &[u8; 32], key: &[u8; 32], run: &shard_net::snap::Run) -> Result<(Option<Account>, usize), Miss> {
     if run.proof.is_empty() {
         return Err(Miss::NoState);
     }
@@ -55,14 +60,29 @@ pub fn account(p: &mut Peer, root: &[u8; 32], key: &[u8; 32]) -> Result<(Option<
 /// its header says its access list hashes to) that block's access list -- all asked at once: one round trip.
 #[allow(clippy::type_complexity)]
 pub fn block(p: &mut Peer, root: &[u8; 32], keys: &[[u8; 32]], list: Option<([u8; 32], [u8; 32])>) -> Result<(Vec<(Option<Account>, usize)>, Option<Vec<u8>>), Miss> {
+    let answers = ask_block(p, root, keys, list.map(|(b, _)| b))?;
+    read_block(root, keys, list, answers)
+}
+
+/// [`block`]'s questions, asked and their answers waited for, as they came: what a session runs.
+pub fn ask_block(p: &mut Peer, root: &[u8; 32], keys: &[[u8; 32]], list: Option<[u8; 32]>) -> Result<Vec<Vec<u8>>, Fail> {
     let mut pending = Vec::with_capacity(keys.len() + 1);
-    if let Some((block, _)) = &list {
+    if let Some(block) = &list {
         pending.push(p.begin_access_lists(&[*block])?);
     }
     for key in keys {
         pending.push(p.begin_account_range(root, key, key, 4096)?);
     }
-    let mut answers = p.finish(&pending, WAIT)?.into_iter();
+    p.finish(&pending, WAIT)
+}
+
+/// [`block`]'s answers checked: what the asker does with what a session brought.
+#[allow(clippy::type_complexity)]
+pub fn read_block(root: &[u8; 32], keys: &[[u8; 32]], list: Option<([u8; 32], [u8; 32])>, answers: Vec<Vec<u8>>) -> Result<(Vec<(Option<Account>, usize)>, Option<Vec<u8>>), Miss> {
+    if answers.len() != keys.len() + list.is_some() as usize {
+        return Err(Miss::Bad("answers that are not the questions"));
+    }
+    let mut answers = answers.into_iter();
     let raw = match &list {
         None => None,
         Some((_, want)) => {

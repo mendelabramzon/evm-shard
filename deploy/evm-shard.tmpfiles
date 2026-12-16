@@ -1,0 +1,2 @@
+# evm-shard's ring and status: in memory, readable by whoever reads cochain's rings
+d /dev/shm/evm-shard 0755 evm-shard evm-shard -

@@ -30,6 +30,8 @@ pub struct Trie {
     free: Vec<u32>,
     root: u32,
     len: usize,
+    /// Built by [`Trie::from_sorted`] and not changed since: every subtree lies in one run of the nodes.
+    fresh: bool,
 }
 
 impl Default for Trie {
@@ -40,7 +42,87 @@ impl Default for Trie {
 
 impl Trie {
     pub fn new() -> Trie {
-        Trie { slots: vec![Slot { kind: Kind::Free, link: None }], free: Vec::new(), root: 0, len: 0 }
+        Trie { slots: vec![Slot { kind: Kind::Free, link: None }], free: Vec::new(), root: 0, len: 0, fresh: false }
+    }
+
+    /// A trie of `leaves` -- keys of one length, rising, none twice, no value empty (else `None`) -- built at once
+    /// instead of a key at a time. Each node is placed after the nodes below it, so every subtree lies in one run of
+    /// nodes: [`Trie::root_parallel`] hashes them on threads of their own.
+    pub fn from_sorted(leaves: Vec<(Box<[u8]>, Box<[u8]>)>) -> Option<Trie> {
+        let len = leaves.first().map_or(0, |(k, _)| k.len());
+        let ok = len > 0 || leaves.is_empty();
+        if !ok || leaves.iter().any(|(k, v)| k.len() != len || v.is_empty()) || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return None;
+        }
+        let mut t = Trie::new();
+        t.len = leaves.len();
+        t.slots.reserve(leaves.len() * 3 / 2 + 1);
+        let mut items: Vec<Option<(Box<[u8]>, Box<[u8]>)>> = leaves.into_iter().map(Some).collect();
+        t.root = t.build(&mut items, 0);
+        t.fresh = true;
+        Some(t)
+    }
+
+    fn build(&mut self, items: &mut [Option<(Box<[u8]>, Box<[u8]>)>], depth: usize) -> u32 {
+        let key = |items: &[Option<(Box<[u8]>, Box<[u8]>)>], i: usize| -> Box<[u8]> { items[i].as_ref().unwrap().0.clone() };
+        match items.len() {
+            0 => 0,
+            1 => {
+                let (key, value) = items[0].take().unwrap();
+                self.alloc(Kind::Leaf { key, value })
+            }
+            n => {
+                let (first, last) = (key(items, 0), key(items, n - 1));
+                let c = common(&first, &last, depth);
+                let d = depth + c;
+                let (mut kids, mut i) = ([0u32; 16], 0);
+                while i < n {
+                    let nib = at(&items[i].as_ref().unwrap().0, d);
+                    let mut j = i + 1;
+                    while j < n && at(&items[j].as_ref().unwrap().0, d) == nib {
+                        j += 1;
+                    }
+                    kids[nib as usize] = self.build(&mut items[i..j], d + 1);
+                    i = j;
+                }
+                let fork = self.alloc(Kind::Branch { kids });
+                if c == 0 {
+                    fork
+                } else {
+                    self.alloc(Kind::Ext { path: span(&first, depth, depth + c), child: fork })
+                }
+            }
+        }
+    }
+
+    /// [`Trie::root`], the subtrees below the first branch hashed on threads of their own -- for a trie fresh from
+    /// [`Trie::from_sorted`] and large enough to be worth it; any other: [`Trie::root`].
+    pub fn root_parallel(&mut self) -> [u8; 32] {
+        if !self.fresh || self.len < 50_000 || !self.free.is_empty() {
+            return self.root();
+        }
+        let (mut top, mut depth) = (self.root, 0usize);
+        if let Kind::Ext { path, child } = &self.slots[top as usize].kind {
+            (top, depth) = (*child, path.len());
+        }
+        let Kind::Branch { kids } = &self.slots[top as usize].kind else { return self.root() };
+        // each child's subtree: the run that ends at the child (placed last) and begins after the one before it
+        let mut ends: Vec<u32> = kids.iter().copied().filter(|k| *k != 0).collect();
+        ends.sort_unstable();
+        let mut runs: Vec<(u32, &mut [Slot])> = Vec::with_capacity(ends.len());
+        let (mut rest, mut at_) = (&mut self.slots[1..], 1u32);
+        for end in ends {
+            let (run, tail) = rest.split_at_mut((end + 1 - at_) as usize);
+            runs.push((at_, run));
+            (rest, at_) = (tail, end + 1);
+        }
+        std::thread::scope(|s| {
+            for (base, run) in runs {
+                let last = base + run.len() as u32 - 1;
+                s.spawn(move || link_in(run, base, last, depth + 1));
+            }
+        });
+        self.root()
     }
 
     /// How many keys it holds.
@@ -108,6 +190,7 @@ impl Trie {
     /// anything changed.
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> bool {
         assert!(!value.is_empty(), "a trie holds no empty value");
+        self.fresh = false;
         let (root, changed) = self.put(self.root, key, 0, value);
         self.root = root;
         changed
@@ -185,6 +268,7 @@ impl Trie {
 
     /// Removes `key`. Returns whether the trie held it.
     pub fn remove(&mut self, key: &[u8]) -> bool {
+        self.fresh = false;
         let (root, changed) = self.cut(self.root, key, 0);
         self.root = root;
         changed
@@ -507,6 +591,36 @@ impl Trie {
     }
 }
 
+/// The name of `node` (standing `depth` nibbles down) in a run of nodes that begins at `base` and holds the whole
+/// subtree below it: worked out, and remembered, as [`Trie::link`] does.
+fn link_in(run: &mut [Slot], base: u32, node: u32, depth: usize) -> Link {
+    let i = (node - base) as usize;
+    if let Some(l) = &run[i].link {
+        return l.clone();
+    }
+    let rlp = match &run[i].kind {
+        Kind::Free => unreachable!("a freed node is named by nobody"),
+        Kind::Leaf { key, value } => leaf(&tail(key, depth), value),
+        Kind::Ext { path, child } => {
+            let (path, child) = (path.clone(), *child);
+            let below = link_in(run, base, child, depth + path.len());
+            ext(&path, &below)
+        }
+        Kind::Branch { kids } => {
+            let (kids, mut links): ([u32; 16], [Link; 16]) = (*kids, Default::default());
+            for (n, k) in kids.iter().enumerate() {
+                if *k != 0 {
+                    links[n] = link_in(run, base, *k, depth + 1);
+                }
+            }
+            branch(&links)
+        }
+    };
+    let l = Link::of(rlp);
+    run[i].link = Some(l.clone());
+    l
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +690,40 @@ mod tests {
             }
             assert_eq!((t.len(), t.nodes(), t.root()), (0, 0, EMPTY_ROOT));
         }
+    }
+
+    #[test]
+    fn a_trie_built_at_once_is_the_trie_built_a_key_at_a_time() {
+        let mut rng = Rng(9);
+        for n in [0usize, 1, 2, 17, 3_000, 70_000] {
+            let mut kv: Vec<(Vec<u8>, Vec<u8>)> = (0..n).map(|_| (rng.key().to_vec(), rng.value())).collect();
+            kv.sort();
+            kv.dedup_by(|a, b| a.0 == b.0);
+            let mut one = Trie::new();
+            for (k, v) in &kv {
+                one.insert(k, v);
+            }
+            let leaves: Vec<(Box<[u8]>, Box<[u8]>)> = kv.iter().map(|(k, v)| (k.clone().into_boxed_slice(), v.clone().into_boxed_slice())).collect();
+            let mut at_once = Trie::from_sorted(leaves.clone()).unwrap();
+            assert_eq!((at_once.len(), at_once.nodes()), (one.len(), one.nodes()), "n {n}");
+            assert_eq!(at_once.root_parallel(), one.root(), "n {n}");
+            assert_eq!(Trie::from_sorted(leaves).unwrap().root(), one.root(), "n {n}: and hashed on one thread");
+            // and it goes on as any trie: changed, removed from, its root the root of its keys
+            if n > 2 {
+                let (k, _) = kv[n / 2].clone();
+                assert!(at_once.remove(&k) && one.remove(&k));
+                at_once.insert(&kv[0].0, b"changed");
+                one.insert(&kv[0].0, b"changed");
+                assert_eq!(at_once.root_parallel(), one.root());
+            }
+        }
+        // what it refuses: out of order, a key twice, keys of two lengths, an empty value
+        let l = |k: &[u8], v: &[u8]| (Box::from(k), Box::from(v));
+        assert!(Trie::from_sorted(vec![l(&[2, 0], b"a"), l(&[1, 0], b"b")]).is_none());
+        assert!(Trie::from_sorted(vec![l(&[1, 0], b"a"), l(&[1, 0], b"b")]).is_none());
+        assert!(Trie::from_sorted(vec![l(&[1, 0], b"a"), l(&[1, 0, 0], b"b")]).is_none());
+        assert!(Trie::from_sorted(vec![l(&[1, 0], b"")]).is_none());
+        assert_eq!(Trie::from_sorted(Vec::new()).unwrap().root(), EMPTY_ROOT);
     }
 
     #[test]

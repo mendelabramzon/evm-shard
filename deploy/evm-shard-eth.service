@@ -1,0 +1,48 @@
+# evm-shard on the Tokyo box: Ethereum mainnet, the watch list of /etc/evm-shard/pools-eth.txt.
+# Installed by tools/box.sh unit; the binary by tools/box.sh install REV (a tested build of a pushed commit).
+[Unit]
+Description=evm-shard eth: the Uniswap v3/v4 pools of stablecoins, ETH and BTC on Ethereum, held whole and kept true block after block
+Documentation=https://github.com/mendelabramzon/evm-shard/blob/main/docs/interface.md
+After=network-online.target cochain-beacon.service
+Wants=network-online.target
+
+[Service]
+User=evm-shard
+Group=evm-shard
+Slice=cochain.slice
+ExecStart=/opt/evm-shard/bin/evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --sessions 3 \
+    --peers /var/lib/evm-shard/peers-eth.txt --remember /var/lib/evm-shard/peers-eth.txt \
+    --contracts /etc/evm-shard/pools-eth.txt --heads /dev/shm/cochain/beacon.ring \
+    --ring /dev/shm/evm-shard/eth.ring --ring-mb 64 --status /dev/shm/evm-shard/eth.status \
+    --snapshot /var/lib/evm-shard/eth.snap --snapshot-every 600 --rpc 127.0.0.1:8547
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+MemoryMax=1500M
+TasksMax=64
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StateDirectory=evm-shard
+StateDirectoryMode=0750
+ReadWritePaths=/dev/shm/evm-shard
+
+[Install]
+WantedBy=multi-user.target

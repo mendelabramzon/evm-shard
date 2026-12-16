@@ -29,7 +29,7 @@ struct Request {
 }
 
 /// The JSON value at the head of `s` (after spaces): the value as written, and what follows it.
-fn value(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn value(s: &str) -> Option<(&str, &str)> {
     let s = s.trim_start();
     let b = s.as_bytes();
     let end = match *b.first()? {
@@ -64,7 +64,7 @@ fn value(s: &str) -> Option<(&str, &str)> {
 }
 
 /// What `"key":` is followed by at the top of the object `body`.
-fn member<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn member<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     let mut rest = body.trim_start().strip_prefix('{')?;
     loop {
         let (k, after) = value(rest)?;
@@ -234,6 +234,32 @@ pub fn serve(addr: &str, held: Arc<RwLock<Held>>) {
             });
         }
     });
+}
+
+/// The elements of a JSON array, each as written.
+pub(crate) fn elements(list: &str) -> Vec<&str> {
+    let (mut out, mut rest) = (Vec::new(), list.trim_start().strip_prefix('[').unwrap_or(""));
+    while let Some((v, after)) = value(rest) {
+        if v.starts_with(']') {
+            break;
+        }
+        out.push(v);
+        rest = after.trim_start().strip_prefix(',').unwrap_or(after);
+    }
+    out
+}
+
+/// One question at a door: the result as written, or the error's words. `params`: each as JSON.
+pub fn call(addr: &str, method: &str, params: &[String]) -> Result<String, String> {
+    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
+    let mut s = TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+    s.write_all(format!("POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
+    let (answer, _) = body_of(&mut s, &mut Vec::new()).ok_or_else(|| format!("{addr}: no answer"))?;
+    match member(&answer, "result") {
+        Some(r) => Ok(r.to_string()),
+        None => Err(member(&answer, "error").unwrap_or(&answer).to_string()),
+    }
 }
 
 /// `evm-shard ask --rpc ADDR --method M [--param P ..]`: one question at the door, its answer printed.

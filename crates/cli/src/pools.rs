@@ -220,6 +220,55 @@ pub fn run(a: &Args) {
     peer.leave();
 }
 
+/// `evm-shard v4-ids --rpc ADDR --ids FILE --tokens FILE [--majors FILE --only-majors] [--known FILE]`: v4 pools whose
+/// keys are not on the grid `pools` tries -- a hooks contract, a fee of its own -- found from their ids, which
+/// whoever saw them created has (cochain keeps them: a line a pool, `chain id currency0 currency1`). A pool of two
+/// listed tokens is taken if the node's door says the PoolManager holds it (its first word is not zero). Its fee is
+/// read from that word. Each found is printed as a `v4:ID=name` line (`--out FILE`: written there).
+pub fn v4_ids(a: &Args) {
+    let door = a.get("--rpc").unwrap_or("127.0.0.1:8547");
+    let file = a.get("--ids").unwrap_or_else(|| crate::die("--ids FILE: v4 pools by id (chain, id, currency0, currency1)"));
+    let mut tokens = tokens_of(a.get("--tokens").unwrap_or_else(|| crate::die("--tokens FILE")), false);
+    if let Some(majors) = a.get("--majors") {
+        let majors = tokens_of(majors, true);
+        tokens.retain(|t| !majors.iter().any(|m| m.address == t.address));
+        tokens.extend(majors);
+    }
+    let only_majors = a.has("--only-majors");
+    let known = a.get("--known").map(|f| std::fs::read_to_string(f).unwrap_or_else(|e| crate::die(&format!("{f}: {e}")))).unwrap_or_default().to_ascii_lowercase();
+    let chain = a.num("--network", 1).to_string();
+    let manager = format!("\"0x{V4_POOL_MANAGER}\"");
+    let (mut asked, mut found, mut out) = (0, 0, Vec::new());
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+    for l in text.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 4 || f[0] != chain {
+            continue;
+        }
+        let (Some(id), Some(c0), Some(c1)) = (unhex::<32>(f[1]), unhex::<20>(f[2]), unhex::<20>(f[3])) else { continue };
+        let (Some(t0), Some(t1)) = (tokens.iter().find(|t| t.address == c0), tokens.iter().find(|t| t.address == c1)) else { continue };
+        if (only_majors && !t0.major && !t1.major) || known.contains(&hex(&id)) {
+            continue;
+        }
+        asked += 1;
+        let slot = format!("\"0x{}\"", hex(&v4_state(&id, 6)));
+        let Ok(word) = crate::rpc::call(door, "eth_getStorageAt", &[manager.clone(), slot]) else { continue };
+        let Some(w) = unhex::<32>(word.trim_matches('"').trim_start_matches("0x")) else { continue };
+        if w == [0u8; 32] {
+            continue;
+        }
+        found += 1;
+        // the first word: price (160 bits), tick (24), the protocol's fee (24), the pool's fee (24)
+        let fee = u32::from_be_bytes([0, w[3], w[4], w[5]]);
+        out.push(format!("v4:{}=v4-{}-{}-{fee}-k{}", hex(&id), t0.symbol, t1.symbol, hex(&id[..4])));
+    }
+    println!("{asked} pools of two listed tokens asked of the door; {found} held");
+    match a.get("--out") {
+        Some(p) => std::fs::write(p, out.join("\n") + "\n").unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))),
+        None => println!("{}", out.join("\n")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

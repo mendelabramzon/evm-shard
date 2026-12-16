@@ -105,7 +105,9 @@ fn bad(why: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string())
 }
 
-/// Reads the state a file holds (of `chain`). Every contract's storage is rebuilt and held to its own root.
+/// Reads the state a file holds (of `chain`). Every contract's storage is rebuilt and held to its own root: the
+/// slots read first, the file's own hash checked, then the tries built at once and hashed on threads (the largest
+/// contracts' subtrees on threads of their own).
 pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
     let mut f = Reading { r: BufReader::with_capacity(1 << 20, std::fs::File::open(path)?), h: Keccak::new() };
     if f.take(MAGIC.len())? != MAGIC {
@@ -115,7 +117,8 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
         return Err(bad("the state of another chain"));
     }
     let (number, hash, state_root, n) = (f.u64()?, f.arr()?, f.arr()?, u32::from_le_bytes(f.arr()?));
-    let (mut contracts, mut broken) = (Vec::with_capacity(n as usize), 0);
+    type Leaves = Vec<(Box<[u8]>, Box<[u8]>)>;
+    let mut read: Vec<(Contract, Leaves)> = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let mut c = Contract::new(f.arr()?);
         let nonce = f.u64()?;
@@ -127,26 +130,56 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
             return Err(bad("a contract's code larger than any"));
         }
         c.code = f.take(code_len)?;
-        for _ in 0..f.u64()? {
-            let key: [u8; 32] = f.arr()?;
+        let count = f.u64()?;
+        if count > 1 << 32 {
+            return Err(bad("more slots than any contract has"));
+        }
+        let mut leaves: Leaves = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let key = f.take(32)?.into_boxed_slice();
             let len = f.arr::<1>()?[0] as usize;
-            let value = f.take(len)?;
-            if value.is_empty() {
-                return Err(bad("a slot without a value"));
-            }
-            c.storage.insert(&key, &value);
+            leaves.push((key, f.take(len)?.into_boxed_slice()));
         }
-        if c.storage.root() == c.account.storage_root {
-            contracts.push(c);
-        } else {
-            broken += 1;
-        }
+        read.push((c, leaves));
     }
     let digest = f.h.digest();
     let mut said = [0u8; 32];
     f.r.read_exact(&mut said)?;
     if said != digest {
         return Err(bad("the file does not end in its own hash: cut short, or changed"));
+    }
+    // the tries: the largest first, each on whichever thread is free (and then back in the file's order)
+    let mut read: Vec<(usize, (Contract, Leaves))> = read.into_iter().enumerate().collect();
+    read.sort_by_key(|(_, (_, l))| std::cmp::Reverse(l.len()));
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
+    let (next, out) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Vec::with_capacity(read.len())));
+    let work: Vec<std::sync::Mutex<Option<(usize, (Contract, Leaves))>>> = read.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = work.get(i) else { break };
+                let (at, (mut c, leaves)) = slot.lock().unwrap().take().unwrap();
+                let held = match shard_trie::Trie::from_sorted(leaves) {
+                    Some(mut t) => {
+                        let ok = t.root_parallel() == c.account.storage_root;
+                        c.storage = t;
+                        ok
+                    }
+                    None => false,
+                };
+                out.lock().unwrap().push((at, c, held));
+            });
+        }
+    });
+    let (mut contracts, mut broken, mut out) = (Vec::new(), 0, out.into_inner().unwrap());
+    out.sort_by_key(|(at, _, _)| *at);
+    for (_, c, held) in out {
+        if held {
+            contracts.push(c);
+        } else {
+            broken += 1;
+        }
     }
     Ok(Loaded { number, hash, state_root, contracts, broken })
 }
