@@ -235,27 +235,22 @@ impl Def {
         c.slot(&map_slot(&int_word(position as i64), &self.bitmap))
     }
 
-    /// The tick spacing: known, or found from the bitmap -- the spacing that makes every tick it marks (up to 512 of
-    /// them) one that holds liquidity. None: no tick in use (an empty pool: looked at again when next asked), or no
-    /// spacing fits.
+    /// The tick spacing: known, or found from the bitmap -- the spacing that makes every tick it marks one that holds
+    /// liquidity. None: no tick in use (an empty pool: looked at again when next asked), or no spacing fits.
     pub fn spacing(&self, c: &Contract) -> Option<i32> {
         if let Some(s) = self.spacing.get() {
             return Some(*s);
         }
         let mut marked = Vec::new();
-        'words: for position in -(MAX_TICK >> 8) - 1..=(MAX_TICK >> 8) + 1 {
+        for position in -(MAX_TICK >> 8) - 1..=(MAX_TICK >> 8) + 1 {
             let w = self.bitmap(c, position);
-            for bit in set_bits(&w) {
-                marked.push(position * 256 + bit as i32);
-                if marked.len() == 512 {
-                    break 'words;
-                }
-            }
+            marked.extend(set_bits(&w).into_iter().map(|bit| position * 256 + bit as i32));
         }
         if marked.is_empty() {
             return None;
         }
-        // (a wrong spacing fails at its first or second mark: the search is cheap however far it goes)
+        // (a wrong spacing fails at its first marks: the search is cheap however far it goes; the one taken is held
+        // to every mark)
         let fits = |s: i32| marked.iter().all(|m| m.checked_mul(s).is_some_and(|t| t.abs() <= MAX_TICK && self.tick(c, t).0 != 0));
         let found = [1, 10, 60, 200, 2, 5, 20, 50, 100].into_iter().chain(1..=MAX_SPACING).find(|s| fits(*s));
         if let Some(s) = found {
@@ -448,6 +443,16 @@ pub fn root_at(t: i32) -> f64 {
     (t as f64 * 1.0001f64.ln() / 2.0).exp()
 }
 
+/// A tick's root, taken as the price's own where they differ by no more than a float's error of them (a price
+/// exactly at a tick is at it, not a hair to either side).
+fn snap(tick_root: f64, root: f64) -> f64 {
+    if (tick_root - root).abs() <= root * 1e-12 {
+        root
+    } else {
+        tick_root
+    }
+}
+
 /// What moving a pool's price by `bp` basis points takes: up, the token1 paid in; down, the token0 paid in (raw
 /// units), the price walked across the ticks in use (`ticks`: in order, with their net liquidity) as a swap would.
 pub fn depth(root: f64, tick: i32, liquidity: u128, ticks: &[(i32, i128)], bp: f64, up: bool) -> f64 {
@@ -458,7 +463,7 @@ pub fn depth(root: f64, tick: i32, liquidity: u128, ticks: &[(i32, i128)], bp: f
     if up {
         let target = root * (1.0 + bp / 1e4).sqrt();
         for (t, net) in ticks.iter().filter(|(t, _)| *t > tick) {
-            let next = root_at(*t).max(at);
+            let next = snap(root_at(*t), at).max(at);
             if next >= target {
                 break;
             }
@@ -470,7 +475,7 @@ pub fn depth(root: f64, tick: i32, liquidity: u128, ticks: &[(i32, i128)], bp: f
     } else {
         let target = root * (1.0 - bp / 1e4).max(0.0).sqrt();
         for (t, net) in ticks.iter().rev().filter(|(t, _)| *t <= tick) {
-            let next = root_at(*t).min(at);
+            let next = snap(root_at(*t), at).min(at);
             if next <= target {
                 break;
             }
@@ -524,10 +529,12 @@ pub fn snapshot(a: &crate::args::Args) {
             x128(&s.fee_growth1)
         );
         if one.is_some() {
-            let width: i32 = a.num("--width", 2000) as i32;
-            let ticks = d.ticks_between(c, s.tick - width, s.tick + width);
-            let gross: Vec<String> = ticks.iter().take(40).map(|(t, net)| format!("{t}:{net}")).collect();
-            println!("  {} ticks in use within {width} ticks: {}{}", ticks.len(), gross.join(" "), if ticks.len() > 40 { " .." } else { "" });
+            let width = a.num("--width", 2000).min(2 * MAX_TICK as u64) as i32;
+            let reach = width.max(110 + d.spacing(c).unwrap_or(1).min(MAX_SPACING));
+            let ticks = d.ticks_between(c, s.tick.saturating_sub(reach), s.tick.saturating_add(reach));
+            let shown: Vec<&(i32, i128)> = ticks.iter().filter(|(t, _)| t.abs_diff(s.tick) <= width as u32).collect();
+            let gross: Vec<String> = shown.iter().take(40).map(|(t, net)| format!("{t}:{net}")).collect();
+            println!("  {} ticks in use within {width} ticks: {}{}", shown.len(), gross.join(" "), if shown.len() > 40 { " .." } else { "" });
             for bp in [1.0, 5.0, 25.0, 100.0] {
                 let (up, down) = (depth(root, s.tick, s.liquidity, &ticks, bp, true), depth(root, s.tick, s.liquidity, &ticks, bp, false));
                 let whole = |raw: f64, d: Option<i32>| d.map_or(format!("{raw:.3e} raw"), |d| format!("{:.2}", raw / 10f64.powi(d)));
@@ -670,6 +677,23 @@ mod tests {
             c.set_slot(&map_slot(&int_word(*t as i64), &d.ticks), &info);
         }
         assert_eq!(d.spacing(&c), Some(10));
+        // spacing 10 with ticks m and 10m in use for 512 m's: spacing 1 fits the first 512 marks, not all of them
+        let e = Def::of_line(&format!("v4:{}=v4-ETH-USDC-500-k66666666", hex(&[0x66u8; 32])), &manager, &tokens(), &|_| None).unwrap();
+        let mut c2 = Contract::new(manager);
+        for i in 0..512i32 {
+            for t in [-6000 + 10 * i, 10 * (-6000 + 10 * i)] {
+                let comp = t / 10;
+                let (position, bit) = (comp >> 8, (comp & 255) as usize);
+                let at = map_slot(&int_word(position as i64), &e.bitmap);
+                let mut w = c2.slot(&at);
+                w[31 - bit / 8] |= 1 << (bit % 8);
+                c2.set_slot(&at, &w);
+                let mut info = [0u8; 32];
+                info[31] = 1;
+                c2.set_slot(&map_slot(&int_word(t as i64), &e.ticks), &info);
+            }
+        }
+        assert_eq!(e.spacing(&c2), Some(10));
         // a pool by a name two pools have is not found by it
         let p = Pools::of_list(&format!("v4:{}=v4-ETH-USDC-500-kaaaa\nv4:{}=v4-ETH-USDC-500-kaaaa\n", hex(&[1u8; 32]), hex(&[2u8; 32])), manager, &tokens(), &|_| None);
         assert_eq!(p.defs.len(), 2);

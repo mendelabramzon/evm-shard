@@ -12,7 +12,8 @@
 #
 # The service (Ethereum mainnet, deploy/evm-shard-eth.service):
 #   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- built and tested there from its tree alone
-#   tools/box.sh install REV       # that tested binary put in place (/opt/evm-shard/bin), the service restarted
+#   tools/box.sh install REV [lp]  # that tested binary put in place (/opt/evm-shard/bin), the services restarted
+#                                  # (lp: the LP reader alone; the node takes the binary at its next restart)
 #   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
 #   tools/box.sh seed              # the research node's state and the nodes that let it in -> the service's (stopped)
 #   tools/box.sh svc start|stop|restart [lp]   # the node (or, with lp, the LP board's reader)
@@ -91,8 +92,9 @@ REMOTE
 # the binary of a tested release put in place, and the service (if it is there) restarted on it
 install_rev() {
     rev=$1; name "$rev"
-    $SSH "$BOX" "sh -eu -s -- $DIR $rev" <<'REMOTE'
-dir=$1; rev=$2
+    case "${2:-}" in "") only=all ;; lp) only=evm-shard-lp-eth ;; *) die "install REV [lp]: '${2:-}' is not lp" ;; esac
+    $SSH "$BOX" "sh -eu -s -- $DIR $rev $only" <<'REMOTE'
+dir=$1; rev=$2; only=$3
 # under the builds' lock: no release of this revision rebuilds it while it is put in place
 exec 9>"$HOME/$dir/build.lock"
 flock -w 1800 9 || { echo "box: a build holds the lock" >&2; exit 1; }
@@ -105,6 +107,7 @@ sudo mv -T "/opt/evm-shard/bin/evm-shard.new.$$" /opt/evm-shard/bin/evm-shard
 /opt/evm-shard/bin/evm-shard --version
 rc=0
 for u in evm-shard-eth evm-shard-lp-eth; do
+    [ "$only" = all ] || [ "$only" = "$u" ] || continue
     if systemctl cat "$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u.service"; then
         if sudo systemctl restart "$u.service"; then echo "$u restarted"; else echo "box: $u did not restart" >&2; rc=1; fi
     fi
@@ -195,7 +198,7 @@ log) n=${1:-}; name "$n"; lines=${2:-40}; name "$lines"; $SSH "$BOX" "tail -n $l
 stop) n=${1:-}; name "$n"; $SSH "$BOX" "docker stop evm-shard-$n" ;;
 ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Status}}'; systemctl is-active evm-shard-eth.service 2>/dev/null | sed 's/^/evm-shard-eth.service\t/'" ;;
 release) release ;;
-install) install_rev "${1:-}" ;;
+install) install_rev "${1:-}" "${2:-}" ;;
 unit) unit ;;
 seed) seed ;;
 svc)

@@ -48,8 +48,9 @@ each pool is (its tokens, their decimals, its tick spacing) and what its words w
 * **Dollars.**
   * USDC counts as one dollar. Every other token is priced through its deepest pool with a token that already has a
     price.
-  * A move is costed at 450,000 gas, at the base fee plus 0.1 gwei.
-  * A position's dollars a day at `--size-usd` = size × (fees − loss) − moves × the cost of a move.
+  * A move costs 450,000 gas, at the base fee of the block it was made in plus 0.1 gwei. It also costs a swap of half
+    the position at the pool's own fee, because a position out of range is all one token.
+  * A position's dollars a day at `--size-usd` = size × (fees − loss) − moves × (gas + that swap).
   * The board ranks pools by their best position's dollars a day over the last 24 hours. On cochain's perps board,
     the last day was the best guide to the next.
 * **Evidence.** For each pool the board gives:
@@ -66,17 +67,25 @@ at, block, hash, since (the first block it read), window_h (hours in the 24-hour
 eth_usd, btc_usd, base_fee_gwei, gas_per_move, move_usd, size_usd,
 priced_off_peg: tokens priced more than 2x away from their peg (wrong decimals or a thin pool),
 pools: best first, each:
-  key, name, v4, fee, spacing, token0 and token1 (symbol, address, decimals, usd), price (token1 a token0), tick,
-  liquidity, tvl_1pct_usd (what the liquidity within 1% of the price is worth), lp_fee, protocol_fee,
+  key, name, v4, fee, spacing, token0 and token1 (symbol, address, decimals, usd), tokens_proved (by the pool's code
+  or id; a pool only named by its tokens' symbols has its returns but no dollars), price (token1 a token0), tick,
+  liquidity, liquidity_usd_1pct (the liquidity in range at the price, valued as if it stood across 1% either side:
+  where it ends sooner there is less -- the door's shard_pool walks the ticks), lp_fee, protocol_fee,
   h24 and h1:
-    hours, changes, fees_usd and volume_usd (fees: the growth times the liquidity in range before each block;
-    volume: fees over the fee), fee_full_bp_day and lvr_full_bp_day (the whole range), vol_day_pct,
-    bands: each half_width_bp, fee_bp_day, lvr_bp_day, net_bp_day, moves_day, blocks_in_range, usd_day,
-    best (the band with the most usd_day), counters_from (block, fee_growth0, fee_growth1)
+    hours (the time this pool was followed in the window), changes, fees_usd and volume_usd (fees: the growth times
+    the liquidity in range before each block; volume: fees over the rate its liquidity keeps -- null where that rate
+    is not known: no fee, or a fee its hooks set swap by swap), fee_full_bp_day and lvr_full_bp_day (the whole
+    range), vol_day_pct,
+    bands: each half_width_bp, fee_bp_day, lvr_bp_day, net_bp_day, moves_day, gas_usd_day, rebalance_usd_day,
+    in_range (the share of the pool's changes the position was in range for), usd_day,
+    best (the band with the most usd_day), counters_from (block, fee_growth0, fee_growth1), counters_continuous
+    (false: the pool was begun again in the window -- the counters' difference then holds growth not credited)
   counters: holder, slots, block, fee_growth0, fee_growth1 (now)
 ```
 
-Every figure is per day. A window shorter than its length is scaled up: `hours` says how long it really was.
+Every figure is per day: a window's sums over the time the pool was followed in it (`hours`), scaled to 24 hours.
+The 24-hour window is the hours from the start of the hour 24 hours ago (24 to 25 hours); the 1-hour window likewise
+the last hour and the one going on.
 
 ## Its files (`--out`)
 
@@ -87,22 +96,30 @@ Every figure is per day. A window shorter than its length is scaled up: `hours` 
   * the liquidity;
   * the counters at the hour's start and end, with their blocks;
   * for each width: fees and loss over the position's value, blocks in range, and moves.
-* `state.tsv`: the checkpoint, rewritten every minute and at every hour's end. It holds the last block read, each
-  pool's last words, each position's centre, and the hours still open. A restart continues from it: it reads the
-  ring's blocks after that point.
+* `state.tsv`: the checkpoint, rewritten every minute, and at every hour's end before the day's files (so that a
+  stop between them loses nothing). It holds the last block read, each pool's last words, positions' centres, when
+  it came in, the hours still open and the last 26 hours ended. A restart continues from it: it reads the ring's
+  blocks after that point. A day's file is written whole each time: the rows already in it are kept, the hours held
+  here put over them.
 
-A short gap in the ring loses nothing: a pool's counters after the gap show what it earned across it. After ten
-minutes or more with nothing read, earnings across the gap are not credited to any hour. A counter that goes
-backwards means the chain switched branch: the reader starts that pool again from there.
+A short gap in the ring loses nothing: a pool's counters after the gap show what it earned across it (where the
+ring did not say every block, the pools' words are asked of the node's door). After ten minutes or more with nothing
+read, earnings across the gap are not credited to any hour, the time is not covered, and every position is centred
+again. A counter that goes backwards means the chain took a block back: the fall is taken with its sign, so the
+fees stay the counters' own difference. The first block after a writer began lists every pool it holds: one it no
+longer holds is let go, one new is begun from its words there.
 
 ## What it does not say
 
 * The arbitrage loss is computed from the pool's own price block by block, not from an outside price. It counts no
   moves within a block, and none the pool has not followed yet.
+* A block the chain took back is undone in the fees (the counters' fall), not in the positions' paths: its moves and
+  loss stay counted. That is a block or two a day; the node's own undo (sprint E4) will take them back whole. Across
+  a stretch of blocks the ring did not say, a position is judged by its ends.
 * A position is assumed small next to the pool's liquidity. A large one would earn less per unit, because its own
   liquidity lowers what each unit is paid.
-* A move costs gas only. The model includes no swap to rebalance the two tokens, and assumes the move is made at
-  the first block out of range. That is an upper bound on time in range.
+* A move is assumed to be made at the first block out of range, so time in range is an upper bound. Its swap is
+  costed at the pool's fee, with no price impact.
 * Fees a v4 pool's hooks take for themselves do not reach the counters, so they are not in these figures. Hooks
   that change a swap's fee are covered, because the counters show what was paid.
 * A pool whose tokens were not proved has no dollar figures. Its fees and loss in basis points still stand.

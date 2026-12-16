@@ -17,8 +17,9 @@
 //!   it took and the loss it bore while in range, over what a unit of liquidity there is worth (at its centre; the
 //!   whole range at the price of each block), how often it had to be moved, and the gas the moves took at their own
 //!   blocks' base fees. A width narrower than the pool's tick spacing allows is not weighed. A move: 450,000 gas at
-//!   the block's base fee and 0.1 gwei more. Dollars: the pools' own prices (USDC is a dollar; every other token is
-//!   priced through its deepest pool with a token already priced).
+//!   the block's base fee and 0.1 gwei more, and half the position swapped back at the pool's own fee (out of range
+//!   a position is all one token). Dollars: the pools' own prices (USDC is a dollar; every other token is priced
+//!   through its deepest pool with a token already priced).
 //! * **What was followed.** Every stretch between two blocks followed one after the other is time covered, in the
 //!   hour it fell in; a day's figures are the window's sums over the time it covered. Where the ring did not say
 //!   every block in between (the reader started, the ring ran over, the node's state is not where the reader's is),
@@ -81,6 +82,8 @@ pub(crate) struct Info {
     pub(crate) spacing: Option<i32>,
     pub(crate) t0: Option<Tok>,
     pub(crate) t1: Option<Tok>,
+    /// Its tokens proved (by its code or its id), not only named: only then are they priced in dollars.
+    pub(crate) proved: bool,
 }
 
 /// A pool's words as last read.
@@ -106,6 +109,17 @@ impl Last {
     fn same(&self, o: &Last) -> bool {
         (self.sqrt, self.liquidity, self.fg0, self.fg1) == (o.sqrt, o.liquidity, o.fg0, o.fg1)
     }
+
+    /// The rate a swap paying in token0 (`zero_for_one`) or token1 is charged in all, protocol included, as a
+    /// fraction: v3's protocol part is taken out of its fee, v4's is charged with it (`p + l - p*l`, in millionths).
+    fn swap_rate(&self, v4: bool, zero_for_one: bool) -> f64 {
+        let l = self.lp_fee as u64;
+        if !v4 {
+            return l as f64 / 1e6;
+        }
+        let p = (if zero_for_one { self.protocol_fee & 0xfff } else { self.protocol_fee >> 12 }) as u64;
+        (p + l - p * l / 1_000_000) as f64 / 1e6
+    }
 }
 
 /// A position of one width in one hour: the fees it took and the loss it bore, each over the value of a unit of its
@@ -117,6 +131,9 @@ struct Band {
     inside: u32,
     moves: u32,
     gas_eth: f64,
+    /// What the moves' swaps (half the position back into the other token, at the pool's fee then) cost, as a share
+    /// of the position.
+    swap: f64,
 }
 
 /// A pool's hour.
@@ -163,6 +180,11 @@ pub(crate) fn w32(s: &str) -> Option<[u8; 32]> {
     (h.len() <= 64).then(|| unhex(&format!("{h:0>64}")))?
 }
 
+/// A word as this reader writes one: 64 hex digits, no fewer (a field cut short is no zero).
+fn word(s: &str) -> Option<[u8; 32]> {
+    (s.len() == 64).then(|| unhex(s))?
+}
+
 /// A counter's growth from `a` to `b`, with its sign (a counter that fell: the chain took a block back), in units.
 fn growth(b: &[u8; 32], a: &[u8; 32]) -> f64 {
     let d = sub(b, a);
@@ -178,8 +200,10 @@ fn growth(b: &[u8; 32], a: &[u8; 32]) -> f64 {
 fn kept_rate(lp_fee: u32, protocol_fee: u32, v4: bool, zero_for_one: bool) -> f64 {
     let fee = lp_fee as f64 / 1e6;
     if v4 {
-        let p = (if zero_for_one { protocol_fee & 0xfff } else { protocol_fee >> 12 }) as f64 / 1e6;
-        fee * (1.0 - p)
+        // the swap's fee is p + l - p*l/10^6 millionths, the protocol's part p of the amount: the liquidity keeps
+        // l - p*l/10^6
+        let (p, l) = ((if zero_for_one { protocol_fee & 0xfff } else { protocol_fee >> 12 }) as u64, lp_fee as u64);
+        (l - p * l / 1_000_000) as f64 / 1e6
     } else {
         let n = if zero_for_one { protocol_fee % 16 } else { protocol_fee >> 4 };
         if n == 0 {
@@ -203,7 +227,7 @@ impl Hour {
         let mut h = Hour::HEAD.to_string();
         for b in BANDS {
             let w = if b == 0.0 { "full".to_string() } else { format!("{b}") };
-            let _ = write!(h, "\tfee_{w}\tlvr_{w}\tinside_{w}\tmoves_{w}\tgas_eth_{w}");
+            let _ = write!(h, "\tfee_{w}\tlvr_{w}\tinside_{w}\tmoves_{w}\tgas_eth_{w}\tswap_{w}");
         }
         h
     }
@@ -240,7 +264,7 @@ impl Hour {
             hex(&self.fg1_close)
         );
         for b in &self.bands {
-            let _ = write!(o, "\t{:e}\t{:e}\t{}\t{}\t{:e}", b.fee, b.lvr, b.inside, b.moves, b.gas_eth);
+            let _ = write!(o, "\t{:e}\t{:e}\t{}\t{}\t{:e}\t{:e}", b.fee, b.lvr, b.inside, b.moves, b.gas_eth, b.swap);
         }
         o
     }
@@ -248,9 +272,12 @@ impl Hour {
     /// A row read back: the hour and its pool's key.
     fn read(line: &str) -> Option<(String, Hour)> {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != Hour::FIXED + 5 * NB {
-            return None;
-        }
+        // six columns a width (five before the swaps' cost was kept: none)
+        let per = match f.len() {
+            n if n == Hour::FIXED + 6 * NB => 6,
+            n if n == Hour::FIXED + 5 * NB => 5,
+            _ => return None,
+        };
         let x = |i: usize| f[i].parse::<f64>().ok();
         let n = |i: usize| f[i].parse::<u64>().ok();
         let mut h = Hour {
@@ -276,16 +303,20 @@ impl Hour {
             lp_fee: f[20].parse().ok()?,
             protocol_fee: f[21].parse().ok()?,
             block_open: n(22)?,
-            fg0_open: w32(f[23])?,
-            fg1_open: w32(f[24])?,
+            fg0_open: word(f[23])?,
+            fg1_open: word(f[24])?,
             block_close: n(25)?,
-            fg0_close: w32(f[26])?,
-            fg1_close: w32(f[27])?,
+            fg0_close: word(f[26])?,
+            fg1_close: word(f[27])?,
             bands: [Band::default(); NB],
         };
         for (i, b) in h.bands.iter_mut().enumerate() {
-            let at = Hour::FIXED + 5 * i;
-            *b = Band { fee: x(at)?, lvr: x(at + 1)?, inside: f[at + 2].parse().ok()?, moves: f[at + 3].parse().ok()?, gas_eth: x(at + 4)? };
+            let at = Hour::FIXED + per * i;
+            *b = Band { fee: x(at)?, lvr: x(at + 1)?, inside: f[at + 2].parse().ok()?, moves: f[at + 3].parse().ok()?, gas_eth: x(at + 4)?, swap: if per == 6 { x(at + 5)? } else { 0.0 } };
+        }
+        let finite = [h.fee0, h.fee1, h.fee_value1, h.lvr1, h.var, h.root_open, h.root_close, h.root_high, h.root_low, h.l_sum, h.fees0, h.fees1, h.vol0, h.vol1].iter().all(|v| v.is_finite()) && h.bands.iter().all(|b| [b.fee, b.lvr, b.gas_eth, b.swap].iter().all(|v| v.is_finite()));
+        if !finite || h.start % 3600 != 0 {
+            return None;
         }
         Some((f[1].to_string(), h))
     }
@@ -311,9 +342,9 @@ fn within(root: f64, center: f64, bp: f64) -> bool {
 }
 
 /// Whether a position of that half-width can be made in a pool of that tick spacing (a tick is about a basis point:
-/// the narrowest position is one spacing wide).
+/// the narrowest position is one spacing wide). A spacing not known: the whole range only.
 fn feasible(bp: f64, spacing: Option<i32>) -> bool {
-    bp == 0.0 || spacing.is_none_or(|s| 2.0 * bp >= s as f64)
+    bp == 0.0 || spacing.is_some_and(|s| 2.0 * bp >= s as f64)
 }
 
 fn hour_of(t: u64) -> u64 {
@@ -343,6 +374,13 @@ struct Book {
     since: u64,
     /// Days whose file is to be written again (an hour of theirs ended, or a write failed).
     dirty: BTreeSet<String>,
+    /// When each pool's words were first taken (its time is covered from then on), and when they were last begun
+    /// again (its counters' difference across that is not all credited).
+    born: HashMap<String, u64>,
+    rebased: HashMap<String, u64>,
+    /// Why the reader is to be brought to the door's state (asked again until the door answers).
+    owed: Option<String>,
+    chain: u64,
     records: u64,
     begun_again: u64,
     resyncs: u64,
@@ -358,20 +396,30 @@ pub(crate) fn key_of(holder: &[u8; 20], id: &[u8; 32]) -> String {
 
 impl Book {
     /// A pool's words after a block (or as the door says them now): what it earned since its last, and what its
-    /// positions did, into its hour -- or, not `credit`ed, begun from.
+    /// positions did, into the hour kept open -- or, not `credit`ed, begun from. Words older than those held are
+    /// passed over (a pool begun from the door's newer words while older blocks are still read).
     fn take(&mut self, key: &str, new: Last, credit: bool, base_fee: u64) {
         let Some(last) = self.last.get(key).cloned() else {
+            self.born.entry(key.to_string()).or_insert(new.time);
             self.centers.insert(key.to_string(), [new.root(); NB]);
             self.last.insert(key.to_string(), new);
             return;
         };
+        if new.block < last.block {
+            return;
+        }
         if new.same(&last) {
+            // (its fees' settings alone may have changed: said in its hour, no move made of it)
+            if let Some(h) = self.open.get_mut(key) {
+                (h.lp_fee, h.protocol_fee) = (new.lp_fee, new.protocol_fee);
+            }
             self.last.insert(key.to_string(), new);
             return;
         }
         let (r0, r1) = (last.root(), new.root());
         if !credit || r0 <= 0.0 || r1 <= 0.0 {
             self.begun_again += 1;
+            self.rebased.insert(key.to_string(), new.time);
             self.centers.insert(key.to_string(), [r1; NB]);
             self.last.insert(key.to_string(), new);
             return;
@@ -379,7 +427,8 @@ impl Book {
         self.records += 1;
         let info = self.infos.get(key);
         let (spacing, v4) = (info.and_then(|i| i.spacing), info.is_some_and(|i| i.v4));
-        let h = self.open.entry(key.to_string()).or_insert_with(|| Hour::open(hour_of(new.time), &last));
+        let hour = self.hour;
+        let h = self.open.entry(key.to_string()).or_insert_with(|| Hour::open(hour, &last));
         let (f0, f1) = (growth(&new.fg0, &last.fg0), growth(&new.fg1, &last.fg1));
         let mid = (r0 * r1).sqrt();
         let value1 = f1 + f0 * r0 * r1;
@@ -414,6 +463,8 @@ impl Book {
         h.protocol_fee = new.protocol_fee;
         (h.block_close, h.fg0_close, h.fg1_close) = (new.block, new.fg0, new.fg1);
         // each position: in range across the block, it took the fees and bore the loss; out of it, moved to the price
+        // (its gas at this block's base fee, its swap -- half of it, the token it was left holding paid in -- at the
+        // pool's fee before the block)
         let centers = self.centers.entry(key.to_string()).or_insert([r0; NB]);
         let gas_eth = GAS_PER_MOVE * (base_fee as f64 + TIP_WEI) / 1e18;
         for (i, bp) in BANDS.iter().enumerate() {
@@ -438,67 +489,135 @@ impl Book {
                 b.lvr += lvr1 / v;
                 b.inside += 1;
             } else {
+                // left above: all token1, paid in (one for zero); below: all token0
+                let up = r1 > c;
                 b.moves += 1;
                 b.gas_eth += gas_eth;
+                b.swap += 0.5 * last.swap_rate(v4, !up);
                 centers[i] = r1;
             }
         }
         self.last.insert(key.to_string(), new);
     }
 
-    /// The chain's time from `from` to `to` followed: covered, in the hours it falls in.
-    fn covered(&mut self, from: u64, to: u64) {
-        let mut t = from;
-        while t < to {
-            let end = (hour_of(t) + 3600).min(to);
-            *self.cover.entry(hour_of(t)).or_default() += (end - t) as f64;
-            t = end;
+    /// Seconds of the chain's time followed, in the hour kept open (what was earned across them is credited to it).
+    fn covered(&mut self, seconds: u64) {
+        if seconds > 0 {
+            *self.cover.entry(self.hour).or_default() += seconds as f64;
         }
         while self.cover.len() as u64 > KEEP_HOURS + 1 {
             self.cover.pop_first();
         }
     }
 
+    /// Every position centred on its pool's price now (after a stretch not followed: where they would have stood is
+    /// not known).
+    fn recenter(&mut self) {
+        for (k, l) in &self.last {
+            self.centers.insert(k.clone(), [l.root(); NB]);
+        }
+    }
+
+    /// A pool let go (its writer no longer holds it): its words and positions forgotten, its hours kept.
+    fn retire(&mut self, key: &str) {
+        self.last.remove(key);
+        self.centers.remove(key);
+        self.born.remove(key);
+        self.rebased.remove(key);
+        self.infos.remove(key);
+    }
+
     /// The hour every state from now on is of has begun: the hours before it end, and their days' files are due.
     fn ended(&mut self, start: u64) {
+        if self.hour != 0 {
+            self.dirty.insert(day_of(self.hour));
+        }
         for (key, h) in self.open.drain() {
             self.dirty.insert(day_of(h.start));
             let q = self.closed.entry(key).or_default();
             q.retain(|x| x.start != h.start);
             q.push_back(h);
         }
+        // (an hour of a day whose file is still to be written is kept until it is)
         let oldest = start.saturating_sub(KEEP_HOURS * 3600);
+        let dirty = &self.dirty;
         for q in self.closed.values_mut() {
-            while q.front().is_some_and(|h| h.start < oldest) {
-                q.pop_front();
-            }
+            q.retain(|h| h.start >= oldest || dirty.contains(&day_of(h.start)));
         }
         self.closed.retain(|_, q| !q.is_empty());
         self.hour = start;
     }
 
-    /// The days' files due, written whole from the hours kept (each its rows, then the time its hours covered).
+    /// The days' files due, written whole: the rows already in them (and lines they hold that this reader does not
+    /// read) kept, the hours kept here put over them -- a day's file never loses a row.
     fn write_days(&mut self, out: &Path) {
         let dir = out.join("hours");
         let _ = std::fs::create_dir_all(&dir);
         for day in std::mem::take(&mut self.dirty) {
-            let mut rows: Vec<(u64, &String, &Hour)> = self.closed.iter().flat_map(|(k, q)| q.iter().filter(|h| day_of(h.start) == day).map(move |h| (h.start, k, h))).collect();
-            rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            let path = dir.join(format!("{day}.tsv"));
+            let mut rows: BTreeMap<(u64, String), String> = BTreeMap::new();
+            let mut foreign: Vec<String> = Vec::new();
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for l in text.lines().skip(1) {
+                    match Hour::read(l) {
+                        Some((k, h)) => {
+                            rows.insert((h.start, k), l.to_string());
+                        }
+                        None if !l.trim().is_empty() => foreign.push(l.to_string()),
+                        None => {}
+                    }
+                }
+            }
+            for (k, q) in &self.closed {
+                for h in q.iter().filter(|h| day_of(h.start) == day) {
+                    rows.insert((h.start, k.clone()), h.row(k));
+                }
+            }
             let mut text = Hour::head() + "\n";
-            for (_, k, h) in rows {
-                text.push_str(&h.row(k));
+            for l in rows.values().chain(foreign.iter()) {
+                text.push_str(l);
                 text.push('\n');
             }
-            let mut cover = String::from("hour\tseconds\n");
-            for (h, s) in self.cover.iter().filter(|(h, _)| day_of(**h) == day && **h < self.hour) {
-                let _ = writeln!(cover, "{h}\t{s}");
+            let cover_path = dir.join(format!("{day}.cover.tsv"));
+            let mut cover: BTreeMap<u64, f64> = BTreeMap::new();
+            if let Ok(t) = std::fs::read_to_string(&cover_path) {
+                for l in t.lines().skip(1) {
+                    if let Some((h, s)) = l.split_once('\t') {
+                        if let (Ok(h), Ok(s)) = (h.parse::<u64>(), s.parse::<f64>()) {
+                            cover.insert(h, s);
+                        }
+                    }
+                }
             }
-            let wrote = put(&dir.join(format!("{day}.tsv")), &text).and_then(|_| put(&dir.join(format!("{day}.cover.tsv")), &cover));
-            if let Err(e) = wrote {
+            for (h, s) in self.cover.iter().filter(|(h, _)| day_of(**h) == day && **h < self.hour) {
+                cover.insert(*h, *s);
+            }
+            let mut ctext = String::from("hour\tseconds\n");
+            for (h, s) in &cover {
+                let _ = writeln!(ctext, "{h}\t{s}");
+            }
+            if let Err(e) = put(&path, &text).and_then(|_| put(&cover_path, &ctext)) {
                 eprintln!("lp: the hours of {day}: {e}: written again at the next hour's end");
                 self.dirty.insert(day);
             }
         }
+    }
+
+    /// The seconds of a window (from `from`) that a pool was followed for: the time covered since it came in.
+    fn followed(&self, key: &str, from: u64) -> f64 {
+        let born = self.born.get(key).copied().unwrap_or(0);
+        self.cover
+            .range(from..)
+            .map(|(h, s)| {
+                if born <= *h {
+                    *s
+                } else if born < h + 3600 {
+                    s * ((h + 3600 - born) as f64 / 3600.0)
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f64>()
     }
 }
 
@@ -524,11 +643,12 @@ fn day_of(t: u64) -> String {
     format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// A JSON string's text (its escapes undone).
+/// A JSON string's text (its escapes undone, a surrogate pair made one character).
 fn text_of(v: &str) -> String {
     let s = v.trim();
     let s = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(s);
-    let (mut o, mut it) = (String::with_capacity(s.len()), s.chars());
+    let (mut o, mut it) = (String::with_capacity(s.len()), s.chars().peekable());
+    let hex4 = |it: &mut std::iter::Peekable<std::str::Chars>| -> Option<u32> { u32::from_str_radix(&it.by_ref().take(4).collect::<String>(), 16).ok() };
     while let Some(c) = it.next() {
         if c != '\\' {
             o.push(c);
@@ -538,9 +658,29 @@ fn text_of(v: &str) -> String {
             Some('n') => o.push('\n'),
             Some('t') => o.push('\t'),
             Some('r') => o.push('\r'),
+            Some('b') => o.push('\u{8}'),
+            Some('f') => o.push('\u{c}'),
             Some('u') => {
-                let h: String = it.by_ref().take(4).collect();
-                o.push(u32::from_str_radix(&h, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+                let hi = hex4(&mut it);
+                let c = match hi {
+                    Some(h @ 0xd800..=0xdbff) => {
+                        let mut look = it.clone();
+                        if look.next() == Some('\\') && look.next() == Some('u') {
+                            match hex4(&mut look) {
+                                Some(lo @ 0xdc00..=0xdfff) => {
+                                    it = look;
+                                    char::from_u32(0x10000 + ((h - 0xd800) << 10) + (lo - 0xdc00))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Some(h) => char::from_u32(h),
+                    None => None,
+                };
+                o.push(c.unwrap_or('\u{fffd}'));
             }
             Some(c) => o.push(c),
             None => {}
@@ -576,6 +716,7 @@ pub(crate) fn ask_pools(door: &str) -> Result<(u64, [u8; 32], u64, Vec<(Info, La
             spacing: member(p, "spacing").and_then(|f| f.parse().ok()).filter(|s| *s >= 1),
             t0: token(member(p, "token0")),
             t1: token(member(p, "token1")),
+            proved: member(p, "tokens_proved") == Some("true"),
         };
         let (Some(sqrt), Some(fg0), Some(fg1)) = (member(p, "sqrtPriceX96").and_then(|x| unhex(x.trim_matches('"'))), s(member(p, "feeGrowthGlobal0X128")).and_then(|x| w32(&x)), s(member(p, "feeGrowthGlobal1X128")).and_then(|x| w32(&x))) else { continue };
         let last = Last {
@@ -594,19 +735,24 @@ pub(crate) fn ask_pools(door: &str) -> Result<(u64, [u8; 32], u64, Vec<(Info, La
     Ok((block, hash, time, out))
 }
 
-/// The pools of the door now: kept, as the door names them (a pool it no longer names is let go; one new to it is
-/// begun from its words there); the words of those held are left to the ring.
-fn name_pools(b: &mut Book, pools: Vec<(Info, Last)>) {
-    let named: std::collections::HashSet<String> = pools.iter().map(|(i, _)| i.key.clone()).collect();
-    b.infos.retain(|k, _| named.contains(k));
-    b.last.retain(|k, _| named.contains(k));
-    b.centers.retain(|k, _| named.contains(k));
+/// What the door says each pool is, taken (a pool new to the reader begun from its words there); none let go -- the
+/// ring's own listings say which pools its writer holds as the reader goes through them.
+fn describe_pools(b: &mut Book, pools: Vec<(Info, Last)>) {
     for (info, last) in pools {
         if !b.last.contains_key(&info.key) {
-            b.centers.insert(info.key.clone(), [last.root(); NB]);
-            b.last.insert(info.key.clone(), last);
+            b.take(&info.key, last, false, 0);
         }
         b.infos.insert(info.key.clone(), info);
+    }
+}
+
+/// The pools of the door now, the reader brought to them: kept as the door names them (one it no longer names is let
+/// go).
+fn name_pools(b: &mut Book, pools: &[(Info, Last)]) {
+    let named: std::collections::HashSet<&String> = pools.iter().map(|(i, _)| &i.key).collect();
+    let gone: Vec<String> = b.last.keys().chain(b.infos.keys()).filter(|k| !named.contains(k)).cloned().collect();
+    for k in gone {
+        b.retire(&k);
     }
 }
 
@@ -617,7 +763,7 @@ fn resync(b: &mut Book, door: &str, why: &str) -> bool {
         Ok(x) if !x.3.is_empty() => x,
         Ok(_) => return false,
         Err(e) => {
-            eprintln!("lp: {why}: the door did not say the pools ({e}): asked again at the next block");
+            eprintln!("lp: {why}: the door did not say the pools ({e}): asked again");
             return false;
         }
     };
@@ -626,41 +772,49 @@ fn resync(b: &mut Book, door: &str, why: &str) -> bool {
     }
     let short = b.time != 0 && time - b.time < LONG_GAP_S;
     println!("lp: {why}: brought to the door's block {block} ({}), the words since block {} {}", crate::hex::short(&hash), b.block, if short { "taken" } else { "begun from (too long ago to tell when they were earned)" });
-    if b.hour != 0 && hour_of(time) > b.hour {
+    if b.hour == 0 {
+        b.hour = hour_of(time);
+    }
+    if hour_of(time) > b.hour {
         b.ended(hour_of(time));
     }
     if short {
-        b.covered(b.time, time);
+        b.covered(time - b.time);
     }
     if b.since == 0 {
         b.since = time;
     }
-    if b.hour == 0 {
-        b.hour = hour_of(time);
-    }
+    name_pools(b, &pools);
     let base_fee = b.base_fee;
-    let mut keep: Vec<(Info, Last)> = Vec::new();
     for (info, last) in pools {
-        if b.last.contains_key(&info.key) {
-            b.take(&info.key, last.clone(), short, base_fee);
-        }
-        keep.push((info, last));
+        let key = info.key.clone();
+        b.infos.insert(key.clone(), info);
+        b.take(&key, last, short, base_fee);
     }
-    name_pools(b, keep);
+    if !short {
+        b.recenter();
+    }
     (b.block, b.hash, b.time) = (block, hash, time);
     b.resyncs += 1;
+    b.owed = None;
     true
 }
 
-/// The checkpoint: the reader's state, each pool's last words and positions' centres, the time covered, the hours
-/// going on and the hours kept, the days to be written; its last line says it is whole.
+/// The checkpoint: the reader's state, each pool's last words, positions' centres and times, the time covered, the
+/// hours going on and the hours kept, the days to be written; its last line says it is whole.
 fn save(b: &Book, out: &Path) {
-    let mut o = format!("B\t{}\t{}\t{}\t{}\t{}\t{}\n", b.block, hex(&b.hash), b.time, b.since, b.hour, b.base_fee);
+    let mut o = format!("B\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", b.block, hex(&b.hash), b.time, b.since, b.hour, b.base_fee, b.chain);
     for (k, l) in &b.last {
         let _ = writeln!(o, "S\t{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", l.block, l.time, hex(&l.sqrt), l.tick, l.liquidity, hex(&l.fg0), hex(&l.fg1), l.lp_fee, l.protocol_fee);
     }
     for (k, c) in &b.centers {
         let _ = writeln!(o, "C\t{k}\t{}", c.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join("\t"));
+    }
+    for (k, t) in &b.born {
+        let _ = writeln!(o, "P\t{k}\t{t}");
+    }
+    for (k, t) in &b.rebased {
+        let _ = writeln!(o, "X\t{k}\t{t}");
     }
     for (h, s) in &b.cover {
         let _ = writeln!(o, "V\t{h}\t{s:e}");
@@ -683,12 +837,12 @@ fn save(b: &Book, out: &Path) {
     }
 }
 
-/// The checkpoint read back: None if there is none, or it is not whole (it ends in its `E` line) or a line of it does
-/// not read.
-fn load(out: &Path) -> Option<Book> {
+/// The checkpoint read back (of `chain`): None if there is none, it is not whole (one `E` line, its last), or a line of
+/// it does not read.
+fn load(out: &Path, chain: u64) -> Option<Book> {
     let text = std::fs::read_to_string(out.join("state.tsv")).ok()?;
-    if !text.ends_with("E\n") {
-        eprintln!("lp: {}: not whole (no end line): not taken", out.join("state.tsv").display());
+    if !text.ends_with("\nE\n") || text.matches("\nE\n").count() != 1 {
+        eprintln!("lp: {}: not whole (one end line, its last): not taken", out.join("state.tsv").display());
         return None;
     }
     let mut b = Book::default();
@@ -697,41 +851,62 @@ fn load(out: &Path) -> Option<Book> {
         let (tag, rest) = l.split_once('\t').unwrap_or((l, ""));
         let f: Vec<&str> = rest.split('\t').collect();
         match tag {
-            "B" if f.len() == 6 => {
-                let (Some(block), Some(hash), Some(time), Some(since), Some(hour), Some(fee)) = (f[0].parse().ok(), w32(f[1]), f[2].parse().ok(), f[3].parse().ok(), f[4].parse().ok(), f[5].parse().ok()) else { return None };
-                (b.block, b.hash, b.time, b.since, b.hour, b.base_fee) = (block, hash, time, since, hour, fee);
-                had = block > 0;
+            // (a checkpoint of seven fields says its chain; one of six was Ethereum's)
+            "B" if f.len() == 6 || f.len() == 7 => {
+                let (Some(block), Some(hash), Some(time), Some(since), Some(hour), Some(fee)) = (f[0].parse().ok(), word(f[1]), f[2].parse().ok(), f[3].parse().ok(), f[4].parse().ok(), f[5].parse().ok()) else { return None };
+                let of = if f.len() == 7 { f[6].parse().ok()? } else { 1 };
+                if of != chain {
+                    eprintln!("lp: the checkpoint is of chain {of}, not {chain}: not taken");
+                    return None;
+                }
+                (b.block, b.hash, b.time, b.since, b.hour, b.base_fee, b.chain) = (block, hash, time, since, hour, fee, of);
+                had = block > 0 && hour % 3600 == 0;
             }
             "S" if f.len() == 10 => {
                 let last = (|| {
                     Some(Last {
                         block: f[1].parse().ok()?,
                         time: f[2].parse().ok()?,
-                        sqrt: unhex(f[3])?,
+                        sqrt: (f[3].len() == 40).then(|| unhex(f[3]))??,
                         tick: f[4].parse().ok()?,
                         liquidity: f[5].parse().ok()?,
-                        fg0: w32(f[6])?,
-                        fg1: w32(f[7])?,
+                        fg0: word(f[6])?,
+                        fg1: word(f[7])?,
                         lp_fee: f[8].parse().ok()?,
                         protocol_fee: f[9].parse().ok()?,
                     })
                 })()?;
-                b.last.insert(f[0].to_string(), last);
+                if b.last.insert(f[0].to_string(), last).is_some() {
+                    return None;
+                }
             }
             "C" if f.len() == 1 + NB => {
-                let c: Vec<f64> = f[1..].iter().filter_map(|x| x.parse().ok()).collect();
+                let c: Vec<f64> = f[1..].iter().filter_map(|x| x.parse().ok()).filter(|x: &f64| x.is_finite()).collect();
                 b.centers.insert(f[0].to_string(), c.try_into().ok()?);
             }
+            "P" if f.len() == 2 => {
+                b.born.insert(f[0].to_string(), f[1].parse().ok()?);
+            }
+            "X" if f.len() == 2 => {
+                b.rebased.insert(f[0].to_string(), f[1].parse().ok()?);
+            }
             "V" if f.len() == 2 => {
-                b.cover.insert(f[0].parse().ok()?, f[1].parse().ok()?);
+                let s: f64 = f[1].parse().ok().filter(|s: &f64| s.is_finite() && *s >= 0.0)?;
+                b.cover.insert(f[0].parse().ok()?, s);
             }
             "H" => {
                 let (k, h) = Hour::read(rest)?;
-                b.open.insert(k, h);
+                if b.open.insert(k, h).is_some() {
+                    return None;
+                }
             }
             "R" => {
                 let (k, h) = Hour::read(rest)?;
-                b.closed.entry(k).or_default().push_back(h);
+                let q = b.closed.entry(k).or_default();
+                if q.iter().any(|x| x.start == h.start) {
+                    return None;
+                }
+                q.push_back(h);
             }
             "D" if f.len() == 1 => {
                 b.dirty.insert(f[0].to_string());
@@ -742,6 +917,10 @@ fn load(out: &Path) -> Option<Book> {
     }
     for q in b.closed.values_mut() {
         q.make_contiguous().sort_by_key(|h| h.start);
+    }
+    // (a pool's words with no centres, or centres with no words: not this reader's checkpoint)
+    if b.last.keys().any(|k| !b.centers.contains_key(k)) {
+        return None;
     }
     had.then_some(b)
 }
@@ -764,7 +943,9 @@ fn load_hours(b: &mut Book, out: &Path, now: u64) {
             for l in text.lines().skip(1) {
                 if let Some((h, s)) = l.split_once('\t') {
                     if let (Ok(h), Ok(s)) = (h.parse::<u64>(), s.parse::<f64>()) {
-                        b.cover.entry(h).or_insert(s);
+                        if s.is_finite() && s >= 0.0 {
+                            b.cover.entry(h).or_insert(s);
+                        }
                     }
                 }
             }
@@ -776,13 +957,13 @@ fn load_hours(b: &mut Book, out: &Path, now: u64) {
     }
 }
 
-/// Dollars a whole token, from the pools: USDC is a dollar; every other token priced through its deepest pool with a
-/// token already priced.
+/// Dollars a whole token, from the pools whose tokens are proved: USDC is a dollar; every other token priced through
+/// its deepest pool with a token already priced.
 fn dollars(b: &Book) -> HashMap<[u8; 20], f64> {
     let mut px: HashMap<[u8; 20], f64> = HashMap::from([(unhex(USDC).unwrap(), 1.0)]);
     for _ in 0..6 {
         let mut best: HashMap<[u8; 20], (f64, f64)> = HashMap::new();
-        for (k, i) in &b.infos {
+        for (k, i) in b.infos.iter().filter(|(_, i)| i.proved) {
             let (Some(t0), Some(t1), Some(l)) = (&i.t0, &i.t1, b.last.get(k)) else { continue };
             let root = l.root();
             if root <= 0.0 || l.liquidity == 0 {
@@ -819,6 +1000,8 @@ fn dollars(b: &Book) -> HashMap<[u8; 20], f64> {
 
 /// A number as JSON writes one: finite, or null.
 fn n(x: f64) -> String {
+    // (a sum of nothing is -0: written as 0)
+    let x = x + 0.0;
     if x.is_finite() {
         format!("{x:.6e}")
     } else {
@@ -873,6 +1056,7 @@ fn window(hours: &[&Hour]) -> Window {
             a.inside += b.inside;
             a.moves += b.moves;
             a.gas_eth += b.gas_eth;
+            a.swap += b.swap;
         }
     }
     w.from = hours.iter().min_by_key(|h| h.start).map(|h| (h.block_open, h.fg0_open, h.fg1_open));
@@ -903,15 +1087,23 @@ fn board(b: &Book, size_usd: f64) -> String {
         let last_hour: Vec<&Hour> = day.iter().copied().filter(|h| h.start >= hour_from).collect();
         let Some(l) = b.last.get(k) else { continue };
         let (d0, d1) = (info.t0.as_ref().map(|t| t.decimals), info.t1.as_ref().map(|t| t.decimals));
-        let usd_raw = |t: &Option<Tok>| t.as_ref().and_then(|t| px.get(&t.address).map(|p| p / 10f64.powi(t.decimals)));
+        // (dollars only of tokens proved: a pool named, not proved, says its returns but no dollars)
+        let usd_raw = |t: &Option<Tok>| t.as_ref().filter(|_| info.proved).and_then(|t| px.get(&t.address).map(|p| p / 10f64.powi(t.decimals)));
         let (u0, u1) = (usd_raw(&info.t0), usd_raw(&info.t1));
         let root = l.root();
         let price = match (d0, d1) {
             (Some(a), Some(c)) => root * root * 10f64.powi(a - c),
             _ => f64::NAN,
         };
-        let tvl_1pct = u1.map_or(f64::NAN, |u| worth(root, 100.0) * l.liquidity as f64 * u);
-        let said = |w: &Window, seconds: f64| -> (String, f64) {
+        // the liquidity in range at the price, valued as if it stood across 1% either side (what lies there is less
+        // where it ends sooner: the door's `shard_pool` walks the ticks)
+        let liquidity_usd_1pct = u1.map_or(f64::NAN, |u| worth(root, 100.0) * l.liquidity as f64 * u);
+        // volume is the fees over the rate the liquidity keeps: not known where that rate is not (no fee, or a fee
+        // its hooks set swap by swap)
+        let volume_known = l.lp_fee > 0 && !(info.v4 && info.fee & 0x80_0000 != 0);
+        let continuous = |from: u64| b.rebased.get(k).is_none_or(|t| *t < from);
+        let said = |w: &Window, from: u64| -> (String, f64) {
+            let seconds = b.followed(k, from);
             let per_day = if seconds >= 60.0 { 86_400.0 / seconds } else { f64::NAN };
             let usd = |raw0: f64, raw1: f64| match (u0, u1) {
                 (Some(a), Some(c)) => raw0 * a + raw1 * c,
@@ -927,15 +1119,17 @@ fn board(b: &Book, size_usd: f64) -> String {
                 let (fee, lvr, moves) = (x.fee * per_day, x.lvr * per_day, x.moves as f64 * per_day);
                 let in_range = if x.inside + x.moves > 0 { x.inside as f64 / (x.inside + x.moves) as f64 } else { f64::NAN };
                 let gas_usd = if x.moves > 0 { x.gas_eth * per_day * eth } else { 0.0 };
-                let usd_day = size_usd * (fee - lvr) - gas_usd;
+                let swaps_usd = x.swap * per_day * size_usd;
+                let usd_day = size_usd * (fee - lvr) - gas_usd - swaps_usd;
                 let label = if *bp == 0.0 { "\"full\"".to_string() } else { format!("{bp}") };
                 let one = format!(
-                    "{{\"half_width_bp\":{label},\"fee_bp_day\":{},\"lvr_bp_day\":{},\"net_bp_day\":{},\"moves_day\":{},\"gas_usd_day\":{},\"in_range\":{},\"usd_day\":{}}}",
+                    "{{\"half_width_bp\":{label},\"fee_bp_day\":{},\"lvr_bp_day\":{},\"net_bp_day\":{},\"moves_day\":{},\"gas_usd_day\":{},\"rebalance_usd_day\":{},\"in_range\":{},\"usd_day\":{}}}",
                     n(fee * 1e4),
                     n(lvr * 1e4),
                     n((fee - lvr) * 1e4),
                     n(moves),
                     n(gas_usd),
+                    n(swaps_usd),
                     n(in_range),
                     n(usd_day)
                 );
@@ -946,25 +1140,26 @@ fn board(b: &Book, size_usd: f64) -> String {
             }
             let full = &w.bands[NB - 1];
             let (best_usd, best_json) = best.unwrap_or((f64::NEG_INFINITY, "null".to_string()));
-            let from = w.from.map_or("null".to_string(), |(blk, f0, f1)| format!("{{\"block\":{blk},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}}", hex(&f0), hex(&f1)));
+            let from_json = w.from.map_or("null".to_string(), |(blk, f0, f1)| format!("{{\"block\":{blk},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}}", hex(&f0), hex(&f1)));
             (
                 format!(
-                    "{{\"hours\":{},\"changes\":{},\"fees_usd\":{},\"volume_usd\":{},\"fee_full_bp_day\":{},\"lvr_full_bp_day\":{},\"vol_day_pct\":{},\"bands\":[{}],\"best\":{best_json},\"counters_from\":{from}}}",
+                    "{{\"hours\":{},\"changes\":{},\"fees_usd\":{},\"volume_usd\":{},\"fee_full_bp_day\":{},\"lvr_full_bp_day\":{},\"vol_day_pct\":{},\"bands\":[{}],\"best\":{best_json},\"counters_from\":{from_json},\"counters_continuous\":{}}}",
                     n(seconds / 3600.0),
                     w.records,
                     n(usd(w.fees0, w.fees1) * per_day),
-                    n(usd(w.vol0, w.vol1) * per_day),
+                    if volume_known { n(usd(w.vol0, w.vol1) * per_day) } else { "null".to_string() },
                     n(full.fee * per_day * 1e4),
                     n(full.lvr * per_day * 1e4),
                     n((w.var * per_day).sqrt() * 100.0),
-                    bands.join(",")
+                    bands.join(","),
+                    continuous(from)
                 ),
                 best_usd,
             )
         };
-        let (d24, rank_usd) = said(&window(&day), day_s);
-        let (d1h, _) = said(&window(&last_hour), hour_s);
-        let tok = |t: &Option<Tok>| t.as_ref().map_or("null".to_string(), |t| format!("{{\"symbol\":{},\"address\":\"0x{}\",\"decimals\":{},\"usd\":{}}}", quoted(&t.symbol), hex(&t.address), t.decimals, n(px.get(&t.address).copied().unwrap_or(f64::NAN))));
+        let (d24, rank_usd) = said(&window(&day), day_from);
+        let (d1h, _) = said(&window(&last_hour), hour_from);
+        let tok = |t: &Option<Tok>| t.as_ref().map_or("null".to_string(), |t| format!("{{\"symbol\":{},\"address\":\"0x{}\",\"decimals\":{},\"usd\":{}}}", quoted(&t.symbol), hex(&t.address), t.decimals, n(if info.proved { px.get(&t.address).copied().unwrap_or(f64::NAN) } else { f64::NAN })));
         // where the counters lie: a v3 pool's slots 1 and 2, a v4 pool's words one and two after its state's first
         let slots = if info.v4 {
             let s = v4_state(&info.id, 6);
@@ -973,7 +1168,7 @@ fn board(b: &Book, size_usd: f64) -> String {
             "[\"0x1\",\"0x2\"]".to_string()
         };
         let json = format!(
-            "{{\"key\":{},\"name\":{},\"v4\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"price\":{},\"tick\":{},\"liquidity\":\"{}\",\"tvl_1pct_usd\":{},\"lp_fee\":{},\"protocol_fee\":{},\"h24\":{d24},\"h1\":{d1h},\"counters\":{{\"holder\":\"0x{}\",\"slots\":{slots},\"block\":{},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}}}}",
+            "{{\"key\":{},\"name\":{},\"v4\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"tokens_proved\":{},\"price\":{},\"tick\":{},\"liquidity\":\"{}\",\"liquidity_usd_1pct\":{},\"lp_fee\":{},\"protocol_fee\":{},\"h24\":{d24},\"h1\":{d1h},\"counters\":{{\"holder\":\"0x{}\",\"slots\":{slots},\"block\":{},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}}}}",
             quoted(&info.key),
             quoted(&info.name),
             info.v4,
@@ -981,10 +1176,11 @@ fn board(b: &Book, size_usd: f64) -> String {
             info.spacing.map_or("null".to_string(), |s| s.to_string()),
             tok(&info.t0),
             tok(&info.t1),
+            info.proved,
             n(price),
             l.tick,
             l.liquidity,
-            n(tvl_1pct),
+            n(liquidity_usd_1pct),
             l.lp_fee,
             l.protocol_fee,
             hex(&info.holder),
@@ -998,7 +1194,7 @@ fn board(b: &Book, size_usd: f64) -> String {
     // a token the pools price far from what it is pegged to: its decimals, or the pool it was priced through, are not
     // to be taken at their word
     let mut tokens: BTreeMap<String, &Tok> = BTreeMap::new();
-    for i in b.infos.values() {
+    for i in b.infos.values().filter(|i| i.proved) {
         for t in [&i.t0, &i.t1].into_iter().flatten() {
             tokens.insert(hex(&t.address), t);
         }
@@ -1041,32 +1237,49 @@ fn words(p: &rec::Pool, blk: &rec::Block) -> Last {
 }
 
 /// A block read off the ring, its POOL records with it (`whole`: a boundary was read before its first record, so
-/// none of them was missed): taken where it starts from the reader's state, else the door asked.
+/// none of them was missed): taken where it starts from the reader's state, else the door asked. A block whose
+/// records list every pool (the first after a writer began) says which pools its writer holds: one it does not is let
+/// go; one new to the reader is begun from its words there.
 fn on_block(b: &mut Book, blk: &rec::Block, mine: Vec<rec::Pool>, whole: bool, door: &str) {
     if whole && (blk.base_number, blk.base_hash) == (b.block, b.hash) {
-        let long = blk.time.saturating_sub(b.time) >= LONG_GAP_S;
+        // (a block of another branch may carry an earlier time: the reader's time does not go back)
+        let dt = blk.time.saturating_sub(b.time);
+        let long = dt >= LONG_GAP_S;
         if hour_of(blk.time) > b.hour {
             b.ended(hour_of(blk.time));
         }
         if !long {
-            b.covered(b.time, blk.time);
+            b.covered(dt);
         }
         if blk.base_fee > 0 {
             b.base_fee = blk.base_fee;
         }
+        if mine.iter().any(|p| p.flags & rec::POOL_ALL != 0) {
+            let listed: std::collections::HashSet<String> = mine.iter().map(|p| key_of(&p.holder, &p.id)).collect();
+            let gone: Vec<String> = b.last.keys().filter(|k| !listed.contains(*k)).cloned().collect();
+            for k in gone {
+                b.retire(&k);
+            }
+        }
         for p in mine {
             let key = key_of(&p.holder, &p.id);
             if !b.infos.contains_key(&key) {
-                continue; // a pool the door does not name (yet): taken when it does
+                // a pool the door has not described yet: what it is is asked of the door again; its words kept now
+                b.infos.insert(key.clone(), Info { key: key.clone(), name: key.clone(), v4: p.id != [0; 32], holder: p.holder, id: p.id, fee: p.lp_fee, spacing: None, t0: None, t1: None, proved: false });
             }
             b.take(&key, words(&p, blk), !long, blk.base_fee);
         }
-        (b.block, b.hash, b.time) = (blk.number, blk.hash, blk.time);
+        if long {
+            b.recenter();
+        }
+        (b.block, b.hash, b.time) = (blk.number, blk.hash, b.time.max(blk.time));
     } else if blk.number > b.block {
         // a block that does not start from the reader's state (or whose records may not all have been read): the
         // pools' words are the door's
         let why = if whole { format!("block {} starts from block {}, the reader is at block {}", blk.number, blk.base_number, b.block) } else { format!("block {}'s records may not all have been read", blk.number) };
-        resync(b, door, &why);
+        if !resync(b, door, &why) {
+            b.owed = Some(why);
+        }
     }
 }
 
@@ -1084,12 +1297,12 @@ pub fn run(a: &Args) {
     let _lock = crate::run::lock_for(&out.join("lp.lock").to_string_lossy(), "another reader keeps this folder");
 
     // the state: the checkpoint's, or (none) the door's words to begin from, waited for
-    let mut b = match load(&out) {
+    let mut b = match load(&out, chain) {
         Some(b) => {
             println!("lp: going on from the checkpoint: block {}, {} pools' words, {} hours kept", b.block, b.last.len(), b.closed.values().map(|q| q.len()).sum::<usize>());
             b
         }
-        None => Book::default(),
+        None => Book { chain, ..Default::default() },
     };
     let mut said_wait = Instant::now() - Duration::from_secs(60);
     loop {
@@ -1097,9 +1310,10 @@ pub fn run(a: &Args) {
             load_hours(&mut b, &out, shard_base::now_ns() / 1_000_000_000);
             resync(&mut b, &door, "begun")
         } else {
+            // (what each pool is; which pools the writer holds is the ring's to say as it is read)
             match ask_pools(&door) {
                 Ok((_, _, _, pools)) if !pools.is_empty() => {
-                    name_pools(&mut b, pools);
+                    describe_pools(&mut b, pools);
                     true
                 }
                 _ => false,
@@ -1114,15 +1328,16 @@ pub fn run(a: &Args) {
         }
         std::thread::sleep(Duration::from_secs(3));
     }
-    println!("lp: {} pools ({} with both tokens known); at block {}: the ring's blocks after it are read", b.infos.len(), b.infos.values().filter(|i| i.t0.is_some() && i.t1.is_some()).count(), b.block);
+    println!("lp: {} pools ({} with both tokens proved); at block {}: the ring's blocks after it are read", b.infos.len(), b.infos.values().filter(|i| i.proved).count(), b.block);
 
     let mut ino = crate::history::inode(ring_path);
     let mut ring = Reader::open(Path::new(ring_path)).unwrap_or_else(|e| crate::die(&format!("{ring_path}: {e}")));
     ring.seek_oldest();
-    // a block is whole only if a boundary (a BLOCK or a START) was read before its first record
+    // a block is whole only if a boundary (a BLOCK or a START) was read before its first record, and every record of
+    // it read
     let (mut pending, mut pending_block, mut boundary, mut first_whole): (Vec<rec::Pool>, u64, bool, Option<bool>) = (Vec::new(), 0, false, None);
-    let (mut looked, mut asked, mut wrote, mut due) = (Instant::now(), Instant::now(), Instant::now(), true);
-    let (mut lost, mut name_again) = (0u64, false);
+    let (mut looked, mut asked, mut wrote, mut owed_at, mut due) = (Instant::now(), Instant::now(), Instant::now(), Instant::now(), true);
+    let (mut lost, mut describe_again) = (0u64, false);
     loop {
         match ring.poll() {
             Poll::Empty => {
@@ -1149,21 +1364,29 @@ pub fn run(a: &Args) {
             }
             Poll::Rec(r) => match r.kind {
                 rec::POOL => {
-                    let Some(p) = rec::Pool::read(r.data) else { continue };
+                    let Some(p) = rec::Pool::read(r.data) else {
+                        // a record that does not read: the block it is of is not whole
+                        (first_whole, boundary) = (Some(false), false);
+                        continue;
+                    };
                     if p.number != pending_block || first_whole.is_none() {
                         pending.clear();
                         pending_block = p.number;
-                        first_whole = Some(boundary);
+                        first_whole = Some(boundary && first_whole != Some(false));
                     }
                     pending.push(p);
                 }
                 rec::START => {
                     pending.clear();
-                    (boundary, first_whole, pending_block, name_again) = (true, None, 0, true);
+                    (boundary, first_whole, pending_block, describe_again) = (true, None, 0, true);
                 }
                 rec::BLOCK => {
-                    let Some(blk) = rec::Block::read(r.data) else { continue };
-                    let (mine, whole) = if pending_block == blk.number && first_whole.is_some() { (std::mem::take(&mut pending), first_whole == Some(true)) } else { (Vec::new(), boundary) };
+                    let Some(blk) = rec::Block::read(r.data) else {
+                        (boundary, first_whole, pending_block) = (false, None, 0);
+                        pending.clear();
+                        continue;
+                    };
+                    let (mine, whole) = if pending_block == blk.number && first_whole.is_some() { (std::mem::take(&mut pending), first_whole == Some(true)) } else { (Vec::new(), boundary && first_whole.is_none()) };
                     pending.clear();
                     (boundary, first_whole, pending_block) = (true, None, 0);
                     if blk.chain != chain {
@@ -1172,7 +1395,9 @@ pub fn run(a: &Args) {
                     let hour = b.hour;
                     on_block(&mut b, &blk, mine, whole, &door);
                     if b.hour != hour {
-                        // an hour ended: its rows written (with the day's others), and the checkpoint at once
+                        // an hour ended: the checkpoint first (it holds the hours ended and the days due), then the days'
+                        // files, then the checkpoint again (nothing due)
+                        save(&b, &out);
                         b.write_days(&out);
                         save(&b, &out);
                     }
@@ -1180,13 +1405,24 @@ pub fn run(a: &Args) {
                 _ => {}
             },
         }
-        // the door asked again now and then -- soon after a writer began (its watch list may be another), until it says
-        if asked.elapsed() >= Duration::from_secs(if name_again { 5 } else { 600 }) {
+        // a resync the door did not answer: asked again, however quiet the ring
+        if b.owed.is_some() && owed_at.elapsed() >= Duration::from_secs(5) {
+            owed_at = Instant::now();
+            let why = b.owed.clone().unwrap_or_default();
+            let hour = b.hour;
+            if resync(&mut b, &door, &why) && b.hour != hour {
+                save(&b, &out);
+                b.write_days(&out);
+                save(&b, &out);
+            }
+        }
+        // what each pool is, asked again now and then -- soon after a writer began, until the door says
+        if asked.elapsed() >= Duration::from_secs(if describe_again { 5 } else { 600 }) {
             asked = Instant::now();
             if let Ok((_, _, _, pools)) = ask_pools(&door) {
                 if !pools.is_empty() {
-                    name_pools(&mut b, pools);
-                    name_again = false;
+                    describe_pools(&mut b, pools);
+                    describe_again = false;
                 }
             }
         }
@@ -1198,13 +1434,14 @@ pub fn run(a: &Args) {
             }
             if let Some(s) = &status {
                 let line = format!(
-                    "{{\"block\":{},\"time\":{},\"pools\":{},\"records\":{},\"begun_again\":{},\"resyncs\":{},\"lost\":{lost},\"open_hours\":{},\"covered_h_24\":{},\"at\":{}}}",
+                    "{{\"block\":{},\"time\":{},\"pools\":{},\"records\":{},\"begun_again\":{},\"resyncs\":{},\"owed\":{},\"lost\":{lost},\"open_hours\":{},\"covered_h_24\":{},\"at\":{}}}",
                     b.block,
                     b.time,
                     b.infos.len(),
                     b.records,
                     b.begun_again,
                     b.resyncs,
+                    b.owed.is_some(),
                     b.open.len(),
                     n(b.cover.range(b.hour.saturating_sub(24 * 3600)..).map(|(_, s)| *s).sum::<f64>() / 3600.0),
                     shard_base::now_ns() / 1_000_000_000
@@ -1229,9 +1466,13 @@ mod tests {
         Last { block, time, sqrt, tick: 0, liquidity, fg0: [0; 32], fg1: g1, lp_fee: 100, protocol_fee: 0 }
     }
 
+    fn info(key: &str) -> Info {
+        Info { key: key.into(), name: "p".into(), v4: false, holder: [1; 20], id: [0; 32], fee: 100, spacing: Some(1), t0: None, t1: None, proved: true }
+    }
+
     fn book(key: &str) -> Book {
-        let mut b = Book::default();
-        b.infos.insert(key.into(), Info { key: key.into(), name: "p".into(), v4: false, holder: [1; 20], id: [0; 32], fee: 100, spacing: Some(1), t0: None, t1: None });
+        let mut b = Book { chain: 1, ..Default::default() };
+        b.infos.insert(key.into(), info(key));
         b
     }
 
@@ -1241,6 +1482,7 @@ mod tests {
         let mut b = book(key);
         b.hour = t;
         b.take(key, last(10, t + 12, 1.0, 0, 1000), true, 0);
+        assert_eq!(b.born.get(key), Some(&(t + 12)));
         // a counter's growth of 2^128 * 1e-6: a unit of liquidity earned 1e-6 of token1
         let g = (2f64.powi(128) * 1e-6) as u128;
         b.take(key, last(11, t + 24, 1.0, g, 1000), true, 1_000_000_000);
@@ -1254,55 +1496,82 @@ mod tests {
         let full = h.bands[NB - 1];
         assert!((full.fee - 1e-6 / 2.0).abs() < 1e-15 && full.inside == 1 && full.moves == 0);
         assert!((h.bands[0].fee - 1e-6 / worth(1.0, 1.0)).abs() < 1e-12);
-        // the price moves 3 bp: the 1 bp position leaves its range and is moved, its gas at this block's base fee
+        // the price moves 3 bp up: the 1 bp position leaves its range and is moved -- its gas at this block's base fee,
+        // its swap (token1 paid in) at the pool's fee
         b.take(key, last(12, t + 36, 1.0003f64.sqrt(), g, 1000), true, 2_000_000_000);
         let h = b.open.get(key).unwrap().clone();
         assert_eq!((h.bands[0].moves, h.bands[1].moves, h.bands[1].inside), (1, 0, 2));
-        assert!((h.bands[0].gas_eth - GAS_PER_MOVE * (2e9 + TIP_WEI) / 1e18).abs() < 1e-15);
+        assert!((h.bands[0].gas_eth - GAS_PER_MOVE * (2e9 + TIP_WEI) / 1e18).abs() < 1e-15 && (h.bands[0].swap - 0.5 * 100e-6).abs() < 1e-15);
         let dln = 1.0003f64.ln();
         assert!((h.lvr1 - 1.0003f64.powf(0.25) * dln * dln / 4.0).abs() < 1e-18 && h.bands[1].lvr > 0.0 && h.bands[0].lvr == 0.0);
-        // a listing that says a pool again as it was is no activity
-        b.take(key, last(13, t + 48, 1.0003f64.sqrt(), g, 1000), true, 0);
-        assert_eq!(b.open.get(key).unwrap().records, 2);
+        // a listing that says a pool again as it was is no activity; its fees' settings alone changed are said in its hour
+        let mut fee_only = last(13, t + 48, 1.0003f64.sqrt(), g, 1000);
+        fee_only.protocol_fee = 0x44;
+        b.take(key, fee_only, true, 0);
+        assert_eq!((b.open.get(key).unwrap().records, b.open.get(key).unwrap().protocol_fee), (2, 0x44));
+        // older words than those held are passed over
+        b.take(key, last(12, t + 36, 2.0, 0, 1), true, 0);
+        assert_eq!(b.last.get(key).unwrap().block, 13);
         // the chain took a block back: the counter falls, and what it had added is taken back
         b.take(key, last(14, t + 60, 1.0003f64.sqrt(), g / 2, 1000), true, 0);
         b.take(key, last(15, t + 72, 1.0003f64.sqrt(), g, 1000), true, 0);
         assert!((b.open.get(key).unwrap().fee1 - 1e-6).abs() < 1e-15, "the counters' own difference: {}", b.open.get(key).unwrap().fee1);
-        // not credited (a stretch too long): begun from, nothing taken
+        // not credited (a stretch too long): begun from, nothing taken, said
         b.take(key, last(16, t + 2000, 1.0, g * 5, 1000), false, 0);
-        assert!((b.open.get(key).unwrap().fee1 - 1e-6).abs() < 1e-15 && b.begun_again == 1);
+        assert!((b.open.get(key).unwrap().fee1 - 1e-6).abs() < 1e-15 && b.begun_again == 1 && b.rebased.get(key) == Some(&(t + 2000)));
         // a row is written and read back as it was
         let h = b.open.get(key).unwrap().clone();
         let row = h.row(key);
         assert_eq!(Hour::read(&row), Some((key.to_string(), h.clone())));
         assert_eq!(Hour::head().split('\t').count(), row.split('\t').count());
-        // the hour ends: kept, its day's file written whole (and again, the same)
+        // an older row (five columns a width) is read, its swaps' cost none
+        let old: Vec<&str> = row.split('\t').collect();
+        let mut five: Vec<&str> = old[..Hour::FIXED].to_vec();
+        for i in 0..NB {
+            five.extend_from_slice(&old[Hour::FIXED + 6 * i..Hour::FIXED + 6 * i + 5]);
+        }
+        assert_eq!(Hour::read(&five.join("\t")).map(|(_, h)| h.bands[0].swap), Some(0.0));
+        // the hour ends: kept, its day's file written whole (rows already there kept, ours put over them)
         let dir = std::env::temp_dir().join(format!("evm-shard-lp-{}", std::process::id()));
-        b.covered(t + 12, t + 72);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hours")).unwrap();
+        let mut other = Hour::open(t - 3600, &last(1, t - 3600, 1.0, 0, 1));
+        other.records = 3;
+        std::fs::write(dir.join("hours").join(format!("{}.tsv", day_of(t))), format!("{}\n{}\nsomething else\n", Hour::head(), other.row("0xother"))).unwrap();
+        b.covered(60);
         b.ended(t + 3600);
+        save(&b, &dir);
         b.write_days(&dir);
         b.dirty.insert(day_of(t));
         b.write_days(&dir);
         let text = std::fs::read_to_string(dir.join("hours").join(format!("{}.tsv", day_of(t)))).unwrap();
-        assert_eq!(text.lines().count(), 2, "{text}");
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert!(text.contains("0xother") && text.contains("something else"));
         let cover = std::fs::read_to_string(dir.join("hours").join(format!("{}.cover.tsv", day_of(t)))).unwrap();
         assert_eq!(cover.lines().nth(1), Some(format!("{t}\t60").as_str()));
         assert!(b.open.is_empty() && b.closed.get(key).unwrap().len() == 1);
-        // the checkpoint read back whole; one cut short, or with a line that does not read, is not taken
+        // the checkpoint read back whole; one cut short, of another chain, with a counter cut short or an hour twice, not
         (b.block, b.hash, b.time, b.since) = (16, [7; 32], t + 2000, t);
         save(&b, &dir);
-        let again = load(&dir).unwrap();
-        assert_eq!((again.last.get(key), again.centers.get(key), again.closed.get(key).map(|q| q.len()), again.cover.get(&t)), (b.last.get(key), b.centers.get(key), Some(1), Some(&60.0)));
+        let again = load(&dir, 1).unwrap();
+        assert_eq!((again.last.get(key), again.centers.get(key), again.closed.get(key).map(|q| q.len()), again.cover.get(&t), again.born.get(key)), (b.last.get(key), b.centers.get(key), Some(1), Some(&60.0), b.born.get(key)));
+        assert!(load(&dir, 5).is_none());
         let text = std::fs::read_to_string(dir.join("state.tsv")).unwrap();
         std::fs::write(dir.join("state.tsv"), &text[..text.len() - 3]).unwrap();
-        assert!(load(&dir).is_none());
+        assert!(load(&dir, 1).is_none());
+        let fg = hex(&b.last.get(key).unwrap().fg1);
+        std::fs::write(dir.join("state.tsv"), text.replace(&fg, "")).unwrap();
+        assert!(load(&dir, 1).is_none());
+        let r = text.lines().find(|l| l.starts_with("R\t")).unwrap();
+        std::fs::write(dir.join("state.tsv"), text.replace("E\n", &format!("{r}\nE\n"))).unwrap();
+        assert!(load(&dir, 1).is_none());
         std::fs::write(dir.join("state.tsv"), "B\t1\nH\nE\n").unwrap();
-        assert!(load(&dir).is_none());
+        assert!(load(&dir, 1).is_none());
         // with no checkpoint the day's files are read back, each hour once
         let mut fresh = Book::default();
         load_hours(&mut fresh, &dir, t + 3600);
         load_hours(&mut fresh, &dir, t + 3600);
-        assert_eq!((fresh.closed.get(key).map(|q| q.len()), fresh.cover.get(&t)), (Some(1), Some(&60.0)));
+        assert_eq!((fresh.closed.get(key).map(|q| q.len()), fresh.closed.get("0xother").map(|q| q.len()), fresh.cover.get(&t)), (Some(1), Some(1), Some(&60.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1312,20 +1581,44 @@ mod tests {
         let mut b = book(key);
         (b.block, b.hash, b.time, b.hour, b.since) = (100, [1; 32], t + 10, t, t);
         b.last.insert(key.into(), last(90, t, 1.0, 0, 1000));
-        let pool = |fg1: u128| rec::Pool { number: 101, holder: [1; 20], id: [0; 32], flags: 0, sqrt_price: last(0, 0, 1.0, 0, 0).sqrt, tick: 0, liquidity: 1000, fee_growth0: [0; 32], fee_growth1: last(0, 0, 1.0, fg1, 0).fg1, lp_fee: 100, protocol_fee: 0 };
+        b.born.insert(key.into(), t);
+        let pool = |holder: u8, fg1: u128, flags: u32| rec::Pool { number: 0, holder: [holder; 20], id: [0; 32], flags, sqrt_price: last(0, 0, 1.0, 0, 0).sqrt, tick: 0, liquidity: 1000, fee_growth0: [0; 32], fee_growth1: last(0, 0, 1.0, fg1, 0).fg1, lp_fee: 100, protocol_fee: 0 };
         let blk = |n: u64, base: u64, base_hash: [u8; 32], time: u64| rec::Block { chain: 1, number: n, time, hash: [n as u8; 32], parent: base_hash, state_root: [0; 32], flags: 0, changed: 1, base_number: base, base_hash, base_fee: 3 };
         // from the reader's state, whole: taken, and the 12 seconds covered
-        on_block(&mut b, &blk(101, 100, [1; 32], t + 22), vec![pool(1 << 100)], true, "127.0.0.1:1");
+        on_block(&mut b, &blk(101, 100, [1; 32], t + 22), vec![pool(1, 1 << 100, 0)], true, "127.0.0.1:1");
         assert_eq!((b.block, b.records, b.cover.get(&t).copied(), b.base_fee), (101, 1, Some(12.0), 3));
-        // a block whose records may not all have been read, the door not answering: nothing taken, the state kept
-        on_block(&mut b, &blk(102, 101, [101; 32], t + 34), vec![pool(1 << 101)], false, "127.0.0.1:1");
-        assert_eq!((b.block, b.records), (101, 1));
+        // a block whose records may not all have been read, the door not answering: nothing taken, the resync owed
+        on_block(&mut b, &blk(102, 101, [101; 32], t + 34), vec![pool(1, 1 << 101, 0)], false, "127.0.0.1:1");
+        assert_eq!((b.block, b.records, b.owed.is_some()), (101, 1, true));
+        b.owed = None;
         // an older block: passed over
-        on_block(&mut b, &blk(99, 98, [98; 32], t), vec![pool(1)], true, "127.0.0.1:1");
+        on_block(&mut b, &blk(99, 98, [98; 32], t), vec![pool(1, 1, 0)], true, "127.0.0.1:1");
         assert_eq!(b.block, 101);
         // after a long stretch the node's next block, whole: its pools begun from, the stretch not covered
-        on_block(&mut b, &blk(160, 101, [101; 32], t + 22 + 720), vec![pool(1 << 102)], true, "127.0.0.1:1");
+        on_block(&mut b, &blk(160, 101, [101; 32], t + 22 + 720), vec![pool(1, 1 << 102, 0)], true, "127.0.0.1:1");
         assert_eq!((b.block, b.records, b.begun_again, b.cover.values().sum::<f64>()), (160, 1, 1, 12.0));
+        // a writer's listing of every pool: one it does not hold is let go, one new to the reader is begun from
+        on_block(&mut b, &blk(161, 160, [160; 32], t + 22 + 732), vec![pool(2, 5, rec::POOL_ALL)], true, "127.0.0.1:1");
+        let other = format!("0x{}", hex(&[2u8; 20]));
+        assert!(!b.last.contains_key(key) && b.last.contains_key(&other) && b.infos.get(&other).is_some_and(|i| !i.proved));
+        assert_eq!(b.born.get(&other), Some(&(t + 22 + 732)));
+    }
+
+    #[test]
+    fn a_pools_day_is_scaled_by_the_time_it_was_followed() {
+        let (key, t) = ("0xpool", 1_797_400_800u64);
+        let mut b = book(key);
+        (b.hour, b.time) = (t + 23 * 3600, t + 23 * 3600 + 1800);
+        // the chain followed for 23.5 hours; the pool there for the last half hour of it
+        for h in 0..23 {
+            b.cover.insert(t + h * 3600, 3600.0);
+        }
+        b.cover.insert(t + 23 * 3600, 1800.0);
+        b.born.insert(key.into(), t + 23 * 3600);
+        assert_eq!(b.followed(key, t), 1800.0);
+        b.born.insert(key.into(), t + 22 * 3600 + 1800);
+        assert_eq!(b.followed(key, t), 3600.0);
+        assert_eq!(b.followed("0xnone", t), 23.0 * 3600.0 + 1800.0);
     }
 
     #[test]
@@ -1334,21 +1627,28 @@ mod tests {
         assert_eq!(worth(2.0, 0.0), 4.0);
         assert!((worth(1.0, 100.0) - 2.0 * (1.0 - 1.0 / 1.01f64.sqrt())).abs() < 1e-15);
         assert!(within(1.0004, 1.0, 10.0) && !within(1.0006, 1.0, 10.0) && within(1e9, 1.0, 0.0));
-        assert!(feasible(1.0, Some(1)) && !feasible(1.0, Some(10)) && feasible(5.0, Some(10)) && feasible(0.0, Some(200)));
-        // v3 at 0.05% with feeProtocol 0x44: the liquidity keeps three quarters; v4 at 0.05% with 0.0125% the protocol's
+        assert!(feasible(1.0, Some(1)) && !feasible(1.0, Some(10)) && feasible(5.0, Some(10)) && feasible(0.0, Some(200)) && !feasible(1.0, None) && feasible(0.0, None));
+        // v3 at 0.05% with feeProtocol 0x44: the liquidity keeps three quarters; v4 at 0.05% with 0.0125% the protocol's:
+        // the swap pays 625 millionths and the liquidity keeps its 500
         assert!((kept_rate(500, 0x44, false, true) - 0.000375).abs() < 1e-12 && (kept_rate(500, 0x40, false, true) - 0.0005).abs() < 1e-12);
-        assert!((kept_rate(500, 0x07d07d, true, false) - 0.0005 * (1.0 - 125e-6)).abs() < 1e-12);
+        assert!((kept_rate(500, 0x07d07d, true, false) - 0.0005).abs() < 1e-12);
+        let mut l = last(1, 1, 1.0, 0, 1);
+        (l.lp_fee, l.protocol_fee) = (3000, 1000);
+        assert!((l.swap_rate(true, true) - 0.003997).abs() < 1e-12 && (l.swap_rate(true, false) - 0.003).abs() < 1e-12 && (l.swap_rate(false, true) - 0.003).abs() < 1e-12);
         assert_eq!((day_of(0), day_of(1_797_455_567), day_of(951_782_400)), ("1970-01-01".to_string(), "2026-12-16".to_string(), "2000-02-29".to_string()));
-        assert_eq!((text_of("\"a\\\"b\\\\c\\u0041\""), quoted("a\"b\\c\n")), ("a\"b\\cA".to_string(), "\"a\\\"b\\\\c\\u000a\"".to_string()));
+        assert_eq!((text_of("\"a\\\"b\\\\c\\u0041\\b\\f\\ud83d\\ude00\""), quoted("a\"b\\c\n")), ("a\"b\\cA\u{8}\u{c}😀".to_string(), "\"a\\\"b\\\\c\\u000a\"".to_string()));
         let mut one = [0u8; 32];
         one[15] = 1;
-        assert_eq!((n(f64::INFINITY), n(f64::NAN), growth(&[0; 32], &one)), ("null".to_string(), "null".to_string(), -1.0));
+        assert_eq!((n(f64::INFINITY), n(f64::NAN), n(-0.0), growth(&[0; 32], &one)), ("null".to_string(), "null".to_string(), "0.000000e0".to_string(), -1.0));
         // dollars: USDC is one; WETH from a USDC/WETH pool (token0 USDC, 6 decimals; token1 WETH, 18): 3,000 USDC an
-        // ETH is 1/3000 ETH a USDC, raw 10^12/3000 WETH-wei a USDC unit
+        // ETH is 1/3000 ETH a USDC, raw 10^12/3000 WETH-wei a USDC unit -- only from a pool whose tokens are proved
         let mut b = Book::default();
         let (usdc, weth): ([u8; 20], [u8; 20]) = (unhex(USDC).unwrap(), unhex(WETH).unwrap());
-        b.infos.insert("p".into(), Info { key: "p".into(), name: "p".into(), v4: false, holder: [1; 20], id: [0; 32], fee: 500, spacing: Some(10), t0: Some(Tok { symbol: "USDC".into(), address: usdc, decimals: 6, peg: "USD".into() }), t1: Some(Tok { symbol: "WETH".into(), address: weth, decimals: 18, peg: "ETH".into() }) });
+        let tokens = (Some(Tok { symbol: "USDC".into(), address: usdc, decimals: 6, peg: "USD".into() }), Some(Tok { symbol: "WETH".into(), address: weth, decimals: 18, peg: "ETH".into() }));
+        b.infos.insert("p".into(), Info { key: "p".into(), name: "p".into(), v4: false, holder: [1; 20], id: [0; 32], fee: 500, spacing: Some(10), t0: tokens.0.clone(), t1: tokens.1.clone(), proved: false });
         b.last.insert("p".into(), last(1, 1, (1e12f64 / 3000.0).sqrt(), 0, 1u128 << 70));
+        assert!(!dollars(&b).contains_key(&weth));
+        b.infos.get_mut("p").unwrap().proved = true;
         let px = dollars(&b);
         assert!((px[&weth] - 3000.0).abs() < 1e-6, "{px:?}");
         // a board of a pool that never moved says no pool; its numbers are JSON's
