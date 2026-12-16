@@ -491,6 +491,14 @@ impl Book {
             } else {
                 // left above: all token1, paid in (one for zero); below: all token0
                 let up = r1 > c;
+                // the part of the move inside it before it left: its loss counted (the block's fees, not to be told
+                // apart, are not)
+                if within(r0, c, *bp) {
+                    let r = (1.0 + bp / 1e4).sqrt();
+                    let edge = if up { c * r } else { c / r };
+                    let d = 2.0 * (edge / r0).ln();
+                    b.lvr += (r0 * edge).sqrt() * d * d / 4.0 / worth(c, *bp);
+                }
                 b.moves += 1;
                 b.gas_eth += gas_eth;
                 b.swap += 0.5 * last.swap_rate(v4, !up);
@@ -1503,7 +1511,11 @@ mod tests {
         assert_eq!((h.bands[0].moves, h.bands[1].moves, h.bands[1].inside), (1, 0, 2));
         assert!((h.bands[0].gas_eth - GAS_PER_MOVE * (2e9 + TIP_WEI) / 1e18).abs() < 1e-15 && (h.bands[0].swap - 0.5 * 100e-6).abs() < 1e-15);
         let dln = 1.0003f64.ln();
-        assert!((h.lvr1 - 1.0003f64.powf(0.25) * dln * dln / 4.0).abs() < 1e-18 && h.bands[1].lvr > 0.0 && h.bands[0].lvr == 0.0);
+        assert!((h.lvr1 - 1.0003f64.powf(0.25) * dln * dln / 4.0).abs() < 1e-18 && h.bands[1].lvr > 0.0);
+        // the 1 bp position bore the loss of the move up to its edge, and took no fee for the block it left in
+        let edge = 1.0001f64.sqrt();
+        let want = edge.sqrt() * 1.0001f64.ln().powi(2) / 4.0 / worth(1.0, 1.0);
+        assert!((h.bands[0].lvr - want).abs() < 1e-15 && (h.bands[0].fee - 1e-6 / worth(1.0, 1.0)).abs() < 1e-12, "{} {want}", h.bands[0].lvr);
         // a listing that says a pool again as it was is no activity; its fees' settings alone changed are said in its hour
         let mut fee_only = last(13, t + 48, 1.0003f64.sqrt(), g, 1000);
         fee_only.protocol_fee = 0x44;

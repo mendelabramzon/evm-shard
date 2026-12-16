@@ -40,7 +40,9 @@ each pool is (its tokens, their decimals, its tick spacing) and what its words w
 * **Positions.** It models a position for each half-width: 1, 5, 10, 25, 50, 100 and 500 bp, and the whole range.
   * Each position starts centred on the price.
   * It earns fees and bears the arbitrage loss only in blocks where the price stays inside it.
-  * The first block the price leaves it, the position is moved, centred on the new price. Each move counts.
+  * The first block the price leaves it, the position is moved, centred on the new price. Each move counts. In that
+    block it bears the loss of the move up to its edge and takes none of the block's fees (they cannot be told
+    apart).
   * Its fees and loss are divided by what one unit of its liquidity is worth at its centre. That gives the share
     of the position's value it earned and lost.
   * Widths narrower than the pool's tick spacing allows are skipped. One tick is about one basis point, and the
