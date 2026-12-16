@@ -205,7 +205,15 @@ impl Writer {
         w[W_BEAT].store(0, Release);
         w[W_EPOCH].fetch_add(1, Release);
         w[W_PID].store(std::process::id() as u64, Relaxed);
-        Ok(Writer { cap, mask: cap - 1, tail, seq, slice_shift: capacity.trailing_zeros() - 6, last_slice: usize::MAX, max_rec: capacity / 4, map })
+        // (evm-shard's change to cochain's file: a writer that takes a ring over keeps the mark of the slice it goes on
+        // in, if the mark is of this lap -- else its first record moved the mark past the slice's earlier records, and
+        // a reader that seeks the oldest began after them)
+        let slice_shift = capacity.trailing_zeros() - 6;
+        let next_slice = ((tail & (cap - 1)) >> slice_shift) as usize;
+        let slice_start = tail - (tail & ((1u64 << slice_shift) - 1));
+        let mark = w[W_MARKS + next_slice].load(Acquire);
+        let last_slice = if mark != NONE && mark >= slice_start && mark < tail { next_slice } else { usize::MAX };
+        Ok(Writer { cap, mask: cap - 1, tail, seq, slice_shift, last_slice, max_rec: capacity / 4, map })
     }
 
     /// One heartbeat that traversed the same queue as records. Delay includes clock skew.
@@ -583,8 +591,18 @@ impl Reader {
 
     /// The next record, if there is one. Never waits.
     pub fn poll(&mut self) -> Poll<'_> {
+        let mut resyncs = 0u32;
         loop {
             let w = self.map.words();
+            // (evm-shard's change to cochain's file: a record that cannot be read where the reader resyncs to -- its
+            // length past the tail -- is not tried for ever: the reader goes to the tail and says something was lost)
+            if resyncs > 64 {
+                self.cursor = w[W_TAIL].load(Acquire);
+                self.expect = 0;
+                self.lost += 1;
+                return Poll::Lost(1);
+            }
+            resyncs += 1;
             let tail = w[W_TAIL].load(Acquire);
             if self.cursor >= tail {
                 self.cursor = tail;
@@ -645,6 +663,27 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+
+    #[test]
+    fn a_writer_that_takes_a_ring_over_leaves_its_oldest_records_findable() {
+        // a ring whose 64th is larger than what is written: every record is in the first slice
+        let p = path("reopen");
+        let mut w = Writer::create(&p, 1 << 20).unwrap();
+        for seq in 1..=10u64 {
+            w.publish(1, 0, seq * 1000, &[&payload(seq)]).unwrap();
+        }
+        drop(w);
+        // taken over, and written on in the same slice
+        let mut w = Writer::create(&p, 1 << 20).unwrap();
+        for seq in 11..=15u64 {
+            w.publish(1, 0, seq * 1000, &[&payload(seq)]).unwrap();
+        }
+        let mut r = Reader::open(&p).unwrap();
+        r.seek_oldest();
+        let (seqs, lost) = drain(&mut r);
+        assert_eq!((seqs.first().copied(), seqs.len(), lost), (Some(1), 15, 0), "the oldest record is still the first");
+        let _ = std::fs::remove_file(&p);
+    }
 
     fn path(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("cochain-ring-test-{}-{name}", std::process::id()));

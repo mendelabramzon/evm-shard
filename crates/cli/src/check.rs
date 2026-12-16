@@ -19,7 +19,7 @@ use shard_base::keccak::keccak256;
 use shard_base::rec;
 use shard_base::rec::shard;
 use shard_base::ring::{Poll, Reader};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashSet, BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -118,6 +118,7 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
     println!("{} pools: {} v3, {} v4", pools.len(), v3_index.len(), v4_index.len());
 
     // the rings at their tails, then the slots as the door has them at one block
+    let ring_ino = crate::history::inode(ring_path);
     let mut ring = Reader::open(Path::new(ring_path)).unwrap_or_else(|e| crate::die(&format!("{ring_path}: {e}")));
     let mut receipts = Reader::open(Path::new(receipts_path)).unwrap_or_else(|e| crate::die(&format!("{receipts_path}: {e}")));
     let number = |r: Result<String, String>| -> u64 { r.ok().and_then(|x| word_of(&x)).map_or(0, |w| u64::from_be_bytes(w[24..].try_into().unwrap())) };
@@ -165,6 +166,9 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
     let (mut state, mut pending): ((u64, [u8; 32]), Vec<shard::Slot>) = ((start_block, start_hash), Vec::new());
     // after a run of receipts lost: blocks up to this one are not compared (their logs may be half read)
     let (mut distrust_upto, mut receipts_seen) = (0u64, 0u64);
+    // the block under way said a watched pool's contract HELD: its changes are not on the ring (the door again)
+    let holders: HashSet<[u8; 20]> = pools.iter().map(|p| p.holder).collect();
+    let (mut held_said, mut looked) = (false, Instant::now());
     let limit = Duration::from_secs(60 * minutes);
     while t0.elapsed() < Duration::from_secs(60 * minutes) && !restart {
         let mut busy = false;
@@ -184,7 +188,15 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
                                 }
                             }
                         }
-                        shard::START => pending.clear(),
+                        shard::HELD => {
+                            if shard::Held::read(r.data).is_some_and(|h| holders.contains(&h.address)) {
+                                held_said = true;
+                            }
+                        }
+                        shard::START => {
+                            pending.clear();
+                            held_said = false;
+                        }
                         shard::BLOCK => {
                             let Some(b) = shard::Block::read(r.data) else { continue };
                             if (b.base_number, b.base_hash) != state {
@@ -193,6 +205,11 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
                                     continue;
                                 }
                                 println!("-- the node's block {} starts from block {}, not from {} where the checker is: what it holds is asked of the door again", b.number, b.base_number, state.0);
+                                restart = true;
+                                break;
+                            }
+                            if std::mem::take(&mut held_said) {
+                                println!("-- the node's block {} says a watched contract HELD (its changes are not on the ring): what it holds is asked of the door again", b.number);
                                 restart = true;
                                 break;
                             }
@@ -225,7 +242,16 @@ fn check(a: &Args, t0: Instant, c: &mut Counts) -> bool {
                     restart = true;
                     break;
                 }
-                Poll::Empty => break,
+                Poll::Empty => {
+                    if looked.elapsed() >= Duration::from_secs(5) {
+                        looked = Instant::now();
+                        if crate::history::inode(ring_path) != ring_ino {
+                            println!("-- the node's ring was set aside (another is at its path): what it holds is asked of the door again");
+                            restart = true;
+                        }
+                    }
+                    break;
+                }
             }
         }
         // cochain's receipts: the watched pools' swaps and liquidity changes, block by block

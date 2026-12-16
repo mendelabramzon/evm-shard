@@ -6,8 +6,10 @@
 //! it changed must then have the storage root (and code) its ACCOUNT record names, each contract HELD the root its
 //! HELD record names. A block whose base is another is not ours: before the first applied, passed over; after, the
 //! history breaks there. A START record (a writer began) drops what came after the last BLOCK and before it: a block
-//! never finished. So does a record of another block's number. The first block that does not hold ends the reading:
-//! what follows would be applied to a state that is not the chain's.
+//! never finished. So does a record of another block's number. A block is taken only if the record before its first
+//! was read (a BLOCK or START): the ring's oldest records may begin inside a block. The first block that does not hold
+//! ends the reading: what follows would be applied to a state that is not the chain's. A ring set aside (another is
+//! at its path) ends a reading that follows.
 
 use crate::hex::{hex, short};
 use shard_base::keccak::keccak256;
@@ -38,12 +40,19 @@ pub struct Brought {
     pub broke: Option<String>,
     /// The ring was run over while read: what it said is not whole.
     pub lost: bool,
+    /// The last block brought onto the state.
+    pub last: Option<shard::Block>,
 }
 
 impl Brought {
     /// Whether everything read held.
     pub fn whole(&self) -> bool {
         self.broke.is_none() && !self.lost && self.forgotten == 0
+    }
+
+    /// Whether the state brought is a block's (contracts forgotten aside: not held).
+    pub fn held(&self) -> bool {
+        self.broke.is_none() && !self.lost
     }
 }
 
@@ -79,17 +88,27 @@ const MAX_RECORDS: usize = 4_000_000;
 /// record to its last whole block. `follow`: then on, as blocks come (until `until` says stop). `say`: each block.
 #[allow(clippy::too_many_arguments)]
 pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, hash: [u8; 32], path: &str, follow: bool, until: &dyn Fn() -> bool, say: &mut dyn FnMut(&Brought)) -> std::io::Result<Brought> {
+    let ino = inode(path);
     let mut ring = Reader::open(Path::new(path))?;
     ring.seek_oldest();
     let mut out = Brought { number, hash, ..Default::default() };
-    let (mut p, mut started) = (Pending::default(), false);
+    let (mut p, mut started, mut bounded, mut looked) = (Pending::default(), false, false, std::time::Instant::now());
     loop {
         match ring.poll() {
             Poll::Lost(_) => {
                 out.lost = true;
                 return Ok(out);
             }
-            Poll::Empty if follow && !until() => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Poll::Empty if follow && !until() => {
+                if looked.elapsed().as_secs() >= 5 {
+                    looked = std::time::Instant::now();
+                    if inode(path) != ino {
+                        out.broke = Some("the ring was set aside: another is at its path".to_string());
+                        return Ok(out);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
             Poll::Empty => return Ok(out),
             Poll::Rec(r) => {
                 match r.kind {
@@ -120,8 +139,10 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                     shard::START => {
                         out.dropped += p.len() as u64;
                         p = Pending::default();
+                        bounded = true;
                     }
                     shard::BLOCK => {
+                        let whole_block = std::mem::replace(&mut bounded, true);
                         let Some(b) = shard::Block::read(r.data) else {
                             // a block of another format: what came before it is its, not the next block's
                             out.dropped += p.len() as u64;
@@ -129,6 +150,15 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                             continue;
                         };
                         let block = std::mem::take(&mut p);
+                        if !whole_block {
+                            // read from inside it: its first records may be gone
+                            out.dropped += block.len() as u64;
+                            if (b.base_number, b.base_hash) == (out.number, out.hash) {
+                                out.broke = Some(format!("block {}: the ring's oldest records begin inside it: not all its records are there", b.number));
+                                return Ok(out);
+                            }
+                            continue;
+                        }
                         if block.number.is_some_and(|n| n != b.number) {
                             out.dropped += block.len() as u64;
                             if (b.base_number, b.base_hash) == (out.number, out.hash) {
@@ -155,7 +185,11 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                             return Ok(out);
                         }
                         (out.number, out.hash, out.blocks) = (b.number, b.hash, out.blocks + 1);
+                        out.last = Some(b);
                         say(&out);
+                        if follow && out.forgotten > 0 {
+                            return Ok(out); // what is followed is no longer all of it
+                        }
                     }
                     _ => {}
                 }
@@ -227,6 +261,12 @@ fn apply(held: &mut HashMap<[u8; 20], Contract>, p: &Pending, b: &shard::Block, 
     Ok(())
 }
 
+/// The file at `path` (its inode: 0, none): a ring set aside leaves another at the path.
+pub fn inode(path: &str) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map_or(0, |m| m.ino())
+}
+
 /// The chain of the newest whole block a ring holds (None: no block, or no ring).
 pub fn chain_of(path: &str) -> Option<u64> {
     let mut ring = Reader::open(Path::new(path)).ok()?;
@@ -236,8 +276,111 @@ pub fn chain_of(path: &str) -> Option<u64> {
         match ring.poll() {
             Poll::Rec(r) if r.kind == shard::BLOCK => last = shard::Block::read(r.data).map(|b| b.chain).or(last),
             Poll::Rec(r) if r.kind == shard::START => last = shard::Start::read(r.data).map(|s| s.chain).or(last),
-            Poll::Rec(_) | Poll::Lost(_) => {}
-            Poll::Empty => return last,
+            Poll::Rec(_) => {}
+            Poll::Lost(_) | Poll::Empty => return last,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shard_base::rec::shard as rec;
+    use shard_base::ring::Writer;
+    use shard_state::account::NO_CODE;
+
+    fn path(name: &str) -> String {
+        let p = std::env::temp_dir().join(format!("evm-shard-history-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p.to_string_lossy().into_owned()
+    }
+
+    fn put(w: &mut Writer, kind: u16, data: Vec<u8>) {
+        w.publish(kind, 0, 1, &[&data]).unwrap();
+    }
+
+    /// Block `number` from `base`: slot `key` of `c` set to `v`, its ACCOUNT (unless `no_account`) and SLOT records,
+    /// then (unless `unfinished`) its BLOCK. The block's hash.
+    fn block(w: &mut Writer, c: &mut Contract, number: u64, base: (u64, [u8; 32]), key: u8, v: u8, no_account: bool, unfinished: bool) -> [u8; 32] {
+        let mut value = [0u8; 32];
+        value[31] = v;
+        c.storage.insert(&[key; 32], &slot_rlp(&value[31..]));
+        let hash = [number as u8; 32];
+        if !no_account {
+            put(w, rec::ACCOUNT, rec::Account { number, address: c.address, nonce: 1, balance: [0; 32], storage_root: c.storage.root(), code_hash: NO_CODE }.write());
+        }
+        put(w, rec::SLOT, rec::Slot { number, address: c.address, key: [key; 32], value }.write());
+        if !unfinished {
+            put(w, rec::BLOCK, rec::Block { chain: 1, number, time: 0, hash, parent: base.1, state_root: [0; 32], flags: 0, changed: !no_account as u32, base_number: base.0, base_hash: base.1 }.write());
+        }
+        hash
+    }
+
+    fn start(at: (u64, [u8; 32])) -> rec::Start {
+        rec::Start { number: at.0, hash: at.1, chain: 1 }
+    }
+
+    #[test]
+    fn a_block_a_writer_never_finished_is_dropped_and_the_history_goes_on_past_it() {
+        let p = path("unfinished");
+        let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
+        let (address, h100) = ([7u8; 20], [100u8; 32]);
+        let mut node = Contract::new(address);
+        node.storage.insert(&[1; 32], &slot_rlp(&[1]));
+        let snapshot = node.storage.root();
+        put(&mut w, rec::START, start((100, h100)).write());
+        let h101 = block(&mut w, &mut node, 101, (100, h100), 2, 2, false, false);
+        // the writer stops inside block 102 (its slot 3 never made a block); it begins again from block 101
+        block(&mut w, &mut Contract::new(address), 102, (101, h101), 3, 3, false, true);
+        put(&mut w, rec::START, start((101, h101)).write());
+        let h102 = block(&mut w, &mut node, 102, (101, h101), 4, 4, false, false);
+
+        let mut c = Contract::new(address);
+        c.storage.insert(&[1; 32], &slot_rlp(&[1]));
+        assert_eq!(c.storage.root(), snapshot);
+        let mut held = HashMap::from([(address, c)]);
+        let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
+        assert!(out.whole(), "{:?}", out.broke);
+        assert_eq!((out.number, out.hash, out.blocks, out.dropped), (102, h102, 2, 2));
+        let c = held.get_mut(&address).unwrap();
+        assert_eq!(c.storage.root(), node.storage.root());
+        assert!(c.storage.get(&[3; 32]).is_none(), "the unfinished block's slot is not applied");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_block_whose_first_records_may_be_gone_or_whose_slots_have_no_account_breaks_the_history() {
+        let (address, h100) = ([7u8; 20], [100u8; 32]);
+        // no START or BLOCK before it: the reader may have begun inside it
+        let p = path("inside");
+        let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
+        block(&mut w, &mut Contract::new(address), 101, (100, h100), 2, 2, false, false);
+        let mut held = HashMap::from([(address, Contract::new(address))]);
+        let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
+        assert!(out.broke.as_deref().is_some_and(|w| w.contains("inside")), "{:?}", out.broke);
+        let _ = std::fs::remove_file(&p);
+
+        let p = path("no-account");
+        let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
+        put(&mut w, rec::START, start((100, h100)).write());
+        block(&mut w, &mut Contract::new(address), 101, (100, h100), 2, 2, true, false);
+        let mut held = HashMap::from([(address, Contract::new(address))]);
+        let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
+        assert!(out.broke.as_deref().is_some_and(|w| w.contains("no account")), "{:?}", out.broke);
+        assert_eq!(out.blocks, 0);
+        let _ = std::fs::remove_file(&p);
+
+        // a block that starts from another state than the one held, after one was applied
+        let p = path("another-base");
+        let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
+        put(&mut w, rec::START, start((100, h100)).write());
+        let mut node = Contract::new(address);
+        block(&mut w, &mut node, 101, (100, h100), 2, 2, false, false);
+        block(&mut w, &mut node, 103, (102, [102; 32]), 3, 3, false, false);
+        let mut held = HashMap::from([(address, Contract::new(address))]);
+        let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
+        assert_eq!(out.blocks, 1);
+        assert!(out.broke.as_deref().is_some_and(|w| w.contains("starts from block 102")), "{:?}", out.broke);
+        let _ = std::fs::remove_file(&p);
     }
 }

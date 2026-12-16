@@ -1,5 +1,5 @@
-//! Sessions, one at a time, from a list of candidates: most nodes of a network are full, so many are knocked at --
-//! politely, no more than a few a second -- before one lets a stranger in.
+//! Sessions from a list of candidates: most nodes of a network are full, so many are knocked at -- six at once at the
+//! most, each node once in half a minute -- before one lets a stranger in.
 
 use crate::args::Args;
 use shard_p2p::nodes::Node;
@@ -8,7 +8,27 @@ use shard_net::{find, Fail, Peer};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-const DIAL_EVERY: Duration = Duration::from_millis(350);
+/// Between the starts of two dials.
+const DIAL_EVERY: Duration = Duration::from_millis(60);
+/// Dials under way together, at the most.
+const AT_ONCE: usize = 6;
+/// A session that waited this long for its turn is asked whether it is still there.
+const STALE: Duration = Duration::from_secs(5);
+/// The nodes `--remember` keeps, the newest first.
+const REMEMBERED: usize = 32;
+
+type Dialled = (Node, Result<Peer, Fail>, Instant);
+
+/// `enode` put first in `file`, which keeps the newest `REMEMBERED` (written whole, then moved into place).
+fn remember(file: &str, enode: &str) {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let mut lines = vec![enode.to_string()];
+    lines.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && *l != enode).take(REMEMBERED - 1).map(str::to_string));
+    let new = format!("{file}.new");
+    if std::fs::write(&new, lines.join("\n") + "\n").is_ok() {
+        let _ = std::fs::rename(&new, file);
+    }
+}
 /// The nodes that let this side in before are put at the front again this often, those not knocked at for this long.
 const FAVOURED_EVERY: Duration = Duration::from_secs(15);
 const FAVOURED_REST: Duration = Duration::from_secs(30);
@@ -49,6 +69,10 @@ pub struct Pool {
     /// How the dials ended, by kind.
     pub ends: BTreeMap<String, u32>,
     pub verbose: bool,
+    /// Dials under way, and where they end.
+    in_flight: usize,
+    tx: std::sync::mpsc::Sender<Dialled>,
+    rx: std::sync::mpsc::Receiver<Dialled>,
 }
 
 impl Pool {
@@ -57,7 +81,11 @@ impl Pool {
     /// FILE` (a discv4 walk from them, `--walk` seconds); `--network N`; `--dials N`; `--snap 1,2` (the versions of
     /// snap offered); `--remember FILE` (the nodes that let this side in, written there for another time).
     pub fn new(a: &Args) -> Pool {
+        let (tx, rx) = std::sync::mpsc::channel();
         let mut p = Pool {
+            in_flight: 0,
+            tx,
+            rx,
             key: shard_p2p::ecies::new_key(),
             client: format!("evm-shard/{}", env!("CARGO_PKG_VERSION")),
             eths: a.get("--eth").map_or(shard_net::peer::ETH_VERSIONS.to_vec(), |v| v.split(',').filter_map(|x| x.parse().ok()).collect()),
@@ -177,6 +205,11 @@ impl Pool {
         }
     }
 
+    /// The versions of snap offered from here on, whatever the command line said.
+    pub fn snaps(&mut self, snaps: &[u64]) {
+        self.snaps = snaps.to_vec();
+    }
+
     /// Every node named (and not knocked at in the last half minute) is a candidate again, and the lists may be walked
     /// anew.
     pub fn again(&mut self) {
@@ -193,80 +226,135 @@ impl Pool {
         *self.ends.entry(kind.to_string()).or_default() += 1;
     }
 
-    /// The next session with a node for which `good` holds. `None`: the candidates or the dials are used up.
+    /// The next session with a node for which `good` holds. `None`: the candidates or the dials are used up. Up to
+    /// `AT_ONCE` nodes are knocked at together; one that lets this side in while another session was already given is
+    /// kept for the next call.
     pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
         loop {
-            if self.dials >= self.max_dials {
-                return None;
+            while let Ok(d) = self.rx.try_recv() {
+                self.in_flight -= 1;
+                if let Some(p) = self.judge(d, good) {
+                    return Some(p);
+                }
             }
             if self.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
                 return None;
             }
-            // the favourites again, at the front, every quarter minute -- those not waiting there already and not knocked
-            // at in the last half minute, eight at a time: a node that let this side in before is the likeliest to have
-            // room again soon, and whatever else waits still has its turns between
-            if self.favoured.elapsed() >= FAVOURED_EVERY && !self.favourites.is_empty() && (self.others >= 8 || self.candidates.iter().all(|n| self.favourite(n))) {
-                self.others = 0;
-                self.favoured = Instant::now();
-                let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
-                let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= FAVOURED_REST);
-                let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize()) && rested(n)).take(8).cloned().collect();
-                for n in again.into_iter().rev() {
-                    self.candidates.push_front(n);
+            let mut wait = self.in_flight > 0;
+            if self.in_flight < AT_ONCE && self.dials < self.max_dials {
+                self.favour();
+                match self.candidates.pop_front() {
+                    Some(node) => {
+                        self.knock(node);
+                        wait = self.in_flight >= AT_ONCE;
+                    }
+                    None if self.in_flight == 0 => {
+                        if !self.more() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+            } else if self.in_flight == 0 {
+                return None;
+            }
+            if wait {
+                if let Ok(d) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                    self.in_flight -= 1;
+                    if let Some(p) = self.judge(d, good) {
+                        return Some(p);
+                    }
                 }
             }
-            let Some(node) = self.candidates.pop_front() else {
-                if !self.more() {
+        }
+    }
+
+    /// The favourites again, at the front, every `FAVOURED_EVERY` -- those not waiting there already and not knocked
+    /// at for `FAVOURED_REST`, eight at a time -- once eight other nodes had their turns (or no other waits). A node
+    /// that let this side in before is the likeliest to have room again soon. When nothing but favourites waits (and
+    /// each was knocked at once), the list is walked for others first.
+    fn favour(&mut self) {
+        if self.favourites.is_empty() {
+            return;
+        }
+        if self.dials as usize >= self.favourites.len() && self.candidates.iter().all(|n| self.favourite(n)) {
+            self.more();
+        }
+        if self.favoured.elapsed() >= FAVOURED_EVERY && (self.others >= 8 || self.candidates.iter().all(|n| self.favourite(n))) {
+            self.others = 0;
+            self.favoured = Instant::now();
+            let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
+            let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= FAVOURED_REST);
+            let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize()) && rested(n)).take(8).cloned().collect();
+            for n in again.into_iter().rev() {
+                self.candidates.push_front(n);
+            }
+        }
+    }
+
+    /// A dial begun, on a thread of its own (on this one if there is none): its end comes back by `rx`.
+    fn knock(&mut self, node: Node) {
+        let since = self.last_dial.elapsed();
+        if since < DIAL_EVERY {
+            std::thread::sleep(DIAL_EVERY - since);
+        }
+        (self.last_dial, self.dials) = (Instant::now(), self.dials + 1);
+        if !self.favourite(&node) {
+            self.others += 1;
+        }
+        self.knocked.insert(node.key.serialize(), Instant::now());
+        if self.knocked.len() > 20_000 {
+            self.knocked.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+        }
+        // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
+        let (key, client, eths, snaps, network, tx) = (self.key, self.client.clone(), self.eths.clone(), self.snaps.clone(), self.network, self.tx.clone());
+        let dial = move |n: Node| {
+            let r = Peer::dial_with(&n, &key, &client, &eths, &snaps, network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
+            let _ = tx.send((n, r, Instant::now()));
+        };
+        let (n, dial_) = (node.clone(), dial.clone());
+        if std::thread::Builder::new().name("dial".into()).spawn(move || dial_(n)).is_err() {
+            dial(node);
+        }
+        self.in_flight += 1;
+    }
+
+    /// What a dial came to: a session if it is one `good` takes.
+    fn judge(&mut self, (node, r, at): Dialled, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        match r {
+            Ok(mut p) if good(&p) => {
+                // one that waited its turn: still there?
+                if at.elapsed() >= STALE && p.idle(Duration::from_millis(50)).is_err() {
+                    self.note("let in, gone while it waited");
                     return None;
                 }
-                continue;
-            };
-            let since = self.last_dial.elapsed();
-            if since < DIAL_EVERY {
-                std::thread::sleep(DIAL_EVERY - since);
-            }
-            (self.last_dial, self.dials) = (Instant::now(), self.dials + 1);
-            if !self.favourite(&node) {
-                self.others += 1;
-            }
-            self.knocked.insert(node.key.serialize(), Instant::now());
-            if self.knocked.len() > 20_000 {
-                self.knocked.retain(|_, t| t.elapsed() < Duration::from_secs(120));
-            }
-            // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
-            let dialled = Peer::dial_with(&node, &self.key, &self.client, &self.eths, &self.snaps, self.network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
-            match dialled {
-                Ok(p) if good(&p) => {
-                    self.note("session");
-                    if self.verbose {
-                        eprintln!("pool: {} {} eth/{} snap/{}", p.addr, p.client, p.eth, p.snap);
-                    }
-                    if let Some(file) = &self.remember {
-                        use std::io::Write;
-                        let line = format!("{}\n", node.enode());
-                        let known = std::fs::read_to_string(file).is_ok_and(|t| t.contains(line.trim_end()));
-                        if !known {
-                            let _ = std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| f.write_all(line.as_bytes()));
-                        }
-                    }
-                    return Some(p);
+                self.note("session");
+                if self.verbose {
+                    eprintln!("pool: {} {} eth/{} snap/{}", p.addr, p.client, p.eth, p.snap);
                 }
-                Ok(p) => {
-                    self.note(if p.snap == 0 { "let in, no snap" } else { "let in, not what was wanted" });
-                    p.leave();
+                if let Some(file) = &self.remember {
+                    remember(file, &node.enode());
                 }
-                Err(f) => {
-                    let kind = match &f {
-                        Fail::Disconnected(4) => "full".to_string(),
-                        Fail::Disconnected(r) => format!("left: {}", shard_p2p::wire::reason(*r)),
-                        Fail::Io(_) | Fail::Timeout => "not reached".to_string(),
-                        Fail::Handshake(_) => "handshake".to_string(),
-                        Fail::OtherNetwork(_) => "another network".to_string(),
-                        Fail::NoEth => "no eth".to_string(),
-                        Fail::Protocol(_) => "protocol".to_string(),
-                    };
-                    self.note(&kind);
-                }
+                Some(p)
+            }
+            Ok(p) => {
+                self.note(if p.snap == 0 { "let in, no snap" } else { "let in, not what was wanted" });
+                p.leave();
+                None
+            }
+            Err(f) => {
+                let kind = match &f {
+                    Fail::Disconnected(4) => "full".to_string(),
+                    Fail::Disconnected(r) => format!("left: {}", shard_p2p::wire::reason(*r)),
+                    Fail::Io(_) | Fail::Timeout => "not reached".to_string(),
+                    Fail::Handshake(_) => "handshake".to_string(),
+                    Fail::OtherNetwork(_) => "another network".to_string(),
+                    Fail::NoEth => "no eth".to_string(),
+                    Fail::Protocol(_) => "protocol".to_string(),
+                };
+                self.note(&kind);
+                None
             }
         }
     }

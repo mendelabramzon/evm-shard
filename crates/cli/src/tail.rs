@@ -1,7 +1,8 @@
 //! `evm-shard tail --ring PATH`: what the node's ring says, a line a record -- as cochain, or anything else, reads it.
 //!
 //! `--from oldest`: from the oldest record the ring still holds (default: what is written from now on).
-//! `--blocks N`: until N blocks were read. A reader the ring ran over is told how many records it missed.
+//! `--blocks N`: until N blocks were read. A reader the ring ran over is told how many records it missed. A ring set
+//! aside (another at its path) is left for the new one, read from its start.
 
 use crate::args::Args;
 use crate::hex::{hex, short};
@@ -12,14 +13,30 @@ use std::time::Duration;
 
 pub fn run(a: &Args) {
     let path = a.get("--ring").unwrap_or_else(|| crate::die("--ring PATH"));
+    let mut ino = crate::history::inode(path);
     let mut ring = Reader::open(Path::new(path)).unwrap_or_else(|e| crate::die(&format!("{path}: {e}")));
+    let mut looked = std::time::Instant::now();
     if a.get("--from") == Some("oldest") {
         ring.seek_oldest();
     }
     let (want, mut blocks, mut slots, mut accounts) = (a.num("--blocks", u64::MAX), 0u64, 0u64, 0u64);
     while blocks < want {
         match ring.poll() {
-            Poll::Empty => std::thread::sleep(Duration::from_millis(20)),
+            Poll::Empty => {
+                if looked.elapsed() >= Duration::from_secs(5) {
+                    looked = std::time::Instant::now();
+                    let now = crate::history::inode(path);
+                    if now != ino {
+                        if let Ok(r) = Reader::open(Path::new(path)) {
+                            println!("-- the ring was set aside: another is at its path, read from its start");
+                            (ring, ino) = (r, now);
+                            ring.seek_oldest();
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20))
+            }
             Poll::Lost(n) => println!("-- {n} records were run over before they were read"),
             Poll::Rec(r) => match r.kind {
                 rec::BLOCK => {
@@ -51,6 +68,16 @@ pub fn run(a: &Args) {
                     accounts += 1;
                     if a.has("--slots") {
                         println!("ACCOUNT {} 0x{} nonce {} storage {}", x.number, hex(&x.address), x.nonce, short(&x.storage_root));
+                    }
+                }
+                rec::START => {
+                    let Some(s) = rec::Start::read(r.data) else { continue };
+                    println!("START   a writer began, the state block {}'s ({}), chain {}: what came after the last block and before this is of no block", s.number, short(&s.hash), s.chain);
+                }
+                rec::CODE => {
+                    let Some(c) = rec::Code::read(r.data) else { continue };
+                    if a.has("--slots") {
+                        println!("CODE    {} 0x{} {} bytes", c.number, hex(&c.address), c.code.len());
                     }
                 }
                 rec::HELD => {
