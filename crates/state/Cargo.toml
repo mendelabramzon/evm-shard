@@ -6,6 +6,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cochain-core.workspace = true
-cochain-evm.workspace = true
+shard-base.workspace = true
 shard-trie.workspace = true

@@ -1,7 +1,7 @@
 //! A contract taken from the network: its account with the proof of it, every slot of its storage in proved runs,
 //! its code by its hash. Nothing is kept that did not check against the state root asked for.
 
-use cochain_core::keccak::keccak256;
+use shard_base::keccak::keccak256;
 use shard_net::{Fail, Peer};
 use shard_state::{Account, Contract};
 use shard_trie::{proof, range, Leaf, Trie, EMPTY_ROOT};

@@ -14,8 +14,8 @@
 
 use crate::args::Args;
 use crate::pool::Pool;
-use cochain_core::rec;
-use cochain_core::ring::{Poll, Reader};
+use shard_base::rec;
+use shard_base::ring::{Poll, Reader};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ pub fn run(a: &Args) {
                             continue;
                         }
                         let (head, raw) = r.data.split_at(rec::EVM_TX_HEAD);
-                        if u64::from_le_bytes(head[..8].try_into().unwrap()) != chain || head[8] != rec::Stage::Pending as u8 {
+                        if u64::from_le_bytes(head[..8].try_into().unwrap()) != chain || head[8] != rec::STAGE_PENDING {
                             continue;
                         }
                         heard += 1;

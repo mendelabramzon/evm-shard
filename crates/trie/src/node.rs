@@ -9,8 +9,8 @@
 
 use crate::nibbles::{at, common, compact, from_compact, span, tail};
 use crate::EMPTY_ROOT;
-use cochain_core::keccak::keccak256;
-use cochain_evm::rlp;
+use shard_base::keccak::keccak256;
+use shard_base::rlp;
 
 /// How a node is named where its parent holds it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

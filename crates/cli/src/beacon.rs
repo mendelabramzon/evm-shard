@@ -12,8 +12,8 @@
 //! The layout read is the one before Glamsterdam (the execution payload inside the block's body); after it the
 //! payload travels apart, on a topic of its own, and this reader has to learn that.
 
-use cochain_core::rec;
-use cochain_core::ring::{Poll, Reader};
+use shard_base::rec;
+use shard_base::ring::{Poll, Reader};
 use std::path::Path;
 
 /// What a gossiped beacon block says of its execution block.

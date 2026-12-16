@@ -10,9 +10,8 @@ name = "evm-shard"
 path = "src/main.rs"
 
 [dependencies]
-cochain-core.workspace = true
-cochain-evm.workspace = true
-cochain-devp2p.workspace = true
+shard-base.workspace = true
+shard-p2p.workspace = true
 shard-trie.workspace = true
 shard-state.workspace = true
 shard-net.workspace = true

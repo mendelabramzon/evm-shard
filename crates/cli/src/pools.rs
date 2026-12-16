@@ -23,7 +23,7 @@ use crate::peers::head_of;
 use crate::pool::Pool;
 use crate::sync::{self, Miss};
 use crate::watch::{whole, with, Watched};
-use cochain_core::keccak::keccak256;
+use shard_base::keccak::keccak256;
 use shard_net::Peer;
 use shard_state::bal::word;
 use shard_state::Contract;
@@ -97,20 +97,34 @@ fn v4_grid() -> (Vec<u32>, [u32; 9]) {
 struct Token {
     symbol: String,
     address: [u8; 20],
+    /// One of `--majors`: its pools with every other token are looked for, not only with its own kind.
+    major: bool,
+}
+
+fn tokens_of(file: &str, major: bool) -> Vec<Token> {
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some(Token { symbol: f.next()?.to_string(), address: unhex(f.next()?)?, major })
+        })
+        .collect()
 }
 
 pub fn run(a: &Args) {
     let mut pool = Pool::new(a);
     let file = a.get("--tokens").unwrap_or_else(|| crate::die("--tokens FILE: a line a token, its symbol and its address"));
-    let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
-    let listed: Vec<Token> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            Some(Token { symbol: f.next()?.to_string(), address: unhex(f.next()?)? })
-        })
-        .collect();
+    // --majors FILE: tokens whose pools with EVERY listed token are looked for. --only-majors: no pair without one
+    // (the pairs of --tokens among themselves were found another time)
+    let mut listed = tokens_of(file, false);
+    if let Some(majors) = a.get("--majors") {
+        let majors = tokens_of(majors, true);
+        listed.retain(|t| !majors.iter().any(|m| m.address == t.address));
+        listed.extend(majors);
+    }
+    let only_majors = a.has("--only-majors");
+    let wanted = |x: &Token, y: &Token| x.major || y.major || !only_majors;
     let good = |p: &Peer| p.snap >= 1;
     let Some(mut peer) = pool.session(&good) else { crate::die(&format!("no node that speaks snap ({})", pool.said())) };
     let head = with(&mut pool, &mut peer, &good, head_of).unwrap_or_else(|m| crate::die(&format!("no head: {m}")));
@@ -123,15 +137,17 @@ pub fn run(a: &Args) {
         let keys: Vec<[u8; 32]> = group.iter().map(|t| keccak256(&t.address)).collect();
         let (accounts, _) = with(&mut pool, &mut peer, &good, |p| sync::block(p, &root, &keys, None)).unwrap_or_else(|m| fail("the tokens' accounts", m, &pool));
         for (t, (acct, _)) in group.iter().zip(accounts) {
-            if acct.is_some_and(|x| x.has_code()) {
-                tokens.push(Token { symbol: t.symbol.clone(), address: t.address });
+            // (the address of all zeros is the chain's own coin: no contract, and v4 trades it)
+            if t.address == [0u8; 20] || acct.is_some_and(|x| x.has_code()) {
+                tokens.push(Token { symbol: t.symbol.clone(), address: t.address, major: t.major });
             } else {
                 println!("  {} 0x{}: no contract at this address on this chain (proved): left out", t.symbol, hex(&t.address));
             }
         }
     }
     tokens.sort_by_key(|t| t.address);
-    println!("{} of them are contracts here: {} pairs", tokens.len(), tokens.len() * tokens.len().saturating_sub(1) / 2);
+    let pairs = tokens.iter().enumerate().map(|(i, x)| tokens[i + 1..].iter().filter(|y| wanted(x, y)).count()).sum::<usize>();
+    println!("{} of them are contracts here (or the chain's coin): {pairs} pairs looked for", tokens.len());
     let chunk = a.num("--chunk", 2 << 20);
     let mut out: Vec<String> = Vec::new();
 
@@ -152,7 +168,7 @@ pub fn run(a: &Args) {
     println!("v3: getPool at slot {pools_at}, the fee table at slot {fees_at}; fees enabled (fee: tick spacing): {}", fees.iter().map(|(f, s)| format!("{f}: {s}")).collect::<Vec<_>>().join(", "));
     let mut v3 = 0;
     for (i, t0) in tokens.iter().enumerate() {
-        for t1 in &tokens[i + 1..] {
+        for t1 in tokens[i + 1..].iter().filter(|t1| wanted(t0, t1) && t0.address != [0u8; 20]) {
             for (fee, _) in &fees {
                 if let Some(addr) = v3_pool(c, pools_at, &t0.address, &t1.address, *fee) {
                     out.push(format!("0x{}=v3-{}-{}-{fee}", hex(&addr), t0.symbol, t1.symbol));
@@ -172,7 +188,7 @@ pub fn run(a: &Args) {
     let Some(state_at) = (0..32u8).find(|s| c.slot(&v4_state(&eth_usdc, *s)) != [0u8; 32]) else { crate::die("the v4 PoolManager's pools are not where a mapping would be") };
     let ((grid_fees, spacings), mut v4, t0) = (v4_grid(), 0, std::time::Instant::now());
     for (i, a0) in tokens.iter().enumerate() {
-        for a1 in &tokens[i + 1..] {
+        for a1 in tokens[i + 1..].iter().filter(|a1| wanted(a0, a1)) {
             for fee in &grid_fees {
                 for spacing in &spacings {
                     let id = v4_id(&a0.address, &a1.address, *fee, *spacing, &[0u8; 20]);
@@ -186,7 +202,7 @@ pub fn run(a: &Args) {
     }
     println!(
         "v4: pools at slot {state_at}; {v4} pools without hooks trade two of the tokens ({} keys tried in {:.0} s)",
-        tokens.len() * tokens.len().saturating_sub(1) / 2 * grid_fees.len() * spacings.len(),
+        pairs * grid_fees.len() * spacings.len(),
         t0.elapsed().as_secs_f64()
     );
     if v4 > 0 {

@@ -1,0 +1,9 @@
+[package]
+name = "shard-base"
+description = "evm-shard: what everything else stands on -- Keccak-256, RLP read in place, a block header's fields, the shared-memory ring (cochain's own format: its rings are read, and evm-shard's is written, with this)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true

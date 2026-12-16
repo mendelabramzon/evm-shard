@@ -1,0 +1,15 @@
+[package]
+name = "shard-p2p"
+description = "evm-shard: the transport of an execution network's peers (the RLPx handshake, frames, the base protocol's and eth's wire) and where peers are found (DNS lists, discv4) -- cochain's own files, copied"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shard-base.workspace = true
+secp256k1.workspace = true
+aes = "0.8"
+ctr = "0.9"
+sha2 = "0.10"
+hmac = "0.12"
+snap = "1"

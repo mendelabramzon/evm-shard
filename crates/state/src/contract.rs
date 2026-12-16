@@ -11,8 +11,8 @@
 
 use crate::account::Account;
 use crate::bal::Changes;
-use cochain_core::keccak::keccak256;
-use cochain_evm::rlp;
+use shard_base::keccak::keccak256;
+use shard_base::rlp;
 use shard_trie::Trie;
 
 pub struct Contract {

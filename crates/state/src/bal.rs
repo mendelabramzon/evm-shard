@@ -17,8 +17,8 @@
 //! say exactly what its execution did is invalid, so a list that hashes to the header's field of a block the chain
 //! took is complete: an account that is not in it was not touched, a slot not under `storage-changes` kept its value.
 
-use cochain_core::keccak::keccak256;
-use cochain_evm::rlp;
+use shard_base::keccak::keccak256;
+use shard_base::rlp;
 
 /// A block's access list, known to be well formed all the way down.
 #[derive(Clone, Copy, Debug)]
@@ -196,7 +196,7 @@ impl<'a> Bal<'a> {
 /// An access list written from its parts, as the specification orders them: for tests, and for whoever builds one.
 /// `accounts`: address, slots written (slot, changes by index), slots read, balance, nonce and code changes.
 pub mod write {
-    use cochain_evm::rlp;
+    use shard_base::rlp;
 
     fn num(n: &[u8], out: &mut Vec<u8>) {
         let skip = n.iter().take_while(|b| **b == 0).count();

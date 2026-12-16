@@ -11,7 +11,7 @@
 //! the chain then left.
 
 use crate::sync::{Miss, WAIT};
-use cochain_core::keccak::keccak256;
+use shard_base::keccak::keccak256;
 use shard_net::Peer;
 use shard_state::Contract;
 use shard_trie::nibbles::{compact, pack};

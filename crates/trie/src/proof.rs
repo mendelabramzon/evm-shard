@@ -7,7 +7,7 @@
 use crate::nibbles::{at, starts_with, tail};
 use crate::node::{decode, Link, Node};
 use crate::{Bad, EMPTY_ROOT};
-use cochain_core::keccak::keccak256;
+use shard_base::keccak::keccak256;
 use std::collections::HashMap;
 
 /// A proof's nodes by their hashes.

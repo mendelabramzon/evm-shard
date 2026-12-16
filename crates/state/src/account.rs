@@ -3,7 +3,7 @@
 //! The `snap` protocol sends it "slim": an empty storage root and the hash of no code are written as empty strings.
 //! Both forms are read here; the full one is written (what the trie's hash covers).
 
-use cochain_evm::rlp;
+use shard_base::rlp;
 use shard_trie::EMPTY_ROOT;
 
 /// Keccak-256 of no bytes: the code hash of an account without code.
@@ -64,7 +64,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cochain_core::keccak::keccak256;
+    use shard_base::keccak::keccak256;
 
     #[test]
     fn an_account_is_read_full_or_slim_and_written_full() {

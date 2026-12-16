@@ -1,7 +1,7 @@
 #!/bin/sh
 # evm-shard is built, tested and run on the box: the laptop holds its code and nothing else.
 #
-#   tools/box.sh sync              # this working tree, and the commit of ../cochain it builds on -> the box
+#   tools/box.sh sync              # this working tree -> the box
 #   tools/box.sh build             # sync, then cargo build --release there
 #   tools/box.sh test [ARGS]       # sync, then cargo test --release [ARGS]
 #   tools/box.sh run ARGS          # the built binary there, until it ends; its output here
@@ -30,14 +30,6 @@ quoted() { for a in "$@"; do printf " '%s'" "$(printf '%s' "$a" | sed "s/'/'\\\\
 sync() {
     $SSH "$BOX" "mkdir -p $DIR/src/evm-shard $DIR/cargo $DIR/out"
     rsync -a --delete --exclude .git --exclude target --exclude tools/box.env -e "$SSH" ./ "${BOX}:$DIR/src/evm-shard/"
-    # cochain: a commit's tree, never its working tree (that may be another session's); sent only when it is another
-    rev=$(git -C ../cochain rev-parse HEAD)
-    has=$($SSH "$BOX" "cat $DIR/src/cochain/REV 2>/dev/null || true")
-    if [ "$has" != "$rev" ]; then
-        git -C ../cochain archive --format=tar "$rev" Cargo.toml Cargo.lock crates |
-            $SSH "$BOX" "rm -rf $DIR/src/cochain.new && mkdir -p $DIR/src/cochain.new && tar -x -C $DIR/src/cochain.new -f - && echo $rev >$DIR/src/cochain.new/REV && rm -rf $DIR/src/cochain && mv $DIR/src/cochain.new $DIR/src/cochain"
-        echo "box: cochain $rev"
-    fi
 }
 
 # a command of the build image, in the source tree there

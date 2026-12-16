@@ -11,7 +11,7 @@
 //!   (`snap/1` only; `snap/2`, EIP-8189, takes them away)
 //! * `GetBlockAccessLists` 0x08 `[id, [block-hash..], bytes]` -> `BlockAccessLists` 0x09 `[id, [list..]]` (`snap/2`)
 
-use cochain_evm::rlp;
+use shard_base::rlp;
 
 pub const GET_ACCOUNT_RANGE: u64 = 0x00;
 pub const ACCOUNT_RANGE: u64 = 0x01;

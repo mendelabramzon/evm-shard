@@ -10,13 +10,13 @@
 //! `eth/70`: 18, `eth/71`: 20, `eth/72`: 22), `snap` after it.
 
 use crate::snap;
-use cochain_devp2p::ecies::{new_key, pub64, random, secp};
-use cochain_devp2p::frame::Frames;
-use cochain_devp2p::handshake::{make_auth, read_ack, secrets, size_of};
-use cochain_devp2p::nodes::Node;
-use cochain_devp2p::wire;
-use cochain_evm::rlp;
-use cochain_core::keccak::keccak256;
+use shard_p2p::ecies::{new_key, pub64, random, secp};
+use shard_p2p::frame::Frames;
+use shard_p2p::handshake::{make_auth, read_ack, secrets, size_of};
+use shard_p2p::nodes::Node;
+use shard_p2p::wire;
+use shard_base::rlp;
+use shard_base::keccak::keccak256;
 use secp256k1::{PublicKey, SecretKey};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -218,7 +218,7 @@ impl Peer {
         let mut ack = vec![0u8; 2];
         s.read_exact(&mut ack).map_err(io)?;
         let size = size_of(&[ack[0], ack[1]]);
-        if !(cochain_devp2p::ecies::OVERHEAD..=4096).contains(&size) {
+        if !(shard_p2p::ecies::OVERHEAD..=4096).contains(&size) {
             return Err(Fail::Handshake("an ack of no ack's size"));
         }
         ack.resize(2 + size, 0);
@@ -301,7 +301,7 @@ impl Peer {
 
     fn send(&mut self, id: u64, data: &[u8], compress: bool) -> Result<(), Fail> {
         let msg = wire::message(id, data, compress);
-        if msg.len() > cochain_devp2p::frame::MAX_DATA {
+        if msg.len() > shard_p2p::frame::MAX_DATA {
             return Err(Fail::Protocol("a message larger than a frame holds"));
         }
         let mut out = Vec::with_capacity(msg.len() + 64);
@@ -533,7 +533,7 @@ impl Peer {
         rlp::put_num(reverse as u64, &mut q);
         rlp::put_list(&q, &mut rest);
         let msg = self.ask(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, (amount as usize).saturating_mul(2048).saturating_add(SLACK), wait)?;
-        let items = cochain_evm::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
+        let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
         Ok(items.into_iter().map(|h| h.to_vec()).collect())
     }
 
@@ -624,7 +624,7 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cochain_devp2p::handshake::{make_ack, read_auth};
+    use shard_p2p::handshake::{make_ack, read_auth};
     use std::net::TcpListener;
 
     /// The other end, as a node would be.

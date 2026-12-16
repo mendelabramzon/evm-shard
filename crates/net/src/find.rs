@@ -3,7 +3,7 @@
 //! A list is somebody else's words: what it names is dialled only at public addresses (cochain's `dialable`), and
 //! every node proves its own key in the handshake.
 
-use cochain_devp2p::nodes::{self, Node};
+use shard_p2p::nodes::{self, Node};
 
 /// Up to `want` nodes of the list at `tree` (`enrtree://<key>@<name>`, or the name alone), in a random order.
 pub fn from_tree(tree: &str, want: usize) -> std::io::Result<Vec<Node>> {
@@ -23,7 +23,7 @@ mod tests {
 
     #[test]
     fn nodes_are_read_from_a_text_and_only_public_ones_are_kept() {
-        use cochain_devp2p::ecies::{new_key, secp};
+        use shard_p2p::ecies::{new_key, secp};
         let key = secp256k1::PublicKey::from_secret_key(secp(), &new_key());
         let at = |ip: &str| Node { key, addr: format!("{ip}:30303").parse().unwrap(), udp: 30303 }.enode();
         let (good, id) = (at("18.138.108.67"), "0".repeat(128));

@@ -10,7 +10,7 @@
 //! What is remembered is changed only by a walk that reached its end: one cut short leaves everything as it was.
 
 use crate::sync::Miss;
-use cochain_core::keccak::keccak256;
+use shard_base::keccak::keccak256;
 use shard_state::Account;
 use shard_trie::nibbles::{at, compact, starts_with};
 use shard_trie::node::{decode, Node};

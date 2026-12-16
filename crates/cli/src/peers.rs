@@ -9,7 +9,7 @@ use crate::chain::{self, Block};
 use crate::hex::{ms, short, size, unhex};
 use crate::pool::Pool;
 use crate::sync::{self, Miss};
-use cochain_core::keccak::keccak256;
+use shard_base::keccak::keccak256;
 use shard_net::peer::Start;
 use shard_net::Peer;
 use shard_state::Bal;
@@ -71,7 +71,7 @@ pub fn run(a: &Args) {
         match head_of(&mut p) {
             Err(m) => line += &format!("\n    head: {m}"),
             Ok(b) => {
-                let age = (cochain_core::now_ns() / 1_000_000_000) as i64 - b.time.min(i64::MAX as u64) as i64;
+                let age = (shard_base::now_ns() / 1_000_000_000) as i64 - b.time.min(i64::MAX as u64) as i64;
                 line += &format!("\n    head {} ({}, {age} s old, {} header fields)", b.number, short(&b.hash), b.fields);
                 if p.snap > 0 {
                     let t0 = Instant::now();

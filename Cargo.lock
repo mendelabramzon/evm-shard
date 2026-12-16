@@ -49,35 +49,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cochain-core"
-version = "0.0.1"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cochain-devp2p"
-version = "0.0.1"
-dependencies = [
- "aes",
- "cochain-core",
- "cochain-evm",
- "ctr",
- "hmac",
- "secp256k1",
- "sha2",
- "snap",
-]
-
-[[package]]
-name = "cochain-evm"
-version = "0.0.1"
-dependencies = [
- "cochain-core",
- "secp256k1",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -120,11 +91,10 @@ dependencies = [
 name = "evm-shard"
 version = "0.0.1"
 dependencies = [
- "cochain-core",
- "cochain-devp2p",
- "cochain-evm",
  "secp256k1",
+ "shard-base",
  "shard-net",
+ "shard-p2p",
  "shard-state",
  "shard-trie",
  "snap",
@@ -200,21 +170,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "shard-base"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "shard-net"
 version = "0.0.1"
 dependencies = [
- "cochain-core",
- "cochain-devp2p",
- "cochain-evm",
  "secp256k1",
+ "shard-base",
+ "shard-p2p",
+]
+
+[[package]]
+name = "shard-p2p"
+version = "0.0.1"
+dependencies = [
+ "aes",
+ "ctr",
+ "hmac",
+ "secp256k1",
+ "sha2",
+ "shard-base",
+ "snap",
 ]
 
 [[package]]
 name = "shard-state"
 version = "0.0.1"
 dependencies = [
- "cochain-core",
- "cochain-evm",
+ "shard-base",
  "shard-trie",
 ]
 
@@ -222,8 +210,7 @@ dependencies = [
 name = "shard-trie"
 version = "0.0.1"
 dependencies = [
- "cochain-core",
- "cochain-evm",
+ "shard-base",
 ]
 
 [[package]]

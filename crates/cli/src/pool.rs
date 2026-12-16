@@ -2,7 +2,7 @@
 //! politely, no more than a few a second -- before one lets a stranger in.
 
 use crate::args::Args;
-use cochain_devp2p::nodes::Node;
+use shard_p2p::nodes::Node;
 use secp256k1::SecretKey;
 use shard_net::{find, Fail, Peer};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -42,7 +42,7 @@ impl Pool {
     /// snap offered); `--remember FILE` (the nodes that let this side in, written there for another time).
     pub fn new(a: &Args) -> Pool {
         let mut p = Pool {
-            key: cochain_devp2p::ecies::new_key(),
+            key: shard_p2p::ecies::new_key(),
             client: format!("evm-shard/{}", env!("CARGO_PKG_VERSION")),
             eths: a.get("--eth").map_or(shard_net::peer::ETH_VERSIONS.to_vec(), |v| v.split(',').filter_map(|x| x.parse().ok()).collect()),
             snaps: a.get("--snap").unwrap_or("1,2").split(',').filter_map(|v| v.parse().ok()).collect(),
@@ -67,7 +67,7 @@ impl Pool {
         if let Some(file) = a.get("--bootnodes") {
             let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
             let (boot, mut found) = (find::from_text(&text), Vec::new());
-            let walked = cochain_devp2p::discv4::walk(&p.key, &boot, a.num("--walk", 25), 4000, 600, &mut |n| {
+            let walked = shard_p2p::discv4::walk(&p.key, &boot, a.num("--walk", 25), 4000, 600, &mut |n| {
                 found.push(n.clone());
                 true
             });
@@ -75,7 +75,7 @@ impl Pool {
                 Ok(w) => eprintln!("pool: {} bootnodes walked: {} of {} pinged answered, {} nodes named", boot.len(), w.answered, w.pinged, found.len()),
                 Err(e) => eprintln!("pool: the walk from {file}: {e}"),
             }
-            let found: Vec<_> = found.into_iter().filter(|n| cochain_devp2p::nodes::dialable(&n.addr)).collect();
+            let found: Vec<_> = found.into_iter().filter(|n| shard_p2p::nodes::dialable(&n.addr)).collect();
             p.add(found);
         }
         if p.tree.is_none() && p.candidates.is_empty() {
@@ -167,7 +167,7 @@ impl Pool {
                 Err(f) => {
                     let kind = match &f {
                         Fail::Disconnected(4) => "full".to_string(),
-                        Fail::Disconnected(r) => format!("left: {}", cochain_devp2p::wire::reason(*r)),
+                        Fail::Disconnected(r) => format!("left: {}", shard_p2p::wire::reason(*r)),
                         Fail::Io(_) | Fail::Timeout => "not reached".to_string(),
                         Fail::Handshake(_) => "handshake".to_string(),
                         Fail::OtherNetwork(_) => "another network".to_string(),

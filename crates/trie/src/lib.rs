@@ -45,7 +45,7 @@ pub enum Bad {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use cochain_core::keccak::keccak256;
+    use shard_base::keccak::keccak256;
 
     /// Numbers that look random and are the same every run.
     pub struct Rng(pub u64);

@@ -1,6 +1,6 @@
 //! What is read of a block's header: where it stands, and what it commits to.
 
-use cochain_evm::header::Header;
+use shard_base::header::Header;
 
 #[derive(Clone, Debug)]
 pub struct Block {

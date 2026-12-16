@@ -2,7 +2,7 @@
 
 pub fn hex(b: &[u8]) -> String {
     let mut o = Vec::with_capacity(2 * b.len());
-    cochain_core::put::put_hex_bare(&mut o, b);
+    shard_base::put::put_hex_bare(&mut o, b);
     String::from_utf8(o).unwrap()
 }
 
@@ -13,7 +13,7 @@ pub fn short(b: &[u8]) -> String {
 
 pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let mut out = Vec::new();
-    cochain_core::put::unhex(s.trim().as_bytes(), &mut out).then_some(())?;
+    shard_base::put::unhex(s.trim().as_bytes(), &mut out).then_some(())?;
     out.try_into().ok()
 }
 

@@ -9,7 +9,7 @@ use crate::hex::{ms, short, size, unhex};
 use crate::peers::head_of;
 use crate::pool::Pool;
 use crate::sync::{self, after, Miss, WAIT};
-use cochain_core::keccak::keccak256;
+use shard_base::keccak::keccak256;
 use shard_net::Peer;
 use shard_trie::{range, Leaf, EMPTY_ROOT};
 use std::time::Instant;

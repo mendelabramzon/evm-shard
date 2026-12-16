@@ -293,7 +293,7 @@ pub fn run(a: &Args) {
             if heard.is_none() && b.number != head.number.saturating_add(1) {
                 break;
             }
-            let lag = heard.unwrap_or_else(cochain_core::now_ns) as f64 / 1e9 - b.time as f64;
+            let lag = heard.unwrap_or_else(shard_base::now_ns) as f64 / 1e9 - b.time as f64;
             let (t_block, bytes_before, trips_before, root) = (Instant::now(), peer.received, peer.answered, b.state_root);
             let mut line = format!("#{} ({}) {} {lag:.2} s after its time", b.number, short(&b.hash), if heard.is_some() { "gossiped" } else { "seen" });
             if b.parent != head.hash {
@@ -341,7 +341,7 @@ pub fn run(a: &Args) {
                 continue;
             };
             if let Some(ns) = heard {
-                line += &format!("; the node had it at the {asked}. ask, {:.0} ms after it was gossiped", cochain_core::now_ns().saturating_sub(ns) as f64 / 1e6);
+                line += &format!("; the node had it at the {asked}. ask, {:.0} ms after it was gossiped", shard_base::now_ns().saturating_sub(ns) as f64 / 1e6);
             }
             let was: Vec<[u8; 32]> = watched.iter().map(|w| w.c.account.storage_root).collect();
             line += &format!("; {said}");
