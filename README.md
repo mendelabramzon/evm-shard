@@ -115,7 +115,7 @@ the stablecoins' and the ETH and BTC coins' -- and the v4 PoolManager):
 | its own answers, against cochain's | `check-swaps`: every swap of a watched pool in cochain's receipts (whose roots cochain proved) set against the node's ring and door, block after block. First hour: 285 blocks, 3,020 pool swaps -- price and tick equal in 3,020, liquidity in 3,012 of 3,012 (the rest changed after the swap in the same block); **0 differ** |
 | its history | `replay`: a snapshot brought forward by nothing but the ring, through a hard kill (`docker kill`) and a start -- 19 blocks, 1,239 slots, 129 storage roots equal to the ones the node proved, 0 differ |
 | killed, started | it brought its snapshot onto its own ring (8 blocks) and went on from exactly the state it had told; its next block says so (its base) |
-| restarted | a session 3.4-7.2 s after the start in five of six tries (46 s once: the near nodes full); the door answering 3.7-7.6 s; the next block applied 4.7-12.9 s (it waits for the chain's next block) |
+| restarted | a session 3.4-7.2 s after the start in seven of ten tries, 31-46 s in three (the near nodes full: hundreds knocked at, nine in ten full); the door answers a moment after the session; the next block applied 4.7-12.9 s after the start in the quick ones (it waits for the chain's next block) |
 | costs | 619 MB resident (656 MB at the most); six threads; 3 sessions, the nearest asked first |
 
 **Every stablecoin pool** (mainnet, blocks 26,643,443-26,643,642; `evm-shard pools`, then `watch --contracts`):

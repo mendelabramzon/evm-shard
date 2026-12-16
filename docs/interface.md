@@ -23,8 +23,10 @@ all the same).
 **A start** reads the snapshot (4 s for 2.5 million slots), brings it forward by the ring's blocks after it -- to
 exactly the state it last told -- and meanwhile knocks at the nodes that let it in before (`--peers`), then the nodes the DNS list named last time (`--known`),
 twelve at once, the list walked again alongside. With a session, the door opens: it answers for the ring's last block until the next is
-applied. Restarted on the box (2026-12-16, six tries): a session 3.4-7.2 s after the start, once 46 s (the nodes
-near were full); the door 3.7-7.6 s; the first new block applied 4.7-12.9 s (it waits for the chain's next block).
+applied. Restarted on the box (2026-12-16, ten tries): a session 3.4-7.2 s after the start in seven, 31-46 s in
+three (the nodes near were full: hundreds of nodes knocked at, nine in ten full); the door opens a moment after the
+session; the first new block is applied when the chain makes it (4.7-12.9 s after the start in the quick ones).
+Being dialled (a port of its own, sprint E7) is what takes the wait away.
 
 ## What is watched
 
