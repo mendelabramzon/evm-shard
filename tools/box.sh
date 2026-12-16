@@ -103,9 +103,13 @@ sudo install -D -m 0755 "$b/target/release/evm-shard" "/opt/evm-shard/bin/evm-sh
 sudo ln -sfn "evm-shard-$rev" "/opt/evm-shard/bin/evm-shard.new.$$"
 sudo mv -T "/opt/evm-shard/bin/evm-shard.new.$$" /opt/evm-shard/bin/evm-shard
 /opt/evm-shard/bin/evm-shard --version
+rc=0
 for u in evm-shard-eth evm-shard-lp-eth; do
-    if systemctl cat "$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u.service"; then sudo systemctl restart "$u.service" && echo "$u restarted"; fi
+    if systemctl cat "$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u.service"; then
+        if sudo systemctl restart "$u.service"; then echo "$u restarted"; else echo "box: $u did not restart" >&2; rc=1; fi
+    fi
 done
+exit $rc
 REMOTE
 }
 
@@ -195,7 +199,7 @@ install) install_rev "${1:-}" ;;
 unit) unit ;;
 seed) seed ;;
 svc)
-    u=evm-shard-eth; [ "${2:-}" = lp ] && u=evm-shard-lp-eth
+    case "${2:-}" in "") u=evm-shard-eth ;; lp) u=evm-shard-lp-eth ;; *) die "svc start|stop|restart [lp]: '${2:-}' is neither" ;; esac
     case "${1:-}" in start | stop | restart) $SSH "$BOX" "rc=0; sudo systemctl $1 $u.service || rc=\$?; systemctl is-active $u.service || true; exit \$rc" ;; *) die "svc start|stop|restart [lp]" ;; esac ;;
 status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo; systemctl status evm-shard-lp-eth.service --no-pager -n 0 2>/dev/null | head -3; cat /dev/shm/evm-shard/eth-lp.status 2>/dev/null; echo" ;;
 *) sed -n '2,11p' "$0"; exit 2 ;;

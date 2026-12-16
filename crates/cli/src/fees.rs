@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 /// What a block's receipts say of a pool, in order.
 #[derive(Clone, Debug)]
 enum Ev {
-    /// amount0, amount1 (v3: the pool's side, in > 0; v4: the swapper's, in < 0), liquidity after, and v4's fee.
-    Swap { a0: i128, a1: i128, liquidity: u128, fee: Option<u32> },
+    /// amount0, amount1 (v3: the pool's side, in > 0; v4: the swapper's, in < 0), liquidity and tick after, and
+    /// v4's fee.
+    Swap { a0: i128, a1: i128, liquidity: u128, tick: i32, fee: Option<u32> },
     /// Liquidity added or taken.
     Liquidity,
     /// A flash loan's fee (v3) or a donation (v4): the counters grow with no swap.
@@ -59,10 +60,15 @@ struct Counts {
     fees_tokens: f64,
 }
 
-/// A word as a signed number, where it fits 128 bits.
+/// A word as a signed number, where it fits 128 bits (the high half all its low half's sign).
 fn signed(w: &[u8]) -> Option<i128> {
-    let sign = if w[0] & 0x80 != 0 { 0xff } else { 0 };
+    let sign = if w[16] & 0x80 != 0 { 0xff } else { 0 };
     w[..16].iter().all(|b| *b == sign).then(|| i128::from_be_bytes(w[16..32].try_into().unwrap()))
+}
+
+/// A tick's place among its pool's spacings (the ticks that may hold liquidity are the spacing's multiples).
+fn compressed(tick: i32, spacing: i32) -> i32 {
+    tick.div_euclid(spacing)
 }
 
 /// A swap's fee in its token in, and the part its liquidity is paid: `amount` in (with the fee), `fee` the swap's
@@ -121,9 +127,9 @@ pub fn run(a: &Args) {
     let mut ring = Reader::open(Path::new(ring_path)).unwrap_or_else(|e| crate::die(&format!("{ring_path}: {e}")));
     let mut receipts = Reader::open(Path::new(receipts_path)).unwrap_or_else(|e| crate::die(&format!("{receipts_path}: {e}")));
     // (the rings at their tails first: what is compared is what both say after the door's block)
-    let (start_block, _, pools) = loop {
+    let (start_block, _, _, pools) = loop {
         match ask_pools(&door) {
-            Ok(x) if !x.2.is_empty() => break x,
+            Ok(x) if !x.3.is_empty() => break x,
             _ if t0.elapsed() > Duration::from_secs(180) => crate::die("the door did not say the pools for three minutes"),
             _ => std::thread::sleep(Duration::from_secs(3)),
         }
@@ -152,12 +158,15 @@ pub fn run(a: &Args) {
     let (mut pending, mut node_head, mut start_block, mut last_block): (Vec<shard::Pool>, u64, u64, Option<(u64, [u8; 32])>) = (Vec::new(), start_block, start_block, None);
     let mut said: BTreeMap<(u64, [u8; 32]), HashMap<String, Vec<Ev>>> = BTreeMap::new();
     let mut done: BTreeMap<(u64, [u8; 32]), bool> = BTreeMap::new();
+    // blocks whose receipts may not all have been read (the first the ring was entered in, those under way when it
+    // ran over) are not compared: up to this one
+    let (mut distrust_upto, mut receipts_seen): (Option<u64>, u64) = (None, 0);
     let mut c = Counts::default();
     // the words of every pool asked of the door again: after records were missed, or a block that does not follow
     let again = |state: &mut HashMap<String, Last>, why: &str| -> u64 {
         println!("-- {why}: the pools' words are asked of the door again");
         loop {
-            if let Ok((block, _, pools)) = ask_pools(&door) {
+            if let Ok((block, _, _, pools)) = ask_pools(&door) {
                 for (i, l) in pools {
                     state.insert(i.key, l);
                 }
@@ -202,6 +211,9 @@ pub fn run(a: &Args) {
                                 node.clear();
                                 continue;
                             }
+                            // a block whose base is the block before it, and its child: its records are that one block's
+                            // (a block after blocks passed says them all at once: a new baseline, not compared)
+                            let one = b.number == b.base_number + 1 && b.flags & shard::NOT_THE_CHILD == 0;
                             let mut changed = HashMap::new();
                             for p in mine {
                                 let key = key_of(&p.holder, &p.id);
@@ -210,7 +222,9 @@ pub fn run(a: &Args) {
                                     changed.insert(key, (before, after));
                                 }
                             }
-                            node.insert((b.number, b.hash), changed);
+                            if one {
+                                node.insert((b.number, b.hash), changed);
+                            }
                             last_block = Some((b.number, b.hash));
                             node_head = node_head.max(b.number);
                         }
@@ -237,6 +251,10 @@ pub fn run(a: &Args) {
                     }
                     let Ok(line) = std::str::from_utf8(r.data) else { continue };
                     let (Some(kind), Some(block)) = (member(line, "kind"), member(line, "block").and_then(|b| b.parse::<u64>().ok())) else { continue };
+                    receipts_seen = receipts_seen.max(block);
+                    if distrust_upto.is_none() {
+                        distrust_upto = Some(block); // the block the ring was entered in: its first receipts may be gone
+                    }
                     match kind.trim_matches('"') {
                         "receipt" => {
                             let Some(logs) = member(line, "logs") else { continue };
@@ -249,8 +267,9 @@ pub fn run(a: &Args) {
                                 let Some(key) = key else { continue };
                                 let ev = if (*t == v3_swap && addr != manager && data.len() >= 160) || (*t == v4_swap && addr == manager && data.len() >= 192) {
                                     let fee = (addr == manager).then(|| u32::from_be_bytes(data[160 + 28..192].try_into().unwrap()));
+                                    let tick = (i32::from_be_bytes(data[128 + 28..160].try_into().unwrap()) << 8) >> 8;
                                     match (signed(&data[..32]), signed(&data[32..64])) {
-                                        (Some(a0), Some(a1)) => Ev::Swap { a0, a1, liquidity: u128::from_be_bytes(data[96 + 16..128].try_into().unwrap()), fee },
+                                        (Some(a0), Some(a1)) => Ev::Swap { a0, a1, liquidity: u128::from_be_bytes(data[96 + 16..128].try_into().unwrap()), tick, fee },
                                         _ => Ev::Paid,
                                     }
                                 } else if (addr != manager && (*t == v3_mint || *t == v3_burn)) || (addr == manager && *t == v4_modify) {
@@ -279,6 +298,7 @@ pub fn run(a: &Args) {
                     println!("-- the receipts ring ran over {n} records before they were read: the blocks under way are not compared");
                     said.clear();
                     done.clear();
+                    distrust_upto = Some(receipts_seen + 1);
                     break;
                 }
                 Poll::Empty => break,
@@ -290,7 +310,7 @@ pub fn run(a: &Args) {
         for (b, hash) in ready {
             let verified = done.remove(&(b, hash)).unwrap_or(false);
             let logs = said.remove(&(b, hash)).unwrap_or_default();
-            if b <= start_block {
+            if b <= start_block || distrust_upto.is_none_or(|d| b <= d) {
                 continue;
             }
             let Some(changed) = node.remove(&(b, hash)) else {
@@ -339,7 +359,19 @@ pub fn run(a: &Args) {
                     c.paid += 1;
                     continue;
                 }
-                let still = !evs.iter().any(|e| matches!(e, Ev::Liquidity)) && x.liquidity == y.liquidity && evs.iter().all(|e| !matches!(e, Ev::Swap { liquidity, .. } if *liquidity != x.liquidity));
+                // the liquidity in range stood still: none added or taken, the same before, after and at every swap,
+                // and no swap passed a multiple of the spacing (where a position may begin or end: one wholly inside
+                // a swap's path would leave the liquidity the same at its ends and not in between)
+                let mut at = x.tick;
+                let crossed = evs.iter().any(|e| match (e, info.spacing) {
+                    (Ev::Swap { tick, .. }, Some(sp)) if sp >= 1 => {
+                        let moved = compressed(*tick, sp) != compressed(at, sp);
+                        at = *tick;
+                        moved
+                    }
+                    _ => true,
+                });
+                let still = !crossed && !evs.iter().any(|e| matches!(e, Ev::Liquidity)) && x.liquidity == y.liquidity && evs.iter().all(|e| !matches!(e, Ev::Swap { liquidity, .. } if *liquidity != x.liquidity));
                 if !still {
                     c.moved += 1;
                     continue;
@@ -434,7 +466,7 @@ mod tests {
         assert_eq!(lp_fee(1_000_000, 100, 100, true), Some(0));
         // v3 says the pool's side (in > 0), v4 the swapper's (in < 0); token0 in grows counter 0
         let x = last(0x40); // v3's feeProtocol: token1's part a quarter (the high nibble), token0's none
-        let ev = |a0: i128, a1: i128| Ev::Swap { a0, a1, liquidity: 1, fee: Some(500) };
+        let ev = |a0: i128, a1: i128| Ev::Swap { a0, a1, liquidity: 1, tick: 0, fee: Some(500) };
         assert_eq!(expected(&[ev(1_000_000, -990_000)], &info(false, 500), &last(0)), Some((500, 0, 1)));
         assert_eq!(expected(&[ev(-990_000, 1_000_000)], &info(false, 500), &x), Some((0, 375, 1)));
         assert_eq!(expected(&[ev(-1_000_000, 990_000), ev(1_990_000, -2_000_000)], &info(true, 500), &last(0)), Some((500, 1000, 2)));
@@ -447,5 +479,10 @@ mod tests {
         let mut w = [0u8; 32];
         w[0] = 1;
         assert_eq!(signed(&w), None);
+        // 2^127 is no i128
+        let mut w = [0u8; 32];
+        w[16] = 0x80;
+        assert_eq!(signed(&w), None);
+        assert_eq!((compressed(-1, 10), compressed(0, 10), compressed(9, 10), compressed(-10, 10), compressed(-11, 10)), (-1, 0, 0, -1, -2));
     }
 }

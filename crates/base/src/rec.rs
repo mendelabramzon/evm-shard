@@ -290,6 +290,10 @@ pub mod shard {
             o
         }
         pub fn read(b: &[u8]) -> Option<Block> {
+            // 168 bytes: an older writer's (no base fee); 169 to 175: cut short
+            if (169..176).contains(&b.len()) {
+                return None;
+            }
             Some(Block {
                 chain: u64_at(b, 0)?,
                 number: u64_at(b, 8)?,
@@ -370,6 +374,7 @@ pub mod shard {
             assert_eq!((Block::read(&b.write()[..167]), Account::read(&a.write()[..131]), Slot::read(&s.write()[..91]), Held::read(&h.write()[..67])), (None, None, None, None));
             // a BLOCK of an older writer (168 bytes): no base fee
             assert_eq!(Block::read(&b.write()[..168]), Some(Block { base_fee: 0, ..b.clone() }));
+            assert_eq!(Block::read(&b.write()[..175]), None);
             let p = Pool { number: 9, holder: [4; 20], id: [5; 32], flags: POOL_PRICE | POOL_FEES1, sqrt_price: [6; 20], tick: -887_272, liquidity: u128::MAX - 7, fee_growth0: [7; 32], fee_growth1: [8; 32], lp_fee: 500, protocol_fee: 0x44 };
             assert_eq!((p.write().len(), Pool::read(&p.write()), Pool::read(&p.write()[..175])), (176, Some(p.clone()), None));
             let st = Start { number: 7, hash: [3; 32], chain: 1, held: None };

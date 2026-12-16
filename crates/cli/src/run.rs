@@ -367,10 +367,12 @@ pub fn run(a: &Args) {
     // what is watched: --contract ADDRESS[=name] and --contracts FILE (lines that name a pool inside a contract, as
     // `v4:ID=name`, are for whoever reads the contract: passed over here)
     let mut specs: Vec<String> = a.all("--contract").iter().map(|s| s.to_string()).collect();
-    let mut list_text = String::new();
+    // (the pools among them are read from the same lines, the file's v4 lines too)
+    let mut list_text = specs.join("\n") + "\n";
     if let Some(file) = a.get("--contracts") {
-        list_text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
-        specs.extend(list_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("v4:")).map(str::to_string));
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+        list_text.push_str(&text);
+        specs.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("v4:")).map(str::to_string));
     }
     // the pools' tokens (`symbol address decimals peg`): what the door says of a pool's price in whole tokens
     let tokens = a.get("--tokens").map(|f| crate::uni::Tokens::read(f).unwrap_or_else(|e| crate::die(&e))).unwrap_or_default();
@@ -608,14 +610,12 @@ pub fn run(a: &Args) {
     // the Uniswap pools among them: a v3 pool's tokens proved by its code, a v4 pool's by its id
     let manager: [u8; 20] = unhex(crate::pools::V4_POOL_MANAGER).unwrap();
     let pools = crate::uni::Pools::of_list(&list_text, manager, &tokens, &|address| watched.iter().find(|w| w.c.address == *address).map(|w| w.c.code.clone()));
-    let unproved: Vec<&str> = pools.defs.iter().filter(|d| d.token1.is_none()).map(|d| d.name.as_str()).collect();
-    println!(
-        "pools: {} v3, {} v4; the tokens of {} not proved{}",
-        pools.defs.iter().filter(|d| !d.v4).count(),
-        pools.defs.iter().filter(|d| d.v4).count(),
-        unproved.len(),
-        if unproved.is_empty() { String::new() } else { format!(" ({})", unproved.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) }
-    );
+    // every pool is said with the first block: that listing has to fit a block's share of the ring with room to spare
+    if ring.as_ref().is_some_and(|r| (pools.defs.len() as u64) * 256 > r.capacity() / 16) {
+        crate::die(&format!("{} pools are too many for a ring of {ring_mb} MB: their listing would pass a sixteenth of it", pools.defs.len()));
+    }
+    let unknown: Vec<&str> = pools.defs.iter().filter(|d| d.token1.is_none()).map(|d| d.name.as_str()).take(8).collect();
+    println!("{}{}", pools.said(), if unknown.is_empty() { String::new() } else { format!(" ({} ..)", unknown.join(", ")) });
     // what the contracts taken again differ by from the file's: told with the first block
     let mut first_diffs: HashMap<[u8; 20], Vec<([u8; 32], [u8; 32])>> = HashMap::new();
     for w in watched.iter_mut() {
@@ -1013,12 +1013,17 @@ fn real_path(p: &str) -> String {
 }
 
 /// `path` locked for this process (`flock`, let go when it ends): one node per ring, before the ring is looked at.
-fn lock(path: &str) -> std::fs::File {
+pub(crate) fn lock(path: &str) -> std::fs::File {
+    lock_for(path, "another node writes this ring")
+}
+
+/// A lock file held for the life of the process (`why`: what is said if another holds it).
+pub(crate) fn lock_for(path: &str, why: &str) -> std::fs::File {
     use std::os::unix::io::AsRawFd;
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap_or_else(|e| crate::die(&format!("{path}: {e}")));
     // SAFETY: flock on a descriptor we own
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        crate::die(&format!("{path}: another node writes this ring"));
+        crate::die(&format!("{path}: {why}"));
     }
     f
 }

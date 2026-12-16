@@ -13,7 +13,8 @@ evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --peers peers
 On the box it is the system service `evm-shard-eth` (`deploy/`): its flags are `/etc/evm-shard/eth.args`, its ring
 and status in `/dev/shm/evm-shard/`, its snapshot and remembered nodes in `/var/lib/evm-shard/`, the door on
 `127.0.0.1:8547`; it runs in `cochain.slice` with 1,500 MB at the most and is started again if it ends.
-`tools/box.sh release`, `install REV`, `svc start|stop|restart`, `status`.
+`tools/box.sh release`, `install REV`, `svc start|stop|restart`, `status`. Beside it `evm-shard-lp-eth` reads its
+ring into what providing liquidity in each pool paid: the board `/dev/shm/evm-shard/eth-lp.json` (`docs/lp.md`).
 
 It stops when told to (SIGTERM, SIGINT), after the block under way, and writes the state -- unless a ring holds every
 block since this run last wrote it (a periodic snapshot, and less than half the ring written since): then the next
@@ -46,6 +47,8 @@ JSON-RPC over HTTP, one request a body, answered as a node answers:
 | `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount` (address) | of a held contract's account |
 | `shard_status` | the status line below |
 | `shard_held` | every held contract: address, name, slots, storage root |
+| `shard_pools` | every Uniswap pool of the watch list at the head: what it is and its words (below) |
+| `shard_pool` (pool, ticks) | one pool, the ticks in use that many ticks either side of its price (2,000), and what moving its price 1, 5, 25, 100 bp takes |
 
 What makes it a node of a PART:
 
@@ -69,14 +72,19 @@ each at its own pace; `shard_base::ring::Reader`, or cochain's `cochain_core::ri
 records (`shard_base::rec::shard`), little endian:
 
 ```text
-BLOCK   (32) 168  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32
-                  | changed u32 | base_number u64 | base_hash [32]
+BLOCK   (32) 176  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32
+                  | changed u32 | base_number u64 | base_hash [32] | base_fee u64
 ACCOUNT (33) 132  number u64 | address [20] | nonce u64 | balance [32] | storage_root [32] | code_hash [32]
 SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
 CODE    (36) 28+  number u64 | address [20] | code (the rest)
 START   (37) 48+  number u64 | hash [32] | chain u64 | address [20] x n
+POOL    (38) 176  number u64 | holder [20] | id [32] | flags u32 | sqrt_price [20] | tick i32 | liquidity u128
+                  | fee_growth0 [32] | fee_growth1 [32] | lp_fee u32 | protocol_fee u32
 ```
+
+A record longer than a reader knows is read (fields are added at the end); a shorter one is not -- a BLOCK of 168
+bytes is an older writer's, with no base fee.
 
 * **A block's records come BEFORE its BLOCK record**, each with the block's number: who reads a BLOCK record has
   read everything that block changed in what is held. `changed` is how many ACCOUNT records it has; a SLOT or CODE
@@ -107,8 +115,17 @@ START   (37) 48+  number u64 | hash [32] | chain u64 | address [20] x n
   the slots wanted, then apply each BLOCK whose base is the state held -- from the first whose base is the door's
   block -- with the records read since the BLOCK or START before it. A block whose base is another, a ring run
   over, a HELD contract wanted, a ring set aside: the door again. `evm-shard check-swaps` reads it this way.
-* `evm-shard tail --ring PATH --slots` prints it; `evm-shard replay --snapshot FILE --ring PATH` brings a snapshot
-  forward by it and checks every root.
+* **POOL: a Uniswap pool's own words after the block**, for every watched pool the block changed them of (and for
+  every watched pool with the first block after a START): `holder` the v3 pool or the v4 PoolManager, `id` zero or
+  the v4 pool's id; `sqrt_price` (Q64.96) and the fee counters (`fee_growth`, Q128.128: what a unit of liquidity in
+  range earned since the pool began) big endian as the chain keeps them; `tick`; `liquidity` in range; `lp_fee` the
+  fee its liquidity is paid and `protocol_fee` the protocol's (hundredths of a basis point; v3: the pool's fee and
+  its `feeProtocol` byte). `flags`: which words changed (bit 0 the price word, 1 liquidity, 2 and 3 the counters),
+  bit 8 a listing of every pool. Read from the held state after the block, so said even of a contract the block
+  calls HELD: a reader of pools needs nothing else of the ring.
+* BLOCK `base_fee`: wei a unit of gas, from the block's header.
+* `evm-shard tail --ring PATH --slots` prints it (`--pools`: the POOL records); `evm-shard replay --snapshot FILE
+  --ring PATH` brings a snapshot forward by it and checks every root.
 
 ### Reading a pool from it
 
@@ -123,6 +140,21 @@ START   (37) 48+  number u64 | hash [32] | chain u64 | address [20] x n
 
 The key on the ring is `keccak(slot)`: for a v3 pool `keccak(0)`, `keccak(4)`; for a v4 pool `keccak(s)`,
 `keccak(s+3)`. `evm-shard pools` finds the pools and their ids; `data/pools-ethereum.txt` is the list as found.
+The POOL records say all of this decoded; the door's `shard_pools` says each pool as the head leaves it:
+
+```json
+{"block":26645900,"hash":"0x..","time":1797460367,"pools":[{"key":"0x88e6..","name":"v3-USDC-WETH-500","v4":false,
+ "holder":"0x88e6..","fee":500,"spacing":10,"token0":{"symbol":"USDC","address":"0xa0b8..","decimals":6,"peg":"USD"},
+ "token1":{..},"sqrtPriceX96":"0x..","tick":195000,"liquidity":"…","feeGrowthGlobal0X128":"0x..",
+ "feeGrowthGlobal1X128":"0x..","lpFee":500,"protocolFee":0,"price":0.000333}]}
+```
+
+`price` is token1 a token0 in whole tokens (null where a token's decimals are not known: `--tokens FILE`,
+`data/tokens-ethereum.txt`). A pool's tokens are what its own code says (a v3 pool's addresses are immutables in its
+code, looked for there) or what its id proves (a v4 pool's key hashed again); a v4 pool with hooks whose name is not
+one token's alone has none (`null`). `shard_pool` adds `ticks` (`[tick, liquidityNet]` each, from the pool's
+bitmap and tick table) and `depth`: for 1, 5, 25 and 100 bp, the token1 paid in to move the price up that far and
+the token0 to move it down, walked across those ticks as a swap would.
 
 ## The status (`--status FILE`, `shard_status`)
 

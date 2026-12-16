@@ -599,11 +599,15 @@ impl Reader {
         let mut resyncs = 0u32;
         loop {
             let w = self.map.words();
-            // (evm-shard's change to cochain's file: a record that cannot be read where the reader resyncs to -- its
-            // length past the tail -- is not tried for ever: the reader goes to the tail and says something was lost)
+            // (evm-shard's change to cochain's file, as cochain took it: a record that cannot be read where the reader
+            // resyncs to -- its length past the tail -- is not tried for ever. The reader goes to the tail; what it
+            // expected next is kept, so the next record read says the true gap. Lost(1) only where nothing was
+            // expected yet)
             if resyncs > 64 {
                 self.cursor = w[W_TAIL].load(Acquire);
-                self.expect = 0;
+                if self.expect != 0 {
+                    return Poll::Empty;
+                }
                 self.lost += 1;
                 return Poll::Lost(1);
             }

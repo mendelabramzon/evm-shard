@@ -95,6 +95,7 @@ fn main() {
         "ask" => rpc::ask(&a),
         "check-swaps" => check::run(&a),
         "check-fees" => fees::run(&a),
+        "pool-state" => uni::snapshot(&a),
         "lp" => lp::run(&a),
         "replay" => replay::run(&a),
         "v4-ids" => pools::v4_ids(&a),

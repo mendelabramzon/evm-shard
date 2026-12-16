@@ -157,7 +157,7 @@ fn pool_json(d: &Def, c: &Contract, tokens: &Tokens) -> String {
         _ => "null".to_string(),
     };
     format!(
-        "{{\"key\":{},\"name\":{},\"v4\":{},\"holder\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"sqrtPriceX96\":{},\"tick\":{},\"liquidity\":\"{}\",\"feeGrowthGlobal0X128\":{},\"feeGrowthGlobal1X128\":{},\"lpFee\":{},\"protocolFee\":{},\"price\":{price}}}",
+        "{{\"key\":{},\"name\":{},\"v4\":{},\"holder\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"tokens_proved\":{},\"sqrtPriceX96\":{},\"tick\":{},\"liquidity\":\"{}\",\"feeGrowthGlobal0X128\":{},\"feeGrowthGlobal1X128\":{},\"lpFee\":{},\"protocolFee\":{},\"price\":{price}}}",
         text(&d.key()),
         text(&d.name),
         d.v4,
@@ -166,6 +166,7 @@ fn pool_json(d: &Def, c: &Contract, tokens: &Tokens) -> String {
         d.spacing(c).map_or("null".to_string(), |x| x.to_string()),
         token(d.token0),
         token(d.token1),
+        d.proved,
         data(&s.sqrt_price),
         s.tick,
         s.liquidity,
@@ -256,7 +257,9 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
             // the ticks in use this many ticks either side of the price (2,000: about 20%)
             let width: i32 = param(1).and_then(|w| w.parse().ok()).unwrap_or(2000).clamp(1, 2 * uni::MAX_TICK);
             let s = d.state(c);
-            let ticks = d.ticks_between(c, s.tick.saturating_sub(width), s.tick.saturating_add(width));
+            // the depth is walked across every tick it can reach (100 bp is about 100 ticks), whatever is shown
+            let reach = width.max(110 + d.spacing(c).unwrap_or(1).min(uni::MAX_SPACING));
+            let ticks = d.ticks_between(c, s.tick.saturating_sub(reach), s.tick.saturating_add(reach));
             let root = uni::root_price(&s.sqrt_price);
             let decimals = |t: Option<[u8; 20]>| t.and_then(|a| g.tokens.of(&a)).map(|x| x.decimals as i32);
             let whole = |raw: f64, dec: Option<i32>| dec.map_or("null".to_string(), |d| num(raw / 10f64.powi(d)));
@@ -267,7 +270,7 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
                     format!("{{\"bp\":{bp},\"up\":{{\"token1_raw\":{},\"token1\":{}}},\"down\":{{\"token0_raw\":{},\"token0\":{}}}}}", num(up), whole(up, decimals(d.token1)), num(down), whole(down, decimals(d.token0)))
                 })
                 .collect();
-            let listed: Vec<String> = ticks.iter().map(|(t, net)| format!("[{t},\"{net}\"]")).collect();
+            let listed: Vec<String> = ticks.iter().filter(|(t, _)| t.abs_diff(s.tick) <= width as u32).map(|(t, net)| format!("[{t},\"{net}\"]")).collect();
             let one = pool_json(d, c, &g.tokens);
             Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{},\"pool\":{one},\"width\":{width},\"ticks\":[{}],\"depth\":[{}]}}", h.number, data(&h.hash), h.time, listed.join(","), depth.join(",")))
         }
@@ -285,9 +288,13 @@ fn reply(body: &str, held: &RwLock<Held>) -> String {
     }
 }
 
-/// One HTTP message off `s`: its body, and whether its sender asked for the connection to end after it. `None`: the
-/// connection is over, or what came is no message with a length.
-fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(String, bool)> {
+/// A request's body at the most (what the door is asked), and an answer's (what a caller of a door takes).
+const MAX_REQUEST: usize = 1 << 20;
+const MAX_ANSWER: usize = 256 << 20;
+
+/// One HTTP message off `s` (its body `max` bytes at the most): its body, and whether its sender asked for the
+/// connection to end after it. `None`: the connection is over, or what came is no message with a length.
+fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>, max: usize) -> Option<(String, bool)> {
     let mut chunk = [0u8; 8192];
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -303,7 +310,7 @@ fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(String, bool)> {
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
     let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok())?;
-    if len > 1 << 20 {
+    if len > max {
         return None;
     }
     while buf.len() < head_end + len {
@@ -337,7 +344,7 @@ pub fn serve(addr: &str, held: Arc<RwLock<Held>>) {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
                 let _ = s.set_nodelay(true);
-                while let Some((body, close)) = body_of(&mut s, &mut buf) {
+                while let Some((body, close)) = body_of(&mut s, &mut buf, MAX_REQUEST) {
                     let out = reply(&body, &held);
                     if s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}", out.len()).as_bytes()).is_err() || close {
                         break;
@@ -371,7 +378,7 @@ pub fn call(addr: &str, method: &str, params: &[String]) -> Result<String, Strin
     let mut s = TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
     s.write_all(format!("POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
-    let (answer, _) = body_of(&mut s, &mut Vec::new()).ok_or_else(|| format!("{addr}: no answer"))?;
+    let (answer, _) = body_of(&mut s, &mut Vec::new(), MAX_ANSWER).ok_or_else(|| format!("{addr}: no answer"))?;
     match member(&answer, "result") {
         Some(r) => Ok(r.to_string()),
         None => Err(member(&answer, "error").unwrap_or(&answer).to_string()),
@@ -387,7 +394,7 @@ pub fn ask(a: &crate::args::Args) {
     let mut s = TcpStream::connect(addr).unwrap_or_else(|e| crate::die(&format!("{addr}: {e}")));
     s.write_all(format!("POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap_or_else(|e| crate::die(&format!("{addr}: {e}")));
     let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-    match body_of(&mut s, &mut Vec::new()) {
+    match body_of(&mut s, &mut Vec::new(), MAX_ANSWER) {
         Some((answer, _)) => println!("{answer}"),
         None => crate::die(&format!("{addr}: no answer")),
     }
@@ -472,7 +479,7 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let post = |s: &mut TcpStream, body: &str, close: bool| {
             s.write_all(format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n{}\r\n{body}", body.len(), if close { "Connection: close\r\n" } else { "" }).as_bytes()).unwrap();
-            body_of(s, &mut Vec::new()).map(|(b, _)| b)
+            body_of(s, &mut Vec::new(), MAX_ANSWER).map(|(b, _)| b)
         };
         let q = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
         assert_eq!(post(&mut s, q, false).as_deref(), Some(r#"{"jsonrpc":"2.0","id":1,"result":"0x1968a33"}"#));
