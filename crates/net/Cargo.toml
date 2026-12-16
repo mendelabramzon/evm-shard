@@ -1,0 +1,12 @@
+[package]
+name = "shard-net"
+description = "evm-shard: a peer of a chain's execution network that asks for pieces of state -- headers, an account with its proof, a contract's storage in proved runs, trie nodes, block access lists -- and serves nothing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cochain-core.workspace = true
+cochain-evm.workspace = true
+cochain-devp2p.workspace = true
+secp256k1.workspace = true

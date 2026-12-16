@@ -1,0 +1,25 @@
+//! What is read of a block's header: where it stands, and what it commits to.
+
+use cochain_evm::header::Header;
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub parent: [u8; 32],
+    /// The root of the state after the block: every account and slot is checked against it.
+    pub state_root: [u8; 32],
+    /// Keccak-256 of the block's access list (EIP-7928), on a chain past the fork that added it: the field after
+    /// the requests hash.
+    pub bal_hash: Option<[u8; 32]>,
+    pub time: u64,
+    pub gas_used: u64,
+    /// How many fields the header has (15 before any fork added one).
+    pub fields: usize,
+}
+
+pub fn read(raw: &[u8]) -> Option<Block> {
+    let h = Header::read(raw)?;
+    let word = |i: usize| -> Option<[u8; 32]> { h.fields.get(i)?.bytes()?.try_into().ok() };
+    Some(Block { number: h.number()?, hash: h.hash(), parent: h.parent(), state_root: word(3)?, bal_hash: word(21), time: h.time()?, gas_used: h.gas_used()?, fields: h.fields.len() })
+}

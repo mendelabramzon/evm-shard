@@ -1,0 +1,11 @@
+[package]
+name = "shard-state"
+description = "evm-shard: the part of a chain's state that is kept -- a watched contract with every slot of its storage, and what a block's access list (EIP-7928) does to it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cochain-core.workspace = true
+cochain-evm.workspace = true
+shard-trie.workspace = true

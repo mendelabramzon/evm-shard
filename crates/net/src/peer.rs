@@ -1,0 +1,702 @@
+//! One session with one node: the handshake, Hello (`eth` and `snap` offered), the node's Status said back to it,
+//! and then requests, each waited for.
+//!
+//! Blocking, one thread a session, as cochain's listeners are. While an answer is waited for, whatever else the
+//! node sends is dealt with as a peer that holds nothing deals with it: a ping gets its pong, a request an empty
+//! answer, gossip is dropped.
+//!
+//! Message ids: the base protocol has 0x00..0x0f; the capabilities both sides have follow in the order of their
+//! names, each taking as many ids as its version has messages. `eth` comes first (`eth/68`: 17 ids, `eth/69` and
+//! `eth/70`: 18, `eth/71`: 20, `eth/72`: 22), `snap` after it.
+
+use crate::snap;
+use cochain_devp2p::ecies::{new_key, pub64, random, secp};
+use cochain_devp2p::frame::Frames;
+use cochain_devp2p::handshake::{make_auth, read_ack, secrets, size_of};
+use cochain_devp2p::nodes::Node;
+use cochain_devp2p::wire;
+use cochain_evm::rlp;
+use secp256k1::{PublicKey, SecretKey};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+/// Why a session did not begin, or ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fail {
+    /// No connection, or it broke: the kind of the error.
+    Io(String),
+    Handshake(&'static str),
+    /// The node said goodbye: its reason (`wire::reason`; 4, "too many peers", is the common one).
+    Disconnected(u64),
+    Protocol(&'static str),
+    /// No version of `eth` in common.
+    NoEth,
+    /// Its Status names another network.
+    OtherNetwork(u64),
+    /// No answer in time.
+    Timeout,
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fail::Io(e) => write!(f, "{e}"),
+            Fail::Handshake(w) | Fail::Protocol(w) => write!(f, "{w}"),
+            Fail::Disconnected(r) => write!(f, "it left: {}", wire::reason(*r)),
+            Fail::NoEth => write!(f, "no eth in common"),
+            Fail::OtherNetwork(n) => write!(f, "of network {n}"),
+            Fail::Timeout => write!(f, "no answer in time"),
+        }
+    }
+}
+
+fn io(e: std::io::Error) -> Fail {
+    Fail::Io(e.kind().to_string())
+}
+
+const CONNECT: Duration = Duration::from_secs(4);
+/// The handshake, Hello and Status together take no longer.
+const GREET: Duration = Duration::from_secs(8);
+/// A frame, and a message once inflated, larger than this ends the session (the nodes' own bound is 10 MiB).
+const MAX_FRAME: usize = 16 << 20;
+const MAX_MESSAGE: usize = 16 << 20;
+
+/// The versions of `eth` offered, and how many message ids each takes.
+pub const ETH_VERSIONS: [u64; 5] = [68, 69, 70, 71, 72];
+
+fn eth_ids(version: u64) -> u64 {
+    match version {
+        ..=68 => 17,
+        69 | 70 => 18,
+        71 => 20,
+        _ => 22,
+    }
+}
+
+/// `eth/71`'s messages (EIP-8159), counted from `eth`'s first id.
+const GET_BLOCK_ACCESS_LISTS: u64 = wire::ETH + 0x12;
+const BLOCK_ACCESS_LISTS: u64 = wire::ETH + 0x13;
+const GET_CELLS: u64 = wire::ETH + 0x14;
+
+/// Hello's data: the base protocol's version 5, who we are, `eth` in every version offered and `snap` in those of
+/// `snaps`, no listening port, our node id.
+fn hello(client: &str, snaps: &[u64], node: &[u8; 64]) -> Vec<u8> {
+    let (mut caps, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, versions) in [(&b"eth"[..], &ETH_VERSIONS[..]), (&b"snap"[..], snaps)] {
+        for v in versions {
+            let mut cap = Vec::new();
+            rlp::put_bytes(name, &mut cap);
+            rlp::put_num(*v, &mut cap);
+            rlp::put_list(&cap, &mut caps);
+        }
+    }
+    rlp::put_num(5, &mut items);
+    rlp::put_bytes(client.as_bytes(), &mut items);
+    rlp::put_list(&caps, &mut items);
+    rlp::put_num(0, &mut items);
+    rlp::put_bytes(node, &mut items);
+    rlp::put_list(&items, &mut out);
+    out
+}
+
+/// The head a Status names: its hash and, since `eth/69`, its number (`eth/68`: `[version, network, difficulty,
+/// head, genesis, fork]`; `eth/69` on: `[version, network, genesis, fork, earliest, latest, latest's hash]`).
+pub fn status_head(status: &[u8], eth: u64) -> Option<([u8; 32], Option<u64>)> {
+    let (it, _) = rlp::item(status)?;
+    let (mut f, mut items) = (it.list.then_some(it.body)?, Vec::new());
+    while !f.is_empty() && items.len() < 12 {
+        items.push(rlp::take(&mut f)?);
+    }
+    if eth <= 68 {
+        Some((items.get(3)?.bytes()?.try_into().ok()?, None))
+    } else {
+        Some((items.get(6)?.bytes()?.try_into().ok()?, Some(items.get(5)?.uint()?)))
+    }
+}
+
+/// Where a run of headers begins.
+#[derive(Clone, Copy, Debug)]
+pub enum Start {
+    Hash([u8; 32]),
+    Number(u64),
+}
+
+/// A request sent whose answer has not been waited for yet.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    request: u64,
+    answer: u64,
+    sent: Instant,
+}
+
+pub struct Peer {
+    s: TcpStream,
+    frames: Frames,
+    buf: Vec<u8>,
+    /// The size of the frame whose header was read and whose body has not come whole yet.
+    frame: Option<usize>,
+    said_hello: bool,
+    request: u64,
+    pub addr: SocketAddr,
+    /// As the node names itself.
+    pub client: String,
+    /// The version of `eth` agreed.
+    pub eth: u64,
+    /// The version of `snap` agreed (0: the node does not speak it).
+    pub snap: u64,
+    /// The node's Status, as it came.
+    pub status: Vec<u8>,
+    /// Bytes sent and received (frames as they travel), requests answered, and the time the answers took.
+    pub sent: u64,
+    pub received: u64,
+    pub answered: u64,
+    pub waited: Duration,
+}
+
+impl Peer {
+    /// A session with `node`: connected, greeted, its Status said back. `snaps`: the versions of `snap` offered.
+    /// `network`: a node of another network is left.
+    pub fn dial(node: &Node, key: &SecretKey, client: &str, snaps: &[u64], network: Option<u64>) -> Result<Peer, Fail> {
+        let addr = SocketAddr::V4(node.addr);
+        let mut s = TcpStream::connect_timeout(&addr, CONNECT).map_err(io)?;
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(CONNECT));
+        let _ = s.set_write_timeout(Some(CONNECT));
+        // the handshake: auth out, ack back
+        let (eph, mut nonce) = (new_key(), [0u8; 32]);
+        random(&mut nonce);
+        let auth = make_auth(key, &node.key, &eph, &nonce);
+        s.write_all(&auth).map_err(io)?;
+        let mut ack = vec![0u8; 2];
+        s.read_exact(&mut ack).map_err(io)?;
+        let size = size_of(&[ack[0], ack[1]]);
+        if !(cochain_devp2p::ecies::OVERHEAD..=4096).contains(&size) {
+            return Err(Fail::Handshake("an ack of no ack's size"));
+        }
+        ack.resize(2 + size, 0);
+        s.read_exact(&mut ack[2..]).map_err(io)?;
+        let (remote_eph, remote_nonce) = read_ack(key, &ack).ok_or(Fail::Handshake("the ack does not open"))?;
+        let frames = Frames::new(secrets(true, &eph, &remote_eph, &nonce, &remote_nonce, &auth, &ack));
+        let mut p = Peer {
+            s,
+            frames,
+            buf: Vec::new(),
+            frame: None,
+            said_hello: false,
+            request: 0,
+            addr,
+            client: String::new(),
+            eth: 0,
+            snap: 0,
+            status: Vec::new(),
+            sent: 0,
+            received: 0,
+            answered: 0,
+            waited: Duration::ZERO,
+        };
+        p.greet(key, client, snaps, network)?;
+        Ok(p)
+    }
+
+    fn greet(&mut self, key: &SecretKey, client: &str, snaps: &[u64], network: Option<u64>) -> Result<(), Fail> {
+        let until = Instant::now() + GREET;
+        let me = pub64(&PublicKey::from_secret_key(secp(), key));
+        self.send(wire::HELLO, &hello(client, snaps, &me), false)?;
+        loop {
+            let (id, msg) = self.recv(until)?.ok_or(Fail::Timeout)?;
+            match id {
+                wire::DISCONNECT => return Err(Fail::Disconnected(wire::read_disconnect(&msg).unwrap_or(0xff))),
+                wire::HELLO if !self.said_hello => {
+                    let h = wire::read_hello(&msg).ok_or(Fail::Protocol("Hello does not read"))?;
+                    let Some(eth) = wire::shared_eth(&ETH_VERSIONS, &h.caps) else {
+                        let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x03), true);
+                        return Err(Fail::NoEth);
+                    };
+                    self.snap = h.caps.iter().filter(|(n, v)| n == "snap" && snaps.contains(v)).map(|(_, v)| *v).max().unwrap_or(0);
+                    (self.said_hello, self.eth, self.client) = (true, eth, h.client);
+                }
+                _ if !self.said_hello => return Err(Fail::Protocol("a message before Hello")),
+                wire::PING => self.send(wire::PONG, &[0xc0], true)?,
+                // its own Status, said back: the same network, genesis, fork and head -- by construction
+                wire::STATUS => {
+                    let net = wire::status_network(&msg).ok_or(Fail::Protocol("a Status does not read"))?;
+                    if network.is_some_and(|n| n != net) {
+                        let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x03), true);
+                        return Err(Fail::OtherNetwork(net));
+                    }
+                    self.send(wire::STATUS, &msg, true)?;
+                    // BSC's nodes wait, in `eth/68`, for one message more ("send this side transactions")
+                    if net == 56 && self.eth == 68 {
+                        self.send(wire::UPGRADE_STATUS, &wire::upgrade_status(), true)?;
+                    }
+                    self.status = msg;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The first id of `snap`'s messages in this session.
+    fn snap_base(&self) -> u64 {
+        wire::ETH + eth_ids(self.eth)
+    }
+
+    /// The head the node named in its Status.
+    pub fn head(&self) -> Option<([u8; 32], Option<u64>)> {
+        status_head(&self.status, self.eth)
+    }
+
+    fn send(&mut self, id: u64, data: &[u8], compress: bool) -> Result<(), Fail> {
+        let mut out = Vec::with_capacity(data.len() / 2 + 64);
+        self.frames.write(&wire::message(id, data, compress), &mut out);
+        self.sent += out.len() as u64;
+        self.s.write_all(&out).map_err(io)
+    }
+
+    /// Reads until `buf` holds `n` bytes. Ok(false): `until` came first (what came stays in `buf`).
+    fn fill(&mut self, n: usize, until: Instant) -> Result<bool, Fail> {
+        let mut chunk = [0u8; 64 << 10];
+        while self.buf.len() < n {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            let _ = self.s.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            let want = (n - self.buf.len()).min(chunk.len());
+            match self.s.read(&mut chunk[..want]) {
+                Ok(0) => return Err(Fail::Io("closed".into())),
+                Ok(k) => {
+                    self.received += k as u64;
+                    self.buf.extend_from_slice(&chunk[..k]);
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Ok(true)
+    }
+
+    /// The next message: its id and data. Ok(None): none came whole before `until`.
+    fn recv(&mut self, until: Instant) -> Result<Option<(u64, Vec<u8>)>, Fail> {
+        let size = match self.frame {
+            Some(size) => size,
+            None => {
+                if !self.fill(32, until)? {
+                    return Ok(None);
+                }
+                let head: [u8; 32] = self.buf[..32].try_into().unwrap();
+                let size = self.frames.read_header(&head).ok_or(Fail::Protocol("a frame's header does not authenticate"))?;
+                if size > MAX_FRAME {
+                    return Err(Fail::Protocol("a frame larger than is taken"));
+                }
+                self.buf.drain(..32);
+                self.frame = Some(size);
+                size
+            }
+        };
+        let total = Frames::body_len(size);
+        if !self.fill(total, until)? {
+            return Ok(None);
+        }
+        let mut body: Vec<u8> = self.buf.drain(..total).collect();
+        self.frame = None;
+        let data = self.frames.read_body(&mut body, size).ok_or(Fail::Protocol("a frame does not authenticate"))?;
+        // (before Hello nothing is compressed -- but a node that is full may say goodbye either way)
+        let parsed = wire::parse_within(data, self.said_hello, MAX_MESSAGE).or_else(|| if self.said_hello { None } else { wire::parse_within(data, true, MAX_MESSAGE) });
+        parsed.map(Some).ok_or(Fail::Protocol("a message does not read"))
+    }
+
+    /// A message that answers nothing asked.
+    fn other(&mut self, id: u64, msg: &[u8]) -> Result<(), Fail> {
+        // whose id it is depends on the version of `eth` agreed: past its last id the ids are `snap`'s
+        let base = self.snap_base();
+        if id >= base {
+            return match (snap::empty_answer(id - base), wire::request_id(msg)) {
+                (Some((answer, rest)), Some(r)) if self.snap != 0 => {
+                    let (mut items, mut out) = (Vec::new(), Vec::new());
+                    rlp::put_num(r, &mut items);
+                    items.extend_from_slice(rest);
+                    rlp::put_list(&items, &mut out);
+                    self.send(base + answer, &out, true)
+                }
+                _ => Ok(()),
+            };
+        }
+        match id {
+            wire::DISCONNECT => Err(Fail::Disconnected(wire::read_disconnect(msg).unwrap_or(0xff))),
+            wire::PING => self.send(wire::PONG, &[0xc0], true),
+            // what it asks of this side: nothing is held
+            wire::GET_BLOCK_HEADERS | wire::GET_BLOCK_BODIES | wire::GET_POOLED | wire::GET_RECEIPTS | GET_BLOCK_ACCESS_LISTS | GET_CELLS => match wire::request_id(msg) {
+                Some(r) => self.send(id + 1, &wire::empty_reply(r), true),
+                None => Err(Fail::Protocol("a request does not read")),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// Sends the request `id` (`rest`: its items after the request id) and does not wait: what [`Peer::finish`] is
+    /// handed to wait for its answer, the message `answer` bearing its request id.
+    fn begin(&mut self, id: u64, rest: &[u8], answer: u64) -> Result<Pending, Fail> {
+        self.request += 1;
+        let (request, mut items, mut msg) = (self.request, Vec::with_capacity(rest.len() + 9), Vec::with_capacity(rest.len() + 18));
+        rlp::put_num(request, &mut items);
+        items.extend_from_slice(rest);
+        rlp::put_list(&items, &mut msg);
+        self.send(id, &msg, true)?;
+        Ok(Pending { request, answer, sent: Instant::now() })
+    }
+
+    /// Waits for the answers of requests already sent, all of them, in whatever order they come: each answer where
+    /// its request stands in `pending`. Several requests sent and then waited for together cost one round trip.
+    pub fn finish(&mut self, pending: &[Pending], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        let Some(first) = pending.iter().map(|p| p.sent).min() else { return Ok(Vec::new()) };
+        let (until, mut out, mut left) = (Instant::now() + wait, vec![None; pending.len()], pending.len());
+        while left > 0 {
+            let (got, m) = self.recv(until)?.ok_or(Fail::Timeout)?;
+            let request = wire::request_id(&m);
+            match pending.iter().position(|p| p.answer == got && Some(p.request) == request) {
+                Some(i) if out[i].is_none() => {
+                    out[i] = Some(m);
+                    left -= 1;
+                    self.answered += 1;
+                }
+                _ => self.other(got, &m)?,
+            }
+        }
+        self.waited += first.elapsed();
+        Ok(out.into_iter().map(|m| m.unwrap()).collect())
+    }
+
+    fn ask(&mut self, id: u64, rest: &[u8], answer: u64, wait: Duration) -> Result<Vec<u8>, Fail> {
+        let p = self.begin(id, rest, answer)?;
+        Ok(self.finish(&[p], wait)?.pop().unwrap())
+    }
+
+    /// Keeps the session for `time`, asking nothing: pings are answered, the rest dealt with.
+    pub fn idle(&mut self, time: Duration) -> Result<(), Fail> {
+        let until = Instant::now() + time;
+        while let Some((id, msg)) = self.recv(until)? {
+            self.other(id, &msg)?;
+        }
+        Ok(())
+    }
+
+    /// Says goodbye.
+    pub fn leave(mut self) {
+        let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x08), true);
+    }
+
+    /// Up to `amount` headers from `from` on, rising (or, `reverse`, falling), each as it came.
+    pub fn headers(&mut self, from: Start, amount: u64, reverse: bool, wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        let (mut q, mut rest) = (Vec::new(), Vec::new());
+        match from {
+            Start::Hash(h) => rlp::put_bytes(&h, &mut q),
+            Start::Number(n) => rlp::put_num(n, &mut q),
+        }
+        rlp::put_num(amount, &mut q);
+        rlp::put_num(0, &mut q);
+        rlp::put_num(reverse as u64, &mut q);
+        rlp::put_list(&q, &mut rest);
+        let msg = self.ask(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, wait)?;
+        let items = cochain_evm::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
+        Ok(items.into_iter().map(|h| h.to_vec()).collect())
+    }
+
+    fn snap_ask(&mut self, id: u64, rest: &[u8], wait: Duration) -> Result<Vec<u8>, Fail> {
+        if self.snap == 0 {
+            return Err(Fail::Protocol("the node does not speak snap"));
+        }
+        let base = self.snap_base();
+        self.ask(base + id, rest, base + id + 1, wait)
+    }
+
+    /// The accounts of the state under `root` from `origin` to `limit` (one at the least, if any follows `origin`),
+    /// with the proof of the run. Empty, proofless: the node does not hold that state.
+    pub fn account_range(&mut self, root: &[u8; 32], origin: &[u8; 32], limit: &[u8; 32], bytes: u64, wait: Duration) -> Result<snap::Run, Fail> {
+        let msg = self.snap_ask(snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), wait)?;
+        snap::read_account_range(&msg).ok_or(Fail::Protocol("an account range does not read"))
+    }
+
+    /// One account's slots (by its hash) in the state under `root`, from `origin` on, with the run's proof (none
+    /// when the run is the whole storage).
+    pub fn storage_range(&mut self, root: &[u8; 32], account: &[u8; 32], origin: &[u8; 32], bytes: u64, wait: Duration) -> Result<snap::Run, Fail> {
+        let msg = self.snap_ask(snap::GET_STORAGE_RANGES, &snap::get_storage_ranges(root, &[*account], origin, &[0xff; 32], bytes), wait)?;
+        let (mut runs, proof) = snap::read_storage_ranges(&msg).ok_or(Fail::Protocol("storage ranges do not read"))?;
+        if runs.len() > 1 {
+            return Err(Fail::Protocol("more accounts' storage than was asked"));
+        }
+        Ok(snap::Run { items: runs.pop().unwrap_or_default(), proof })
+    }
+
+    /// [`Peer::account_range`]'s request, sent and not waited for: its answer, from [`Peer::finish`], is read by
+    /// [`snap::read_account_range`].
+    pub fn begin_account_range(&mut self, root: &[u8; 32], origin: &[u8; 32], limit: &[u8; 32], bytes: u64) -> Result<Pending, Fail> {
+        if self.snap == 0 {
+            return Err(Fail::Protocol("the node does not speak snap"));
+        }
+        let base = self.snap_base();
+        self.begin(base + snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), base + snap::ACCOUNT_RANGE)
+    }
+
+    /// [`Peer::access_lists`]'s request, sent and not waited for: its answer is read by [`snap::read_access_lists`].
+    pub fn begin_access_lists(&mut self, blocks: &[[u8; 32]]) -> Result<Pending, Fail> {
+        if self.eth >= 71 {
+            self.begin(GET_BLOCK_ACCESS_LISTS, &snap::eth_get_access_lists(blocks), BLOCK_ACCESS_LISTS)
+        } else if self.snap >= 2 {
+            let base = self.snap_base();
+            self.begin(base + snap::GET_ACCESS_LISTS, &snap::get_access_lists(blocks, 2 << 20), base + snap::ACCESS_LISTS)
+        } else {
+            Err(Fail::Protocol("the node gives no access lists"))
+        }
+    }
+
+    /// Contract codes by their hashes: those the node has, in the order asked.
+    pub fn codes(&mut self, hashes: &[[u8; 32]], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        let msg = self.snap_ask(snap::GET_BYTE_CODES, &snap::get_byte_codes(hashes, 4 << 20), wait)?;
+        snap::read_strings(&msg).ok_or(Fail::Protocol("codes do not read"))
+    }
+
+    /// Trie nodes by their places (`snap/1`): those the node has, in the order asked.
+    pub fn trie_nodes(&mut self, root: &[u8; 32], paths: &[Vec<Vec<u8>>], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        if self.snap != 1 {
+            return Err(Fail::Protocol("trie nodes are snap/1's"));
+        }
+        let msg = self.snap_ask(snap::GET_TRIE_NODES, &snap::get_trie_nodes(root, paths, 2 << 20), wait)?;
+        snap::read_strings(&msg).ok_or(Fail::Protocol("trie nodes do not read"))
+    }
+
+    /// Whether the node can be asked for block access lists (`eth/71` on, or `snap/2`).
+    pub fn has_access_lists(&self) -> bool {
+        self.eth >= 71 || self.snap >= 2
+    }
+
+    /// The access lists of blocks (EIP-7928) by the blocks' hashes, in the order asked: each as it is hashed, `None`
+    /// where the node has none. Fewer than asked: the answer was cut.
+    pub fn access_lists(&mut self, blocks: &[[u8; 32]], wait: Duration) -> Result<Vec<Option<Vec<u8>>>, Fail> {
+        let msg = if self.eth >= 71 {
+            self.ask(GET_BLOCK_ACCESS_LISTS, &snap::eth_get_access_lists(blocks), BLOCK_ACCESS_LISTS, wait)?
+        } else if self.snap >= 2 {
+            self.snap_ask(snap::GET_ACCESS_LISTS, &snap::get_access_lists(blocks, 2 << 20), wait)?
+        } else {
+            return Err(Fail::Protocol("the node gives no access lists"));
+        };
+        snap::read_access_lists(&msg).ok_or(Fail::Protocol("access lists do not read"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cochain_devp2p::handshake::{make_ack, read_auth};
+    use std::net::TcpListener;
+
+    /// The other end, as a node would be.
+    struct Node_ {
+        s: TcpStream,
+        frames: Frames,
+        hello: bool,
+    }
+
+    impl Node_ {
+        fn accept(l: TcpListener, key: SecretKey) -> Node_ {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut auth = vec![0u8; 2];
+            s.read_exact(&mut auth).unwrap();
+            let n = size_of(&[auth[0], auth[1]]);
+            auth.resize(2 + n, 0);
+            s.read_exact(&mut auth[2..]).unwrap();
+            let (who, eph, nonce) = read_auth(&key, &auth).unwrap();
+            let (my_eph, mut my_nonce) = (new_key(), [0u8; 32]);
+            random(&mut my_nonce);
+            let ack = make_ack(&who, &my_eph, &my_nonce);
+            s.write_all(&ack).unwrap();
+            Node_ { s, frames: Frames::new(secrets(false, &my_eph, &eph, &nonce, &my_nonce, &auth, &ack)), hello: false }
+        }
+
+        fn send(&mut self, id: u64, data: &[u8]) {
+            let mut out = Vec::new();
+            self.frames.write(&wire::message(id, data, self.hello), &mut out);
+            self.s.write_all(&out).unwrap();
+        }
+
+        fn recv(&mut self) -> (u64, Vec<u8>) {
+            let mut head = [0u8; 32];
+            self.s.read_exact(&mut head).unwrap();
+            let size = self.frames.read_header(&head).unwrap();
+            let mut body = vec![0u8; Frames::body_len(size)];
+            self.s.read_exact(&mut body).unwrap();
+            let data = self.frames.read_body(&mut body, size).unwrap().to_vec();
+            wire::parse(&data, self.hello).unwrap()
+        }
+    }
+
+    fn list(items: &[u8]) -> Vec<u8> {
+        let mut o = Vec::new();
+        rlp::put_list(items, &mut o);
+        o
+    }
+
+    fn caps_hello(caps: &[(&str, u64)]) -> Vec<u8> {
+        let (mut cs, mut items) = (Vec::new(), Vec::new());
+        for (n, v) in caps {
+            let mut cap = Vec::new();
+            rlp::put_bytes(n.as_bytes(), &mut cap);
+            rlp::put_num(*v, &mut cap);
+            rlp::put_list(&cap, &mut cs);
+        }
+        rlp::put_num(5, &mut items);
+        rlp::put_bytes(b"node/v1", &mut items);
+        rlp::put_list(&cs, &mut items);
+        rlp::put_num(0, &mut items);
+        rlp::put_bytes(&[3u8; 64], &mut items);
+        list(&items)
+    }
+
+    /// eth/69's Status: version, network, genesis, fork id, earliest, latest, latest's hash.
+    fn status69(network: u64, latest: u64, hash: [u8; 32]) -> Vec<u8> {
+        let (mut b, mut fork) = (Vec::new(), Vec::new());
+        rlp::put_num(69, &mut b);
+        rlp::put_num(network, &mut b);
+        rlp::put_bytes(&[0x25; 32], &mut b);
+        rlp::put_bytes(&[1, 2, 3, 4], &mut fork);
+        rlp::put_num(0, &mut fork);
+        rlp::put_list(&fork, &mut b);
+        rlp::put_num(0, &mut b);
+        rlp::put_num(latest, &mut b);
+        rlp::put_bytes(&hash, &mut b);
+        list(&b)
+    }
+
+    #[test]
+    fn a_session_asks_and_is_answered_while_the_node_goes_on_talking() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let (node_key, my_key) = (new_key(), new_key());
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let (root, account) = ([0x11u8; 32], [0x22u8; 32]);
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            let (id, hello) = p.recv();
+            let theirs = wire::read_hello(&hello).unwrap();
+            assert_eq!((id, theirs.client.as_str()), (wire::HELLO, "evm-shard/test"));
+            assert!(theirs.caps.contains(&("snap".to_string(), 1)) && theirs.caps.contains(&("eth".to_string(), 71)));
+            // eth/69 and snap/1 in common (and a capability this side did not offer): snap's ids begin at 0x10 + 18
+            p.send(wire::HELLO, &caps_hello(&[("bsc", 2), ("eth", 68), ("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            let status = status69(1, 21_000_000, [0x77; 32]);
+            p.send(wire::STATUS, &status);
+            assert_eq!(p.recv(), (wire::STATUS, status));
+            // a request for headers: gossip, a ping and a request of its own come before the answer
+            let (id, q) = p.recv();
+            assert_eq!(id, wire::GET_BLOCK_HEADERS);
+            let r = wire::request_id(&q).unwrap();
+            p.send(wire::NEW_POOLED, &list(&[0x80, 0xc0, 0xc0]));
+            p.send(wire::PING, &[0xc0]);
+            p.send(wire::GET_BLOCK_HEADERS, &wire::get_header(900, &[5u8; 32]));
+            p.send(0x22 + snap::GET_ACCOUNT_RANGE, &wire::get_pooled(901, &[]));
+            assert_eq!(p.recv(), (wire::PONG, vec![0xc0]));
+            assert_eq!(p.recv(), (wire::BLOCK_HEADERS, wire::empty_reply(900)));
+            let (id, a) = p.recv();
+            assert_eq!((id, wire::request_id(&a), rlp::item(&a).unwrap().0.count()), (0x22 + snap::ACCOUNT_RANGE, Some(901), Some(3)));
+            // an answer to another request id is not the answer; then the answer
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(r + 50, &[vec![0xc1, 0x01]]));
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(r, &[vec![0xc1, 0x07], vec![0xc1, 0x08]]));
+            // an account range: asked at snap's first id
+            let (id, q) = p.recv();
+            assert_eq!(id, 0x22 + snap::GET_ACCOUNT_RANGE);
+            let r = wire::request_id(&q).unwrap();
+            let mut want = Vec::new();
+            rlp::put_num(r, &mut want);
+            want.extend_from_slice(&snap::get_account_range(&root, &account, &account, 4096));
+            assert_eq!(q, list(&want));
+            let mut a = Vec::new();
+            rlp::put_num(r, &mut a);
+            a.extend_from_slice(&[0xc0, 0xc0]);
+            p.send(0x22 + snap::ACCOUNT_RANGE, &list(&a));
+            // two requests sent together, the later answered first: each answer finds its own request
+            let ((id1, q1), (id2, q2)) = (p.recv(), p.recv());
+            assert_eq!((id1, id2), (0x22 + snap::GET_ACCOUNT_RANGE, 0x22 + snap::GET_ACCOUNT_RANGE));
+            for (q, proof) in [(q2, &[0xc1u8, 0x01][..]), (q1, &[0xc0][..])] {
+                let mut a = Vec::new();
+                rlp::put_num(wire::request_id(&q).unwrap(), &mut a);
+                a.push(0xc0);
+                a.extend_from_slice(proof);
+                p.send(0x22 + snap::ACCOUNT_RANGE, &list(&a));
+            }
+            // then it stops answering, and at last says goodbye
+            let (id, _) = p.recv();
+            assert_eq!(id, 0x22 + snap::GET_BYTE_CODES);
+            let (id, _) = p.recv();
+            assert_eq!(id, 0x22 + snap::GET_STORAGE_RANGES);
+            p.send(wire::DISCONNECT, &wire::disconnect(4));
+        });
+        let mut p = Peer::dial(&node, &my_key, "evm-shard/test", &[1, 2], Some(1)).unwrap();
+        assert_eq!((p.client.as_str(), p.eth, p.snap), ("node/v1", 69, 1));
+        assert_eq!(p.head(), Some(([0x77; 32], Some(21_000_000))));
+        assert!(!p.has_access_lists());
+        let wait = Duration::from_secs(5);
+        assert_eq!(p.headers(Start::Number(5), 2, false, wait), Ok(vec![vec![0xc1, 0x07], vec![0xc1, 0x08]]));
+        assert_eq!(p.account_range(&root, &account, &account, 4096, wait), Ok(snap::Run::default()));
+        let first = p.begin_account_range(&root, &account, &account, 4096).unwrap();
+        let second = p.begin_account_range(&root, &[0x33; 32], &[0x33; 32], 4096).unwrap();
+        let got = p.finish(&[first, second], wait).unwrap();
+        assert_eq!(snap::read_account_range(&got[0]).unwrap().proof, Vec::<Vec<u8>>::new());
+        assert_eq!(snap::read_account_range(&got[1]).unwrap().proof, [vec![0x01]]);
+        assert_eq!(p.finish(&[], wait), Ok(vec![]));
+        // a request it does not answer: given up when its time is over, and the session goes on
+        assert_eq!(p.codes(&[root], Duration::from_millis(200)), Err(Fail::Timeout));
+        assert_eq!(p.storage_range(&root, &account, &[0u8; 32], 1 << 20, wait).map(|_| ()), Err(Fail::Disconnected(4)));
+        assert_eq!((p.answered, p.sent > 0, p.received > 0), (4, true, true));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_node_that_is_full_or_of_another_network_or_without_eth() {
+        // full: the goodbye comes right after the handshake, before any Hello
+        let serve = |script: fn(&mut Node_)| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+            let key = new_key();
+            let node = Node { key: PublicKey::from_secret_key(secp(), &key), addr, udp: addr.port() };
+            let t = std::thread::spawn(move || {
+                let mut p = Node_::accept(l, key);
+                script(&mut p);
+            });
+            (node, t)
+        };
+        let me = new_key();
+        let (node, t) = serve(|p| p.send(wire::DISCONNECT, &wire::disconnect(4)));
+        assert_eq!(Peer::dial(&node, &me, "x", &[1], None).err(), Some(Fail::Disconnected(4)));
+        t.join().unwrap();
+        let (node, t) = serve(|p| {
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            p.send(wire::STATUS, &status69(56, 1, [0; 32]));
+            assert_eq!(p.recv(), (wire::DISCONNECT, wire::disconnect(3)));
+        });
+        assert_eq!(Peer::dial(&node, &me, "x", &[1], Some(1)).err(), Some(Fail::OtherNetwork(56)));
+        t.join().unwrap();
+        let (node, t) = serve(|p| {
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("les", 4), ("snap", 1)]));
+            p.hello = true;
+            assert_eq!(p.recv(), (wire::DISCONNECT, wire::disconnect(3)));
+        });
+        assert_eq!(Peer::dial(&node, &me, "x", &[1], None).err(), Some(Fail::NoEth));
+        t.join().unwrap();
+        // the Status of eth/68 names its head without a number
+        let mut b = Vec::new();
+        rlp::put_num(68, &mut b);
+        rlp::put_num(1, &mut b);
+        rlp::put_bytes(&[0x0c, 0x70], &mut b);
+        rlp::put_bytes(&[0x11; 32], &mut b);
+        rlp::put_bytes(&[0x22; 32], &mut b);
+        assert_eq!(status_head(&list(&b), 68), Some(([0x11; 32], None)));
+        assert_eq!(status_head(&list(&b), 69), None);
+        assert_eq!((eth_ids(68), eth_ids(69), eth_ids(70), eth_ids(71), eth_ids(72)), (17, 18, 18, 20, 22));
+    }
+}

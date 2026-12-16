@@ -1,0 +1,10 @@
+[package]
+name = "shard-trie"
+description = "evm-shard: Ethereum's Merkle Patricia trie as a partial node needs it -- one key or a run of keys checked against a root, and a whole trie kept in memory whose root follows its changes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cochain-core.workspace = true
+cochain-evm.workspace = true

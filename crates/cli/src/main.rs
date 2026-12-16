@@ -1,0 +1,54 @@
+//! `evm-shard`: a node that keeps a chosen part of an EVM chain's state, and the probes that measure what it costs.
+//!
+//! ```text
+//! evm-shard peers --tree all.mainnet.ethdisco.net --network 1 [--want 12] [--probe 0xADDRESS]
+//!     who lets a stranger in, what each speaks (eth, snap), and whether it hands over a proved account and a
+//!     block's access list
+//! evm-shard watch --tree .. --network 1 --contract 0xADDRESS [--contract ..] [--blocks 20] [--v3]
+//!     the contracts taken whole from the network (every slot, proved), then kept true block after block -- by
+//!     the block's access list where the chain has them (EIP-7928), by trie nodes where it has not -- each block's
+//!     result set against the state root
+//! evm-shard bals --tree .. --network N [--blocks 32]
+//!     the access lists of the last blocks: their sizes, and which contracts they write most
+//! evm-shard size --tree .. --network N --contract 0xADDRESS[=name] ..
+//!     how large a contract's storage is: every slot asked for and proved, counted, not kept
+//! ```
+//! `watch --heads RING`: the blocks followed are those the consensus layer gossips (cochain's beacon ring), not
+//! those the serving node names. Candidates: `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs),
+//! `--bootnodes FILE` (a discv4 walk from them). `--dials N` (400): no more
+//! nodes are knocked at. `--snap 1,2`: the versions of snap offered. `--verbose`: every session, to stderr.
+
+mod args;
+mod bals;
+mod beacon;
+mod chain;
+mod heal;
+mod hex;
+mod peers;
+mod pool;
+mod sizes;
+mod sync;
+mod watch;
+
+pub fn die(why: &str) -> ! {
+    eprintln!("evm-shard: {why}");
+    std::process::exit(2)
+}
+
+fn main() {
+    let a = args::Args::read();
+    match a.cmd.as_str() {
+        "peers" => peers::run(&a),
+        "watch" => watch::run(&a),
+        "bals" => bals::run(&a),
+        "size" => sizes::run(&a),
+        "--version" | "version" => println!("evm-shard {}", env!("CARGO_PKG_VERSION")),
+        _ => {
+            let text = include_str!("main.rs");
+            for l in text.lines().skip(2).take_while(|l| l.starts_with("//!")) {
+                println!("{}", l.trim_start_matches("//!").strip_prefix(' ').unwrap_or(""));
+            }
+            std::process::exit(2)
+        }
+    }
+}

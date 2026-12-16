@@ -1,0 +1,242 @@
+# evm-shard
+
+A node that keeps a chosen PART of an EVM chain's state -- some contracts, every storage slot of them -- and keeps
+that part true block after block, each block's result set against the chain's own state root. No full node behind it,
+no RPC provider: it asks the network's peers for pieces and takes none of them on their word.
+
+The question it was started to answer (2026-12-16): *can one store only a part of the chain's state snapshot and still
+read contracts' slots, verified -- a "full node for a few contracts", say the Uniswap v3/v4 pools -- light, fast, and
+without trusting whoever serves the data?*
+
+**Yes.** It was done the same day, on live networks:
+
+* **Ethereum mainnet** (today's rules): four contracts -- three Uniswap v3 pools and a system contract, 251,749 storage
+  slots -- downloaded from a stranger's node in 1.3 s (15 s from one 280 ms away), every piece proved against the
+  head's state root; then followed for 40 blocks (and 28 in an earlier run), each block's changed slots fetched as
+  trie nodes and the pools' storage roots found equal to the chain's after every block. The blocks to follow were
+  taken from the consensus layer's gossip, and a block was held and proved a median **76 ms after it was gossiped**.
+  63 MB of memory, no disk, ~0% of a core. The ETH price read from the copy's own slot 0: $1,372.7.
+* **Hoodi** (Ethereum's testnet where the Glamsterdam fork went live on 2026-12-15; mainnet is targeted for
+  2027-01-26): six contracts followed for 37 blocks from the blocks' **access lists** alone -- no transaction run,
+  nothing asked about their storage -- and after every block every contract's account (storage root, balance, nonce,
+  code hash) was equal to the one proved from the new state root. One round trip a block.
+* The whole of **Uniswap v4 on mainnet** (its PoolManager: every v4 pool's state, 1,831,961 slots, 95 MB) was
+  downloaded and proved in **9.1 seconds** from one peer.
+
+It is not "sharding" in the protocol's sense: Ethereum's state is one tree and nobody partitions it. It is the client
+that keeps a part. That works because the state is a Merkle tree: one hash in every block header commits to all of it,
+so any part can be checked without the rest. What made it cheap to *follow* a part is new: since Glamsterdam every
+block carries a list of exactly what it changed (EIP-7928), committed in its header.
+
+## What was measured
+
+All from one machine in Tokyo (the box), as a stranger to every node: a fresh key, no reputation, outbound
+connections only. `tools/box.sh run ...` reproduces each; the runs' outputs are on the box in
+`~/scratch/evm-shard/out/` (`main1`, `main2`, `hoodi1`, `hoodi2`, `size1`, `bals1`, `peers-*`).
+
+**A contract taken whole** (`snap` protocol; every run of slots proved against the account's storage root, the
+account against the block's state root; mainnet block 26,642,811 and after):
+
+| contract (mainnet) | slots | keys + values | time | from |
+|---|---:|---:|---:|---|
+| Uniswap v3 USDC/WETH 0.05% | 161,808 | 8.7 MB | 0.8 s (5.5 s) | Geth, near (Nethermind, 280 ms away) |
+| Uniswap v3 WETH/USDT 0.05% | 41,858 | 2.2 MB | 0.2 s (3.0 s) | same |
+| Uniswap v3 WBTC/WETH 0.3% | 31,701 | 1.7 MB | 0.2 s (1.5 s) | same |
+| EIP-4788 beacon roots | 16,382 | 0.9 MB | 0.1 s (5.2 s) | same |
+| Uniswap v3 factory | 150,193 | 8.0 MB | 0.5 s | Geth, near |
+| **Uniswap v4 PoolManager** (all v4 pools) | 1,831,961 | 94.6 MB | **9.1 s** | same |
+| WETH | 7,206,323 | 365.8 MB | 24.6 s | same |
+| USDC | 18,831,183 | 847.4 MB | 54.3 s | same |
+
+The factory's 150,193 slots say how many v3 pools exist: two slots a pool, so about 75,000.
+
+**Kept true, block after block:**
+
+| | mainnet today (no access lists) | Hoodi (access lists) |
+|---|---|---|
+| how | trie nodes (`snap/1` `GetTrieNodes`) | the block's access list (`eth/71`) |
+| watched | 4 contracts, 251,749 slots | 6 contracts, 24,777 slots |
+| blocks followed | 40 (near peer) + 28 (far peer) | 25 + 12 |
+| root of the copy = the chain's, after every block | 68 of 68, every contract | 37 of 37, every contract |
+| received a block | 28 KB (far peer's run, walks not shared: 49 KB) | 26 KB |
+| round trips a block | 1 for the accounts + 5..7 for the walks, all contracts together | **1** (the list and all account proofs together) |
+| time a block | near peer: the walks 6 ms; far peer (280 ms): 5.7 s | 0.24..0.47 s (= the round trip to that peer) |
+
+**From gossip to proved** (mainnet, the 40-block run; heads read from cochain's beacon ring, `watch --heads`): a
+block reaches the consensus layer's gossip 2.0 s into its slot (median). The node asked for proofs had run it 95 ms
+later (median; 17 ms at best, 980 ms at the 90th percentile -- it is asked again every 60 ms until it has). The
+watched contracts were held and proved **76 ms** after the block was taken from the ring (median; 12 ms at best,
+1.5 s at the 90th percentile). The wait is the serving node's, not this one's.
+
+What the pools did in those 40 mainnet blocks: USDC/WETH 0.05% changed in 18 (4.7 slots a block it changed in, 8 at
+the most; 24 trie nodes); WETH/USDT 0.05% in 15 (4.5 slots; 22 nodes); WBTC/WETH 0.3% in none. A swap writes four or
+five slots of a pool: price and tick, the two fee counters, the oracle's slot.
+
+**Access lists on Hoodi** (48 blocks, each list's hash equal to its header's field): 3.3 KB a block, 50 accounts (38
+changed), 16 slots written. Hoodi is nearly empty; on mainnet the specification's own measurement is ~92 KiB a block
+compressed at a 60M gas limit. Mainnet's Geth 1.17 nodes already speak `eth/72` and `snap/2` (and `snap/1` to one
+who offers only that); Nethermind 2.2 and 2.3 `eth/72`.
+
+**Who serves it** (strangers let in / dialled):
+
+| network | let in | what they offered |
+|---|---|---|
+| Ethereum mainnet | 9 in 10 are full. One run: no session in 250 dials; another: one in 996 (it lasted 28 blocks); two more were let in at their 10th and 11th dial, by two nodes of one network near the box, and kept | Geth, Nethermind: `snap`, proofs, trie nodes. Reth: `eth` only, no `snap` |
+| Hoodi | 2 in ~110 | Geth 1.17.11: `eth/72`, `snap/2`, access lists |
+| BSC | 4 in 200 | none offered `snap` (a small sample) |
+| Polygon | 1 in 200 | no `snap` (one archive node) |
+
+## How it works
+
+**1. A contract whole.** The `snap` protocol (what full nodes use to sync) hands over any account with the trie
+nodes that prove it against a state root, and a contract's storage as runs of consecutive slots, each run with a proof
+of its two ends. From the two ends' proofs and the slots themselves the storage root is rebuilt
+(`shard-trie::range`): it comes out right only if the run is complete and true -- a slot left out, slipped in or
+changed makes another hash. So the peer cannot shorten the storage or alter it; it can only refuse. Code is checked
+by its hash. Nodes serve this for their last ~128 blocks' states.
+
+**2. Kept true by access lists** (Ethereum from Glamsterdam: Sepolia since 2026-10-06, Hoodi since 12-15, mainnet
+targeted 2027-01-26). Every block has a list of every account and slot it touched, with the values after each
+transaction; the header holds the list's hash, and a block whose list is not exactly what its execution did is invalid
+(EIP-7928). So the node takes the list (`eth/71`, or -- soon -- with the block itself from the consensus layer's
+gossip), checks its hash against the header, and applies the part that concerns its contracts. An account that is
+not in the list was not touched. Nothing is executed. Then the check: the contract's storage is held as the chain
+holds it, a trie, so its root after the block is computed from the copy (a few hashes a changed slot) and set against
+the storage root in the account proved from the new state root.
+
+**3. Kept true by trie nodes** (any chain whose nodes speak `snap/1`; mainnet until the fork). Without lists nobody
+says what a block changed, but the roots do: the account is proved against the new state root; if its storage root
+moved, the new storage trie is walked from the root down, asking only for nodes whose hash differs from what is
+held at the same place (`heal`). A block that changed four slots of 160,000 costs ~25 nodes. It needs nothing but
+two roots, so it also repairs a copy that is many blocks old, or one that sat on a block the chain left. Its cost
+is round trips: one a level of the trie. (`snap/2` removes these messages in favour of the lists.)
+
+Reading a slot of a held contract is a hash and a walk in memory: no network, no disk.
+
+## What is proved, and what is not yet
+
+Proved, against a block header: every account, every slot, the code, the completeness of every run, every access
+list. A peer can refuse or stall; it cannot make a wrong value pass (the tests in `shard-trie` try: one slot dropped
+from the middle, the first, the last, one value changed, one key slipped in).
+
+**Not yet proved: that the root is the chain's.** By default the probes take headers from the peer that serves the
+state; a peer that invented a header could serve a state consistent with it. `watch --heads RING` takes the state
+roots from somewhere else instead: the beacon blocks cochain's listener hears from its two dozen consensus peers
+(`beacon.rs`). The serving peer is then asked for proofs against a root it did not choose. What is still missing is
+the signature check, and it uses what cochain already runs:
+
+* Ethereum: the beacon chain. A block is signed by its proposer; a slot later the sync committee (512 validators)
+  signs its root, and one BLS check ties an execution block (state root, block hash) to two thirds of them (the
+  light-client protocol). The listener already hears those messages on the box.
+* OP Stack chains (Base, Ink): the sequencer's signature on each block, which cochain's listener already checks.
+* BSC, Polygon: the validator's seal on the header, which cochain's listener already recovers.
+
+A ladder, then: *proposed* (the rightful proposer signed it: at arrival) -> *attested* (two thirds of the sync
+committee: a slot later) -> *final*. A trading reader wants the first rung at once and to be told when it is taken
+back; the copy keeps what it needs to undo a block.
+
+What a part-node cannot prove alone, ever: that the block as a whole was executed rightly -- it lacks the rest of the
+state. It trusts the chain's validators for that, as every light client does. (Zero-knowledge proofs of whole blocks
+would close that too, and are the roadmap's answer; with them this design is Vitalik Buterin's "partially stateless
+node" of May 2025.)
+
+## Chain by chain
+
+| chain | head from | a contract whole | kept true by | state of things |
+|---|---|---|---|---|
+| Ethereum mainnet | beacon gossip (cochain has it) | `snap` (measured) | trie nodes now (measured); access lists from the fork | works today; sessions are scarce (below) |
+| Hoodi, Sepolia | same | `snap` (measured) | access lists (measured) | works today |
+| Base, Ink, OP Stack | sequencer gossip (cochain has it) | expected: `snap` from op-geth nodes, none from reth nodes | trie nodes while nodes speak `snap/1`; no date found for access lists (World Chain streams them with flashblocks since 2026-08) | not probed yet |
+| BSC | its own gossip (cochain has it) | no `snap` seen in 4 sessions | access lists exist off-consensus (BEP-592); header commitment planned | hard: few nodes can prove state |
+| Polygon | its own gossip | no `snap` seen in 1 session | - | not enough data |
+| Arbitrum, Robinhood, HyperEVM | sequencer feed / the HL node | no peer network: only `eth_getProof` over RPC | - | needs an RPC that gives proofs |
+
+## What it costs
+
+* **Memory**: 251,747 slots with their whole tries in 63 MB: ~250 bytes a slot as written today (a plain structure;
+  three times less is within reach). All of Uniswap v4: ~0.5 GB. A few hundred busy v3 pools: tens to hundreds of MB.
+* **Network**, with access lists: the list (mainnet ~92 KiB a block) once, whatever is watched, plus ~3.7 KB of
+  account proof for each watched contract the block changed. Without lists: an account proof a watched contract a
+  block (3.7 KB each -- fine for tens, heavy for thousands) and the trie nodes of what changed.
+* **CPU**: hashing. Taking a contract whole hashes its trie twice (the proofs, then the copy): the 161,807-slot
+  pool was checked, built and rooted inside the 5.5 s its download took. A block: a few hashes a changed slot.
+* A full node of the same chain: hundreds of GB to ~1 TB of disk and 16-32 GB of memory.
+
+## The hard parts, said plainly
+
+1. **Getting in.** On mainnet 9 nodes in 10 are full for a stranger, and a node that lets one in may drop it minutes
+   later (the first mainnet session here lasted 28 blocks). A node that depends on this needs what cochain's listener
+   already has: a lasting identity, a port others can dial, sessions held for days. The right home for this code is
+   beside (or inside) that listener, sharing its sessions -- not a fresh stranger every run.
+2. **Calls need more than the contract.** Reading slots needs the contract alone. *Running* its code (`eth_call`, a
+   swap simulated) needs whatever the code touches: a pool's swap reads the two tokens' balances of the pool. That
+   set is known for pools and small (the tokens' code, a few of their slots); for an arbitrary contract it is not
+   bounded, and a miss has to be fetched with a proof, on demand.
+3. **Validating transactions "of the shard"** -- re-running the transactions that touched the watched contracts and
+   comparing with what the block claims -- becomes possible with access lists (they say which transactions wrote
+   which slots, and give every value written), needs an EVM (revm), and for chains without lists has no complete
+   answer: nothing says which transactions touched a contract except running all of them.
+4. **Before the fork, round trips.** Five to nine a changed contract. All contracts are walked together already;
+   asking in the first trip for the paths of the slots a swap always writes would cut a plain swap block to one.
+5. **Hashes of slots.** `snap` gives Keccak-256 of each slot's number, not the number. Enough to answer "slot N of
+   contract C"; to *list* a pool's ticks one computes their slot numbers from the layout and looks each up.
+
+## The code
+
+```
+crates/trie    shard-trie    proofs of one key and of a run of keys; a whole trie in memory whose root follows its changes
+crates/state   shard-state   an account; a block's access list (EIP-7928) read in place; a watched contract
+crates/net     shard-net     a devp2p session that asks: headers, accounts, storage runs, code, trie nodes, access lists
+crates/cli     evm-shard     the probes: peers, watch, bals, size; heads from cochain's beacon ring
+tools/box.sh                 build, test and run on the box (never on the laptop)
+```
+
+The transport (RLPx, `eth`'s wire, discovery), RLP and Keccak are cochain's: `../cochain/crates/{devp2p,evm,core}`,
+used as they are at a commit (`tools/box.sh` sends that commit's tree, never the working tree).
+
+```sh
+tools/box.sh test                       # everything, on the box
+tools/box.sh run peers --tree all.hoodi.ethdisco.net --network 560048
+tools/box.sh run bals  --tree all.hoodi.ethdisco.net --network 560048 --blocks 48
+tools/box.sh start hoodi watch --tree all.hoodi.ethdisco.net --network 560048 --blocks 25 \
+    --contract 0x000f3df6d732807ef1319fb7b8bb8522d0beac02=beacon-roots
+tools/box.sh start main watch --tree all.mainnet.ethdisco.net --network 1 --snap 1 --dials 5000 --v3 \
+    --heads /rings/beacon.ring --contract 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640=v3-USDC-WETH-0.05
+tools/box.sh log main
+tools/box.sh run size --tree all.mainnet.ethdisco.net --network 1 --snap 1 \
+    --contract 0x000000000004444c5dc75cb358380d2e3de08a90=uniswap-v4-PoolManager
+```
+
+## Next, by what it gives the bot
+
+1. **Heads proved by consensus**, and the copy told when a block is taken back: the roots already come from the
+   beacon ring (`--heads`); what is missing is the signatures (the proposer's at arrival, the sync committee's a slot
+   later) and the undo. Without it the rest is "true if what the gossip says is".
+2. **Sessions that last**: a listening identity, or the listener's own sessions lent to this. Mainnet is unusable
+   for a product without it.
+3. **A reader for the bot**: the watched pools' state in shared memory (a cochain ring: the slots a block changed,
+   stamped with the block and its rung of the ladder), and price/liquidity/ticks of v3 and v4 decoded from slots.
+4. **The list with the block** (mainnet from the fork): the access list read from the consensus layer's gossip as
+   the block arrives -- zero round trips; the proofs follow as an audit.
+5. **Calls**: revm over the held state, the tokens' few slots held with each pool; a pending swap heard in the
+   mempool run against the pool as it stands.
+6. Base: the same from the sequencer's blocks (and flashblocks), once its nodes' `snap` is probed.
+
+## Sources
+
+* EIP-7928, block-level access lists: https://eips.ethereum.org/EIPS/eip-7928
+* EIP-8159, `eth/71` (access lists between peers): https://eips.ethereum.org/EIPS/eip-8159
+* EIP-8189, `snap/2` (lists instead of trie nodes): https://eips.ethereum.org/EIPS/eip-8189
+* The `snap` protocol: https://github.com/ethereum/network-specs (`execution/snap.md`)
+* Glamsterdam on the testnets and its mainnet target:
+  https://blog.ethereum.org/2026/09/17/glamsterdam-testnet-announcement ,
+  https://primexbt.com/news/ethereum-developers-target-jan-26-for-glamsterdam-mainnet-launch/
+* Vitalik Buterin, "A local-node-favoring delta to the scaling roadmap" (2025-05-19), the partially stateless node:
+  https://ethresear.ch/t/a-local-node-favoring-delta-to-the-scaling-roadmap/22368
+* World Chain's access lists with flashblocks:
+  https://www.theblock.co/news/ecosystems/2026-08-05-world-chain-first-production-l2-block-access-lists-via-flashblocks-410651
+* BSC's access lists (BEP-592): https://www.bnbchain.org/en/blog/boosting-bnb-smart-chain-performance-with-block-access-list
+
+## Licence
+
+MIT OR Apache-2.0.

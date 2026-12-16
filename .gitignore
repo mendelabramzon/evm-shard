@@ -1,0 +1,8 @@
+target/
+target-*/
+*.shard
+*.jsonl
+*.bin
+.DS_Store
+__pycache__/
+tools/box.env

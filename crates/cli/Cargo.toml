@@ -1,0 +1,20 @@
+[package]
+name = "evm-shard"
+description = "evm-shard: a node that keeps a chosen part of an EVM chain's state -- watched contracts, every slot proved against the chain's own state root each block -- and the probes that measure what that costs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "evm-shard"
+path = "src/main.rs"
+
+[dependencies]
+cochain-core.workspace = true
+cochain-evm.workspace = true
+cochain-devp2p.workspace = true
+shard-trie.workspace = true
+shard-state.workspace = true
+shard-net.workspace = true
+secp256k1.workspace = true
+snap = "1"

@@ -1,0 +1,164 @@
+//! Sessions, one at a time, from a list of candidates: most nodes of a network are full, so many are knocked at --
+//! politely, no more than a few a second -- before one lets a stranger in.
+
+use crate::args::Args;
+use cochain_devp2p::nodes::Node;
+use secp256k1::SecretKey;
+use shard_net::{find, Fail, Peer};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+const DIAL_EVERY: Duration = Duration::from_millis(350);
+/// How long a node that has let this side in is listened to before it is taken for a session.
+const SETTLE: Duration = Duration::from_millis(700);
+
+pub struct Pool {
+    key: SecretKey,
+    client: String,
+    snaps: Vec<u64>,
+    network: Option<u64>,
+    tree: Option<String>,
+    candidates: VecDeque<Node>,
+    seen: HashSet<[u8; 33]>,
+    walks: u32,
+    last_dial: Instant,
+    max_dials: u32,
+    pub dials: u32,
+    /// How the dials ended, by kind.
+    pub ends: BTreeMap<String, u32>,
+    pub verbose: bool,
+}
+
+impl Pool {
+    /// `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs, node records), `--bootnodes FILE` (a discv4 walk
+    /// from them, `--walk` seconds); `--network N`; `--dials N`; `--snap 1,2` (the versions of snap offered).
+    pub fn new(a: &Args) -> Pool {
+        let mut p = Pool {
+            key: cochain_devp2p::ecies::new_key(),
+            client: format!("evm-shard/{}", env!("CARGO_PKG_VERSION")),
+            snaps: a.get("--snap").unwrap_or("1,2").split(',').filter_map(|v| v.parse().ok()).collect(),
+            network: a.get("--network").map(|_| a.num("--network", 0)),
+            tree: a.get("--tree").map(str::to_string),
+            candidates: VecDeque::new(),
+            seen: HashSet::new(),
+            walks: 0,
+            last_dial: Instant::now() - DIAL_EVERY,
+            max_dials: a.num("--dials", 400) as u32,
+            dials: 0,
+            ends: BTreeMap::new(),
+            verbose: a.has("--verbose"),
+        };
+        if let Some(file) = a.get("--peers") {
+            let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+            p.add(find::from_text(&text));
+        }
+        // a chain without a DNS list (BSC, Polygon): its network walked by discv4 from its bootnodes, for --walk seconds
+        if let Some(file) = a.get("--bootnodes") {
+            let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+            let (boot, mut found) = (find::from_text(&text), Vec::new());
+            let walked = cochain_devp2p::discv4::walk(&p.key, &boot, a.num("--walk", 25), 4000, 600, &mut |n| {
+                found.push(n.clone());
+                true
+            });
+            match walked {
+                Ok(w) => eprintln!("pool: {} bootnodes walked: {} of {} pinged answered, {} nodes named", boot.len(), w.answered, w.pinged, found.len()),
+                Err(e) => eprintln!("pool: the walk from {file}: {e}"),
+            }
+            let found: Vec<_> = found.into_iter().filter(|n| cochain_devp2p::nodes::dialable(&n.addr)).collect();
+            p.add(found);
+        }
+        if p.tree.is_none() && p.candidates.is_empty() {
+            crate::die("no candidates: --tree NAME (a DNS node list), --peers FILE (enode URLs) or --bootnodes FILE (a discv4 walk)");
+        }
+        p
+    }
+
+    fn add(&mut self, nodes: Vec<Node>) -> usize {
+        let before = self.candidates.len();
+        for n in nodes {
+            if self.seen.insert(n.key.serialize()) {
+                self.candidates.push_back(n);
+            }
+        }
+        self.candidates.len() - before
+    }
+
+    /// Another walk of the list: more candidates, if it has any this side has not seen.
+    fn more(&mut self) -> bool {
+        let Some(tree) = self.tree.clone() else { return false };
+        if self.walks >= 12 {
+            return false;
+        }
+        self.walks += 1;
+        match find::from_tree(&tree, 400) {
+            Ok(nodes) => {
+                let n = self.add(nodes);
+                if self.verbose {
+                    eprintln!("pool: walk {} of {tree}: {n} new candidates", self.walks);
+                }
+                n > 0
+            }
+            Err(e) => {
+                eprintln!("pool: {tree}: {e}");
+                false
+            }
+        }
+    }
+
+    fn note(&mut self, kind: &str) {
+        *self.ends.entry(kind.to_string()).or_default() += 1;
+    }
+
+    /// The next session with a node for which `good` holds. `None`: the candidates or the dials are used up.
+    pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        loop {
+            if self.dials >= self.max_dials {
+                return None;
+            }
+            let Some(node) = self.candidates.pop_front() else {
+                if !self.more() {
+                    return None;
+                }
+                continue;
+            };
+            let since = self.last_dial.elapsed();
+            if since < DIAL_EVERY {
+                std::thread::sleep(DIAL_EVERY - since);
+            }
+            (self.last_dial, self.dials) = (Instant::now(), self.dials + 1);
+            // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
+            let dialled = Peer::dial(&node, &self.key, &self.client, &self.snaps, self.network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
+            match dialled {
+                Ok(p) if good(&p) => {
+                    self.note("session");
+                    if self.verbose {
+                        eprintln!("pool: {} {} eth/{} snap/{}", p.addr, p.client, p.eth, p.snap);
+                    }
+                    return Some(p);
+                }
+                Ok(p) => {
+                    self.note(if p.snap == 0 { "let in, no snap" } else { "let in, not what was wanted" });
+                    p.leave();
+                }
+                Err(f) => {
+                    let kind = match &f {
+                        Fail::Disconnected(4) => "full".to_string(),
+                        Fail::Disconnected(r) => format!("left: {}", cochain_devp2p::wire::reason(*r)),
+                        Fail::Io(_) | Fail::Timeout => "not reached".to_string(),
+                        Fail::Handshake(_) => "handshake".to_string(),
+                        Fail::OtherNetwork(_) => "another network".to_string(),
+                        Fail::NoEth => "no eth".to_string(),
+                        Fail::Protocol(_) => "protocol".to_string(),
+                    };
+                    self.note(&kind);
+                }
+            }
+        }
+    }
+
+    /// How the dials ended, in one line.
+    pub fn said(&self) -> String {
+        let parts: Vec<String> = self.ends.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        format!("{} dials: {}", self.dials, parts.join(", "))
+    }
+}
