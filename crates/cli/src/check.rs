@@ -64,7 +64,7 @@ fn word_of(s: &str) -> Option<[u8; 32]> {
     unhex(&format!("{h:0>64}"))
 }
 
-fn bytes_of(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn bytes_of(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     shard_base::put::unhex(s.trim_matches('"').as_bytes(), &mut out).then_some(out)
 }

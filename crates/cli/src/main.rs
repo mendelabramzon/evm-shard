@@ -11,6 +11,8 @@
 //! and the checks of what it holds:
 //! evm-shard check-swaps --rpc ADDR --ring PATH --receipts RING --contracts FILE [--minutes 360]
 //!     every Swap of a watched pool (cochain's receipts) set against the node's slots after its block
+//! evm-shard check-fees --rpc ADDR --ring PATH --receipts RING [--minutes 360]
+//!     the fees the pools' counters say (the node's POOL records) set against those their Swap events imply
 //! evm-shard lp --ring PATH --rpc ADDR --out DIR [--status FILE] [--size-usd 1000]
 //!     where providing liquidity paid: each pool's fees per unit of liquidity from its fee counters, less what
 //!     arbitrage took, for positions of several widths -- an hour a row, and a board of the last 24 hours
@@ -50,6 +52,7 @@ mod beacon;
 mod chain;
 mod check;
 mod crew;
+mod fees;
 mod heal;
 mod history;
 mod hex;
@@ -91,6 +94,7 @@ fn main() {
         "run" => run::run(&a),
         "ask" => rpc::ask(&a),
         "check-swaps" => check::run(&a),
+        "check-fees" => fees::run(&a),
         "lp" => lp::run(&a),
         "replay" => replay::run(&a),
         "v4-ids" => pools::v4_ids(&a),

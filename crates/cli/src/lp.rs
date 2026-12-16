@@ -53,40 +53,40 @@ const LONG_GAP_S: u64 = 600;
 const USDC: &str = "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 
 #[derive(Clone, Debug)]
-struct Tok {
-    symbol: String,
-    address: [u8; 20],
-    decimals: i32,
+pub(crate) struct Tok {
+    pub(crate) symbol: String,
+    pub(crate) address: [u8; 20],
+    pub(crate) decimals: i32,
     /// What it is worth one of (USD, EUR, ETH, BTC, ...): the pools' prices are held against it.
-    peg: String,
+    pub(crate) peg: String,
 }
 
 /// What a pool is (from the node's door).
 #[derive(Clone, Debug)]
-struct Info {
-    key: String,
-    name: String,
-    v4: bool,
-    holder: [u8; 20],
-    id: [u8; 32],
-    fee: u32,
-    spacing: Option<i32>,
-    t0: Option<Tok>,
-    t1: Option<Tok>,
+pub(crate) struct Info {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    pub(crate) v4: bool,
+    pub(crate) holder: [u8; 20],
+    pub(crate) id: [u8; 32],
+    pub(crate) fee: u32,
+    pub(crate) spacing: Option<i32>,
+    pub(crate) t0: Option<Tok>,
+    pub(crate) t1: Option<Tok>,
 }
 
 /// A pool's words as last read.
 #[derive(Clone, Debug, PartialEq)]
-struct Last {
-    block: u64,
-    time: u64,
-    sqrt: [u8; 20],
-    tick: i32,
-    liquidity: u128,
-    fg0: [u8; 32],
-    fg1: [u8; 32],
-    lp_fee: u32,
-    protocol_fee: u32,
+pub(crate) struct Last {
+    pub(crate) block: u64,
+    pub(crate) time: u64,
+    pub(crate) sqrt: [u8; 20],
+    pub(crate) tick: i32,
+    pub(crate) liquidity: u128,
+    pub(crate) fg0: [u8; 32],
+    pub(crate) fg1: [u8; 32],
+    pub(crate) lp_fee: u32,
+    pub(crate) protocol_fee: u32,
 }
 
 impl Last {
@@ -141,7 +141,7 @@ struct Hour {
     bands: [Band; NB],
 }
 
-fn w32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn w32(s: &str) -> Option<[u8; 32]> {
     unhex(&format!("{:0>64}", s.trim_start_matches("0x")))
 }
 
@@ -292,7 +292,7 @@ struct Book {
     gaps: u64,
 }
 
-fn key_of(holder: &[u8; 20], id: &[u8; 32]) -> String {
+pub(crate) fn key_of(holder: &[u8; 20], id: &[u8; 32]) -> String {
     if *id == [0; 32] {
         format!("0x{}", hex(holder))
     } else {
@@ -424,7 +424,7 @@ fn day_of(t: u64) -> String {
 }
 
 /// The pools as the door says them: what each is, and its words at the door's block.
-fn ask_pools(door: &str) -> Result<(u64, u64, Vec<(Info, Last)>), String> {
+pub(crate) fn ask_pools(door: &str) -> Result<(u64, u64, Vec<(Info, Last)>), String> {
     let r = call(door, "shard_pools", &[])?;
     let block: u64 = member(&r, "block").and_then(|b| b.parse().ok()).ok_or("no block")?;
     let time: u64 = member(&r, "time").and_then(|b| b.parse().ok()).ok_or("no time")?;
