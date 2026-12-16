@@ -58,6 +58,9 @@ pub struct Held {
     pub by_address: HashMap<[u8; 20], usize>,
     /// The line of JSON that says how the node stands.
     pub status: String,
+    /// The Uniswap pools of the watch list, and their tokens.
+    pub pools: crate::uni::Pools,
+    pub tokens: crate::uni::Tokens,
 }
 
 /// What a block changed of one held contract: its account after (if that changed) and its slots that changed, each
@@ -283,7 +286,7 @@ fn next_blocks(heads: &mut Option<Heads>, crew: &Crew<Peer>, head: &Block) -> Re
                 std::thread::sleep(Duration::from_millis(20));
                 return Ok(Vec::new());
             };
-            let b = Block { number: s.number, hash: s.hash, parent: s.parent, state_root: s.state_root, bal_hash: None, time: s.time, gas_used: 0, fields: 0 };
+            let b = Block { number: s.number, hash: s.hash, parent: s.parent, state_root: s.state_root, bal_hash: None, time: s.time, gas_used: 0, base_fee: 0, fields: 0 };
             // a child of what is held, or (blocks between not heard, or the chain turned) any block after it
             if s.number <= head.number || (s.parent == head.hash && s.number != head.number + 1) {
                 return Ok(Vec::new());
@@ -364,10 +367,13 @@ pub fn run(a: &Args) {
     // what is watched: --contract ADDRESS[=name] and --contracts FILE (lines that name a pool inside a contract, as
     // `v4:ID=name`, are for whoever reads the contract: passed over here)
     let mut specs: Vec<String> = a.all("--contract").iter().map(|s| s.to_string()).collect();
+    let mut list_text = String::new();
     if let Some(file) = a.get("--contracts") {
-        let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
-        specs.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("v4:")).map(str::to_string));
+        list_text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
+        specs.extend(list_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("v4:")).map(str::to_string));
     }
+    // the pools' tokens (`symbol address decimals peg`): what the door says of a pool's price in whole tokens
+    let tokens = a.get("--tokens").map(|f| crate::uni::Tokens::read(f).unwrap_or_else(|e| crate::die(&e))).unwrap_or_default();
     let mut watched: Vec<Watched> = Vec::new();
     for s in &specs {
         let (addr, name) = s.split_once('=').unwrap_or((s, s));
@@ -422,12 +428,12 @@ pub fn run(a: &Args) {
                 if let Some(rp) = ring_path.as_ref() {
                     match crate::history::bring(&mut contracts, chain, number, hash, rp, false, &|| true, &mut |_| {}) {
                         Ok(b) if b.held() && b.blocks == 0 && b.forgotten == 0 => {
-                            loaded_block = b.last.as_ref().filter(|x| (x.number, x.hash) == (number, hash)).map(|x| Block { number: x.number, hash: x.hash, parent: x.parent, state_root: x.state_root, bal_hash: None, time: x.time, gas_used: 0, fields: 0 });
+                            loaded_block = b.last.as_ref().filter(|x| (x.number, x.hash) == (number, hash)).map(|x| Block { number: x.number, hash: x.hash, parent: x.parent, state_root: x.state_root, bal_hash: None, time: x.time, gas_used: 0, base_fee: 0, fields: 0 });
                         }
                         Ok(b) if b.held() => {
                             println!("{rp}: {} blocks after the file's brought onto it: the state is block {}'s ({}), as the ring last told it{}", b.blocks, b.number, short(&b.hash), if b.forgotten > 0 { format!("; {} contracts it said HELD are taken from the network again", b.forgotten) } else { String::new() });
                             (number, hash) = (b.number, b.hash);
-                            loaded_block = b.last.as_ref().map(|x| Block { number: x.number, hash: x.hash, parent: x.parent, state_root: x.state_root, bal_hash: None, time: x.time, gas_used: 0, fields: 0 });
+                            loaded_block = b.last.as_ref().map(|x| Block { number: x.number, hash: x.hash, parent: x.parent, state_root: x.state_root, bal_hash: None, time: x.time, gas_used: 0, base_fee: 0, fields: 0 });
                         }
                         other => {
                             let why = match &other {
@@ -599,6 +605,17 @@ pub fn run(a: &Args) {
     }
     let total: usize = watched.iter().map(|w| w.c.storage.len()).sum();
     println!("held: {} contracts, {total} slots ({} from the file) -- {} from the first request", watched.len(), have.len(), ms(t0.elapsed()));
+    // the Uniswap pools among them: a v3 pool's tokens proved by its code, a v4 pool's by its id
+    let manager: [u8; 20] = unhex(crate::pools::V4_POOL_MANAGER).unwrap();
+    let pools = crate::uni::Pools::of_list(&list_text, manager, &tokens, &|address| watched.iter().find(|w| w.c.address == *address).map(|w| w.c.code.clone()));
+    let unproved: Vec<&str> = pools.defs.iter().filter(|d| d.token1.is_none()).map(|d| d.name.as_str()).collect();
+    println!(
+        "pools: {} v3, {} v4; the tokens of {} not proved{}",
+        pools.defs.iter().filter(|d| !d.v4).count(),
+        pools.defs.iter().filter(|d| d.v4).count(),
+        unproved.len(),
+        if unproved.is_empty() { String::new() } else { format!(" ({})", unproved.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) }
+    );
     // what the contracts taken again differ by from the file's: told with the first block
     let mut first_diffs: HashMap<[u8; 20], Vec<([u8; 32], [u8; 32])>> = HashMap::new();
     for w in watched.iter_mut() {
@@ -619,7 +636,7 @@ pub fn run(a: &Args) {
     };
     // every contract the file's, brought by the ring to one block: the door answers for that block from now
     let start_head = loaded_block.filter(|_| have.len() == watched.len());
-    let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new() }));
+    let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new(), pools, tokens }));
     if let Some(addr) = a.get("--rpc") {
         crate::rpc::serve(addr, held.clone());
     }
@@ -840,6 +857,12 @@ pub fn run(a: &Args) {
                     // HELD: the ring does not carry the contract at this block (a reader forgets it and asks the door) --
                     // a contract taken fresh, with the first block; and a block whose records would be too many for the
                     // ring (a long stretch walked at once): its largest contracts, nothing else of them
+                    // the pools whose own words the block changed (every pool with the first block): said after the
+                    // slots, from the state as it now is -- whatever of their contracts the ring carries
+                    let mut touched: HashMap<usize, u32> = if first { (0..g.pools.defs.len()).map(|i| (i, rec::POOL_ALL)).collect() } else { HashMap::new() };
+                    for c in &changed {
+                        g.pools.touched(&c.address, &mut c.slots.iter().map(|(k, _)| *k), &mut touched);
+                    }
                     let bytes = |c: &Changed| c.slots.len() * 128 + c.code.as_ref().map_or(0, |x| x.len()) + 192;
                     let mut held_now: HashSet<[u8; 20]> = if first { fresh.clone() } else { HashSet::new() };
                     let mut total: usize = changed.iter().filter(|c| !held_now.contains(&c.address)).map(bytes).sum();
@@ -870,8 +893,17 @@ pub fn run(a: &Args) {
                             publish(ring, rec::SLOT, now, &rec::Slot { number: b.number, address: c.address, key: *key, value: *value }.write());
                         }
                     }
+                    let mut touched: Vec<(usize, u32)> = touched.into_iter().collect();
+                    touched.sort_unstable();
+                    for (i, flags) in touched {
+                        let d = &g.pools.defs[i];
+                        let Some(at) = g.by_address.get(&d.holder) else { continue };
+                        let s = d.state(&g.contracts[*at].c);
+                        let p = rec::Pool { number: b.number, holder: d.holder, id: d.id, flags, sqrt_price: s.sqrt_price, tick: s.tick, liquidity: s.liquidity, fee_growth0: s.fee_growth0, fee_growth1: s.fee_growth1, lp_fee: s.lp_fee, protocol_fee: s.protocol_fee };
+                        publish(ring, rec::POOL, now, &p.write());
+                    }
                     let flags = if heard.is_some() { rec::FROM_GOSSIP } else { 0 } | if turned { rec::NOT_THE_CHILD } else { 0 };
-                    publish(ring, rec::BLOCK, now, &rec::Block { chain, number: b.number, time: b.time, hash: b.hash, parent: b.parent, state_root: b.state_root, flags, changed: changed.len() as u32, base_number: base.0, base_hash: base.1 }.write());
+                    publish(ring, rec::BLOCK, now, &rec::Block { chain, number: b.number, time: b.time, hash: b.hash, parent: b.parent, state_root: b.state_root, flags, changed: changed.len() as u32, base_number: base.0, base_hash: base.1, base_fee: b.base_fee }.write());
                 }
                 (followed, first, base) = (followed + 1, false, (b.number, b.hash));
                 let last_ms = t_block.elapsed().as_millis();

@@ -210,7 +210,7 @@ mod tests {
         a.code = vec![0x60, 0x80];
         let mut b = Contract::new([0x22; 20]);
         b.account = Account::default();
-        let head = Block { number: 77, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 5, gas_used: 0, fields: 21 };
+        let head = Block { number: 77, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 5, gas_used: 0, base_fee: 0, fields: 21 };
         assert_eq!(save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap(), 300);
         let mut got = load(path, 1).unwrap();
         assert_eq!((got.number, got.hash, got.state_root, got.contracts.len(), got.broken), (77, [1; 32], [3; 32], 2, 0));

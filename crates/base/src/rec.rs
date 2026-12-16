@@ -60,13 +60,15 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// than a reader knows is read (fields are added at the end), a shorter one is not.
 ///
 /// ```text
-/// BLOCK   (32) 168  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32 | changed u32
-///                   | base_number u64 | base_hash [32]
+/// BLOCK   (32) 176  chain u64 | number u64 | time u64 | hash [32] | parent [32] | state_root [32] | flags u32 | changed u32
+///                   | base_number u64 | base_hash [32] | base_fee u64
 /// ACCOUNT (33) 132  number u64 | address [20] | nonce u64 | balance [32] | storage_root [32] | code_hash [32]
 /// SLOT    (34)  92  number u64 | address [20] | key [32] | value [32]
 /// HELD    (35)  68  number u64 | address [20] | slots u64 | storage_root [32]
 /// CODE    (36) 28+  number u64 | address [20] | code (the rest)
 /// START   (37) 48+  number u64 | hash [32] | chain u64 | address [20] x n (the contracts the writer holds)
+/// POOL    (38) 176  number u64 | holder [20] | id [32] | flags u32 | sqrt_price [20] | tick i32 | liquidity u128
+///                   | fee_growth0 [32] | fee_growth1 [32] | lp_fee u32 | protocol_fee u32
 /// ```
 ///
 /// * A block's ACCOUNT and SLOT records are written BEFORE its BLOCK record: whoever reads a BLOCK record has read
@@ -87,6 +89,15 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 ///   to be applied. The state is at block `number` (`hash`): the next BLOCK starts from it. Its addresses are the
 ///   contracts the writer holds: one a reader holds and the writer does not is not carried by the ring from here on
 ///   (forgotten). A START of 48 bytes names none (an older writer's).
+/// * POOL: a Uniswap pool whose own words the block changed, as they are after it -- a v3 pool (`holder` the pool,
+///   `id` zero) or a v4 pool (`holder` the PoolManager, `id` the pool's). Its price (`sqrt_price`, Q64.96, big
+///   endian), tick, liquidity in range, the fees earned per unit of liquidity since the pool began (`fee_growth`,
+///   Q128.128, big endian: the counter a position's fees are read from), the fee its liquidity is paid and the
+///   protocol's (hundredths of a basis point; v3: the pool's fee and its `feeProtocol` byte). `flags`: which words
+///   changed (bit 0 the price and fees word, 1 the liquidity, 2 and 3 the fee counters), bit 8: every pool is named,
+///   changed or not (the first block after a START). Read from the held state, so said even of a contract the block
+///   says HELD.
+/// * BLOCK `base_fee`: the block's base fee per gas, in wei (0: not known; a record of 168 bytes has none).
 /// * Every record of a block carries the block's number; a SLOT or CODE record has an ACCOUNT record of its contract
 ///   in the same block.
 pub mod shard {
@@ -96,6 +107,7 @@ pub mod shard {
     pub const HELD: u16 = 35;
     pub const CODE: u16 = 36;
     pub const START: u16 = 37;
+    pub const POOL: u16 = 38;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Start {
@@ -144,6 +156,63 @@ pub mod shard {
         pub changed: u32,
         pub base_number: u64,
         pub base_hash: [u8; 32],
+        /// Wei a unit of gas (0: not known).
+        pub base_fee: u64,
+    }
+
+    /// POOL's flags: the words that changed, and a listing of every pool.
+    pub const POOL_PRICE: u32 = 1;
+    pub const POOL_LIQUIDITY: u32 = 2;
+    pub const POOL_FEES0: u32 = 4;
+    pub const POOL_FEES1: u32 = 8;
+    pub const POOL_ALL: u32 = 256;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Pool {
+        pub number: u64,
+        pub holder: [u8; 20],
+        pub id: [u8; 32],
+        pub flags: u32,
+        pub sqrt_price: [u8; 20],
+        pub tick: i32,
+        pub liquidity: u128,
+        pub fee_growth0: [u8; 32],
+        pub fee_growth1: [u8; 32],
+        pub lp_fee: u32,
+        pub protocol_fee: u32,
+    }
+
+    impl Pool {
+        pub fn write(&self) -> Vec<u8> {
+            let mut o = Vec::with_capacity(176);
+            o.extend_from_slice(&self.number.to_le_bytes());
+            o.extend_from_slice(&self.holder);
+            o.extend_from_slice(&self.id);
+            o.extend_from_slice(&self.flags.to_le_bytes());
+            o.extend_from_slice(&self.sqrt_price);
+            o.extend_from_slice(&self.tick.to_le_bytes());
+            o.extend_from_slice(&self.liquidity.to_le_bytes());
+            o.extend_from_slice(&self.fee_growth0);
+            o.extend_from_slice(&self.fee_growth1);
+            o.extend_from_slice(&self.lp_fee.to_le_bytes());
+            o.extend_from_slice(&self.protocol_fee.to_le_bytes());
+            o
+        }
+        pub fn read(b: &[u8]) -> Option<Pool> {
+            Some(Pool {
+                number: u64_at(b, 0)?,
+                holder: arr(b, 8)?,
+                id: arr(b, 28)?,
+                flags: u32_at(b, 60)?,
+                sqrt_price: arr(b, 64)?,
+                tick: i32::from_le_bytes(arr(b, 84)?),
+                liquidity: u128::from_le_bytes(arr(b, 88)?),
+                fee_growth0: arr(b, 104)?,
+                fee_growth1: arr(b, 136)?,
+                lp_fee: u32_at(b, 168)?,
+                protocol_fee: u32_at(b, 172)?,
+            })
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,7 +275,7 @@ pub mod shard {
 
     impl Block {
         pub fn write(&self) -> Vec<u8> {
-            let mut o = Vec::with_capacity(132);
+            let mut o = Vec::with_capacity(176);
             for n in [self.chain, self.number, self.time] {
                 o.extend_from_slice(&n.to_le_bytes());
             }
@@ -217,6 +286,7 @@ pub mod shard {
             o.extend_from_slice(&self.changed.to_le_bytes());
             o.extend_from_slice(&self.base_number.to_le_bytes());
             o.extend_from_slice(&self.base_hash);
+            o.extend_from_slice(&self.base_fee.to_le_bytes());
             o
         }
         pub fn read(b: &[u8]) -> Option<Block> {
@@ -231,6 +301,8 @@ pub mod shard {
                 changed: u32_at(b, 124)?,
                 base_number: u64_at(b, 128)?,
                 base_hash: arr(b, 136)?,
+                // (a writer before the field: none)
+                base_fee: if b.len() >= 176 { u64_at(b, 168)? } else { 0 },
             })
         }
     }
@@ -285,17 +357,21 @@ pub mod shard {
 
         #[test]
         fn records_are_written_and_read_back_and_one_cut_short_is_not_read() {
-            let b = Block { chain: 1, number: 26_643_443, time: 1_797_500_000, hash: [1; 32], parent: [2; 32], state_root: [3; 32], flags: FROM_GOSSIP | NOT_THE_CHILD, changed: 7, base_number: 26_643_440, base_hash: [5; 32] };
+            let b = Block { chain: 1, number: 26_643_443, time: 1_797_500_000, hash: [1; 32], parent: [2; 32], state_root: [3; 32], flags: FROM_GOSSIP | NOT_THE_CHILD, changed: 7, base_number: 26_643_440, base_hash: [5; 32], base_fee: 412_000_000 };
             let a = Account { number: 9, address: [4; 20], nonce: 5, balance: [6; 32], storage_root: [7; 32], code_hash: [8; 32] };
             let s = Slot { number: 9, address: [4; 20], key: [9; 32], value: [0; 32] };
             let h = Held { number: 9, address: [4; 20], slots: 1_832_087, storage_root: [7; 32] };
-            assert_eq!((b.write().len(), a.write().len(), s.write().len(), h.write().len()), (168, 132, 92, 68));
+            assert_eq!((b.write().len(), a.write().len(), s.write().len(), h.write().len()), (176, 132, 92, 68));
             assert_eq!((Block::read(&b.write()), Account::read(&a.write()), Slot::read(&s.write()), Held::read(&h.write())), (Some(b.clone()), Some(a.clone()), Some(s.clone()), Some(h.clone())));
             // longer is read, shorter is not
             let mut more = s.write();
             more.extend_from_slice(&[0xff; 8]);
             assert_eq!(Slot::read(&more), Some(s.clone()));
             assert_eq!((Block::read(&b.write()[..167]), Account::read(&a.write()[..131]), Slot::read(&s.write()[..91]), Held::read(&h.write()[..67])), (None, None, None, None));
+            // a BLOCK of an older writer (168 bytes): no base fee
+            assert_eq!(Block::read(&b.write()[..168]), Some(Block { base_fee: 0, ..b.clone() }));
+            let p = Pool { number: 9, holder: [4; 20], id: [5; 32], flags: POOL_PRICE | POOL_FEES1, sqrt_price: [6; 20], tick: -887_272, liquidity: u128::MAX - 7, fee_growth0: [7; 32], fee_growth1: [8; 32], lp_fee: 500, protocol_fee: 0x44 };
+            assert_eq!((p.write().len(), Pool::read(&p.write()), Pool::read(&p.write()[..175])), (176, Some(p.clone()), None));
             let st = Start { number: 7, hash: [3; 32], chain: 1, held: None };
             assert_eq!((Start::read(&st.write()), Start::read(&st.write()[..47])), (Some(st), None));
             let st = Start { number: 7, hash: [3; 32], chain: 1, held: Some(vec![[1; 20], [2; 20]]) };

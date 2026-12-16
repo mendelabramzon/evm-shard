@@ -1,6 +1,7 @@
 //! `evm-shard tail --ring PATH`: what the node's ring says, a line a record -- as cochain, or anything else, reads it.
 //!
-//! `--from oldest`: from the oldest record the ring still holds (default: what is written from now on).
+//! `--from oldest`: from the oldest record the ring still holds (default: what is written from now on). `--slots`:
+//! every account, slot, code and HELD record too; `--pools`: every POOL record.
 //! `--blocks N`: until N blocks were read. A reader the ring ran over is told how many records it missed. A ring set
 //! aside (another at its path) is left for the new one, read from its start.
 
@@ -19,7 +20,7 @@ pub fn run(a: &Args) {
     if a.get("--from") == Some("oldest") {
         ring.seek_oldest();
     }
-    let (want, mut blocks, mut slots, mut accounts) = (a.num("--blocks", u64::MAX), 0u64, 0u64, 0u64);
+    let (want, mut blocks, mut slots, mut accounts, mut pools) = (a.num("--blocks", u64::MAX), 0u64, 0u64, 0u64, 0u64);
     while blocks < want {
         match ring.poll() {
             Poll::Empty => {
@@ -86,9 +87,29 @@ pub fn run(a: &Args) {
                         println!("HELD    {} 0x{} {} slots, storage {}", h.number, hex(&h.address), h.slots, short(&h.storage_root));
                     }
                 }
+                rec::POOL => {
+                    let Some(p) = rec::Pool::read(r.data) else { continue };
+                    pools += 1;
+                    if a.has("--pools") {
+                        let key = if p.id == [0; 32] { format!("0x{}", hex(&p.holder)) } else { format!("v4:{}", short(&p.id)) };
+                        let root = crate::uni::root_price(&p.sqrt_price);
+                        println!(
+                            "POOL    {} {key} tick {} price {:.6e} liquidity {} fee {} protocol {:#x} fee growth {} {} flags {:#x}",
+                            p.number,
+                            p.tick,
+                            root * root,
+                            p.liquidity,
+                            p.lp_fee,
+                            p.protocol_fee,
+                            short(&p.fee_growth0[16..]),
+                            short(&p.fee_growth1[16..]),
+                            p.flags
+                        );
+                    }
+                }
                 _ => {}
             },
         }
     }
-    println!("{blocks} blocks, {slots} slot changes, {accounts} account changes read");
+    println!("{blocks} blocks, {slots} slot changes, {accounts} account changes, {pools} pool records read");
 }

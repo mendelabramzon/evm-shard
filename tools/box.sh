@@ -15,8 +15,8 @@
 #   tools/box.sh install REV       # that tested binary put in place (/opt/evm-shard/bin), the service restarted
 #   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
 #   tools/box.sh seed              # the research node's state and the nodes that let it in -> the service's (stopped)
-#   tools/box.sh svc start|stop|restart
-#   tools/box.sh status            # what the service says of itself
+#   tools/box.sh svc start|stop|restart [lp]   # the node (or, with lp, the LP board's reader)
+#   tools/box.sh status            # what the services say of themselves
 #
 # Everything runs in containers of the research slice (~/bin/rrun there: capped CPU and memory, below the live
 # services). The machine is named in tools/box.env (not in the repository):
@@ -103,7 +103,9 @@ sudo install -D -m 0755 "$b/target/release/evm-shard" "/opt/evm-shard/bin/evm-sh
 sudo ln -sfn "evm-shard-$rev" "/opt/evm-shard/bin/evm-shard.new.$$"
 sudo mv -T "/opt/evm-shard/bin/evm-shard.new.$$" /opt/evm-shard/bin/evm-shard
 /opt/evm-shard/bin/evm-shard --version
-if systemctl cat evm-shard-eth.service >/dev/null 2>&1; then sudo systemctl restart evm-shard-eth.service && echo "evm-shard-eth restarted"; fi
+for u in evm-shard-eth evm-shard-lp-eth; do
+    if systemctl cat "$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u.service"; then sudo systemctl restart "$u.service" && echo "$u restarted"; fi
+done
 REMOTE
 }
 
@@ -111,7 +113,7 @@ REMOTE
 # the watch list, which are the repository's
 unit() {
     $SSH "$BOX" "mkdir -p $DIR/deploy"
-    rsync -a -e "$SSH" deploy/ data/pools-ethereum.txt "${BOX}:$DIR/deploy/"
+    rsync -a -e "$SSH" deploy/ data/pools-ethereum.txt data/tokens-ethereum.txt "${BOX}:$DIR/deploy/"
 
     $SSH "$BOX" "sh -eu -s -- $DIR" <<'REMOTE'
 dir=$1
@@ -121,21 +123,27 @@ getent passwd evm-shard >/dev/null || sudo useradd --system --no-create-home --h
 sudo install -m 0644 "$d/evm-shard.tmpfiles" /etc/tmpfiles.d/evm-shard.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/evm-shard.conf
 sudo install -D -m 0644 "$d/pools-ethereum.txt" /etc/evm-shard/pools-eth.txt
+sudo install -D -m 0644 "$d/tokens-ethereum.txt" /etc/evm-shard/tokens-eth.txt
 sudo install -D -m 0644 "$d/eth.args" /etc/evm-shard/eth.args
+sudo install -D -m 0644 "$d/lp-eth.args" /etc/evm-shard/lp-eth.args
 sudo install -d -m 0750 -o evm-shard -g evm-shard /var/lib/evm-shard
 # no daemon-reload on this box (it gives Docker's containers back the swap they should not have): a unit new to
 # systemd is read when it is first named; one it has read already keeps its old text until the box's next reload
-if [ -f /etc/systemd/system/evm-shard-eth.service ] && ! cmp -s "$d/evm-shard-eth.service" /etc/systemd/system/evm-shard-eth.service; then
-    echo "box: the unit's text changed: it takes effect at the box's next daemon-reload (not done here)" >&2
-fi
-sudo install -m 0644 "$d/evm-shard-eth.service" /etc/systemd/system/evm-shard-eth.service
-sudo systemctl enable --no-reload evm-shard-eth.service
+for u in evm-shard-eth evm-shard-lp-eth; do
+    if [ -f "/etc/systemd/system/$u.service" ] && ! cmp -s "$d/$u.service" "/etc/systemd/system/$u.service"; then
+        echo "box: $u's text changed: it takes effect at the box's next daemon-reload (not done here)" >&2
+    fi
+    sudo install -m 0644 "$d/$u.service" "/etc/systemd/system/$u.service"
+    sudo systemctl enable --no-reload "$u.service"
+done
 sudo test -e /var/lib/evm-shard/eth.snap || echo "box: the service has no snapshot: it would take everything from the network (tools/box.sh seed)"
-if systemctl is-active -q evm-shard-eth.service; then
-    echo "box: the service runs: its watch list and flags are read at start (tools/box.sh svc restart)"
-else
-    echo "box: enabled; tools/box.sh svc start"
-fi
+for u in evm-shard-eth evm-shard-lp-eth; do
+    if systemctl is-active -q "$u.service"; then
+        echo "box: $u runs: its flags (and the node's watch list) are read at start (tools/box.sh svc restart [lp])"
+    else
+        echo "box: $u enabled; tools/box.sh svc start [lp]"
+    fi
+done
 REMOTE
 }
 
@@ -186,7 +194,9 @@ release) release ;;
 install) install_rev "${1:-}" ;;
 unit) unit ;;
 seed) seed ;;
-svc) case "${1:-}" in start | stop | restart) $SSH "$BOX" "rc=0; sudo systemctl $1 evm-shard-eth.service || rc=\$?; systemctl is-active evm-shard-eth.service || true; exit \$rc" ;; *) die "svc start|stop|restart" ;; esac ;;
-status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo" ;;
+svc)
+    u=evm-shard-eth; [ "${2:-}" = lp ] && u=evm-shard-lp-eth
+    case "${1:-}" in start | stop | restart) $SSH "$BOX" "rc=0; sudo systemctl $1 $u.service || rc=\$?; systemctl is-active $u.service || true; exit \$rc" ;; *) die "svc start|stop|restart [lp]" ;; esac ;;
+status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo; systemctl status evm-shard-lp-eth.service --no-pager -n 0 2>/dev/null | head -3; cat /dev/shm/evm-shard/eth-lp.status 2>/dev/null; echo" ;;
 *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

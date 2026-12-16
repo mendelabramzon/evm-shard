@@ -11,6 +11,9 @@
 //! and the checks of what it holds:
 //! evm-shard check-swaps --rpc ADDR --ring PATH --receipts RING --contracts FILE [--minutes 360]
 //!     every Swap of a watched pool (cochain's receipts) set against the node's slots after its block
+//! evm-shard lp --ring PATH --rpc ADDR --out DIR [--status FILE] [--size-usd 1000]
+//!     where providing liquidity paid: each pool's fees per unit of liquidity from its fee counters, less what
+//!     arbitrage took, for positions of several widths -- an hour a row, and a board of the last 24 hours
 //! evm-shard replay --snapshot FILE --ring PATH
 //!     a snapshot brought forward by the ring alone: every changed contract's root must be the one proved
 //! evm-shard v4-ids --rpc ADDR --ids FILE --tokens FILE [--majors FILE --only-majors] [--known FILE] [--out FILE]
@@ -50,6 +53,7 @@ mod crew;
 mod heal;
 mod history;
 mod hex;
+mod lp;
 mod peers;
 mod pool;
 mod pools;
@@ -61,6 +65,7 @@ mod sizes;
 mod store;
 mod sync;
 mod tail;
+mod uni;
 mod watch;
 
 /// What build this is: the commit it was built from (`EVM_SHARD_REV` at build time), or "dev".
@@ -86,6 +91,7 @@ fn main() {
         "run" => run::run(&a),
         "ask" => rpc::ask(&a),
         "check-swaps" => check::run(&a),
+        "lp" => lp::run(&a),
         "replay" => replay::run(&a),
         "v4-ids" => pools::v4_ids(&a),
         "tail" => tail::run(&a),

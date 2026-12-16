@@ -330,7 +330,7 @@ mod tests {
         }
         put(w, rec::SLOT, rec::Slot { number, address: c.address, key: [key; 32], value }.write());
         if !unfinished {
-            put(w, rec::BLOCK, rec::Block { chain: 1, number, time: 0, hash, parent: base.1, state_root: [0; 32], flags: 0, changed: !no_account as u32, base_number: base.0, base_hash: base.1 }.write());
+            put(w, rec::BLOCK, rec::Block { chain: 1, number, time: 0, hash, parent: base.1, state_root: [0; 32], flags: 0, changed: !no_account as u32, base_number: base.0, base_hash: base.1, base_fee: 0 }.write());
         }
         hash
     }

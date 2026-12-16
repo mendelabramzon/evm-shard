@@ -1,0 +1,48 @@
+# evm-shard lp on the Tokyo box: where providing liquidity in the watched pools paid, from the node's ring (its POOL
+# records) -- an hour a row in /var/lib/evm-shard/lp, the board in /dev/shm/evm-shard/eth-lp.json.
+# Installed by tools/box.sh unit; the binary by tools/box.sh install REV (a tested build of a pushed commit).
+# On that box no daemon-reload is done (it puts back the swap of Docker's containers that should have none): the unit
+# is enabled with --no-reload and started by name, and a change to THIS file waits for the next reload the box's
+# owner makes. Flags change in eth.args instead.
+[Unit]
+Description=evm-shard lp eth: what liquidity in the watched Uniswap pools earned (exactly, from their fee counters) and lost to arbitrage, ranked
+Documentation=https://github.com/mendelabramzon/evm-shard/blob/main/docs/interface.md
+After=evm-shard-eth.service
+
+[Service]
+User=evm-shard
+Group=evm-shard
+Slice=cochain.slice
+# its flags are in /etc/evm-shard/lp-eth.args (the repository's deploy/lp-eth.args): a change there needs a restart only
+ExecStart=/opt/evm-shard/bin/evm-shard lp --args /etc/evm-shard/lp-eth.args
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+MemoryMax=300M
+TasksMax=16
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_UNIX
+StateDirectory=evm-shard
+StateDirectoryMode=0750
+ReadWritePaths=/dev/shm/evm-shard
+
+[Install]
+WantedBy=multi-user.target

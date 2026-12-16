@@ -14,6 +14,8 @@ pub struct Block {
     pub bal_hash: Option<[u8; 32]>,
     pub time: u64,
     pub gas_used: u64,
+    /// Wei a unit of gas (the header's field after the nonce; 0: a header from before the field, or not known).
+    pub base_fee: u64,
     /// How many fields the header has (15 before any fork added one).
     pub fields: usize,
 }
@@ -21,5 +23,5 @@ pub struct Block {
 pub fn read(raw: &[u8]) -> Option<Block> {
     let h = Header::read(raw)?;
     let word = |i: usize| -> Option<[u8; 32]> { h.fields.get(i)?.bytes()?.try_into().ok() };
-    Some(Block { number: h.number()?, hash: h.hash(), parent: h.parent(), state_root: word(3)?, bal_hash: word(21), time: h.time()?, gas_used: h.gas_used()?, fields: h.fields.len() })
+    Some(Block { number: h.number()?, hash: h.hash(), parent: h.parent(), state_root: word(3)?, bal_hash: word(21), time: h.time()?, gas_used: h.gas_used()?, base_fee: h.fields.get(15).and_then(|f| f.uint()).unwrap_or(0), fields: h.fields.len() })
 }

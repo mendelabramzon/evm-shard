@@ -2,7 +2,9 @@
 //!
 //! `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber` (the head: its number, hash, parent, state root, time),
 //! `eth_getStorageAt`, `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount`, and of its own `shard_status` (how
-//! the node stands) and `shard_held` (the contracts held). The state is the head's: a block tag may be left out, be
+//! the node stands), `shard_held` (the contracts held), `shard_pools` (every Uniswap pool of the watch list as the
+//! head leaves it) and `shard_pool` (one pool, with the ticks in use around its price and what moving the price
+//! takes, read from its tick tables). The state is the head's: a block tag may be left out, be
 //! `latest`, or be the head's own number; any other is refused (-32003) -- nothing older is kept.
 //!
 //! An address that is not held is REFUSED (-32001), never answered with zeros: a node of a part does not know what
@@ -14,6 +16,8 @@
 
 use crate::hex::{hex, unhex};
 use crate::run::Held;
+use crate::uni::{self, Def, Tokens};
+use shard_state::Contract;
 use shard_state::bal::word;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -127,6 +131,54 @@ fn word_of(s: &str) -> Option<[u8; 32]> {
     unhex(&format!("{h:0>64}"))
 }
 
+/// A float as JSON writes one (null: not a number).
+fn num(x: f64) -> String {
+    if x.is_finite() {
+        format!("{x}")
+    } else {
+        "null".to_string()
+    }
+}
+
+/// A pool as the door says it: what it is, its tokens, its words, and its price in whole tokens (token1 a token0).
+fn pool_json(d: &Def, c: &Contract, tokens: &Tokens) -> String {
+    let s = d.state(c);
+    let token = |t: Option<[u8; 20]>| match t {
+        None => "null".to_string(),
+        Some(a) => match tokens.of(&a) {
+            Some(x) => format!("{{\"symbol\":{},\"address\":{},\"decimals\":{},\"peg\":{}}}", text(&x.symbol), data(&a), x.decimals, text(&x.peg)),
+            None => format!("{{\"address\":{}}}", data(&a)),
+        },
+    };
+    let decimals = |t: Option<[u8; 20]>| t.and_then(|a| tokens.of(&a)).map(|x| x.decimals as i32);
+    let root = uni::root_price(&s.sqrt_price);
+    let price = match (decimals(d.token0), decimals(d.token1)) {
+        (Some(d0), Some(d1)) => num(root * root * 10f64.powi(d0 - d1)),
+        _ => "null".to_string(),
+    };
+    format!(
+        "{{\"key\":{},\"name\":{},\"v4\":{},\"holder\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"sqrtPriceX96\":{},\"tick\":{},\"liquidity\":\"{}\",\"feeGrowthGlobal0X128\":{},\"feeGrowthGlobal1X128\":{},\"lpFee\":{},\"protocolFee\":{},\"price\":{price}}}",
+        text(&d.key()),
+        text(&d.name),
+        d.v4,
+        data(&d.holder),
+        d.fee,
+        d.spacing(c).map_or("null".to_string(), |x| x.to_string()),
+        token(d.token0),
+        token(d.token1),
+        data(&s.sqrt_price),
+        s.tick,
+        s.liquidity,
+        data(&s.fee_growth0),
+        data(&s.fee_growth1),
+        s.lp_fee,
+        s.protocol_fee
+    )
+}
+
+/// The basis points `shard_pool` says the depth at.
+const DEPTHS: [f64; 4] = [1.0, 5.0, 25.0, 100.0];
+
 type Answer = Result<String, (i32, String)>;
 
 fn refuse<T>(code: i32, why: &str) -> Result<T, (i32, String)> {
@@ -190,6 +242,34 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
             head()?;
             let all: Vec<String> = g.contracts.iter().map(|w| format!("{{\"address\":{},\"name\":{},\"slots\":{},\"storageRoot\":{}}}", data(&w.c.address), text(&w.name), w.c.storage.len(), data(&w.c.account.storage_root))).collect();
             Ok(format!("[{}]", all.join(",")))
+        }
+        "shard_pools" => {
+            let h = head()?;
+            let all: Vec<String> = g.pools.defs.iter().filter_map(|d| g.by_address.get(&d.holder).map(|i| pool_json(d, &g.contracts[*i].c, &g.tokens))).collect();
+            Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{},\"pools\":[{}]}}", h.number, data(&h.hash), h.time, all.join(",")))
+        }
+        "shard_pool" => {
+            let h = head()?;
+            let key = param(0).ok_or((-32602, "a pool is asked for: a v3 pool's address, a v4 pool's id, or its name".to_string()))?;
+            let d = g.pools.find(key).ok_or((-32001, format!("{key}: no pool this node keeps")))?;
+            let c = &g.contracts[*g.by_address.get(&d.holder).ok_or((-32001, "the contract that holds the pool is not held".to_string()))?].c;
+            // the ticks in use this many ticks either side of the price (2,000: about 20%)
+            let width: i32 = param(1).and_then(|w| w.parse().ok()).unwrap_or(2000).clamp(1, 2 * uni::MAX_TICK);
+            let s = d.state(c);
+            let ticks = d.ticks_between(c, s.tick.saturating_sub(width), s.tick.saturating_add(width));
+            let root = uni::root_price(&s.sqrt_price);
+            let decimals = |t: Option<[u8; 20]>| t.and_then(|a| g.tokens.of(&a)).map(|x| x.decimals as i32);
+            let whole = |raw: f64, dec: Option<i32>| dec.map_or("null".to_string(), |d| num(raw / 10f64.powi(d)));
+            let depth: Vec<String> = DEPTHS
+                .iter()
+                .map(|bp| {
+                    let (up, down) = (uni::depth(root, s.tick, s.liquidity, &ticks, *bp, true), uni::depth(root, s.tick, s.liquidity, &ticks, *bp, false));
+                    format!("{{\"bp\":{bp},\"up\":{{\"token1_raw\":{},\"token1\":{}}},\"down\":{{\"token0_raw\":{},\"token0\":{}}}}}", num(up), whole(up, decimals(d.token1)), num(down), whole(down, decimals(d.token0)))
+                })
+                .collect();
+            let listed: Vec<String> = ticks.iter().map(|(t, net)| format!("[{t},\"{net}\"]")).collect();
+            let one = pool_json(d, c, &g.tokens);
+            Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{},\"pool\":{one},\"width\":{width},\"ticks\":[{}],\"depth\":[{}]}}", h.number, data(&h.hash), h.time, listed.join(","), depth.join(",")))
         }
         m => refuse(-32601, &format!("{m}: not a method of this node")),
     }
@@ -325,8 +405,18 @@ mod tests {
         w.c.set_slot(&word(&[0]), &[0x01, 0x02]);
         w.c.account = Account { nonce: 1, balance: vec![0x0d, 0xe0], storage_root: w.c.root(), code_hash: [5; 32] };
         w.c.code = vec![0x60, 0x80];
-        let head = Block { number: 0x1968a33, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 0x6b22_0000, gas_used: 0, fields: 21 };
-        RwLock::new(Held { chain: 1, head: Some(head), by_address: [([0x88; 20], 0)].into_iter().collect(), contracts: vec![w], status: "{\"head\":1}".to_string() })
+        let head = Block { number: 0x1968a33, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 0x6b22_0000, gas_used: 0, base_fee: 0, fields: 21 };
+        // a v3 pool: USDC/WETH at 0.05%, its tokens pushed by its code; price 2^96 (1.0 raw), liquidity 10^12 in range
+        let mut p = Watched::new([0x77; 20], "v3-USDC-WETH-500");
+        let mut slot0 = [0u8; 32];
+        slot0[19] = 1;
+        p.c.set_slot(&word(&[0]), &slot0);
+        p.c.set_slot(&word(&[4]), &1_000_000_000_000u128.to_be_bytes());
+        p.c.code = [word(&[0xa0; 20]), word(&[0xc0; 20])].concat();
+        let tokens = Tokens::read_text("USDC 0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0 6 USD\nWETH 0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0 18 ETH\n").unwrap();
+        let code = p.c.code.clone();
+        let pools = uni::Pools::of_list("0x7777777777777777777777777777777777777777=v3-USDC-WETH-500\n", [0x44; 20], &tokens, &|a| (*a == [0x77; 20]).then(|| code.clone()));
+        RwLock::new(Held { chain: 1, head: Some(head), by_address: [([0x88; 20], 0), ([0x77; 20], 1)].into_iter().collect(), contracts: vec![w, p], status: "{\"head\":1}".to_string(), pools, tokens })
     }
 
     #[test]
@@ -364,6 +454,14 @@ mod tests {
         assert!(ask("eth_call", &[]).contains("-32601") && ask("eth_getStorageAt", &["nonsense", "0x0"]).contains("-32602"));
         assert!(ask("shard_status", &[]).ends_with("\"result\":{\"head\":1}}") && ask("shard_held", &[]).contains("\"slots\":1"));
         assert!(reply("garbage", &h).contains("-32700"));
+        // the pools: raw price 1.0 is 10^12 WETH-wei a USDC-unit: 10^-12 whole WETH a USDC
+        let pools = ask("shard_pools", &[]);
+        assert!(pools.contains("\"name\":\"v3-USDC-WETH-500\"") && pools.contains("\"symbol\":\"USDC\"") && pools.contains("\"liquidity\":\"1000000000000\"") && pools.contains("\"spacing\":10"), "{pools}");
+        assert!(pools.contains("\"price\":0.000000000001") || pools.contains("\"price\":1e-12"), "{pools}");
+        let one = ask("shard_pool", &["v3-USDC-WETH-500", "100"]);
+        assert!(one.contains("\"width\":100") && one.contains("\"ticks\":[]") && one.contains("\"bp\":25"), "{one}");
+        assert!(ask("shard_pool", &["0x7777777777777777777777777777777777777777"]).contains("\"depth\":["));
+        assert!(ask("shard_pool", &["v3-NONE"]).contains("-32001") && ask("shard_pool", &[]).contains("-32602"));
         // the door itself, over a socket: answered at once, the connection kept for a second question, ended when asked
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();

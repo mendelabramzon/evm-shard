@@ -1,0 +1,1045 @@
+//! `evm-shard lp`: where providing liquidity paid. Every watched pool's fees per unit of liquidity, read exactly from
+//! its fee counters block after block, against what arbitrage took from liquidity there (loss-versus-rebalancing,
+//! from the pool's own price block after block), for positions of several widths -- kept an hour a row, ranked on a
+//! board.
+//!
+//! * **Fees, exactly.** A pool's fee counters (`feeGrowthGlobal`) grow by each swap's fee over the liquidity in range:
+//!   what a unit of liquidity that stood in range earned. Their growth between two blocks is what such a position
+//!   earned between them -- whoever else came and went (liquidity added just before a swap and taken just after
+//!   included). Read from the node's POOL records, so from storage proved against each block's state root: the
+//!   board says, of every pool, the counters at the window's ends and the blocks they were read at.
+//! * **What arbitrage took.** A position in range loses to arbitrage, as the price moves, a quarter of the root of
+//!   the price times the square of the move of its logarithm per unit of liquidity (Milionis et al.), taken block by
+//!   block from the pool's own price. Fees less that is what liquidity there kept.
+//! * **Positions.** For each half-width (1, 5, 10, 25, 50, 100, 500 basis points, and the whole range) a position
+//!   that stands centred on the price and is moved -- centred again -- the first block the price leaves it: the fees
+//!   it took and the loss it bore while in range, over what a unit of liquidity there is worth (its value at its
+//!   centre), and how often it had to be moved. A width narrower than the pool's tick spacing allows is not weighed.
+//!   Gas: a move is taken as 450,000 gas at the block's base fee and 0.1 gwei more; the dollars are the pools' own
+//!   prices (USDC is a dollar, every other token priced through its deepest pool with a token already priced).
+//! * **Hours.** A pool's hour is a row of `OUT/hours/DAY.tsv` (written when the hour ends, by the blocks' own time);
+//!   the hour going on is kept in `OUT/state.tsv` with each pool's last words, so that a restart goes on where it
+//!   stood. A stretch the ring no longer held is crossed exactly where it was short (the counters say what was
+//!   earned across it); after ten minutes or more not heard, what was earned across it is not credited to any hour.
+//! * **The board**, `OUT/board.json`, every `--board-every` seconds (60): every pool that changed in the last 24
+//!   hours, best first by what its best position kept a day at `--size-usd` (1,000) less its moves' gas, over the
+//!   last 24 hours and the last one -- the day before is what held best a day later on cochain's perps board.
+//!
+//! `evm-shard lp --ring PATH --rpc ADDR --out DIR [--board FILE] [--status FILE] [--size-usd N] [--board-every S]`
+
+use crate::args::Args;
+use crate::hex::{hex, unhex};
+use crate::pools::{after, v4_state};
+use crate::rpc::{call, elements, member};
+use crate::uni::{root_price, sub, x128};
+use shard_base::rec::shard as rec;
+use shard_base::ring::{Poll, Reader};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// The half-widths of the positions weighed, in basis points (0: the whole range).
+const BANDS: [f64; 8] = [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 0.0];
+const NB: usize = BANDS.len();
+/// Gas a position's move takes (its liquidity taken out, its fees collected, put in again elsewhere): an estimate.
+const GAS_PER_MOVE: f64 = 450_000.0;
+/// What a move pays a unit of gas over the base fee (wei).
+const TIP_WEI: f64 = 1e8;
+/// Longer than this not heard, what the counters grew by across it is not credited to any hour.
+const LONG_GAP_S: u64 = 600;
+/// The dollar: what every other token is priced from.
+const USDC: &str = "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+
+#[derive(Clone, Debug)]
+struct Tok {
+    symbol: String,
+    address: [u8; 20],
+    decimals: i32,
+    /// What it is worth one of (USD, EUR, ETH, BTC, ...): the pools' prices are held against it.
+    peg: String,
+}
+
+/// What a pool is (from the node's door).
+#[derive(Clone, Debug)]
+struct Info {
+    key: String,
+    name: String,
+    v4: bool,
+    holder: [u8; 20],
+    id: [u8; 32],
+    fee: u32,
+    spacing: Option<i32>,
+    t0: Option<Tok>,
+    t1: Option<Tok>,
+}
+
+/// A pool's words as last read.
+#[derive(Clone, Debug, PartialEq)]
+struct Last {
+    block: u64,
+    time: u64,
+    sqrt: [u8; 20],
+    tick: i32,
+    liquidity: u128,
+    fg0: [u8; 32],
+    fg1: [u8; 32],
+    lp_fee: u32,
+    protocol_fee: u32,
+}
+
+impl Last {
+    fn root(&self) -> f64 {
+        root_price(&self.sqrt)
+    }
+}
+
+/// A position of one width in one hour: the fees it took and the loss it bore, each over the value of a unit of its
+/// liquidity at its centre; the blocks it was in range at; the moves it took.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Band {
+    fee: f64,
+    lvr: f64,
+    inside: u32,
+    moves: u32,
+}
+
+/// A pool's hour.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Hour {
+    start: u64,
+    records: u32,
+    first_block: u64,
+    last_block: u64,
+    /// The fee counters' growth (raw token units a unit of liquidity), and both in token1 at each block's price.
+    fee0: f64,
+    fee1: f64,
+    fee_value1: f64,
+    /// Loss-versus-rebalancing a unit of liquidity in range (token1 raw), and the summed squares of the moves of the
+    /// price's logarithm.
+    lvr1: f64,
+    var: f64,
+    root_open: f64,
+    root_close: f64,
+    root_high: f64,
+    root_low: f64,
+    l_last: u128,
+    l_sum: f64,
+    /// The fees themselves, estimated: the growth times the liquidity in range before the block (raw units).
+    fees0: f64,
+    fees1: f64,
+    lp_fee: u32,
+    protocol_fee: u32,
+    /// The counters when the hour began (as last read before it, at `block_open`) and as it ended.
+    block_open: u64,
+    fg0_open: [u8; 32],
+    fg1_open: [u8; 32],
+    block_close: u64,
+    fg0_close: [u8; 32],
+    fg1_close: [u8; 32],
+    bands: [Band; NB],
+}
+
+fn w32(s: &str) -> Option<[u8; 32]> {
+    unhex(&format!("{:0>64}", s.trim_start_matches("0x")))
+}
+
+impl Hour {
+    fn open(start: u64, last: &Last) -> Hour {
+        let r = last.root();
+        Hour { start, root_open: r, root_close: r, root_high: r, root_low: r, block_open: last.block, fg0_open: last.fg0, fg1_open: last.fg1, ..Default::default() }
+    }
+
+    const HEAD: &'static str = "hour\tkey\trecords\tfirst_block\tlast_block\tfee0\tfee1\tfee_value1\tlvr1\tvar\troot_open\troot_close\troot_high\troot_low\tl_last\tl_sum\tfees0\tfees1\tlp_fee\tprotocol_fee\tblock_open\tfg0_open\tfg1_open\tblock_close\tfg0_close\tfg1_close";
+
+    fn head() -> String {
+        let mut h = Hour::HEAD.to_string();
+        for b in BANDS {
+            let w = if b == 0.0 { "full".to_string() } else { format!("{b}") };
+            let _ = write!(h, "\tfee_{w}\tlvr_{w}\tinside_{w}\tmoves_{w}");
+        }
+        h
+    }
+
+    fn row(&self, key: &str) -> String {
+        let mut o = format!(
+            "{}\t{key}\t{}\t{}\t{}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{}\t{:e}\t{:e}\t{:e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.start,
+            self.records,
+            self.first_block,
+            self.last_block,
+            self.fee0,
+            self.fee1,
+            self.fee_value1,
+            self.lvr1,
+            self.var,
+            self.root_open,
+            self.root_close,
+            self.root_high,
+            self.root_low,
+            self.l_last,
+            self.l_sum,
+            self.fees0,
+            self.fees1,
+            self.lp_fee,
+            self.protocol_fee,
+            self.block_open,
+            hex(&self.fg0_open),
+            hex(&self.fg1_open),
+            self.block_close,
+            hex(&self.fg0_close),
+            hex(&self.fg1_close)
+        );
+        for b in &self.bands {
+            let _ = write!(o, "\t{:e}\t{:e}\t{}\t{}", b.fee, b.lvr, b.inside, b.moves);
+        }
+        o
+    }
+
+    /// A row read back: the hour and its pool's key.
+    fn read(line: &str) -> Option<(String, Hour)> {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 26 + 4 * NB {
+            return None;
+        }
+        let x = |i: usize| f[i].parse::<f64>().ok();
+        let n = |i: usize| f[i].parse::<u64>().ok();
+        let mut h = Hour {
+            start: n(0)?,
+            records: f[2].parse().ok()?,
+            first_block: n(3)?,
+            last_block: n(4)?,
+            fee0: x(5)?,
+            fee1: x(6)?,
+            fee_value1: x(7)?,
+            lvr1: x(8)?,
+            var: x(9)?,
+            root_open: x(10)?,
+            root_close: x(11)?,
+            root_high: x(12)?,
+            root_low: x(13)?,
+            l_last: f[14].parse().ok()?,
+            l_sum: x(15)?,
+            fees0: x(16)?,
+            fees1: x(17)?,
+            lp_fee: f[18].parse().ok()?,
+            protocol_fee: f[19].parse().ok()?,
+            block_open: n(20)?,
+            fg0_open: w32(f[21])?,
+            fg1_open: w32(f[22])?,
+            block_close: n(23)?,
+            fg0_close: w32(f[24])?,
+            fg1_close: w32(f[25])?,
+            bands: [Band::default(); NB],
+        };
+        for (i, b) in h.bands.iter_mut().enumerate() {
+            let at = 26 + 4 * i;
+            *b = Band { fee: x(at)?, lvr: x(at + 1)?, inside: f[at + 2].parse().ok()?, moves: f[at + 3].parse().ok()? };
+        }
+        Some((f[1].to_string(), h))
+    }
+}
+
+/// What a unit of liquidity of a position of half-width `bp` (0: the whole range) centred at `root` is worth, in
+/// token1 (raw).
+fn worth(root: f64, bp: f64) -> f64 {
+    if bp == 0.0 {
+        2.0 * root
+    } else {
+        2.0 * root * (1.0 - 1.0 / (1.0 + bp / 1e4).sqrt())
+    }
+}
+
+/// Whether a price (its root) lies in a position of half-width `bp` centred at `center` (a root).
+fn within(root: f64, center: f64, bp: f64) -> bool {
+    if bp == 0.0 {
+        return true;
+    }
+    let r = (1.0 + bp / 1e4).sqrt();
+    root >= center / r && root <= center * r
+}
+
+/// Whether a position of that half-width can be made in a pool of that tick spacing (a tick is about a basis point:
+/// the narrowest position is one spacing wide).
+fn feasible(bp: f64, spacing: Option<i32>) -> bool {
+    bp == 0.0 || spacing.is_none_or(|s| 2.0 * bp >= s as f64)
+}
+
+/// Everything the reader keeps.
+#[derive(Default)]
+struct Book {
+    infos: HashMap<String, Info>,
+    last: HashMap<String, Last>,
+    /// Pools whose words were last read before a stretch not heard: their next growth is not credited.
+    stale: std::collections::HashSet<String>,
+    /// Each position's centre (a root), by pool.
+    centers: HashMap<String, [f64; NB]>,
+    open: HashMap<String, Hour>,
+    /// Hours ended, the last 26, by pool.
+    closed: HashMap<String, VecDeque<Hour>>,
+    hour: u64,
+    /// The last block applied: its number, hash, time, base fee.
+    block: u64,
+    hash: [u8; 32],
+    time: u64,
+    base_fee: u64,
+    /// When the first block was applied (by its time): the hours before are not the board's.
+    since: u64,
+    records: u64,
+    reorgs: u64,
+    dropped: u64,
+    gaps: u64,
+}
+
+fn key_of(holder: &[u8; 20], id: &[u8; 32]) -> String {
+    if *id == [0; 32] {
+        format!("0x{}", hex(holder))
+    } else {
+        format!("0x{}", hex(id))
+    }
+}
+
+impl Book {
+    /// A pool's words after a block: what it earned since its last, and what its positions did, into its hour.
+    fn take(&mut self, key: &str, new: Last) {
+        self.records += 1;
+        let Some(last) = self.last.get(key).cloned() else {
+            self.last.insert(key.to_string(), new);
+            return;
+        };
+        let (d0, d1) = (sub(&new.fg0, &last.fg0), sub(&new.fg1, &last.fg1));
+        // a counter that went back: another branch of the chain (or a pool begun again): begun from here
+        if d0[0] & 0x80 != 0 || d1[0] & 0x80 != 0 || new.block <= last.block {
+            self.reorgs += 1;
+            self.last.insert(key.to_string(), new);
+            return;
+        }
+        if self.stale.remove(key) {
+            self.dropped += 1;
+            self.last.insert(key.to_string(), new);
+            return;
+        }
+        let (r0, r1) = (last.root(), new.root());
+        let start = new.time - new.time % 3600;
+        let spacing = self.infos.get(key).and_then(|i| i.spacing);
+        let h = self.open.entry(key.to_string()).or_insert_with(|| Hour::open(start, &last));
+        let (f0, f1) = (x128(&d0), x128(&d1));
+        let mid = (r0 * r1).sqrt();
+        let value1 = f1 + f0 * mid * mid;
+        let dln = if r0 > 0.0 && r1 > 0.0 { 2.0 * (r1 / r0).ln() } else { 0.0 };
+        let lvr1 = mid * dln * dln / 4.0;
+        if h.records == 0 {
+            h.first_block = new.block;
+        }
+        h.records += 1;
+        h.last_block = new.block;
+        h.fee0 += f0;
+        h.fee1 += f1;
+        h.fee_value1 += value1;
+        h.lvr1 += lvr1;
+        h.var += dln * dln;
+        h.root_close = r1;
+        h.root_high = h.root_high.max(r1);
+        h.root_low = h.root_low.min(r1);
+        h.l_last = new.liquidity;
+        h.l_sum += new.liquidity as f64;
+        h.fees0 += f0 * last.liquidity as f64;
+        h.fees1 += f1 * last.liquidity as f64;
+        h.lp_fee = new.lp_fee;
+        h.protocol_fee = new.protocol_fee;
+        (h.block_close, h.fg0_close, h.fg1_close) = (new.block, new.fg0, new.fg1);
+        // each position: in range across the block, it took the fees and bore the loss; out of it, moved to the price
+        let centers = self.centers.entry(key.to_string()).or_insert([r0; NB]);
+        for (i, bp) in BANDS.iter().enumerate() {
+            if !feasible(*bp, spacing) {
+                continue;
+            }
+            let c = centers[i];
+            let b = &mut h.bands[i];
+            if within(r0, c, *bp) && within(r1, c, *bp) {
+                let v = worth(c, *bp);
+                if v > 0.0 {
+                    b.fee += value1 / v;
+                    b.lvr += lvr1 / v;
+                }
+                b.inside += 1;
+            } else {
+                b.moves += 1;
+                centers[i] = r1;
+            }
+        }
+        self.last.insert(key.to_string(), new);
+    }
+
+    /// The hour every block from now on is of has begun: the hours before it end.
+    fn ended(&mut self, start: u64, out: &Path) {
+        if self.open.is_empty() {
+            self.hour = start;
+            return;
+        }
+        let mut rows: BTreeMap<String, String> = BTreeMap::new();
+        for (key, h) in self.open.drain() {
+            let day = day_of(h.start);
+            rows.entry(day).or_default().push_str(&(h.row(&key) + "\n"));
+            let q = self.closed.entry(key).or_default();
+            q.push_back(h);
+            while q.len() > 26 {
+                q.pop_front();
+            }
+        }
+        for (day, text) in rows {
+            let dir = out.join("hours");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{day}.tsv"));
+            let new = !path.exists();
+            let r = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| {
+                if new {
+                    writeln!(f, "{}", Hour::head())?;
+                }
+                f.write_all(text.as_bytes())
+            });
+            if let Err(e) = r {
+                eprintln!("lp: {}: {e}", path.display());
+            }
+        }
+        self.hour = start;
+    }
+}
+
+/// A day as `YYYY-MM-DD` (UTC).
+fn day_of(t: u64) -> String {
+    let days = (t / 86_400) as i64;
+    // civil from days (Howard Hinnant's)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// The pools as the door says them: what each is, and its words at the door's block.
+fn ask_pools(door: &str) -> Result<(u64, u64, Vec<(Info, Last)>), String> {
+    let r = call(door, "shard_pools", &[])?;
+    let block: u64 = member(&r, "block").and_then(|b| b.parse().ok()).ok_or("no block")?;
+    let time: u64 = member(&r, "time").and_then(|b| b.parse().ok()).ok_or("no time")?;
+    let s = |v: Option<&str>| v.map(|x| x.trim_matches('"').to_string());
+    let token = |v: Option<&str>| -> Option<Tok> {
+        let v = v.filter(|v| v.starts_with('{'))?;
+        Some(Tok { symbol: s(member(v, "symbol"))?, address: unhex(member(v, "address")?.trim_matches('"'))?, decimals: member(v, "decimals")?.parse().ok()?, peg: s(member(v, "peg")).unwrap_or_default() })
+    };
+    let mut out = Vec::new();
+    for p in elements(member(&r, "pools").ok_or("no pools")?) {
+        let Some(key) = s(member(p, "key")) else { continue };
+        let v4 = member(p, "v4") == Some("true");
+        let holder: [u8; 20] = match member(p, "holder").and_then(|h| unhex(h.trim_matches('"'))) {
+            Some(h) => h,
+            None => continue,
+        };
+        let id = if v4 { w32(&key).unwrap_or([0; 32]) } else { [0; 32] };
+        let info = Info {
+            key: key.clone(),
+            name: s(member(p, "name")).unwrap_or_else(|| key.clone()),
+            v4,
+            holder,
+            id,
+            fee: member(p, "fee").and_then(|f| f.parse().ok()).unwrap_or(0),
+            spacing: member(p, "spacing").and_then(|f| f.parse().ok()),
+            t0: token(member(p, "token0")),
+            t1: token(member(p, "token1")),
+        };
+        let last = Last {
+            block,
+            time,
+            sqrt: member(p, "sqrtPriceX96").and_then(|x| unhex(x.trim_matches('"'))).unwrap_or([0; 20]),
+            tick: member(p, "tick").and_then(|x| x.parse().ok()).unwrap_or(0),
+            liquidity: s(member(p, "liquidity")).and_then(|x| x.parse().ok()).unwrap_or(0),
+            fg0: s(member(p, "feeGrowthGlobal0X128")).and_then(|x| w32(&x)).unwrap_or([0; 32]),
+            fg1: s(member(p, "feeGrowthGlobal1X128")).and_then(|x| w32(&x)).unwrap_or([0; 32]),
+            lp_fee: member(p, "lpFee").and_then(|x| x.parse().ok()).unwrap_or(0),
+            protocol_fee: member(p, "protocolFee").and_then(|x| x.parse().ok()).unwrap_or(0),
+        };
+        out.push((info, last));
+    }
+    Ok((block, time, out))
+}
+
+/// The checkpoint: the last block applied, each pool's last words and positions' centres, the hours going on.
+fn save(b: &Book, out: &Path) {
+    let mut o = format!("B\t{}\t{}\t{}\t{}\t{}\n", b.block, hex(&b.hash), b.time, b.since, b.hour);
+    for (k, l) in &b.last {
+        let _ = writeln!(o, "S\t{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", l.block, l.time, hex(&l.sqrt), l.tick, l.liquidity, hex(&l.fg0), hex(&l.fg1), l.lp_fee, l.protocol_fee);
+    }
+    for (k, c) in &b.centers {
+        let _ = writeln!(o, "C\t{k}\t{}", c.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join("\t"));
+    }
+    for k in &b.stale {
+        let _ = writeln!(o, "X\t{k}");
+    }
+    for (k, h) in &b.open {
+        let _ = writeln!(o, "H\t{}", h.row(k));
+    }
+    let (path, tmp) = (out.join("state.tsv"), out.join("state.tsv.tmp"));
+    if let Err(e) = std::fs::write(&tmp, o).and_then(|_| std::fs::rename(&tmp, &path)) {
+        eprintln!("lp: {}: {e}", path.display());
+    }
+}
+
+fn load(b: &mut Book, out: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(out.join("state.tsv")) else { return false };
+    let mut had = false;
+    for l in text.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        match f.first().copied() {
+            Some("B") if f.len() >= 6 => {
+                (b.block, b.time, b.since, b.hour) = (f[1].parse().unwrap_or(0), f[3].parse().unwrap_or(0), f[4].parse().unwrap_or(0), f[5].parse().unwrap_or(0));
+                b.hash = w32(f[2]).unwrap_or([0; 32]);
+                had = b.block > 0;
+            }
+            Some("S") if f.len() >= 11 => {
+                let last = (|| {
+                    Some(Last {
+                        block: f[2].parse().ok()?,
+                        time: f[3].parse().ok()?,
+                        sqrt: unhex(f[4])?,
+                        tick: f[5].parse().ok()?,
+                        liquidity: f[6].parse().ok()?,
+                        fg0: w32(f[7])?,
+                        fg1: w32(f[8])?,
+                        lp_fee: f[9].parse().ok()?,
+                        protocol_fee: f[10].parse().ok()?,
+                    })
+                })();
+                if let Some(last) = last {
+                    b.last.insert(f[1].to_string(), last);
+                }
+            }
+            Some("C") if f.len() == 2 + NB => {
+                let c: Vec<f64> = f[2..].iter().filter_map(|x| x.parse().ok()).collect();
+                if let Ok(c) = c.try_into() {
+                    b.centers.insert(f[1].to_string(), c);
+                }
+            }
+            Some("X") if f.len() == 2 => {
+                b.stale.insert(f[1].to_string());
+            }
+            Some("H") => {
+                if let Some((k, h)) = Hour::read(&l[2..]) {
+                    b.open.insert(k, h);
+                }
+            }
+            _ => {}
+        }
+    }
+    had
+}
+
+/// The hours ended of the last two days, read back from their files.
+fn load_hours(b: &mut Book, out: &Path, now: u64) {
+    for day in [day_of(now.saturating_sub(86_400)), day_of(now)] {
+        let Ok(text) = std::fs::read_to_string(out.join("hours").join(format!("{day}.tsv"))) else { continue };
+        for l in text.lines().skip(1) {
+            if let Some((k, h)) = Hour::read(l) {
+                let had = b.closed.get(&k).is_some_and(|q| q.iter().any(|x| x.start == h.start));
+                if h.start + 26 * 3600 >= now && !had && b.open.get(&k).is_none_or(|o| o.start != h.start) {
+                    let q = b.closed.entry(k).or_default();
+                    q.push_back(h);
+                    while q.len() > 26 {
+                        q.pop_front();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dollars a whole token, from the pools: USDC is a dollar; every other token priced through its deepest pool with a
+/// token already priced.
+fn dollars(b: &Book) -> HashMap<[u8; 20], f64> {
+    let mut px: HashMap<[u8; 20], f64> = HashMap::from([(unhex(USDC).unwrap(), 1.0)]);
+    for _ in 0..6 {
+        let mut best: HashMap<[u8; 20], (f64, f64)> = HashMap::new();
+        for (k, i) in &b.infos {
+            let (Some(t0), Some(t1), Some(l)) = (&i.t0, &i.t1, b.last.get(k)) else { continue };
+            let root = l.root();
+            if root <= 0.0 || l.liquidity == 0 {
+                continue;
+            }
+            let whole = root * root * 10f64.powi(t0.decimals - t1.decimals);
+            match (px.get(&t0.address), px.get(&t1.address)) {
+                (Some(p0), None) => {
+                    let depth = l.liquidity as f64 / root / 10f64.powi(t0.decimals) * p0;
+                    if best.get(&t1.address).is_none_or(|(d, _)| depth > *d) {
+                        best.insert(t1.address, (depth, p0 / whole));
+                    }
+                }
+                (None, Some(p1)) => {
+                    let depth = l.liquidity as f64 * root / 10f64.powi(t1.decimals) * p1;
+                    if best.get(&t0.address).is_none_or(|(d, _)| depth > *d) {
+                        best.insert(t0.address, (depth, p1 * whole));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if best.is_empty() {
+            break;
+        }
+        for (a, (_, p)) in best {
+            px.insert(a, p);
+        }
+    }
+    px
+}
+
+fn n(x: f64) -> String {
+    if x.is_finite() {
+        format!("{x:.6e}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A window of a pool's hours: its sums, scaled to a day.
+struct Window {
+    hours: f64,
+    records: u32,
+    fee_value1: f64,
+    lvr1: f64,
+    var: f64,
+    fees0: f64,
+    fees1: f64,
+    bands: [Band; NB],
+    from: Option<(u64, [u8; 32], [u8; 32])>,
+}
+
+fn window(hours: &[&Hour], span_h: f64) -> Window {
+    let mut w = Window { hours: span_h, records: 0, fee_value1: 0.0, lvr1: 0.0, var: 0.0, fees0: 0.0, fees1: 0.0, bands: [Band::default(); NB], from: None };
+    for h in hours {
+        w.records += h.records;
+        w.fee_value1 += h.fee_value1;
+        w.lvr1 += h.lvr1;
+        w.var += h.var;
+        w.fees0 += h.fees0;
+        w.fees1 += h.fees1;
+        for (a, b) in w.bands.iter_mut().zip(h.bands.iter()) {
+            a.fee += b.fee;
+            a.lvr += b.lvr;
+            a.inside += b.inside;
+            a.moves += b.moves;
+        }
+    }
+    w.from = hours.iter().min_by_key(|h| h.start).map(|h| (h.block_open, h.fg0_open, h.fg1_open));
+    w
+}
+
+/// The board: every pool that changed in the last 24 hours, best first.
+fn board(b: &Book, size_usd: f64) -> String {
+    let px = dollars(b);
+    let weth: [u8; 20] = unhex("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").unwrap();
+    let eth = px.get(&weth).copied().unwrap_or(f64::NAN);
+    let btc = ["2260fac5e5542a773aa44fbcfedf7c193bc2c599", "cbb7c0000ab88b473b1f5afd9ef808440eed33bf"].iter().find_map(|a| px.get(&unhex::<20>(a).unwrap()).copied()).unwrap_or(f64::NAN);
+    let move_usd = GAS_PER_MOVE * (b.base_fee as f64 + TIP_WEI) / 1e18 * eth;
+    let now = b.time;
+    // the window's hours: from 24 hours before the hour going on (and never before the first block applied)
+    let elapsed = (now.saturating_sub(b.hour)) as f64 / 3600.0;
+    let first = (b.hour.saturating_sub(24 * 3600)).max(b.since - b.since % 3600);
+    let day_h = ((b.hour - first.min(b.hour)) as f64 / 3600.0 + elapsed).max(1.0 / 60.0);
+    let hour_h = ((b.hour - (b.hour.saturating_sub(3600)).max(b.since - b.since % 3600).min(b.hour)) as f64 / 3600.0 + elapsed).max(1.0 / 60.0);
+    struct Row {
+        rank_usd: f64,
+        json: String,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for (k, info) in &b.infos {
+        let closed: Vec<&Hour> = b.closed.get(k).map_or(Vec::new(), |q| q.iter().filter(|h| h.start >= first && h.start < b.hour).collect());
+        let mut day: Vec<&Hour> = closed.clone();
+        let open = b.open.get(k).filter(|h| h.start == b.hour);
+        day.extend(open);
+        if day.iter().all(|h| h.records == 0) {
+            continue;
+        }
+        let last_hour: Vec<&Hour> = day.iter().copied().filter(|h| h.start + 3600 >= b.hour).collect();
+        let Some(l) = b.last.get(k) else { continue };
+        let (d0, d1) = (info.t0.as_ref().map(|t| t.decimals), info.t1.as_ref().map(|t| t.decimals));
+        let usd_raw = |t: &Option<Tok>| t.as_ref().and_then(|t| px.get(&t.address).map(|p| p / 10f64.powi(t.decimals)));
+        let (u0, u1) = (usd_raw(&info.t0), usd_raw(&info.t1));
+        let root = l.root();
+        let price = match (d0, d1) {
+            (Some(a), Some(c)) => root * root * 10f64.powi(a - c),
+            _ => f64::NAN,
+        };
+        let tvl_1pct = u1.map_or(f64::NAN, |u| worth(root, 100.0) * l.liquidity as f64 * u);
+        let fee_rate = l.lp_fee as f64 / 1e6;
+        let said = |w: &Window| -> (String, f64) {
+            let per_day = 24.0 / w.hours;
+            let fees_usd = match (u0, u1) {
+                (Some(a), Some(c)) => w.fees0 * a + w.fees1 * c,
+                _ => f64::NAN,
+            };
+            let volume_usd = if fee_rate > 0.0 { fees_usd / fee_rate } else { f64::NAN };
+            let mut bands = Vec::new();
+            let mut best: Option<(f64, String)> = None;
+            for (i, bp) in BANDS.iter().enumerate() {
+                if !feasible(*bp, info.spacing) {
+                    continue;
+                }
+                let x = &w.bands[i];
+                let (fee, lvr) = (x.fee * per_day, x.lvr * per_day);
+                let moves = x.moves as f64 * per_day;
+                let in_range = if x.inside + x.moves > 0 { x.inside as f64 / (x.inside + x.moves) as f64 } else { f64::NAN };
+                let usd_day = size_usd * (fee - lvr) - if moves > 0.0 { moves * move_usd } else { 0.0 };
+                let label = if *bp == 0.0 { "\"full\"".to_string() } else { format!("{bp}") };
+                let one = format!(
+                    "{{\"half_width_bp\":{label},\"fee_bp_day\":{},\"lvr_bp_day\":{},\"net_bp_day\":{},\"moves_day\":{},\"blocks_in_range\":{},\"usd_day\":{}}}",
+                    n(fee * 1e4),
+                    n(lvr * 1e4),
+                    n((fee - lvr) * 1e4),
+                    n(moves),
+                    n(in_range),
+                    n(usd_day)
+                );
+                if usd_day.is_finite() && best.as_ref().is_none_or(|(u, _)| usd_day > *u) {
+                    best = Some((usd_day, one.clone()));
+                }
+                bands.push(one);
+            }
+            let (best_usd, best_json) = best.unwrap_or((f64::NEG_INFINITY, "null".to_string()));
+            let from = w.from.map_or("null".to_string(), |(blk, f0, f1)| format!("{{\"block\":{blk},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}}", hex(&f0), hex(&f1)));
+            (
+                format!(
+                    "{{\"hours\":{},\"changes\":{},\"fees_usd\":{},\"volume_usd\":{},\"fee_full_bp_day\":{},\"lvr_full_bp_day\":{},\"vol_day_pct\":{},\"bands\":[{}],\"best\":{best_json},\"counters_from\":{from}}}",
+                    n(w.hours),
+                    w.records,
+                    n(fees_usd * per_day),
+                    n(volume_usd * per_day),
+                    n(w.fee_value1 / worth(root, 0.0) * per_day * 1e4),
+                    n(w.lvr1 / worth(root, 0.0) * per_day * 1e4),
+                    n((w.var * per_day).sqrt() * 100.0),
+                    bands.join(",")
+                ),
+                best_usd,
+            )
+        };
+        let (d24, rank_usd) = said(&window(&day, day_h));
+        let (d1h, _) = said(&window(&last_hour, hour_h));
+        let tok = |t: &Option<Tok>| t.as_ref().map_or("null".to_string(), |t| format!("{{\"symbol\":{},\"address\":\"0x{}\",\"decimals\":{},\"usd\":{}}}", quoted(&t.symbol), hex(&t.address), t.decimals, n(px.get(&t.address).copied().unwrap_or(f64::NAN))));
+        // where the counters lie: a v3 pool's slots 1 and 2, a v4 pool's words one and two after its state's first
+        let slots = if info.v4 {
+            let s = v4_state(&info.id, 6);
+            format!("[\"0x{}\",\"0x{}\"]", hex(&after(&s, 1)), hex(&after(&s, 2)))
+        } else {
+            "[\"0x1\",\"0x2\"]".to_string()
+        };
+        let json = format!(
+            "{{\"key\":{},\"name\":{},\"v4\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"price\":{},\"tick\":{},\"liquidity\":\"{}\",\"tvl_1pct_usd\":{},\"lp_fee\":{},\"protocol_fee\":{},\"h24\":{d24},\"h1\":{d1h},\"counters\":{{\"holder\":\"0x{}\",\"slots\":{slots},\"block\":{},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}}}}",
+            quoted(&info.key),
+            quoted(&info.name),
+            info.v4,
+            info.fee,
+            info.spacing.map_or("null".to_string(), |s| s.to_string()),
+            tok(&info.t0),
+            tok(&info.t1),
+            n(price),
+            l.tick,
+            l.liquidity,
+            n(tvl_1pct),
+            l.lp_fee,
+            l.protocol_fee,
+            hex(&info.holder),
+            l.block,
+            hex(&l.fg0),
+            hex(&l.fg1)
+        );
+        rows.push(Row { rank_usd, json });
+    }
+    rows.sort_by(|a, c| c.rank_usd.partial_cmp(&a.rank_usd).unwrap_or(std::cmp::Ordering::Equal));
+    // a token the pools price far from what it is pegged to: its decimals, or the pool it was priced through, are
+    // not to be taken at their word
+    let mut tokens: BTreeMap<String, &Tok> = BTreeMap::new();
+    for i in b.infos.values() {
+        for t in [&i.t0, &i.t1].into_iter().flatten() {
+            tokens.insert(hex(&t.address), t);
+        }
+    }
+    let peg_usd = |p: &str| match p {
+        "USD" => Some(1.0),
+        "ETH" => Some(eth),
+        "BTC" => Some(btc),
+        _ => None,
+    };
+    let off: Vec<String> = tokens
+        .values()
+        .filter_map(|t| {
+            let (have, want) = (px.get(&t.address).copied()?, peg_usd(&t.peg)?);
+            let ratio = have / want;
+            (!(0.5..=2.0).contains(&ratio) && !t.symbol.contains("stETH")).then(|| format!("{{\"symbol\":{},\"address\":\"0x{}\",\"peg\":{},\"usd\":{}}}", quoted(&t.symbol), hex(&t.address), quoted(&t.peg), n(have)))
+        })
+        .collect();
+    format!(
+        "{{\"at\":{},\"block\":{},\"hash\":\"0x{}\",\"since\":{},\"window_h\":{},\"eth_usd\":{},\"btc_usd\":{},\"base_fee_gwei\":{},\"gas_per_move\":{GAS_PER_MOVE},\"move_usd\":{},\"size_usd\":{},\"priced_off_peg\":[{}],\"pools\":[{}]}}",
+        now,
+        b.block,
+        hex(&b.hash),
+        b.since,
+        n(day_h),
+        n(eth),
+        n(btc),
+        n(b.base_fee as f64 / 1e9),
+        n(move_usd),
+        n(size_usd),
+        off.join(","),
+        rows.iter().map(|r| r.json.as_str()).collect::<Vec<_>>().join(",")
+    )
+}
+
+pub fn run(a: &Args) {
+    let ring_path = a.get("--ring").unwrap_or_else(|| crate::die("--ring PATH: the node's ring"));
+    let door = a.get("--rpc").unwrap_or("127.0.0.1:8547").to_string();
+    let out = std::path::PathBuf::from(a.get("--out").unwrap_or_else(|| crate::die("--out DIR: where the hours, the state and the board are kept")));
+    let (size_usd, board_every) = (a.num("--size-usd", 1000) as f64, Duration::from_secs(a.num("--board-every", 60)));
+    let status = a.get("--status").map(str::to_string);
+    // the board where its readers are let read it (cochain's MCP: /dev/shm/evm-shard is open to them; the state is not)
+    let board_path = a.get("--board").map_or_else(|| out.join("board.json"), std::path::PathBuf::from);
+    std::fs::create_dir_all(out.join("hours")).unwrap_or_else(|e| crate::die(&format!("{}: {e}", out.display())));
+
+    // what each pool is, and (with no checkpoint) its words to begin from: the door's
+    let (mut asked, mut said_wait) = (Instant::now(), Instant::now() - Duration::from_secs(60));
+    let (door_block, door_time, pools) = loop {
+        match ask_pools(&door) {
+            Ok(x) if !x.2.is_empty() => break x,
+            other => {
+                if said_wait.elapsed() >= Duration::from_secs(60) {
+                    eprintln!("lp: the door at {door} does not say the pools yet ({}): waited for", other.err().unwrap_or_else(|| "none".into()));
+                    said_wait = Instant::now();
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        }
+    };
+    let mut b = Book::default();
+    let resumed = load(&mut b, &out);
+    for (info, last) in pools {
+        if !b.last.contains_key(&info.key) || !resumed {
+            b.last.insert(info.key.clone(), last);
+        }
+        b.infos.insert(info.key.clone(), info);
+    }
+    if !resumed {
+        (b.block, b.time, b.since) = (door_block, door_time, door_time);
+        b.hour = door_time - door_time % 3600;
+    }
+    let now = b.time.max(door_time);
+    load_hours(&mut b, &out, now);
+    println!(
+        "lp: {} pools ({} with both tokens known); {} at block {}; the ring's blocks after it are read",
+        b.infos.len(),
+        b.infos.values().filter(|i| i.t0.is_some() && i.t1.is_some()).count(),
+        if resumed { "going on from the checkpoint" } else { "beginning from the door's words" },
+        b.block
+    );
+
+    let mut ino = crate::history::inode(ring_path);
+    let mut ring = Reader::open(Path::new(ring_path)).unwrap_or_else(|e| crate::die(&format!("{ring_path}: {e}")));
+    ring.seek_oldest();
+    let (mut pending, mut pending_block): (Vec<rec::Pool>, u64) = (Vec::new(), 0);
+    let (mut looked, mut wrote) = (Instant::now(), Instant::now() - board_every);
+    let mut lost = 0u64;
+    loop {
+        match ring.poll() {
+            Poll::Empty => {
+                if looked.elapsed() >= Duration::from_secs(5) {
+                    looked = Instant::now();
+                    let now = crate::history::inode(ring_path);
+                    if now != ino {
+                        if let Ok(r) = Reader::open(Path::new(ring_path)) {
+                            println!("lp: the ring was set aside: another is at its path, read from its start");
+                            (ring, ino) = (r, now);
+                            ring.seek_oldest();
+                            pending.clear();
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Poll::Lost(k) => {
+                lost += k;
+                pending.clear();
+            }
+            Poll::Rec(r) => match r.kind {
+                rec::POOL => {
+                    let Some(p) = rec::Pool::read(r.data) else { continue };
+                    if p.number != pending_block {
+                        pending.clear();
+                        pending_block = p.number;
+                    }
+                    pending.push(p);
+                }
+                rec::START => pending.clear(),
+                rec::BLOCK => {
+                    let Some(blk) = rec::Block::read(r.data) else { continue };
+                    let mine: Vec<rec::Pool> = if pending_block == blk.number { std::mem::take(&mut pending) } else { Vec::new() };
+                    pending.clear();
+                    if blk.number <= b.block {
+                        continue; // before where the state begins (the ring's older blocks)
+                    }
+                    // not heard for long: the growth across it is not any hour's
+                    if blk.number > b.block + 1 {
+                        b.gaps += 1;
+                        if blk.time.saturating_sub(b.time) >= LONG_GAP_S && b.time > 0 {
+                            b.stale.extend(b.last.keys().cloned());
+                        }
+                    }
+                    let start = blk.time - blk.time % 3600;
+                    if start > b.hour {
+                        b.ended(start, &out);
+                        // the rows written and the hours they ended gone from the checkpoint, at once
+                        save(&b, &out);
+                    }
+                    for p in mine {
+                        let key = key_of(&p.holder, &p.id);
+                        if !b.infos.contains_key(&key) {
+                            // a pool the door did not name when asked: asked again later; its words kept meanwhile
+                            b.infos.insert(key.clone(), Info { key: key.clone(), name: key.clone(), v4: p.id != [0; 32], holder: p.holder, id: p.id, fee: p.lp_fee, spacing: None, t0: None, t1: None });
+                        }
+                        let last = Last { block: blk.number, time: blk.time, sqrt: p.sqrt_price, tick: p.tick, liquidity: p.liquidity, fg0: p.fee_growth0, fg1: p.fee_growth1, lp_fee: p.lp_fee, protocol_fee: p.protocol_fee };
+                        b.take(&key, last);
+                    }
+                    (b.block, b.hash, b.time) = (blk.number, blk.hash, blk.time);
+                    if blk.base_fee > 0 {
+                        b.base_fee = blk.base_fee;
+                    }
+                }
+                _ => {}
+            },
+        }
+        if wrote.elapsed() >= board_every && b.time > 0 {
+            wrote = Instant::now();
+            save(&b, &out);
+            let text = board(&b, size_usd);
+            let (path, tmp) = (board_path.clone(), board_path.with_extension("json.tmp"));
+            if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
+                eprintln!("lp: {}: {e}", path.display());
+            }
+            if let Some(s) = &status {
+                let line = format!(
+                    "{{\"block\":{},\"time\":{},\"pools\":{},\"records\":{},\"gaps\":{},\"not_credited\":{},\"turned\":{},\"lost\":{lost},\"open_hours\":{},\"at\":{}}}",
+                    b.block,
+                    b.time,
+                    b.infos.len(),
+                    b.records,
+                    b.gaps,
+                    b.dropped,
+                    b.reorgs,
+                    b.open.len(),
+                    shard_base::now_ns() / 1_000_000_000
+                );
+                let tmp = format!("{s}.tmp");
+                let _ = std::fs::write(&tmp, line).and_then(|_| std::fs::rename(&tmp, s));
+            }
+            // the door asked again now and then: pools it names now, their tokens
+            if asked.elapsed() >= Duration::from_secs(600) {
+                asked = Instant::now();
+                if let Ok((_, _, pools)) = ask_pools(&door) {
+                    for (info, last) in pools {
+                        b.last.entry(info.key.clone()).or_insert(last);
+                        b.infos.insert(info.key.clone(), info);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn last(block: u64, time: u64, root: f64, fg1: u128, liquidity: u128) -> Last {
+        // the root as Q64.96
+        let q = (root * 2f64.powi(96)) as u128;
+        let mut sqrt = [0u8; 20];
+        sqrt[4..].copy_from_slice(&q.to_be_bytes());
+        let mut g1 = [0u8; 32];
+        g1[16..].copy_from_slice(&fg1.to_be_bytes());
+        Last { block, time, sqrt, tick: 0, liquidity, fg0: [0; 32], fg1: g1, lp_fee: 100, protocol_fee: 0 }
+    }
+
+    #[test]
+    fn a_pools_growth_is_its_hours_and_a_position_out_of_range_is_moved() {
+        let mut b = Book::default();
+        let key = "0xpool";
+        b.infos.insert(key.into(), Info { key: key.into(), name: "p".into(), v4: false, holder: [1; 20], id: [0; 32], fee: 100, spacing: Some(1), t0: None, t1: None });
+        let t = 1_797_400_800; // an hour's start
+        b.take(key, last(10, t + 12, 1.0, 0, 1000));
+        // a counter's growth of 2^128 * 1e-6: a unit of liquidity earned 1e-6 of token1
+        let g = (2f64.powi(128) * 1e-6) as u128;
+        b.take(key, last(11, t + 24, 1.0, g, 1000));
+        let h = b.open.get(key).unwrap().clone();
+        assert_eq!((h.records, h.first_block, h.last_block, h.block_open, h.start), (1, 11, 11, 10, t));
+        assert!((h.fee1 - 1e-6).abs() < 1e-15 && (h.fee_value1 - 1e-6).abs() < 1e-15 && h.lvr1 == 0.0);
+        assert!((h.fees1 - 1e-3).abs() < 1e-12, "the growth times the liquidity in range before: {}", h.fees1);
+        // every position in range took it: over the value of a unit of its liquidity
+        let full = h.bands[NB - 1];
+        assert!((full.fee - 1e-6 / 2.0).abs() < 1e-15 && full.inside == 1 && full.moves == 0);
+        let narrow = h.bands[0];
+        assert!((narrow.fee - 1e-6 / worth(1.0, 1.0)).abs() < 1e-12);
+        // the price moves 3 bp: the 1 bp position leaves its range and is moved (no fee, no loss for that block); the
+        // 5 bp one stays and bears the loss
+        b.take(key, last(12, t + 36, 1.0003f64.sqrt(), g, 1000));
+        let h = b.open.get(key).unwrap().clone();
+        assert_eq!((h.bands[0].moves, h.bands[1].moves, h.bands[1].inside), (1, 0, 2));
+        let dln = 1.0003f64.ln();
+        assert!((h.lvr1 - 1.0003f64.powf(0.25) * dln * dln / 4.0).abs() < 1e-18 && h.bands[1].lvr > 0.0 && h.bands[0].lvr == 0.0);
+        assert_eq!(b.centers.get(key).unwrap()[0], 1.0003f64.sqrt());
+        // a counter that went back (another branch): begun again, nothing taken
+        b.take(key, last(13, t + 48, 1.0, 5, 1000));
+        assert_eq!((b.reorgs, b.open.get(key).unwrap().records), (1, 2));
+        // a row is written and read back as it was
+        let row = h.row(key);
+        assert_eq!(Hour::read(&row), Some((key.to_string(), h.clone())));
+        assert_eq!(Hour::head().split('\t').count(), row.split('\t').count());
+        // the hour ends: kept, and its row on its day's file
+        let dir = std::env::temp_dir().join(format!("evm-shard-lp-{}", std::process::id()));
+        b.ended(t + 3600, &dir);
+        let text = std::fs::read_to_string(dir.join("hours").join(format!("{}.tsv", day_of(t)))).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(b.open.is_empty() && b.closed.get(key).unwrap().len() == 1);
+        // the checkpoint read back
+        b.stale.insert("0xother".into());
+        (b.block, b.time) = (13, t + 48);
+        save(&b, &dir);
+        let mut again = Book::default();
+        assert!(load(&mut again, &dir));
+        assert_eq!((again.last.get(key), again.centers.get(key), again.stale.len()), (b.last.get(key), b.centers.get(key), 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widths_days_and_dollars() {
+        // a unit of liquidity over the whole range is worth 2 roots; a 100 bp position about a hundredth of that
+        assert_eq!(worth(2.0, 0.0), 4.0);
+        assert!((worth(1.0, 100.0) - 2.0 * (1.0 - 1.0 / 1.01f64.sqrt())).abs() < 1e-15);
+        assert!(within(1.0004, 1.0, 10.0) && !within(1.0006, 1.0, 10.0) && within(1e9, 1.0, 0.0));
+        assert!(feasible(1.0, Some(1)) && !feasible(1.0, Some(10)) && feasible(5.0, Some(10)) && feasible(0.0, Some(200)));
+        assert_eq!((day_of(0), day_of(1_797_455_567), day_of(951_782_400)), ("1970-01-01".to_string(), "2026-12-16".to_string(), "2000-02-29".to_string()));
+        // dollars: USDC is one; WETH from a USDC/WETH pool (token0 USDC, 6 decimals; token1 WETH, 18): 3,000 USDC an
+        // ETH is 1/3000 ETH a USDC, raw 10^12/3000 WETH-wei a USDC unit
+        let mut b = Book::default();
+        let (usdc, weth): ([u8; 20], [u8; 20]) = (unhex(USDC).unwrap(), unhex("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").unwrap());
+        b.infos.insert("p".into(), Info { key: "p".into(), name: "p".into(), v4: false, holder: [1; 20], id: [0; 32], fee: 500, spacing: Some(10), t0: Some(Tok { symbol: "USDC".into(), address: usdc, decimals: 6, peg: "USD".into() }), t1: Some(Tok { symbol: "WETH".into(), address: weth, decimals: 18, peg: "ETH".into() }) });
+        b.last.insert("p".into(), last(1, 1, (1e12f64 / 3000.0).sqrt(), 0, 1u128 << 70));
+        let px = dollars(&b);
+        assert!((px[&weth] - 3000.0).abs() < 1e-6, "{px:?}");
+    }
+}
