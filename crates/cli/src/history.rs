@@ -142,8 +142,10 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                         out.dropped += p.len() as u64;
                         p = Pending::default();
                         bounded = true;
+                        // (a START that names no contracts -- an older writer's -- leaves what it held unknown: the
+                        // history after it is not taken)
                         writer = shard::Start::read(r.data).and_then(|s| s.held).map(|h| h.into_iter().collect());
-                        check_writer = writer.is_some();
+                        check_writer = true;
                     }
                     shard::BLOCK => {
                         let whole_block = std::mem::replace(&mut bounded, true);
@@ -189,12 +191,14 @@ pub fn bring(held: &mut HashMap<[u8; 20], Contract>, chain: u64, number: u64, ha
                         started = true;
                         // a writer that does not hold a contract does not carry it: from its first block on, forgotten
                         if std::mem::take(&mut check_writer) {
-                            if let Some(w) = &writer {
-                                let gone: Vec<[u8; 20]> = held.keys().filter(|a| !w.contains(*a)).copied().collect();
-                                for a in gone {
-                                    held.remove(&a);
-                                    out.forgotten += 1;
-                                }
+                            let Some(w) = &writer else {
+                                out.broke = Some(format!("block {}: the writer before it did not say which contracts it held", b.number));
+                                return Ok(out);
+                            };
+                            let gone: Vec<[u8; 20]> = held.keys().filter(|a| !w.contains(*a)).copied().collect();
+                            for a in gone {
+                                held.remove(&a);
+                                out.forgotten += 1;
                             }
                         }
                         if let Err(why) = apply(held, &block, &b, &mut out) {
@@ -335,6 +339,10 @@ mod tests {
         rec::Start { number: at.0, hash: at.1, chain: 1, held: None }
     }
 
+    fn named(at: (u64, [u8; 32]), held: &[[u8; 20]]) -> rec::Start {
+        rec::Start { number: at.0, hash: at.1, chain: 1, held: Some(held.to_vec()) }
+    }
+
     #[test]
     fn a_block_a_writer_never_finished_is_dropped_and_the_history_goes_on_past_it() {
         let p = path("unfinished");
@@ -343,11 +351,11 @@ mod tests {
         let mut node = Contract::new(address);
         node.storage.insert(&[1; 32], &slot_rlp(&[1]));
         let snapshot = node.storage.root();
-        put(&mut w, rec::START, start((100, h100)).write());
+        put(&mut w, rec::START, named((100, h100), &[address]).write());
         let h101 = block(&mut w, &mut node, 101, (100, h100), 2, 2, false, false);
         // the writer stops inside block 102 (its slot 3 never made a block); it begins again from block 101
         block(&mut w, &mut Contract::new(address), 102, (101, h101), 3, 3, false, true);
-        put(&mut w, rec::START, start((101, h101)).write());
+        put(&mut w, rec::START, named((101, h101), &[address]).write());
         let h102 = block(&mut w, &mut node, 102, (101, h101), 4, 4, false, false);
 
         let mut c = Contract::new(address);
@@ -380,11 +388,25 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_that_did_not_say_what_it_held_is_not_followed() {
+        let p = path("unsaid");
+        let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
+        let (a, h100) = ([7u8; 20], [100u8; 32]);
+        put(&mut w, rec::START, start((100, h100)).write());
+        block(&mut w, &mut Contract::new(a), 101, (100, h100), 2, 2, false, false);
+        let mut held = HashMap::from([(a, Contract::new(a))]);
+        let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
+        assert!(out.broke.as_deref().is_some_and(|w| w.contains("did not say")), "{:?}", out.broke);
+        assert_eq!(out.blocks, 0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn a_contract_said_held_is_forgotten_and_the_others_go_on() {
         let p = path("held");
         let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
         let (a, b, h100) = ([7u8; 20], [8u8; 20], [100u8; 32]);
-        put(&mut w, rec::START, start((100, h100)).write());
+        put(&mut w, rec::START, named((100, h100), &[a, b]).write());
         let mut node = Contract::new(a);
         // block 101 changes a; b is said HELD (the ring does not carry it there)
         put(&mut w, rec::HELD, rec::Held { number: 101, address: b, slots: 9, storage_root: [9; 32] }.write());
@@ -411,7 +433,7 @@ mod tests {
 
         let p = path("no-account");
         let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
-        put(&mut w, rec::START, start((100, h100)).write());
+        put(&mut w, rec::START, named((100, h100), &[address]).write());
         block(&mut w, &mut Contract::new(address), 101, (100, h100), 2, 2, true, false);
         let mut held = HashMap::from([(address, Contract::new(address))]);
         let out = bring(&mut held, 1, 100, h100, &p, false, &|| true, &mut |_| {}).unwrap();
@@ -422,7 +444,7 @@ mod tests {
         // a block that starts from another state than the one held, after one was applied
         let p = path("another-base");
         let mut w = Writer::create(Path::new(&p), 1 << 20).unwrap();
-        put(&mut w, rec::START, start((100, h100)).write());
+        put(&mut w, rec::START, named((100, h100), &[address]).write());
         let mut node = Contract::new(address);
         block(&mut w, &mut node, 101, (100, h100), 2, 2, false, false);
         block(&mut w, &mut node, 103, (102, [102; 32]), 3, 3, false, false);

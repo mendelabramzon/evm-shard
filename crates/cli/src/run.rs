@@ -491,10 +491,8 @@ pub fn run(a: &Args) {
     let by_lists = head.bal_hash.is_some() && !a.has("--heal") && a.get("--heads").is_none();
     // the state the file and the ring brought may be newer than the first node's head: followed on from it (a
     // gossiped block below it is not taken)
-    if have.len() == watched.len() {
-        if let Some(lb) = loaded_block.as_ref().filter(|lb| lb.number > head.number) {
-            head = lb.clone();
-        }
+    if let Some(lb) = loaded_block.as_ref().filter(|lb| lb.number > head.number) {
+        head = lb.clone();
     }
     if head.bal_hash.is_some() && a.get("--heads").is_some() {
         eprintln!("run: the first node's head commits to an access list, and --heads reads the consensus layer as it was before the fork: followed by trie nodes");
@@ -642,6 +640,8 @@ pub fn run(a: &Args) {
     // where the ring's tail was at the last snapshot written by this run: the ring holds every block since, while
     // less than half of it was written over
     let mut tail_at_save: Option<u64> = None;
+    // a contract said HELD since then: the ring does not carry it, and the state is written at stop
+    let mut held_since_save = false;
     let keys_ = Arc::new(keys.clone());
     'blocks: while !STOP.load(Relaxed) {
         let found: Vec<(Block, Option<u64>, bool)> = match jump.take() {
@@ -721,6 +721,14 @@ pub fn run(a: &Args) {
                 }
                 Some(Err(m)) => {
                     eprintln!("run: block {}: {m}: the next block is waited for, and walked to", b.number);
+                    blocks_failed += 1;
+                    if blocks_failed >= 3 && heard.is_none() {
+                        if let Ok(n) = newest(&crew, &b) {
+                            if n.number > b.number {
+                                jump = Some(n);
+                            }
+                        }
+                    }
                     continue 'blocks;
                 }
             };
@@ -848,6 +856,7 @@ pub fn run(a: &Args) {
                     }
                     for w in g.contracts.iter().filter(|w| held_now.contains(&w.c.address)) {
                         publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
+                        held_since_save = true;
                     }
                     changed.retain(|c| !held_now.contains(&c.address));
                     for c in &changed {
@@ -909,7 +918,7 @@ pub fn run(a: &Args) {
             if let (Some(path), true) = (&snapshot, written.elapsed() >= every) {
                 written = Instant::now();
                 if let Some(n) = save(path, &held, &head) {
-                    (saved_at, tail_at_save) = (n, ring.as_ref().map(|r| r.tail()));
+                    (saved_at, tail_at_save, held_since_save) = (n, ring.as_ref().map(|r| r.tail()), false);
                 }
             }
         }
@@ -918,7 +927,7 @@ pub fn run(a: &Args) {
     // run last wrote it (less than half the ring written since): the next run brings the file onto them, so the
     // sessions are let go at once, and the room they leave is still free when the next run knocks
     let covered = match (ring.as_ref(), tail_at_save) {
-        (Some(r), Some(t)) => r.tail().saturating_sub(t) <= r.capacity() / 2,
+        (Some(r), Some(t)) => r.tail().saturating_sub(t) <= r.capacity() / 2 && !held_since_save,
         _ => false,
     };
     if let (Some(path), false, false) = (&snapshot, first, covered && !a.has("--save-at-stop")) {

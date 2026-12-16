@@ -59,7 +59,8 @@ pub struct Pool {
     others: u32,
     /// Set: no more is dialled once it is.
     stop: Option<&'static std::sync::atomic::AtomicBool>,
-    seen: HashSet<[u8; 33]>,
+    /// Every node named, by its key: where it was last named.
+    seen: std::collections::HashMap<[u8; 33], std::net::SocketAddrV4>,
     walks: u32,
     /// Walks in a row that named no node not seen before.
     dry: u32,
@@ -111,7 +112,7 @@ impl Pool {
             knocked: std::collections::HashMap::new(),
             others: 0,
             stop: None,
-            seen: HashSet::new(),
+            seen: std::collections::HashMap::new(),
             walks: 0,
             dry: 0,
             remember: a.get("--remember").map(str::to_string),
@@ -166,16 +167,27 @@ impl Pool {
     fn add(&mut self, nodes: Vec<Node>) -> usize {
         let before = self.candidates.len();
         for n in nodes {
-            if self.seen.insert(n.key.serialize()) {
-                self.all.push(n.clone());
-                self.candidates.push_back(n);
+            // a node named again at another address (it moved): the newer address is the one knocked at
+            match self.seen.insert(n.key.serialize(), n.addr) {
+                None => {
+                    self.all.push(n.clone());
+                    self.candidates.push_back(n);
+                }
+                Some(was) if was != n.addr => {
+                    if let Some(old) = self.all.iter_mut().find(|x| x.key == n.key) {
+                        *old = n.clone();
+                    }
+                    self.candidates.retain(|x| x.key != n.key);
+                    self.candidates.push_back(n);
+                }
+                Some(_) => {}
             }
         }
         // what is remembered of the nodes named: the newest twenty thousand
         if self.all.len() > 20_000 {
             let cut = self.all.len() - 10_000;
             self.all.drain(..cut);
-            self.seen = self.all.iter().map(|n| n.key.serialize()).collect();
+            self.seen = self.all.iter().map(|n| (n.key.serialize(), n.addr)).collect();
         }
         self.candidates.len() - before
     }
