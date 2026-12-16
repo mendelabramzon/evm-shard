@@ -17,7 +17,8 @@ const STALE: Duration = Duration::from_secs(5);
 /// The nodes `--remember` keeps, the newest first.
 const REMEMBERED: usize = 32;
 
-type Dialled = (Node, Result<Peer, Fail>, Instant);
+/// A dial's node, its end, when it ended, and when it began.
+type Dialled = (Node, Result<Peer, Fail>, Instant, Instant);
 
 /// `enode` put first in `file`, which keeps the newest `REMEMBERED` (written whole, then moved into place).
 fn remember(file: &str, enode: &str) {
@@ -69,6 +70,8 @@ pub struct Pool {
     /// How the dials ended, by kind.
     pub ends: BTreeMap<String, u32>,
     pub verbose: bool,
+    /// How the first dials ended (said with the first session).
+    pub first_ends: Vec<String>,
     /// The list's first walk, under way on a thread of its own.
     ahead: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<Node>>>>,
     /// Dials under way, and where they end.
@@ -86,6 +89,7 @@ impl Pool {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut p = Pool {
             in_flight: 0,
+            first_ends: Vec::new(),
             ahead: None,
             tx,
             rx,
@@ -363,8 +367,9 @@ impl Pool {
         // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
         let (key, client, eths, snaps, network, tx) = (self.key, self.client.clone(), self.eths.clone(), self.snaps.clone(), self.network, self.tx.clone());
         let dial = move |n: Node| {
+            let began = Instant::now();
             let r = Peer::dial_with(&n, &key, &client, &eths, &snaps, network).and_then(|mut p| p.idle(SETTLE).map(|_| p));
-            let _ = tx.send((n, r, Instant::now()));
+            let _ = tx.send((n, r, Instant::now(), began));
         };
         let (n, dial_) = (node.clone(), dial.clone());
         if std::thread::Builder::new().name("dial".into()).spawn(move || dial_(n)).is_err() {
@@ -374,7 +379,17 @@ impl Pool {
     }
 
     /// What a dial came to: a session if it is one `good` takes.
-    fn judge(&mut self, (node, r, at): Dialled, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+    fn judge(&mut self, (node, r, at, began): Dialled, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        // the first dials, as they ended: where a session is slow to come, they say why
+        if self.first_ends.len() < 16 {
+            let kind = match &r {
+                Ok(p) if good(p) => "session".to_string(),
+                Ok(_) => "let in".to_string(),
+                Err(Fail::Disconnected(4)) => "full".to_string(),
+                Err(f) => format!("{f:?}").chars().take(24).collect(),
+            };
+            self.first_ends.push(format!("{} {kind} {:.1}s", node.addr.ip(), at.duration_since(began).as_secs_f64()));
+        }
         match r {
             Ok(mut p) if good(&p) => {
                 // one that waited its turn: still there?

@@ -396,8 +396,10 @@ pub fn run(a: &Args) {
         crate::die("--ring-mb: a ring this small cannot carry a contract's code: 1 or more");
     }
 
-    // from the file: the contracts it has of those watched
+    // from the file: the contracts it has of those watched. The block the ring brought them to (if it did) is the door's
+    // until the first block followed, when every contract is the file's
     let (mut have, mut loaded, mut file_block): (HashSet<[u8; 20]>, Option<(u64, [u8; 32])>, u64) = (HashSet::new(), None, 0);
+    let mut loaded_block: Option<Block> = None;
     if let Some(path) = &snapshot {
         let t0 = Instant::now();
         match store::load(path, chain) {
@@ -416,6 +418,7 @@ pub fn run(a: &Args) {
                         Ok(b) if b.held() => {
                             println!("{rp}: {} blocks after the file's brought onto it: the state is block {}'s ({}), as the ring last told it{}", b.blocks, b.number, short(&b.hash), if b.forgotten > 0 { format!("; {} contracts it said HELD are taken from the network again", b.forgotten) } else { String::new() });
                             (number, hash) = (b.number, b.hash);
+                            loaded_block = b.last.as_ref().map(|x| Block { number: x.number, hash: x.hash, parent: x.parent, state_root: x.state_root, bal_hash: None, time: x.time, gas_used: 0, fields: 0 });
                         }
                         other => {
                             let why = match &other {
@@ -466,7 +469,7 @@ pub fn run(a: &Args) {
     let any = |p: &Peer| p.snap >= 1;
     let (mut pool, got) = early.join().unwrap_or_else(|_| crate::die("the first session's thread failed"));
     let Some(mut first) = got else { return };
-    println!("the first session: {} {} -- {} after the first knock ({})", first.addr, first.client, ms(t_dial.elapsed()), pool.said());
+    println!("the first session: {} {} -- {} after the first knock ({}); the first dials: {}", first.addr, first.client, ms(t_dial.elapsed()), pool.said(), pool.first_ends.join(", "));
     let mut head = loop {
         match head_of(&mut first) {
             Ok(b) => break b,
@@ -598,7 +601,9 @@ pub fn run(a: &Args) {
             crate::die("the ring took no record: what it says would not be whole");
         }
     };
-    let held = Arc::new(RwLock::new(Held { chain, head: None, contracts: watched, by_address, status: String::new() }));
+    // every contract the file's, brought by the ring to one block: the door answers for that block from now
+    let start_head = loaded_block.filter(|_| have.len() == watched.len());
+    let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new() }));
     if let Some(addr) = a.get("--rpc") {
         crate::rpc::serve(addr, held.clone());
     }
@@ -713,7 +718,7 @@ pub fn run(a: &Args) {
                 // put back as it was: the head is again the last block whole
                 let mut g = held.write().unwrap();
                 undo.restore(&mut g);
-                g.head = (!first).then(|| head.clone());
+                g.head = if first { start_head.clone() } else { Some(head.clone()) };
                 eprintln!("run: block {}: not applied; the state stays block {}'s", b.number, head.number);
                 continue 'blocks;
             }
@@ -741,7 +746,7 @@ pub fn run(a: &Args) {
             if !coded {
                 let mut g = held.write().unwrap();
                 undo.restore(&mut g);
-                g.head = (!first).then(|| head.clone());
+                g.head = if first { start_head.clone() } else { Some(head.clone()) };
                 eprintln!("run: block {}: a contract's new code was not had: not applied; the state stays block {}'s", b.number, head.number);
                 continue 'blocks;
             }
