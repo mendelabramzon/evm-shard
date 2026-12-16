@@ -9,6 +9,14 @@ them on their word.
 It is a product of its own, built alone (`cargo build`: it needs no other repository). cochain is its first user:
 `docs/interface.md` says what a user is given and how to take it.
 
+**Where providing liquidity paid** (E2, 2026-12-16): the node says every Uniswap pool it holds as a POOL record each
+block that changes it -- price, liquidity, and the fee counters, the fees a unit of liquidity in range has earned,
+read from proved storage. `evm-shard lp` turns them into a board of the last 24 hours and the last hour: for each
+pool, fees per unit of liquidity exactly, less what arbitrage took (loss-versus-rebalancing), for positions of eight
+widths with their moves' gas and swaps, sized by the position's share of the pool's liquidity (`docs/lp.md`). Its
+fees are held against the pools' own Swap events in cochain's verified receipts (`check-fees`): equal to the rounding
+of a swap's steps, block after block. cochain's owner asks it over MCP (`rank_lp_pools`, `get_lp_pool`).
+
 ```sh
 evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --contracts data/pools-ethereum.txt \
     --heads /dev/shm/cochain/beacon.ring --ring eth.ring --status eth.status --snapshot eth.snap --rpc 127.0.0.1:8547
@@ -285,12 +293,16 @@ crates/p2p     shard-p2p     the RLPx transport, eth's wire, DNS lists and discv
 crates/trie    shard-trie    proofs of one key and of a run of keys; a whole trie in memory whose root follows its changes
 crates/state   shard-state   an account; a block's access list (EIP-7928) read in place; a watched contract
 crates/net     shard-net     a devp2p session that asks: headers, accounts, storage runs, code, trie nodes, access lists
-crates/cli     evm-shard     the node (run: the follow loop, the door, the ring, the snapshot; ask, tail) and the
-                             probes it grew from (peers, watch, pools, relay, bals, size)
-data/                        the stablecoins looked for (a registry's list, with its date)
+crates/cli     evm-shard     the node (run: the follow loop, the door, the ring, the snapshot; ask, tail), the
+                             Uniswap pools held (uni: their words, ticks, depth), the LP board (lp) and its checks
+                             (check-swaps, check-fees), and the probes it grew from (peers, watch, pools, relay, bals,
+                             size)
+data/                        the stablecoins looked for (a registry's list, with its date), the pools found, the
+                             tokens' decimals and pegs
 docs/interface.md            what a user of the node is given: the door, the ring's records, the status, the snapshot
+docs/lp.md                   the LP board: what it reads, what it says, its files, what it does not say
 docs/full-node-for-a-part.md what each function of a full node takes when a part is kept; how peers are got and kept
-deploy/                      the system service: its unit, its flags (eth.args), its folder in /dev/shm
+deploy/                      the system services (the node; the LP board): their units, their flags, their folder
 tools/box.sh                 build, test and run on the box (never on the laptop); release, install, the service
 ```
 
@@ -305,6 +317,10 @@ tools/box.sh release && tools/box.sh install REV && tools/box.sh status
 # what it holds and tells, against cochain's receipts, and its history
 HOSTNET=1 tools/box.sh start check check-swaps --rpc 127.0.0.1:8547 --ring /shard/eth.ring \
     --receipts /rings/ethereum-receipts.ring --contracts /out/pools-all.txt --minutes 360
+HOSTNET=1 tools/box.sh start fees check-fees --rpc 127.0.0.1:8547 --ring /shard/eth.ring \
+    --receipts /rings/ethereum-receipts.ring --minutes 360
+tools/box.sh run pool-state --snapshot /out/base.snap --contracts /out/pools-ethereum.txt \
+    --tokens /out/tokens-ethereum.txt --pool v3-USDC-USDT-100
 tools/box.sh run replay --snapshot /out/base.snap --ring /shard/eth.ring
 # the node: started, asked, read, stopped (its state is written and read back at the next start)
 tools/box.sh start main-run run --tree all.mainnet.ethdisco.net --network 1 --snap 1 --peers /out/peers-mainnet.txt \
@@ -336,24 +352,22 @@ tools/box.sh run relay --tree all.mainnet.ethdisco.net --network 1 --eth 68,69,7
 ## Next
 
 Done since the first day: the node itself (`run`: watch list, snapshot and restart, the ring, the door), the
-stablecoin and ETH/BTC pools found and held, the accounts by a walk, evm-shard built alone; and (E1) a service on
-the box, kept by several sessions at once, its ring a history a reader can trust across restarts, set against
-cochain's receipts.
+stablecoin and ETH/BTC pools found and held, the accounts by a walk, evm-shard built alone; (E1) a service on the
+box, kept by several sessions at once, its ring a history a reader can trust across restarts, set against cochain's
+receipts; (E2) the pools said as POOL records, their ticks and depth at the door, the LP board, its fees held against
+the Swap events, and v4 pools with hooks.
 `docs/full-node-for-a-part.md` goes through a full node's functions and the ideas; what is next:
 
-1. **cochain reads it**: a reader in cochain that takes the ring and the door and writes pools onto its market tape
-   (price with the tokens' decimals, depth from the tick tables, fees earned by a unit of liquidity) -- cochain's
-   work, by `docs/interface.md`.
-2. **Heads proved by consensus**: the roots come from the beacon ring; missing are the signatures (the proposer's
+1. **Heads proved by consensus**: the roots come from the beacon ring; missing are the signatures (the proposer's
    at arrival, the sync committee's a slot later). And a source of heads of its own, for running without cochain.
-3. **The fork** (mainnet targeted 2027-01-26): the consensus layer's new block layout, the access list read from
+2. **The fork** (mainnet targeted 2027-01-26): the consensus layer's new block layout, the access list read from
    its gossip (zero round trips), and the lists between two blocks asked for (a restart on such a chain takes
    changed contracts whole again today).
-4. **Sessions**: a port others can dial (the nodes near are full more often than not); whole transactions passed
+3. **Sessions**: a port others can dial (the nodes near are full more often than not); whole transactions passed
    on.
-5. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (revm) and the slots of big
+4. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (revm) and the slots of big
    contracts a call needs (a token's balance of a pool).
-6. v4 pools with hooks (keys from `Initialize` events, each checked against the proved storage); Base.
+5. Base: the same pools where gas is cents (the LP board's narrow widths pay only where a move is cheap).
 
 ## Sources
 
