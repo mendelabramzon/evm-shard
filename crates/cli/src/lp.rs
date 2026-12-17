@@ -233,7 +233,7 @@ fn kept_of(total: Option<u32>, lp_fee: u32, protocol_fee: u32, v4: bool, zero_fo
 
 /// Whether `s` is one JSON value whose brackets and strings close (what another program wrote is not trusted to be
 /// whole: a board with a broken part is no board).
-fn json_whole(s: &str) -> bool {
+pub(crate) fn json_whole(s: &str) -> bool {
     let (mut depth, mut in_str, mut esc) = (0i64, false, false);
     for ch in s.chars() {
         if in_str {

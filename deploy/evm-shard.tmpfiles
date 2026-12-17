@@ -1,2 +1,4 @@
 # evm-shard's ring and status: in memory, readable by whoever reads cochain's rings
 d /dev/shm/evm-shard 0755 evm-shard evm-shard -
+# what real positions made, by pool (tools/lp-realized-daily.sh, run by quant's cron): read by the LP reader (--realized)
+d /var/lib/evm-shard-realized 0755 quant quant -

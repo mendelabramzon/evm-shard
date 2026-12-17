@@ -6,24 +6,26 @@
 //!   be the factory's for them, the manager and router checked to be that factory's; on the chain `--chain-id` says.
 //! * **What it reads**: each block a snapshot of the pool -- price, tick, its range's fee growth inside -- every word at
 //!   one block: the state endpoint's head (`--state`: the node's door on the box, proved storage), held by `--rpc`
-//!   under the same hash, no older than `--stale` seconds, and not older than its own last transaction.
-//! * **What it does**: with nothing open, it swaps the token it holds too much of into the other (SwapRouter02, inside
-//!   a deadline, its floor `--tol-bp` under the pool's price), reads the pool again, and mints at most `--size` (token1,
-//!   at the price; never past `--max-size`), its minimums those of a price moved `--tol-bp`. Out of range
-//!   `--recenter-after` blocks in a row: its liquidity taken out and everything collected (minimums at a price moved
-//!   `--tol-bp`), then opened again. Behind holding its first tokens by more than `--stop-bp` of the size (gas counted
-//!   at `--eth-in1`): closed, and it stops.
-//! * **What it remembers** (`--book FILE`, written before each transaction leaves): its first tokens and their price,
-//!   gas spent, the position's NFT, every transaction sent and not yet in a block. A start resolves those first; one
-//!   still out there stops it (exit 3). A position of this pool the book does not name is not touched (exit 3) unless
-//!   `--adopt`.
+//!   under the same hash before and after the reads, no older than `--stale` seconds and not older than its own last
+//!   transaction; the position (the manager's `positions`) and the balances read at that same block.
+//! * **What it does**: with nothing open (and its stop not reached), it swaps the token it holds too much of into the
+//!   other (SwapRouter02, inside a deadline, its floor `--tol-bp` under the pool's price), reads the pool again, and
+//!   mints at most `--size` (token1, at the price; never past `--max-size`), its minimums those of a price moved
+//!   `--tol-bp`. Out of range `--recenter-after` blocks in a row: its liquidity taken out and everything collected
+//!   (minimums at a price moved `--tol-bp`), checked empty, then opened again. Behind holding its first tokens by more
+//!   than `--stop-bp` of the size (gas counted at `--eth-in1`): the book marked stopped, closed, and it stops for good.
+//! * **What it remembers** (`--book FILE`, locked while it runs; written, synced and moved in before each transaction
+//!   leaves): its first tokens and their price, gas spent, the block of its last transaction, the position's NFT,
+//!   whether it is stopped, every transaction sent and not yet settled (two blocks deep, its block still the chain's).
+//!   A start settles those first; one still out there stops it (exit 3). A position of this pool the book does not
+//!   name stops it too (exit 3), unless the book names none and `--adopt` is given.
 //! * **Its accounting**: the fees its liquidity earned since the manager's checkpoint, as the pool computes them
 //!   (floored), and what the manager already owed -- set at each close against the tokens that came in beyond the
 //!   principal: a difference is said (`fees_differ`).
-//! * **Safety**: nothing is sent without `--send` (a switch; without it each step is simulated and said); gas bounded
-//!   (`--max-fee-gwei`, `--max-gas`, `--max-tx-eth`, three transactions' worth of ETH kept for the way out); a revert or
-//!   a transaction not in a block in 3 minutes stops it with what is out there said; the key read from a regular file
-//!   of this user's only it can read, never written out.
+//! * **Safety**: nothing is sent, and the book is not written, without `--send` (a switch; without it each step is
+//!   simulated and said); flags it does not know are refused; gas bounded (`--max-fee-gwei`, `--max-gas`,
+//!   `--max-tx-eth`), and a transaction's worth of ETH kept for the way out; the key read from a regular file of this
+//!   user's only it can read, never written out.
 
 use crate::args::Args;
 use crate::hex::{hex, unhex};
@@ -40,6 +42,10 @@ const NPM: &str = "c36442b4a4522e871399cd717abdd847ab11fe88";
 const ROUTER: &str = "68b3465833fb72a70ecdf485e0e4c7bd8665fc45";
 const FACTORY: &str = "1f98431c8ad98523631ae4a59f267346ea31f984";
 const MAX_TICK: i32 = 887_272;
+/// Blocks over a transaction's own before it counts as done (its block still the chain's at its height).
+const CONFIRM: u64 = 2;
+/// What a float's amount is taken down by before it is a minimum (floats of tick roots err by ~1e-13).
+const MARGIN: f64 = 1e-9;
 
 // ------------------------------------------------------------------------------------------------- encoding
 
@@ -187,7 +193,8 @@ fn quoted(h: &[u8]) -> String {
 }
 
 fn num_of(s: &str) -> Option<u128> {
-    u128::from_str_radix(s.trim_matches('"').trim_start_matches("0x"), 16).ok()
+    let h = s.trim_matches('"').strip_prefix("0x")?;
+    u128::from_str_radix(h, 16).ok()
 }
 
 fn word_of(s: &str) -> Option<[u8; 32]> {
@@ -228,6 +235,10 @@ fn clean(s: &str) -> String {
     s.chars().map(|c| if c == '"' || c == '\\' || c.is_control() { '\'' } else { c }).take(300).collect()
 }
 
+fn opt(c: Option<u128>) -> String {
+    c.map_or("null".to_string(), |c| c.to_string())
+}
+
 #[derive(Clone, Debug)]
 struct Head {
     number: u64,
@@ -241,6 +252,7 @@ struct Receipt {
     gas: u128,
     price: u128,
     block: u64,
+    block_hash: [u8; 32],
     logs: Vec<([u8; 20], Vec<[u8; 32]>, Vec<u8>)>,
 }
 
@@ -270,20 +282,22 @@ impl Chain {
         word_of(&r).ok_or_else(|| format!("a storage word that does not read: {r}"))
     }
 
-    fn eth_call(&self, from: &[u8; 20], to: &[u8; 20], data: &[u8]) -> Result<Vec<u8>, String> {
+    /// A call, at a block (or the latest).
+    fn eth_call(&self, from: &[u8; 20], to: &[u8; 20], data: &[u8], block: Option<u64>) -> Result<Vec<u8>, String> {
         let tx = format!("{{\"from\":{},\"to\":{},\"data\":{}}}", quoted(from), quoted(to), quoted(data));
-        let r = call(&self.rpc, "eth_call", &[tx, "\"latest\"".into()])?;
+        let at = block.map_or("\"latest\"".to_string(), |n| format!("\"0x{n:x}\""));
+        let r = call(&self.rpc, "eth_call", &[tx, at])?;
         let h = r.trim_matches('"').trim_start_matches("0x");
         let mut out = Vec::new();
         shard_base::put::unhex(h.as_bytes(), &mut out).then_some(out).ok_or_else(|| format!("an answer that does not read: {r}"))
     }
 
-    fn view(&self, to: &[u8; 20], d: &[u8]) -> Result<Vec<u8>, String> {
-        self.eth_call(&[0; 20], to, d)
+    fn view(&self, to: &[u8; 20], d: &[u8], block: Option<u64>) -> Result<Vec<u8>, String> {
+        self.eth_call(&[0; 20], to, d, block)
     }
 
-    fn balance(&self, token: &[u8; 20], who: &[u8; 20]) -> Result<u128, String> {
-        uint_at(&self.view(token, &data("balanceOf(address)", &[w_a(who)]))?, 0).ok_or_else(|| "a balance that does not read".into())
+    fn balance(&self, token: &[u8; 20], who: &[u8; 20], block: Option<u64>) -> Result<u128, String> {
+        uint_at(&self.view(token, &data("balanceOf(address)", &[w_a(who)]), block)?, 0).ok_or_else(|| "a balance that does not read".into())
     }
 
     fn eth_balance(&self, who: &[u8; 20]) -> Result<u128, String> {
@@ -312,24 +326,33 @@ impl Chain {
         word_of(&r).ok_or_else(|| format!("a hash that does not read: {r}"))
     }
 
+    /// A transaction's receipt, whole (every field it is read for there and readable), or none yet.
     fn receipt(&self, hash: &[u8; 32]) -> Result<Option<Receipt>, String> {
         let r = call(&self.rpc, "eth_getTransactionReceipt", &[quoted(hash)])?;
         if r.trim() == "null" {
             return Ok(None);
         }
+        let need = |k: &str| member(&r, k).ok_or_else(|| format!("a receipt without its {k}"));
+        if word_of(need("transactionHash")?) != Some(*hash) {
+            return Err("a receipt of another transaction".into());
+        }
+        let n = |k: &str| -> Result<u128, String> { num_of(need(k)?).ok_or_else(|| format!("a receipt whose {k} does not read")) };
         let mut logs = Vec::new();
-        for l in member(&r, "logs").map(elements).unwrap_or_default() {
-            let (Some(a), Some(t), Some(d)) = (member(l, "address").and_then(|x| unhex::<20>(x.trim_matches('"'))), member(l, "topics"), member(l, "data")) else { continue };
-            let topics: Vec<[u8; 32]> = elements(t).into_iter().filter_map(word_of).collect();
+        for l in elements(need("logs")?) {
+            let a = member(l, "address").and_then(|x| unhex::<20>(x.trim_matches('"'))).ok_or("a log without its address")?;
+            let topics = elements(member(l, "topics").ok_or("a log without its topics")?).into_iter().map(word_of).collect::<Option<Vec<_>>>().ok_or("a log's topic does not read")?;
             let mut bytes = Vec::new();
-            shard_base::put::unhex(d.trim_matches('"').trim_start_matches("0x").as_bytes(), &mut bytes);
+            if !shard_base::put::unhex(member(l, "data").ok_or("a log without its data")?.trim_matches('"').as_bytes(), &mut bytes) {
+                return Err("a log's data does not read".into());
+            }
             logs.push((a, topics, bytes));
         }
         Ok(Some(Receipt {
-            ok: member(&r, "status").and_then(num_of) == Some(1),
-            gas: member(&r, "gasUsed").and_then(num_of).unwrap_or(0),
-            price: member(&r, "effectiveGasPrice").and_then(num_of).unwrap_or(0),
-            block: member(&r, "blockNumber").and_then(num_of).unwrap_or(0) as u64,
+            ok: n("status")? == 1,
+            gas: n("gasUsed")?,
+            price: n("effectiveGasPrice")?,
+            block: n("blockNumber")? as u64,
+            block_hash: word_of(need("blockHash")?).ok_or("a receipt whose block hash does not read")?,
             logs,
         }))
     }
@@ -363,22 +386,23 @@ struct Pool {
 fn pool_of(c: &Chain, addr: [u8; 20]) -> Result<Pool, String> {
     let factory = unhex::<20>(FACTORY).unwrap();
     for (name, at) in [("the position manager", NPM), ("the router", ROUTER)] {
-        if addr_at(&c.view(&unhex::<20>(at).unwrap(), &data("factory()", &[]))?, 0) != Some(factory) {
+        if addr_at(&c.view(&unhex::<20>(at).unwrap(), &data("factory()", &[]), None)?, 0) != Some(factory) {
             return Err(format!("{name} (0x{at}) is not Uniswap v3's here"));
         }
     }
-    let t0 = addr_at(&c.view(&addr, &data("token0()", &[]))?, 0).ok_or("token0 does not read")?;
-    let t1 = addr_at(&c.view(&addr, &data("token1()", &[]))?, 0).ok_or("token1 does not read")?;
-    let fee = uint_at(&c.view(&addr, &data("fee()", &[]))?, 0).ok_or("fee does not read")? as u32;
-    let spacing = int_at(&c.view(&addr, &data("tickSpacing()", &[]))?, 0).ok_or("tickSpacing does not read")? as i32;
-    let theirs = addr_at(&c.view(&factory, &data("getPool(address,address,uint24)", &[w_a(&t0), w_a(&t1), w_u(fee as u128)]))?, 0).ok_or("the factory's answer does not read")?;
+    let ask = |d: &str| c.view(&addr, &data(d, &[]), None);
+    let t0 = addr_at(&ask("token0()")?, 0).ok_or("token0 does not read")?;
+    let t1 = addr_at(&ask("token1()")?, 0).ok_or("token1 does not read")?;
+    let fee = uint_at(&ask("fee()")?, 0).filter(|f| *f < 1_000_000).ok_or("fee does not read")? as u32;
+    let spacing = int_at(&ask("tickSpacing()")?, 0).ok_or("tickSpacing does not read")? as i32;
+    let theirs = addr_at(&c.view(&factory, &data("getPool(address,address,uint24)", &[w_a(&t0), w_a(&t1), w_u(fee as u128)]), None)?, 0).ok_or("the factory's answer does not read")?;
     if theirs != addr {
         return Err(format!("0x{} is not the factory's pool for its tokens and fee (0x{})", hex(&addr), hex(&theirs)));
     }
     if spacing <= 0 || spacing > 16_384 {
         return Err(format!("a tick spacing of {spacing}"));
     }
-    let dec = |t: &[u8; 20]| -> Result<u32, String> { uint_at(&c.view(t, &data("decimals()", &[]))?, 0).map(|d| d as u32).filter(|d| *d <= 30).ok_or_else(|| "decimals do not read".into()) };
+    let dec = |t: &[u8; 20]| -> Result<u32, String> { uint_at(&c.view(t, &data("decimals()", &[]), None)?, 0).map(|d| d as u32).filter(|d| *d <= 30).ok_or_else(|| "decimals do not read".into()) };
     Ok(Pool { addr, t0, t1, fee, spacing, d0: dec(&t0)?, d1: dec(&t1)? })
 }
 
@@ -410,26 +434,30 @@ fn plus(base: &[u8; 32], k: u8) -> [u8; 32] {
     s
 }
 
-/// A snapshot: every word at one block -- the state endpoint's head, which the RPC holds under the same hash, no older
-/// than `stale` seconds. Asked again (three times) when the head moves between the reads.
+fn now_s() -> u64 {
+    shard_base::now_ns() / 1_000_000_000
+}
+
+/// A snapshot: every word at one block -- the state endpoint's head, which the RPC holds under the same hash before
+/// and after the reads, no older than `stale` seconds when they are done. Asked again (three times) when the head
+/// moves between the reads.
 fn snapshot(c: &Chain, p: &Pool, range: Option<(i32, i32)>, stale: u64) -> Result<Snap, String> {
     let mut last = String::new();
     for _ in 0..3 {
         let at = Chain::block(&c.state, "latest")?;
-        let theirs = Chain::block(&c.rpc, &format!("0x{:x}", at.number))?;
-        if theirs.hash != at.hash {
+        let same = || -> Result<bool, String> { Ok(Chain::block(&c.rpc, &format!("0x{:x}", at.number))?.hash == at.hash) };
+        if !same()? {
             last = format!("block {}: the state's and the RPC's are not one block", at.number);
             std::thread::sleep(Duration::from_millis(400));
             continue;
-        }
-        let age = (shard_base::now_ns() / 1_000_000_000).saturating_sub(at.time);
-        if age > stale {
-            return Err(format!("the head (block {}) is {age} s old", at.number));
         }
         let read = || -> Result<Snap, String> {
             let s0 = c.storage(&p.addr, &slot(0), at.number)?;
             let mut sqrt = [0u8; 20];
             sqrt.copy_from_slice(&s0[12..]);
+            if sqrt == [0; 20] {
+                return Err("a pool whose price is not set".into());
+            }
             let tick = i32::from_be_bytes([s0[9], s0[10], s0[11], 0]) >> 8;
             let inside = match range {
                 None => None,
@@ -451,7 +479,14 @@ fn snapshot(c: &Chain, p: &Pool, range: Option<(i32, i32)>, stale: u64) -> Resul
             Ok(Snap { number: at.number, time: at.time, root: root_price(&sqrt), tick, inside })
         };
         match read() {
-            Ok(s) => return Ok(s),
+            Ok(s) if !same()? => last = format!("block {}: taken back while it was read", s.number),
+            Ok(s) => {
+                let age = now_s().saturating_sub(s.time);
+                if age > stale {
+                    return Err(format!("the head (block {}) is {age} s old", s.number));
+                }
+                return Ok(s);
+            }
             Err(e) => last = e,
         }
     }
@@ -481,11 +516,11 @@ fn liquidity_for(d0: f64, d1: f64, root: f64, tl: i32, tu: i32) -> f64 {
     }
 }
 
-/// The least each token can be at a price moved `tol` either way: of a mint (`d`, the desired amounts: what they give
-/// there), or of a withdrawal of `liq`. Token0 is least where the price is highest, token1 where it is lowest. Floored,
-/// one unit under.
+/// The least each token can be at a price `tol` higher or lower: of a mint (`d`, the desired amounts: what they give
+/// there), or of a withdrawal of `liq`. Token0 is least where the price is highest, token1 where it is lowest. Taken
+/// down by MARGIN and one unit (a float of a tick's root is not the pool's integer one).
 fn minimums(d: Option<(f64, f64)>, liq: f64, root: f64, tl: i32, tu: i32, tol: f64) -> (u128, u128) {
-    let (up, down) = (root * (1.0 + tol).sqrt(), root / (1.0 + tol).sqrt());
+    let (up, down) = (root * (1.0 + tol).sqrt(), root * (1.0 - tol).sqrt());
     let at = |r: f64| {
         let l = match d {
             Some((d0, d1)) => liquidity_for(d0, d1, r, tl, tu),
@@ -493,16 +528,23 @@ fn minimums(d: Option<(f64, f64)>, liq: f64, root: f64, tl: i32, tu: i32, tol: f
         };
         amounts(l, r, tl, tu)
     };
-    let lo = |v: f64| if v >= 1.0 { (v.floor() - 1.0).max(0.0) as u128 } else { 0 };
+    let lo = |v: f64| if v >= 1.0 { ((v * (1.0 - MARGIN)).floor() - 1.0).max(0.0) as u128 } else { 0 };
     (lo(at(up).0.min(at(root).0)), lo(at(down).1.min(at(root).1)))
 }
 
-/// A range of whole spacings around a tick: at least `half` either side, within the ticks v3 allows.
+/// The ticks a price `bp` lower is from a price (the farther side: a lower bound `bp` under the price is farther in
+/// ticks than an upper one `bp` over it).
+fn ticks_for(bp: u32) -> i32 {
+    (-(1.0 - bp as f64 / 1e4).ln() / 1.0001f64.ln()).ceil() as i32
+}
+
+/// A range of whole spacings around a tick: at least `half` ticks either side, within the ticks v3 allows.
 fn range_of(tick: i32, half: i32, spacing: i32) -> Result<(i32, i32), String> {
     let center = tick.div_euclid(spacing) * spacing;
     let k = ((half + spacing - 1) / spacing).max(1);
-    let tl = center.checked_sub(k.checked_mul(spacing).ok_or("a range past the ticks")?).ok_or("a range past the ticks")?;
-    let tu = center.checked_add((k + 1).checked_mul(spacing).ok_or("a range past the ticks")?).ok_or("a range past the ticks")?;
+    let far = |n: i32| n.checked_mul(spacing).ok_or_else(|| "a range past the ticks".to_string());
+    let tl = center.checked_sub(far(k)?).ok_or("a range past the ticks")?;
+    let tu = center.checked_add(far(k + 1)?).ok_or("a range past the ticks")?;
     let lim = MAX_TICK / spacing * spacing;
     if tl < -lim || tu > lim {
         return Err(format!("[{tl}, {tu}) passes the ticks a pool allows"));
@@ -524,7 +566,17 @@ fn raw_of(s: &str, decimals: u32) -> Option<u128> {
 
 // ------------------------------------------------------------------------------------------------- the book
 
-/// What the keeper remembers across starts, written whole (aside, then moved in) before every transaction leaves.
+/// A transaction sent and not yet settled: its nonce, hash, what it is, and what it was counted to bring (a close's
+/// fees, "fees0/fees1").
+#[derive(Clone, Debug, PartialEq)]
+struct Pending {
+    nonce: u64,
+    hash: [u8; 32],
+    what: String,
+    extra: String,
+}
+
+/// What the keeper remembers across starts.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Book {
     chain: u64,
@@ -535,16 +587,19 @@ struct Book {
     begun1: u128,
     begun_root: f64,
     gas_wei: u128,
+    /// The block of its last settled transaction: nothing older is read after it.
+    acted_at: u64,
     position: Option<u128>,
-    /// Transactions sent and not yet seen in a block: nonce, hash, what.
-    pending: Vec<(u64, [u8; 32], String)>,
+    /// Its day stop reached: it closes what it holds and opens nothing again (a new book to trade again).
+    stopped: bool,
+    pending: Vec<Pending>,
 }
 
 impl Book {
     fn text(&self) -> String {
-        let pend: Vec<String> = self.pending.iter().map(|(n, h, w)| format!("{{\"nonce\":{n},\"hash\":\"0x{}\",\"what\":\"{w}\"}}", hex(h))).collect();
+        let pend: Vec<String> = self.pending.iter().map(|p| format!("{{\"nonce\":{},\"hash\":\"0x{}\",\"what\":\"{}\",\"extra\":\"{}\"}}", p.nonce, hex(&p.hash), clean(&p.what), clean(&p.extra))).collect();
         format!(
-            "{{\"chain\":{},\"pool\":\"0x{}\",\"me\":\"0x{}\",\"begun0\":\"{}\",\"begun1\":\"{}\",\"begun_root\":{:e},\"gas_wei\":\"{}\",\"position\":{},\"pending\":[{}]}}\n",
+            "{{\"chain\":{},\"pool\":\"0x{}\",\"me\":\"0x{}\",\"begun0\":\"{}\",\"begun1\":\"{}\",\"begun_root\":{:e},\"gas_wei\":\"{}\",\"acted_at\":{},\"position\":{},\"stopped\":{},\"pending\":[{}]}}\n",
             self.chain,
             hex(&self.pool),
             hex(&self.me),
@@ -552,16 +607,23 @@ impl Book {
             self.begun1,
             self.begun_root,
             self.gas_wei,
+            self.acted_at,
             self.position.map_or("null".to_string(), |p| format!("\"{p}\"")),
+            self.stopped,
             pend.join(",")
         )
     }
 
+    /// A book read back: whole, every field there and readable, or none.
     fn read(text: &str) -> Option<Book> {
+        if !crate::lp::json_whole(text.trim()) {
+            return None;
+        }
         let s = |k: &str| member(text, k).map(|x| x.trim_matches('"').to_string());
         let mut pending = Vec::new();
-        for p in member(text, "pending").map(elements).unwrap_or_default() {
-            pending.push((member(p, "nonce")?.parse().ok()?, word_of(member(p, "hash")?)?, member(p, "what")?.trim_matches('"').to_string()));
+        for p in elements(member(text, "pending")?) {
+            let t = |k: &str| member(p, k).map(|x| x.trim_matches('"').to_string());
+            pending.push(Pending { nonce: t("nonce")?.parse().ok()?, hash: unhex::<32>(&t("hash")?)?, what: t("what")?, extra: t("extra")? });
         }
         Some(Book {
             chain: s("chain")?.parse().ok()?,
@@ -571,25 +633,33 @@ impl Book {
             begun1: s("begun1")?.parse().ok()?,
             begun_root: s("begun_root")?.parse().ok().filter(|r: &f64| r.is_finite() && *r > 0.0)?,
             gas_wei: s("gas_wei")?.parse().ok()?,
+            acted_at: s("acted_at")?.parse().ok()?,
             position: match s("position")?.as_str() {
                 "null" => None,
                 x => Some(x.parse().ok()?),
             },
+            stopped: s("stopped")?.parse().ok()?,
             pending,
         })
     }
 
+    /// Written to a new file of its own beside it (never through a link, never over another), synced, moved in, and
+    /// the move synced: a machine that stops a moment later still has it.
     fn save(&self, path: &str) -> Result<(), String> {
-        let tmp = format!("{path}.tmp");
-        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = format!("{path}.{}.tmp", std::process::id());
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
         f.write_all(self.text().as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{tmp}: {e}"))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+        std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
+        let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {e}", dir.display()))
     }
 }
 
 // ------------------------------------------------------------------------------------------------- the keeper
 
-/// A position as the manager holds it.
+/// A position as the manager holds it at a block.
 #[derive(Clone, Debug)]
 struct Pos {
     id: u128,
@@ -601,8 +671,21 @@ struct Pos {
     owed: (u128, u128),
 }
 
+impl Pos {
+    fn empty(&self) -> bool {
+        self.liquidity == 0 && self.owed == (0, 0)
+    }
+
+    /// What it would collect at a snapshot of its range: earned since the checkpoint, as the pool computes it
+    /// (floored), and owed. None where a count does not fit 128 bits (no count).
+    fn due(&self, inside: &([u8; 32], [u8; 32])) -> (Option<u128>, Option<u128>) {
+        let e = |g: &[u8; 32], last: &[u8; 32], owed: u128| small(&times(&sub(g, last), self.liquidity)).and_then(|e| e.checked_add(owed));
+        (e(&inside.0, &self.last.0, self.owed.0), e(&inside.1, &self.last.1, self.owed.1))
+    }
+}
+
 /// What stopped the keeper: an error; a step not taken (it would revert, or it reverted: nothing changed but gas);
-/// something left out there (a transaction not yet resolved, a position no book names).
+/// something left out there (a transaction not yet settled, a position no book names).
 #[derive(Debug)]
 enum Halt {
     Error(String),
@@ -628,9 +711,12 @@ struct Keeper {
     key: SecretKey,
     me: [u8; 20],
     pool: Pool,
+    /// Ticks either side.
     half: i32,
     size1: u128,
     tol: f64,
+    stop_bp: f64,
+    eth_in1: f64,
     send: bool,
     tip: u128,
     max_fee: u128,
@@ -640,8 +726,8 @@ struct Keeper {
     log: std::fs::File,
     book: Book,
     book_path: String,
-    /// The block of its last transaction (nothing older is read after it), and of its last snapshot.
-    acted_at: u64,
+    /// The book's position and its range (a position's range never changes).
+    nft: Option<(u128, i32, i32)>,
     last_block: u64,
 }
 
@@ -656,13 +742,22 @@ impl Keeper {
         unhex::<20>(NPM).unwrap()
     }
 
+    /// The book written -- only when sending: a run that sends nothing changes nothing.
     fn save(&self) -> Result<(), String> {
-        self.book.save(&self.book_path)
+        if self.send {
+            self.book.save(&self.book_path)?;
+        }
+        Ok(())
     }
 
-    /// The manager's record of a position: its tokens and fee, and the position.
-    fn position(&self, id: u128) -> Result<(Pos, [u8; 20], [u8; 20], u32), String> {
-        let r = self.c.view(&Keeper::npm(), &data("positions(uint256)", &[w_u(id)]))?;
+    /// What the stop is a part of: what was put at risk, at most what it began with (token1, raw).
+    fn base(&self) -> f64 {
+        (self.book.begun0 as f64 * self.book.begun_root * self.book.begun_root + self.book.begun1 as f64).min(self.size1 as f64).max(1.0)
+    }
+
+    /// The manager's record of a position at a block: its tokens and fee, and the position.
+    fn position_at(&self, id: u128, block: Option<u64>) -> Result<(Pos, [u8; 20], [u8; 20], u32), String> {
+        let r = self.c.view(&Keeper::npm(), &data("positions(uint256)", &[w_u(id)]), block)?;
         let bad = |what: &str| format!("positions({id}): its {what} does not read");
         let t0 = addr_at(&r, 2).ok_or_else(|| bad("token0"))?;
         let t1 = addr_at(&r, 3).ok_or_else(|| bad("token1"))?;
@@ -675,58 +770,71 @@ impl Keeper {
         Ok((Pos { id, tl, tu, liquidity, last, owed }, t0, t1, fee))
     }
 
-    /// The book's position: checked to be this key's and this pool's. One emptied (by its close) is let go.
-    fn held(&mut self) -> Result<Option<Pos>, String> {
-        let Some(id) = self.book.position else { return Ok(None) };
-        let owner = addr_at(&self.c.view(&Keeper::npm(), &data("ownerOf(uint256)", &[w_u(id)]))?, 0).ok_or("ownerOf does not read")?;
-        if owner != self.me {
-            return Err(format!("NFT {id} is not this key's"));
-        }
-        let (p, t0, t1, fee) = self.position(id)?;
-        if (t0, t1, fee) != (self.pool.t0, self.pool.t1, self.pool.fee) {
-            return Err(format!("NFT {id} is not of this pool"));
-        }
-        if p.liquidity == 0 && p.owed == (0, 0) {
-            self.book.position = None;
-            self.save()?;
-            self.note("let_go", &format!("\"id\":{id},\"why\":\"empty\""));
-            return Ok(None);
-        }
-        Ok(Some(p))
-    }
-
-    /// The NFTs this key holds of this pool with something in them.
-    fn ours_unbooked(&self) -> Result<Vec<u128>, String> {
+    /// The live positions of this pool this key holds (with liquidity or something owed): all of them, or an error.
+    fn live(&self) -> Result<Vec<u128>, String> {
         let npm = Keeper::npm();
-        let n = uint_at(&self.c.view(&npm, &data("balanceOf(address)", &[w_a(&self.me)]))?, 0).ok_or("balanceOf does not read")?;
+        let n = uint_at(&self.c.view(&npm, &data("balanceOf(address)", &[w_a(&self.me)]), None)?, 0).ok_or("balanceOf does not read")?;
+        if n > 200 {
+            return Err(format!("this key holds {n} of the manager's NFTs: past 200 they are not all looked at (a fresh key)"));
+        }
         let mut out = Vec::new();
-        for i in 0..n.min(200) {
-            let id = uint_at(&self.c.view(&npm, &data("tokenOfOwnerByIndex(address,uint256)", &[w_a(&self.me), w_u(i)]))?, 0).ok_or("tokenOfOwnerByIndex does not read")?;
-            let (p, t0, t1, fee) = self.position(id)?;
-            if (t0, t1, fee) == (self.pool.t0, self.pool.t1, self.pool.fee) && (p.liquidity > 0 || p.owed != (0, 0)) && Some(id) != self.book.position {
+        for i in 0..n {
+            let id = uint_at(&self.c.view(&npm, &data("tokenOfOwnerByIndex(address,uint256)", &[w_a(&self.me), w_u(i)]), None)?, 0).ok_or("tokenOfOwnerByIndex does not read")?;
+            let (p, t0, t1, fee) = self.position_at(id, None)?;
+            if (t0, t1, fee) == (self.pool.t0, self.pool.t1, self.pool.fee) && !p.empty() {
                 out.push(id);
             }
         }
         Ok(out)
     }
 
-    /// A snapshot no older than its own last transaction (the state endpoint may trail the RPC by a block or two).
+    /// A snapshot no older than its own last transaction (the state endpoint may trail the RPC by a block or two),
+    /// asked again on any failure for 30 s.
     fn fresh(&self, range: Option<(i32, i32)>) -> Result<Snap, String> {
+        let mut last = String::new();
         for _ in 0..30 {
-            let s = snapshot(&self.c, &self.pool, range, self.stale)?;
-            if s.number >= self.acted_at {
-                return Ok(s);
+            match snapshot(&self.c, &self.pool, range, self.stale) {
+                Ok(s) if s.number >= self.book.acted_at => return Ok(s),
+                Ok(s) => last = format!("block {} is older than its last transaction's ({})", s.number, self.book.acted_at),
+                Err(e) => last = e,
             }
             std::thread::sleep(Duration::from_secs(1));
         }
-        Err(format!("the state endpoint did not reach block {} in 30 s", self.acted_at))
+        Err(format!("no snapshot in 30 s: {last}"))
     }
 
-    /// A transaction: simulated (a revert: refused), then -- sending -- checked (a fresh head, gas within bounds),
-    /// written into the book, signed, sent, and waited for. Not sending: said, nothing sent. A revert is refused; a
-    /// transaction not in a block in 3 minutes is left in the book, unresolved.
-    fn act(&mut self, what: &str, to: [u8; 20], data: Vec<u8>) -> Result<Option<Receipt>, Halt> {
-        let sim = self.c.eth_call(&self.me, &to, &data);
+    /// A transaction's receipt once it is CONFIRM blocks deep and its block is still the chain's at its height; none
+    /// while it is not (yet).
+    fn confirmed(&self, hash: &[u8; 32]) -> Result<Option<Receipt>, String> {
+        let Some(r) = self.c.receipt(hash)? else { return Ok(None) };
+        if self.c.head()?.number < r.block + CONFIRM || Chain::block(&self.c.rpc, &format!("0x{:x}", r.block))?.hash != r.block_hash {
+            return Ok(None);
+        }
+        Ok(self.c.receipt(hash)?.filter(|again| again.block_hash == r.block_hash))
+    }
+
+    /// A settled transaction written into the book, in one write: its gas, its block, a mint's NFT (a mint in a block
+    /// whose receipt names no NFT is left pending: exit 3).
+    fn settled(&mut self, r: &Receipt, hash: &[u8; 32], what: &str) -> Result<(), Halt> {
+        if r.ok && what == "mint" {
+            let Some((id, ..)) = minted(r) else {
+                return Err(Halt::Unresolved(format!("mint 0x{}: in a block, its receipt names no NFT", hex(hash))));
+            };
+            self.book.position = Some(id);
+        }
+        self.book.gas_wei = self.book.gas_wei.saturating_add(r.gas.saturating_mul(r.price));
+        self.book.acted_at = self.book.acted_at.max(r.block);
+        self.book.pending.retain(|p| p.hash != *hash);
+        self.save()?;
+        Ok(())
+    }
+
+    /// A transaction: simulated (a revert: refused), then -- sending -- checked (gas within bounds, a transaction's
+    /// worth of ETH left for the way out, a fresh head just before it is signed), written into the book, signed, sent,
+    /// and waited for until settled. Not sending: said, nothing sent. A revert is refused; a transaction not settled in
+    /// 5 minutes is left in the book, unresolved.
+    fn act(&mut self, what: &str, to: [u8; 20], data: Vec<u8>, extra: &str) -> Result<Option<Receipt>, Halt> {
+        let sim = self.c.eth_call(&self.me, &to, &data, None);
         if !self.send {
             let said = match &sim {
                 Ok(_) => "ok".to_string(),
@@ -736,28 +844,37 @@ impl Keeper {
             return Ok(None);
         }
         sim.map_err(|e| Halt::Refused(format!("{what}: it would revert: {e}")))?;
+        let est = self.c.estimate(&self.me, &to, &data).map_err(|e| Halt::Refused(format!("{what}: no gas estimate: {e}")))?;
+        if est > self.max_gas {
+            return Err(format!("{what}: it needs {est} gas, past --max-gas").into());
+        }
+        let gas = (est as u128 * 13 / 10 + 10_000).min(self.max_gas as u128) as u64;
+        let nonce = self.c.nonce(&self.me, "pending")?;
+        // the head just before signing: fresh, and its base fee within bounds
         let head = self.c.head()?;
-        let age = (shard_base::now_ns() / 1_000_000_000).saturating_sub(head.time);
+        let age = now_s().saturating_sub(head.time);
         if age > self.stale {
             return Err(format!("{what}: the head is {age} s old").into());
         }
         if head.base_fee > self.max_fee {
             return Err(format!("{what}: the base fee ({} gwei) is past --max-fee-gwei", head.base_fee / 1_000_000_000).into());
         }
-        let est = self.c.estimate(&self.me, &to, &data).map_err(|e| Halt::Refused(format!("{what}: no gas estimate: {e}")))?;
-        if est > self.max_gas {
-            return Err(format!("{what}: it needs {est} gas, past --max-gas").into());
+        let max_fee = head.base_fee.saturating_mul(2).saturating_add(self.tip).min(self.max_fee);
+        let cost = (gas as u128).saturating_mul(max_fee);
+        if cost > self.max_tx_wei {
+            return Err(format!("{what}: it could cost {cost} wei, past --max-tx-eth").into());
         }
-        let gas = (est as u128 * 13 / 10 + 10_000).min(self.max_gas as u128) as u64;
-        let max_fee = (head.base_fee * 2 + self.tip).min(self.max_fee);
-        if gas as u128 * max_fee > self.max_tx_wei {
-            return Err(format!("{what}: it could cost {} wei, past --max-tx-eth", gas as u128 * max_fee).into());
+        // a transaction's worth of ETH is kept for the way out: only a close spends into it
+        if what != "close" {
+            let eth = self.c.eth_balance(&self.me)?;
+            if eth < cost.saturating_add(self.max_tx_wei) {
+                return Err(format!("{what}: {eth} wei of ETH: this one ({cost}) and a close's at --max-tx-eth are not both there").into());
+            }
         }
-        let nonce = self.c.nonce(&self.me, "pending")?;
         let tx = Tx { chain: self.chain, nonce, tip: self.tip.min(max_fee), max_fee, gas, to, value: 0, data };
         let (raw, hash) = tx.signed(&self.key)?;
         // in the book before it leaves: a start after a crash knows what may be out there
-        self.book.pending.push((nonce, hash, what.to_string()));
+        self.book.pending.push(Pending { nonce, hash, what: what.to_string(), extra: extra.to_string() });
         self.save()?;
         match self.c.send(&raw) {
             Ok(h) if h == hash => {}
@@ -766,16 +883,9 @@ impl Keeper {
         }
         let t = Instant::now();
         loop {
-            match self.c.receipt(&hash) {
+            match self.confirmed(&hash) {
                 Ok(Some(r)) => {
-                    self.book.pending.retain(|(_, h, _)| *h != hash);
-                    self.book.gas_wei += r.gas * r.price;
-                    // a mint's NFT goes into the book with its receipt: one write, no moment it is out there unnamed
-                    if r.ok && what == "mint" {
-                        self.book.position = minted(&r).map(|m| m.0);
-                    }
-                    self.save()?;
-                    self.acted_at = self.acted_at.max(r.block);
+                    self.settled(&r, &hash, what)?;
                     self.note("sent", &format!("\"what\":\"{what}\",\"tx\":\"0x{}\",\"block\":{},\"ok\":{},\"gas\":{},\"price_wei\":{}", hex(&hash), r.block, r.ok, r.gas, r.price));
                     if !r.ok {
                         return Err(Halt::Refused(format!("{what}: reverted (0x{})", hex(&hash))));
@@ -785,8 +895,8 @@ impl Keeper {
                 Ok(None) => {}
                 Err(e) => eprintln!("keep: {what}: its receipt: {e}"),
             }
-            if t.elapsed() > Duration::from_secs(180) {
-                return Err(Halt::Unresolved(format!("{what}: not in a block after 3 minutes (0x{}, nonce {nonce})", hex(&hash))));
+            if t.elapsed() > Duration::from_secs(300) {
+                return Err(Halt::Unresolved(format!("{what}: not settled after 5 minutes (0x{}, nonce {nonce})", hex(&hash))));
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -798,15 +908,15 @@ impl Keeper {
         let (npm, router) = (Keeper::npm(), unhex::<20>(ROUTER).unwrap());
         for t in [self.pool.t0, self.pool.t1] {
             for s in [npm, router] {
-                let allowance = |k: &Keeper| k.c.view(&t, &data("allowance(address,address)", &[w_a(&k.me), w_a(&s)]));
+                let allowance = |k: &Keeper| k.c.view(&t, &data("allowance(address,address)", &[w_a(&k.me), w_a(&s)]), None);
                 let now = allowance(self)?;
                 if ample(&now) {
                     continue;
                 }
                 if now.iter().any(|b| *b != 0) {
-                    self.act("approve_zero", t, data("approve(address,uint256)", &[w_a(&s), w_u(0)]))?;
+                    self.act("approve_zero", t, data("approve(address,uint256)", &[w_a(&s), w_u(0)]), "")?;
                 }
-                self.act("approve", t, data("approve(address,uint256)", &[w_a(&s), MAX]))?;
+                self.act("approve", t, data("approve(address,uint256)", &[w_a(&s), MAX]), "")?;
                 if self.send && !ample(&allowance(self)?) {
                     return Err(format!("0x{}: its allowance did not take", hex(&t)).into());
                 }
@@ -815,13 +925,13 @@ impl Keeper {
         Ok(())
     }
 
-    /// A step tried again (three times in all, a few seconds apart) while it is refused: a price moved past the
-    /// tolerance between the reading and the block.
+    /// A step tried again (three times in all, a few seconds apart) after an error or a refusal (a reading that
+    /// failed, a price moved past the tolerance between the reading and the block); never after something unresolved.
     fn again(&mut self, what: &str, mut step: impl FnMut(&mut Keeper) -> Result<(), Halt>) -> Result<(), Halt> {
         let mut tries = 0;
         loop {
             match step(self) {
-                Err(Halt::Refused(e)) if tries < 2 => {
+                Err(Halt::Refused(e) | Halt::Error(e)) if tries < 2 => {
                     tries += 1;
                     self.note("again", &format!("\"what\":\"{what}\",\"why\":\"{}\"", clean(&e)));
                     std::thread::sleep(Duration::from_secs(3));
@@ -839,22 +949,34 @@ impl Keeper {
         self.again("close", |k| k.close_once(why))
     }
 
-    /// The position opened around the price: the token held too much of swapped into the other (inside a deadline, its
-    /// floor `tol` under the pool's price), the pool read again, then minted -- at most `size1` at the price, its
-    /// minimums those of a price moved `tol`.
-    fn open_once(&mut self) -> Result<(), Halt> {
-        let (p, me) = (self.pool.clone(), self.me);
-        if self.send {
-            let eth = self.c.eth_balance(&me)?;
-            if eth < 3 * self.max_tx_wei {
-                return Err(format!("{eth} wei of ETH: less than three transactions at --max-tx-eth (kept for the way out)").into());
-            }
+    /// Behind holding, in bp of the size, with nothing open (the wallet only); and so stopped, if past the stop.
+    fn stop_reached(&mut self) -> Result<bool, Halt> {
+        let s = self.fresh(None)?;
+        let (worth, held) = self.standing(&s, None)?;
+        let behind = (held - worth) / self.base() * 1e4;
+        if behind > self.stop_bp {
+            self.book.stopped = true;
+            self.save()?;
+            self.note("stopped", &format!("\"why\":\"the day stop\",\"behind_bp\":{behind:.2}"));
         }
+        Ok(self.book.stopped)
+    }
+
+    /// The position opened around the price: the stop looked at first; the tokens approved; the token held too much of
+    /// swapped into the other (inside a deadline, its floor `tol` under the pool's price), the pool read again, then
+    /// minted -- at most `size1` at the price, its minimums those of a price moved `tol`.
+    fn open_once(&mut self) -> Result<(), Halt> {
+        if self.stop_reached()? {
+            return Ok(());
+        }
+        self.approved()?;
+        let (p, me) = (self.pool.clone(), self.me);
+        let cap = self.size1 as f64 * (1.0 - MARGIN);
         let s = self.fresh(None)?;
         let (tl, tu) = range_of(s.tick, self.half, p.spacing)?;
         let price = s.root * s.root;
-        let (b0, b1) = (self.c.balance(&p.t0, &me)?, self.c.balance(&p.t1, &me)?);
-        let worth = (b0 as f64 * price + b1 as f64).min(self.size1 as f64);
+        let (b0, b1) = (self.c.balance(&p.t0, &me, None)?, self.c.balance(&p.t1, &me, None)?);
+        let worth = (b0 as f64 * price + b1 as f64).min(cap);
         let (u0, u1) = amounts(1.0, s.root, tl, tu);
         let unit = u0 * price + u1;
         if unit <= 0.0 || worth < 1.0 {
@@ -868,175 +990,241 @@ impl Keeper {
             multicall_by(deadline, &[one])
         };
         let kept = 1.0 - p.fee as f64 / 1e6;
+        let mut step = None;
         if b1 as f64 > want1 * 1.001 && (b0 as f64) < want0 {
             let amount = ((b1 as f64 - want1).min((want0 - b0 as f64) * price * 1.01).floor() as u128).min(b1);
-            let min_out = (amount as f64 / price * kept * (1.0 - self.tol)).floor() as u128;
-            if amount > 0 {
-                self.act("swap1to0", router, swap(&p.t1, &p.t0, amount, min_out))?;
-            }
+            step = Some(("swap1to0", amount, (amount as f64 / price * kept * (1.0 - self.tol)).floor() as u128, p.t1, p.t0));
         } else if b0 as f64 > want0 * 1.001 && (b1 as f64) < want1 {
             let amount = ((b0 as f64 - want0).min((want1 - b1 as f64) / price * 1.01).floor() as u128).min(b0);
-            let min_out = (amount as f64 * price * kept * (1.0 - self.tol)).floor() as u128;
+            step = Some(("swap0to1", amount, (amount as f64 * price * kept * (1.0 - self.tol)).floor() as u128, p.t0, p.t1));
+        }
+        if let Some((what, amount, min_out, t_in, t_out)) = step {
             if amount > 0 {
-                self.act("swap0to1", router, swap(&p.t0, &p.t1, amount, min_out))?;
+                if min_out == 0 {
+                    return Err(format!("{what}: {amount} raw is too little to swap with a floor: nothing done").into());
+                }
+                self.act(what, router, swap(&t_in, &t_out, amount, min_out), "")?;
             }
         }
         // the pool after the swap: the range and the split from its price; the size kept in whole units
         let s = if self.send { self.fresh(None)? } else { s };
         let (tl, tu) = range_of(s.tick, self.half, p.spacing)?;
         let price = s.root * s.root;
-        let (b0, b1) = (self.c.balance(&p.t0, &me)?, self.c.balance(&p.t1, &me)?);
+        // (not sending, the swap was not done: what it would have left)
+        let (b0, b1) = if self.send { (self.c.balance(&p.t0, &me, None)?, self.c.balance(&p.t1, &me, None)?) } else { (want0 as u128, want1 as u128) };
         let (u0, u1) = amounts(1.0, s.root, tl, tu);
         let unit = u0 * price + u1;
-        let worth = (b0 as f64 * price + b1 as f64).min(self.size1 as f64);
+        let worth = (b0 as f64 * price + b1 as f64).min(cap);
         let (mut d0, mut d1) = (((u0 * worth / unit).floor() as u128).min(b0), ((u1 * worth / unit).floor() as u128).min(b1));
         let value = d0 as f64 * price + d1 as f64;
-        if value > self.size1 as f64 {
-            let k = self.size1 as f64 / value;
+        if value > cap {
+            let k = cap / value;
             (d0, d1) = ((d0 as f64 * k).floor() as u128, (d1 as f64 * k).floor() as u128);
+        }
+        if d0 == 0 || d1 == 0 {
+            return Err(format!("amounts {d0} and {d1}: no position in range of both tokens to mint").into());
         }
         let (m0, m1) = minimums(Some((d0 as f64, d1 as f64)), 0.0, s.root, tl, tu, self.tol);
         let d = data(
             "mint((address,address,uint24,int24,int24,uint256,uint256,uint256,uint256,address,uint256))",
             &[w_a(&p.t0), w_a(&p.t1), w_u(p.fee as u128), w_i(tl as i128), w_i(tu as i128), w_u(d0), w_u(d1), w_u(m0), w_u(m1), w_a(&me), w_u(s.time as u128 + 120)],
         );
-        let Some(r) = self.act("mint", Keeper::npm(), d)? else {
+        let Some(r) = self.act("mint", Keeper::npm(), d, "")? else {
             self.note("would_open", &format!("\"tick\":{},\"tick_lower\":{tl},\"tick_upper\":{tu},\"amount0\":{d0},\"amount1\":{d1},\"min0\":{m0},\"min1\":{m1}", s.tick));
             return Ok(());
         };
         let (id, liq, a0, a1) = minted(&r).ok_or_else(|| Halt::Unresolved("a mint whose receipt names no IncreaseLiquidity".into()))?;
+        self.nft = Some((id, tl, tu));
         self.note("opened", &format!("\"id\":{id},\"tick\":{},\"tick_lower\":{tl},\"tick_upper\":{tu},\"liquidity\":{liq},\"amount0\":{a0},\"amount1\":{a1},\"min0\":{m0},\"min1\":{m1}", s.tick));
         Ok(())
     }
 
-    /// Its liquidity taken out and everything owed collected (one transaction; the NFT kept, empty), the minimums those
-    /// of a price moved `tol`; what came in beyond the principal set against what the counters said it earned.
-    fn close_once(&mut self, why: &str) -> Result<(), Halt> {
-        let Some(pos) = self.held()? else { return Ok(()) };
-        let me = self.me;
-        let s = self.fresh(Some((pos.tl, pos.tu)))?;
-        let inside = s.inside.ok_or("no growth inside read")?;
-        // earned since the manager's checkpoint, as the pool computes it (floored), and what it already owes
-        let earned = |g: &[u8; 32], last: &[u8; 32], owed: u128| small(&times(&sub(g, last), pos.liquidity)).and_then(|e| e.checked_add(owed));
-        let counted = (earned(&inside.0, &pos.last.0, pos.owed.0), earned(&inside.1, &pos.last.1, pos.owed.1));
-        let (m0, m1) = minimums(None, pos.liquidity as f64, s.root, pos.tl, pos.tu, self.tol);
-        let mut calls = Vec::new();
-        if pos.liquidity > 0 {
-            calls.push(data("decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))", &[w_u(pos.id), w_u(pos.liquidity), w_u(m0), w_u(m1), w_u(s.time as u128 + 120)]));
-        }
-        calls.push(data("collect((uint256,address,uint128,uint128))", &[w_u(pos.id), w_a(&me), w_u(u128::MAX), w_u(u128::MAX)]));
-        let Some(r) = self.act("close", Keeper::npm(), multicall(&calls))? else { return Ok(()) };
-        // the principal: the manager's DecreaseLiquidity; what came in: the tokens' own transfers to this key
-        let (dec, transfer, npm) = (topic("DecreaseLiquidity(uint256,uint128,uint256,uint256)"), topic("Transfer(address,address,uint256)"), Keeper::npm());
-        let (p0, p1) = r.logs.iter().find(|(a, t, _)| *a == npm && t.first() == Some(&dec)).and_then(|(_, _, d)| Some((uint_at(d, 1)?, uint_at(d, 2)?))).unwrap_or((0, 0));
+    /// A close's receipt set against what was counted: the principal (the manager's DecreaseLiquidity), what came in
+    /// (the tokens' own transfers to this key), the fees paid beyond the principal beside those counted.
+    fn account(&mut self, r: &Receipt, id: u128, counted: (Option<u128>, Option<u128>), why: &str) {
+        let (dec, transfer, npm, me) = (topic("DecreaseLiquidity(uint256,uint128,uint256,uint256)"), topic("Transfer(address,address,uint256)"), Keeper::npm(), self.me);
+        let (p0, p1) = r.logs.iter().find(|(a, t, _)| *a == npm && t.first() == Some(&dec) && t.get(1) == Some(&w_u(id))).and_then(|(_, _, d)| Some((uint_at(d, 1)?, uint_at(d, 2)?))).unwrap_or((0, 0));
         let came = |token: &[u8; 20]| -> u128 { r.logs.iter().filter(|(a, t, _)| a == token && t.first() == Some(&transfer) && t.get(2) == Some(&w_a(&me))).filter_map(|(_, _, d)| uint_at(d, 0)).sum() };
         let (in0, in1) = (came(&self.pool.t0), came(&self.pool.t1));
         let (f0, f1) = (in0.saturating_sub(p0), in1.saturating_sub(p1));
-        let n = |c: Option<u128>| c.map_or("null".to_string(), |c| c.to_string());
         self.note(
             "closed",
-            &format!("\"why\":\"{why}\",\"id\":{},\"tick\":{},\"principal0\":{p0},\"principal1\":{p1},\"came0\":{in0},\"came1\":{in1},\"fees0_paid\":{f0},\"fees1_paid\":{f1},\"fees0_counted\":{},\"fees1_counted\":{}", pos.id, s.tick, n(counted.0), n(counted.1)),
+            &format!("\"why\":\"{}\",\"id\":{id},\"block\":{},\"principal0\":{p0},\"principal1\":{p1},\"came0\":{in0},\"came1\":{in1},\"fees0_paid\":{f0},\"fees1_paid\":{f1},\"fees0_counted\":{},\"fees1_counted\":{}", clean(why), r.block, opt(counted.0), opt(counted.1)),
         );
         if (Some(f0), Some(f1)) != counted || in0 < p0 || in1 < p1 {
-            self.note("fees_differ", &format!("\"id\":{},\"fees0_paid\":{f0},\"fees0_counted\":{},\"fees1_paid\":{f1},\"fees1_counted\":{}", pos.id, n(counted.0), n(counted.1)));
+            self.note("fees_differ", &format!("\"id\":{id},\"fees0_paid\":{f0},\"fees0_counted\":{},\"fees1_paid\":{f1},\"fees1_counted\":{}", opt(counted.0), opt(counted.1)));
         }
+    }
+
+    /// The book's position let go: empty, closed.
+    fn let_go(&mut self, id: u128) -> Result<(), Halt> {
         self.book.position = None;
+        self.nft = None;
         self.save()?;
+        self.note("let_go", &format!("\"id\":{id}"));
         Ok(())
     }
 
-    /// Where it stands at a snapshot: the wallet's tokens, the position's and what it is owed, at the pool's price, less
-    /// gas; and what holding its first tokens would be worth there. Both in token1 (raw).
-    fn standing(&self, s: &Snap, pos: Option<&Pos>, eth_in1: f64) -> Result<(f64, f64), String> {
-        let price = s.root * s.root;
-        let (mut v0, mut v1) = (self.c.balance(&self.pool.t0, &self.me)? as f64, self.c.balance(&self.pool.t1, &self.me)? as f64);
-        if let Some(p) = pos {
-            let inside = s.inside.ok_or("no growth inside read")?;
-            let (x, y) = amounts(p.liquidity as f64, s.root, p.tl, p.tu);
-            // (a count past 128 bits is no count: none)
-            let f0 = small(&times(&sub(&inside.0, &p.last.0), p.liquidity)).unwrap_or(0) as f64 + p.owed.0 as f64;
-            let f1 = small(&times(&sub(&inside.1, &p.last.1), p.liquidity)).unwrap_or(0) as f64 + p.owed.1 as f64;
-            (v0, v1) = (v0 + x + f0, v1 + y + f1);
+    /// Its liquidity taken out and everything owed collected (one transaction; the NFT kept), the minimums those of a
+    /// price moved `tol`; what came in set against what the counters said it earned; the NFT read again: let go only
+    /// when it is empty (one added to meanwhile is closed again).
+    fn close_once(&mut self, why: &str) -> Result<(), Halt> {
+        let Some((id, tl, tu)) = self.nft else { return Ok(()) };
+        let s = self.fresh(Some((tl, tu)))?;
+        let (pos, ..) = self.position_at(id, Some(s.number))?;
+        if pos.empty() {
+            return self.let_go(id);
         }
-        let held = self.book.begun0 as f64 * price + self.book.begun1 as f64;
-        Ok((v0 * price + v1 - self.book.gas_wei as f64 * eth_in1, held))
+        let counted = pos.due(&s.inside.ok_or("no growth inside read")?);
+        let (m0, m1) = minimums(None, pos.liquidity as f64, s.root, tl, tu, self.tol);
+        let mut calls = Vec::new();
+        if pos.liquidity > 0 {
+            calls.push(data("decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))", &[w_u(id), w_u(pos.liquidity), w_u(m0), w_u(m1), w_u(s.time as u128 + 120)]));
+        }
+        calls.push(data("collect((uint256,address,uint128,uint128))", &[w_u(id), w_a(&self.me), w_u(u128::MAX), w_u(u128::MAX)]));
+        let Some(r) = self.act("close", Keeper::npm(), multicall(&calls), &format!("{}/{}", opt(counted.0), opt(counted.1)))? else { return Ok(()) };
+        self.account(&r, id, counted, why);
+        let (after, ..) = self.position_at(id, None)?;
+        if !after.empty() {
+            return Err(Halt::Refused(format!("NFT {id} is not empty after its close (liquidity {}): closed again", after.liquidity)));
+        }
+        self.let_go(id)
     }
 
-    /// The book read back and its transactions resolved, or a new one begun -- never over a position it does not name.
+    /// Where it stands at a snapshot: the wallet's tokens, the position's and what it would collect, at the pool's
+    /// price, less gas; and what holding its first tokens would be worth there. Both in token1 (raw), read at the
+    /// snapshot's block.
+    fn standing(&self, s: &Snap, pos: Option<&Pos>) -> Result<(f64, f64), String> {
+        let price = s.root * s.root;
+        let at = Some(s.number);
+        let (mut v0, mut v1) = (self.c.balance(&self.pool.t0, &self.me, at)? as f64, self.c.balance(&self.pool.t1, &self.me, at)? as f64);
+        if let Some(p) = pos {
+            let (x, y) = amounts(p.liquidity as f64, s.root, p.tl, p.tu);
+            let (f0, f1) = p.due(&s.inside.ok_or("no growth inside read")?);
+            (v0, v1) = (v0 + x + f0.unwrap_or(0) as f64, v1 + y + f1.unwrap_or(0) as f64);
+        }
+        let held = self.book.begun0 as f64 * price + self.book.begun1 as f64;
+        Ok((v0 * price + v1 - self.book.gas_wei as f64 * self.eth_in1, held))
+    }
+
+    /// A pending transaction settled at a start: in a block and settled (a close's accounting written, with what it
+    /// was counted to bring); its nonce taken by another and itself nowhere for a minute (dropped); or out there (exit 3).
+    fn settle(&mut self, p: Pending) -> Result<(), Halt> {
+        let t = Instant::now();
+        loop {
+            if let Some(r) = self.confirmed(&p.hash)? {
+                self.note("settled", &format!("\"what\":\"{}\",\"tx\":\"0x{}\",\"ok\":{}", clean(&p.what), hex(&p.hash), r.ok));
+                if p.what == "close" && r.ok {
+                    if let Some(id) = self.book.position {
+                        let n = |x: Option<&str>| x.and_then(|v| v.parse::<u128>().ok());
+                        let mut it = p.extra.split('/');
+                        let counted = (n(it.next()), n(it.next()));
+                        self.account(&r, id, counted, "a close settled at a start");
+                    }
+                }
+                return self.settled(&r, &p.hash, &p.what);
+            }
+            let seen = self.c.receipt(&p.hash)?.is_some();
+            if !seen && p.nonce >= self.c.nonce(&self.me, "latest")? {
+                return Err(Halt::Unresolved(format!("{} (0x{}, nonce {}) is not in a block: it may still come (if it never left, take it out of {})", p.what, hex(&p.hash), p.nonce, self.book_path)));
+            }
+            if t.elapsed() > Duration::from_secs(60) {
+                if seen {
+                    return Err(Halt::Unresolved(format!("{} (0x{}) is in a block not settled in a minute", p.what, hex(&p.hash))));
+                }
+                self.note("dropped", &format!("\"what\":\"{}\",\"tx\":\"0x{}\"", clean(&p.what), hex(&p.hash)));
+                self.book.pending.retain(|q| q.hash != p.hash);
+                self.save()?;
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// The book read back and its transactions settled, or a new one begun -- never over a position it does not name,
+    /// nor beside transactions of this key no book names.
     fn start(&mut self, adopt: bool) -> Result<(), Halt> {
+        let mut new = false;
         match std::fs::read_to_string(&self.book_path) {
             Ok(text) => {
-                let b = Book::read(&text).ok_or_else(|| format!("{}: does not read", self.book_path))?;
+                let b = Book::read(&text).ok_or_else(|| format!("{}: not a whole book", self.book_path))?;
                 if (b.chain, b.pool, b.me) != (self.chain, self.pool.addr, self.me) {
                     return Err(format!("{}: another chain's, pool's or key's book", self.book_path).into());
                 }
                 self.book = b;
-                let done = self.c.nonce(&self.me, "latest")?;
-                for (n, h, what) in self.book.pending.clone() {
-                    match self.c.receipt(&h)? {
-                        Some(r) => {
-                            self.book.gas_wei += r.gas * r.price;
-                            if r.ok && what == "mint" {
-                                self.book.position = minted(&r).map(|m| m.0);
-                            }
-                            self.acted_at = self.acted_at.max(r.block);
-                            self.note("resolved", &format!("\"what\":\"{what}\",\"tx\":\"0x{}\",\"ok\":{}", hex(&h), r.ok));
-                        }
-                        // its nonce taken by another: this one will never be in a block
-                        None if n < done => self.note("dropped", &format!("\"what\":\"{what}\",\"tx\":\"0x{}\"", hex(&h))),
-                        None => return Err(Halt::Unresolved(format!("{what} (0x{}, nonce {n}) is not in a block: it may still come (if it never left, take it out of {})", hex(&h), self.book_path))),
-                    }
-                    self.book.pending.retain(|(_, x, _)| *x != h);
-                }
-                self.save()?;
-                if self.book.position.is_none() {
-                    let unbooked = self.ours_unbooked()?;
-                    if let Some(id) = unbooked.iter().max() {
-                        if !adopt {
-                            return Err(Halt::Unresolved(format!("this key holds positions of this pool the book does not name ({unbooked:?}): --adopt takes up the newest")));
-                        }
-                        self.book.position = Some(*id);
-                        self.save()?;
-                        self.note("adopted", &format!("\"id\":{id}"));
-                    }
+                for p in self.book.pending.clone() {
+                    self.settle(p)?;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let unbooked = self.ours_unbooked()?;
-                if !unbooked.is_empty() && !adopt {
-                    return Err(Halt::Unresolved(format!("this key holds positions of this pool no book names ({unbooked:?}): --adopt takes up the newest")));
-                }
-                let s = snapshot(&self.c, &self.pool, None, self.stale)?;
-                let (mut b0, mut b1) = (self.c.balance(&self.pool.t0, &self.me)?, self.c.balance(&self.pool.t1, &self.me)?);
-                let position = unbooked.iter().max().copied();
-                if let Some(id) = position {
-                    // its tokens are of what it began with
-                    let (p, ..) = self.position(id)?;
-                    let (x, y) = amounts(p.liquidity as f64, s.root, p.tl, p.tu);
-                    (b0, b1) = (b0 + x as u128 + p.owed.0, b1 + y as u128 + p.owed.1);
-                    self.note("adopted", &format!("\"id\":{id}"));
-                }
-                self.book = Book { chain: self.chain, pool: self.pool.addr, me: self.me, begun0: b0, begun1: b1, begun_root: s.root, gas_wei: 0, position, pending: Vec::new() };
-                self.save()?;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => new = true,
             Err(e) => return Err(format!("{}: {e}", self.book_path).into()),
+        }
+        let (pending, latest) = (self.c.nonce(&self.me, "pending")?, self.c.nonce(&self.me, "latest")?);
+        if pending > latest {
+            return Err(Halt::Unresolved(format!("this key has {} transaction(s) waiting no book names", pending - latest)));
+        }
+        let live = self.live()?;
+        let unbooked: Vec<u128> = live.iter().copied().filter(|id| Some(*id) != self.book.position).collect();
+        let mut adopted = None;
+        if let Some(id) = unbooked.iter().max() {
+            if !adopt || self.book.position.is_some() {
+                return Err(Halt::Unresolved(format!("this key holds positions of this pool the book does not name ({unbooked:?}){}", if self.book.position.is_none() { ": --adopt takes up the newest" } else { "" })));
+            }
+            adopted = Some(*id);
+            self.book.position = Some(*id);
+            self.note("adopted", &format!("\"id\":{id}"));
+        }
+        if new {
+            let s = snapshot(&self.c, &self.pool, None, self.stale)?;
+            let at = Some(s.number);
+            let (mut b0, mut b1) = (self.c.balance(&self.pool.t0, &self.me, at)?, self.c.balance(&self.pool.t1, &self.me, at)?);
+            if let Some(id) = adopted {
+                // its tokens, and what it would collect, are of what it began with
+                let (p, ..) = self.position_at(id, None)?;
+                let s = snapshot(&self.c, &self.pool, Some((p.tl, p.tu)), self.stale)?;
+                let (p, ..) = self.position_at(id, Some(s.number))?;
+                let (x, y) = amounts(p.liquidity as f64, s.root, p.tl, p.tu);
+                let (f0, f1) = p.due(&s.inside.ok_or("no growth inside read")?);
+                (b0, b1) = (b0 + x as u128 + f0.unwrap_or(0), b1 + y as u128 + f1.unwrap_or(0));
+            }
+            self.book = Book { chain: self.chain, pool: self.pool.addr, me: self.me, begun0: b0, begun1: b1, begun_root: s.root, position: self.book.position, ..Book::default() };
+        }
+        if self.book.begun0 as f64 * self.book.begun_root * self.book.begun_root + self.book.begun1 as f64 <= 0.0 {
+            return Err("nothing to begin with: the wallet holds neither token (a book is begun once it does)".into());
+        }
+        self.save()?;
+        if let Some(id) = self.book.position {
+            let (p, t0, t1, fee) = self.position_at(id, None)?;
+            let owner = addr_at(&self.c.view(&Keeper::npm(), &data("ownerOf(uint256)", &[w_u(id)]), None)?, 0).ok_or("ownerOf does not read")?;
+            if owner != self.me || (t0, t1, fee) != (self.pool.t0, self.pool.t1, self.pool.fee) {
+                return Err(Halt::Unresolved(format!("NFT {id} of the book is not this key's, or not of this pool")));
+            }
+            self.nft = Some((id, p.tl, p.tu));
+            if p.empty() {
+                self.let_go(id)?;
+            }
         }
         Ok(())
     }
 
     /// Block by block: the stop, then the end of the blocks given, then a move.
-    fn watch(&mut self, blocks: u64, after: u32, stop_bp: f64, eth_in1: f64) -> Result<(), Halt> {
-        // the stop is of the size: what was put at risk, at most what it began with
-        let base = (self.book.begun0 as f64 * self.book.begun_root * self.book.begun_root + self.book.begun1 as f64).min(self.size1 as f64).max(1.0);
+    fn watch(&mut self, blocks: u64, after: u32) -> Result<(), Halt> {
+        if self.book.stopped {
+            self.note("stopped", "\"why\":\"the book is stopped (its day stop): what it holds is closed, nothing opened (a new book to trade again)\"");
+            return self.close("the book is stopped");
+        }
         let (mut seen, mut out_for, mut failing) = (0u64, 0u32, 0u32);
         loop {
             let looked = (|| -> Result<Option<(Option<Pos>, Snap, f64, f64)>, String> {
-                let pos = self.held()?;
-                let s = snapshot(&self.c, &self.pool, pos.as_ref().map(|p| (p.tl, p.tu)), self.stale)?;
-                if s.number <= self.last_block || s.number < self.acted_at {
+                let s = snapshot(&self.c, &self.pool, self.nft.map(|n| (n.1, n.2)), self.stale)?;
+                if s.number <= self.last_block || s.number < self.book.acted_at {
                     return Ok(None);
                 }
-                let (worth, held) = self.standing(&s, pos.as_ref(), eth_in1)?;
+                let pos = match self.nft {
+                    Some((id, ..)) => Some(self.position_at(id, Some(s.number))?.0),
+                    None => None,
+                };
+                let (worth, held) = self.standing(&s, pos.as_ref())?;
                 Ok(Some((pos, s, worth, held)))
             })();
             let (pos, s, worth, held) = match looked {
@@ -1062,13 +1250,23 @@ impl Keeper {
             let contiguous = s.number == self.last_block + 1;
             self.last_block = s.number;
             seen += 1;
-            let Some(p) = pos else {
-                self.open()?;
-                if !self.send {
-                    return Ok(());
+            let p = match pos {
+                Some(p) if p.empty() => {
+                    self.let_go(p.id)?;
+                    continue;
                 }
-                out_for = 0;
-                continue;
+                Some(p) => p,
+                None => {
+                    if seen > 1 && seen >= blocks {
+                        return Ok(());
+                    }
+                    self.open()?;
+                    if !self.send || self.book.stopped {
+                        return Ok(());
+                    }
+                    out_for = 0;
+                    continue;
+                }
             };
             let inr = p.tl <= s.tick && s.tick < p.tu;
             out_for = if inr {
@@ -1078,9 +1276,13 @@ impl Keeper {
             } else {
                 1
             };
-            let behind = (held - worth) / base * 1e4;
+            let behind = (held - worth) / self.base() * 1e4;
             self.note("status", &format!("\"block\":{},\"tick\":{},\"in_range\":{inr},\"out_for\":{out_for},\"worth1\":{worth:.0},\"held1\":{held:.0},\"behind_bp\":{behind:.2}", s.number, s.tick));
-            if behind > stop_bp {
+            if behind > self.stop_bp {
+                // stopped in the book before the close leaves: a start after a crash opens nothing
+                self.book.stopped = true;
+                self.save()?;
+                self.note("stopped", &format!("\"why\":\"the day stop\",\"behind_bp\":{behind:.2}"));
                 return self.close("the day stop");
             }
             if seen >= blocks {
@@ -1091,14 +1293,10 @@ impl Keeper {
                 if !self.send {
                     return Ok(());
                 }
-                // the stop again before a new position: the move's own cost counted
-                let s2 = self.fresh(None)?;
-                let (worth, held) = self.standing(&s2, None, eth_in1)?;
-                if (held - worth) / base * 1e4 > stop_bp {
-                    self.note("stopped", "\"why\":\"the day stop, after the move\"");
+                self.open()?;
+                if self.book.stopped {
                     return Ok(());
                 }
-                self.open()?;
                 out_for = 0;
             }
         }
@@ -1106,8 +1304,8 @@ impl Keeper {
 }
 
 /// The signing key, from a regular file this user owns and only it can read: opened once (not through a link), the
-/// opened file's own metadata checked.
-fn key_from(path: &str) -> Result<SecretKey, String> {
+/// opened file's own metadata checked; and its file's identity (device, inode), that nothing else is written over it.
+fn key_from(path: &str) -> Result<(SecretKey, (u64, u64)), String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).map_err(|e| format!("{path}: {e}"))?;
     let m = f.metadata().map_err(|e| format!("{path}: {e}"))?;
@@ -1118,13 +1316,39 @@ fn key_from(path: &str) -> Result<SecretKey, String> {
     }
     let mut text = String::new();
     f.read_to_string(&mut text).map_err(|e| format!("{path}: {e}"))?;
-    unhex::<32>(text.trim().trim_start_matches("0x")).and_then(|k| SecretKey::from_slice(&k).ok()).ok_or_else(|| format!("{path}: not a key"))
+    let key = unhex::<32>(text.trim().trim_start_matches("0x")).and_then(|k| SecretKey::from_slice(&k).ok()).ok_or_else(|| format!("{path}: not a key"))?;
+    Ok((key, (m.dev(), m.ino())))
 }
 
-/// `evm-shard keep --pool 0xPOOL --chain-id N --key FILE --book FILE --rpc ADDR [--state ADDR] [--half-width 150]
-/// [--size 1000] [--max-size 1000] [--tol-bp 30] [--recenter-after 5] [--stop-bp 300] [--eth-in1 X] [--blocks N]
-/// [--log FILE] [--tip-gwei 0.05] [--max-fee-gwei 30] [--max-gas 900000] [--max-tx-eth 0.01] [--stale 60] [--adopt]
-/// [--send]` -- exit 0 done, 2 an error or a step refused, 3 something left out there (said).
+/// The keeper's flags: those that take a value, and the switches.
+const VALUED: [&str; 20] = [
+    "--pool", "--chain-id", "--key", "--book", "--rpc", "--state", "--half-width", "--size", "--max-size", "--tol-bp", "--recenter-after", "--stop-bp", "--eth-in1", "--blocks", "--log", "--tip-gwei", "--max-fee-gwei", "--max-gas", "--max-tx-eth", "--stale",
+];
+const SWITCHES: [&str; 2] = ["--send", "--adopt"];
+
+/// Every flag one the keeper knows; a value flag given once (or always the same), with a value; a switch without one.
+fn flags_ok(a: &Args) -> Result<(), String> {
+    for name in a.names() {
+        if SWITCHES.contains(&name) {
+            if a.all(name).iter().any(|v| !v.is_empty()) {
+                return Err(format!("{name} takes no value: give it, or leave it out"));
+            }
+        } else if VALUED.contains(&name) {
+            let all = a.all(name);
+            if all.iter().any(|v| v.is_empty() || *v != all[0]) {
+                return Err(format!("{name}: one value, given once"));
+            }
+        } else {
+            return Err(format!("{name}: not a flag of keep's (docs/keep.md)"));
+        }
+    }
+    Ok(())
+}
+
+/// `evm-shard keep --pool 0xPOOL --chain-id N --key FILE --book FILE --rpc HOST:PORT [--state HOST:PORT]
+/// [--half-width 150] [--size 1000] [--max-size 1000] [--tol-bp 30] [--recenter-after 5] [--stop-bp 300] [--eth-in1 X]
+/// [--blocks N] [--log FILE] [--tip-gwei 0.05] [--max-fee-gwei 30] [--max-gas 900000] [--max-tx-eth 0.01] [--stale 60]
+/// [--adopt] [--send]` -- exit 0 done, 2 an error or a step refused, 3 something left out there (said).
 pub fn run(a: &Args) {
     std::process::exit(match keep(a) {
         Ok(()) => 0,
@@ -1144,14 +1368,11 @@ pub fn run(a: &Args) {
 }
 
 fn keep(a: &Args) -> Result<(), Halt> {
-    // a switch takes no value: `--send false` is not read as not sending
-    if a.get("--send").is_some_and(|v| !v.is_empty()) || a.get("--adopt").is_some_and(|v| !v.is_empty()) {
-        return Err("--send and --adopt take no value: give them, or leave them out".into());
-    }
+    flags_ok(a)?;
     let number = |k: &str, d: f64| -> Result<f64, String> {
         match a.get(k) {
             None => Ok(d),
-            Some(v) => v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{k} {v}: a number, not below zero")),
+            Some(v) => v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0 && *x < 1e30).ok_or_else(|| format!("{k} {v}: a number, not below zero")),
         }
     };
     let rpc = a.get("--rpc").ok_or("--rpc HOST:PORT: the chain's JSON-RPC (on a fork: the fork)")?.to_string();
@@ -1162,12 +1383,13 @@ fn keep(a: &Args) -> Result<(), Halt> {
     if chain != want {
         return Err(format!("the RPC's chain is {chain}, not {want}").into());
     }
-    let pool = pool_of(&c, unhex::<20>(a.get("--pool").ok_or("--pool 0xPOOL")?.trim_start_matches("0x")).ok_or("--pool: an address")?)?;
-    let key = key_from(a.get("--key").ok_or("--key FILE: the signing key (hex), a file only its owner reads")?)?;
-    let me = crate::keep::address_of(&key);
+    let pool = pool_of(&c, unhex::<20>(a.get("--pool").ok_or("--pool 0xPOOL")?).ok_or("--pool: an address")?)?;
+    let key_path = a.get("--key").ok_or("--key FILE: the signing key (hex), a file only its owner reads")?;
+    let (key, key_id) = key_from(key_path)?;
+    let me = address_of(&key);
     let size1 = raw_of(a.get("--size").unwrap_or("1000"), pool.d1).ok_or("--size: an amount of token1 in whole units (a point allowed)")?;
     let max1 = raw_of(a.get("--max-size").unwrap_or("1000"), pool.d1).ok_or("--max-size: an amount of token1 in whole units")?;
-    let half = a.get("--half-width").map_or(Some(150), |v| v.parse::<i32>().ok()).filter(|h| (1..=200_000).contains(h)).ok_or("--half-width: 1 to 200000 bp")?;
+    let half_bp = a.get("--half-width").map_or(Some(150u32), |v| v.parse().ok()).filter(|h| (1..=5_000).contains(h)).ok_or("--half-width: 1 to 5000 bp")?;
     let tol = number("--tol-bp", 30.0)? / 1e4;
     if !(0.0001..=0.05).contains(&tol) {
         return Err("--tol-bp: 1 to 500".into());
@@ -1177,7 +1399,7 @@ fn keep(a: &Args) -> Result<(), Halt> {
     let blocks = a.get("--blocks").map_or(Some(u64::MAX), |v| v.parse().ok()).filter(|b| *b >= 1).ok_or("--blocks: 1 or more")?;
     let wei = |k: &str, d: f64, unit: f64| -> Result<u128, String> { Ok((number(k, d)? * unit) as u128) };
     let (tip, max_fee, max_tx_wei) = (wei("--tip-gwei", 0.05, 1e9)?, wei("--max-fee-gwei", 30.0, 1e9)?, wei("--max-tx-eth", 0.01, 1e18)?);
-    let max_gas = a.get("--max-gas").map_or(Some(900_000u64), |v| v.parse().ok()).filter(|g| *g >= 21_000).ok_or("--max-gas: 21000 or more")?;
+    let max_gas = a.get("--max-gas").map_or(Some(900_000u64), |v| v.parse().ok()).filter(|g| (21_000..=30_000_000).contains(g)).ok_or("--max-gas: 21000 to 30000000")?;
     let stale = a.get("--stale").map_or(Some(60u64), |v| v.parse().ok()).filter(|s| *s >= 1).ok_or("--stale: seconds, 1 or more")?;
     let send = a.has("--send");
     // what a wei of gas is worth in token1's raw units, for the stop (USDC and ETH at $3,000: 3e-9)
@@ -1185,18 +1407,36 @@ fn keep(a: &Args) -> Result<(), Halt> {
     if send && eth_in1 <= 0.0 {
         return Err("--eth-in1 X: what a wei of gas is worth in token1's raw units (the stop counts gas): needed with --send".into());
     }
-    let log_path = a.get("--log").unwrap_or("keep.log");
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path).map_err(|e| format!("{log_path}: {e}"))?;
     let book_path = a.get("--book").ok_or("--book FILE: what the keeper remembers across starts")?.to_string();
+    let log_path = a.get("--log").unwrap_or("keep.log").to_string();
+    // nothing the keeper writes is the key
+    let lock_path = format!("{book_path}.lock");
+    use std::os::unix::fs::MetadataExt;
+    for p in [&book_path, &log_path, &lock_path] {
+        let same = std::fs::metadata(p).map(|m| (m.dev(), m.ino()) == key_id).unwrap_or(false);
+        if same || p.as_str() == key_path {
+            return Err(format!("{p}: the key's own file").into());
+        }
+    }
+    // one keeper a book, for its whole run
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).map_err(|e| format!("{lock_path}: {e}"))?;
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: the descriptor is the lock file's, open for the call
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!("{lock_path}: another keeper keeps this book").into());
+    }
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| format!("{log_path}: {e}"))?;
     let mut k = Keeper {
         c,
         chain,
         key,
         me,
         pool: pool.clone(),
-        half,
+        half: ticks_for(half_bp),
         size1: size1.min(max1),
         tol,
+        stop_bp,
+        eth_in1,
         send,
         tip,
         max_fee,
@@ -1206,14 +1446,14 @@ fn keep(a: &Args) -> Result<(), Halt> {
         log,
         book: Book::default(),
         book_path,
-        acted_at: 0,
+        nft: None,
         last_block: 0,
     };
-    let mode = if send { "sending" } else { "not sending (no --send)" };
+    let mode = if send { "sending" } else { "not sending (no --send): nothing sent, the book not written" };
     k.note(
         "begun",
         &format!(
-            "\"me\":\"0x{}\",\"chain\":{chain},\"pool\":\"0x{}\",\"token0\":\"0x{}\",\"token1\":\"0x{}\",\"decimals\":[{},{}],\"fee\":{},\"spacing\":{},\"half_width\":{half},\"size1\":{},\"tol_bp\":{},\"stop_bp\":{stop_bp},\"mode\":\"{mode}\"",
+            "\"me\":\"0x{}\",\"chain\":{chain},\"pool\":\"0x{}\",\"token0\":\"0x{}\",\"token1\":\"0x{}\",\"decimals\":[{},{}],\"fee\":{},\"spacing\":{},\"half_width_bp\":{half_bp},\"half_ticks\":{},\"size1\":{},\"tol_bp\":{},\"stop_bp\":{stop_bp},\"mode\":\"{mode}\"",
             hex(&me),
             hex(&pool.addr),
             hex(&pool.t0),
@@ -1222,18 +1462,20 @@ fn keep(a: &Args) -> Result<(), Halt> {
             pool.d1,
             pool.fee,
             pool.spacing,
+            k.half,
             k.size1,
             tol * 1e4
         ),
     );
-    let r = k.start(a.has("--adopt")).and_then(|_| k.approved()).and_then(|_| k.watch(blocks, after, stop_bp, eth_in1));
+    let r = k.start(a.has("--adopt")).and_then(|_| k.watch(blocks, after));
     if r.is_err() {
         if let Some(id) = k.book.position {
             eprintln!("keep: NFT {id} is open: {} names it, and a start takes it up", k.book_path);
         }
     }
-    let (g, n) = (k.book.gas_wei, k.book.position.map_or("null".to_string(), |p| p.to_string()));
-    k.note("ended", &format!("\"gas_wei\":{g},\"position\":{n},\"ok\":{}", r.is_ok()));
+    let (g, n, st) = (k.book.gas_wei, opt(k.book.position), k.book.stopped);
+    k.note("ended", &format!("\"gas_wei\":{g},\"position\":{n},\"stopped\":{st},\"ok\":{}", r.is_ok()));
+    drop(lock);
     r
 }
 
@@ -1286,6 +1528,8 @@ mod tests {
         let mut a = [0u8; 32];
         a[20] = 0x80;
         assert!(ample(&a) && ample(&MAX) && !ample(&w_u(u64::MAX as u128)) && !ample(&a[..31]));
+        // a quantity is hex with its 0x
+        assert_eq!((num_of("\"0x1f\""), num_of("\"1f\""), num_of("0x")), (Some(31), None, None));
     }
 
     #[test]
@@ -1293,6 +1537,8 @@ mod tests {
         assert_eq!(range_of(61_267, 60, 60).unwrap(), (61_200, 61_380));
         assert!(range_of(887_200, 150, 60).is_err() && range_of(-887_200, 150, 60).is_err());
         assert_eq!(range_of(-1, 1, 1).unwrap(), (-2, 1));
+        // 150 bp under a price is 152 ticks (151.1, up); 60 bp is 61 (60.2)
+        assert_eq!((ticks_for(150), ticks_for(60), ticks_for(1)), (152, 61, 2));
         let (x, y) = amounts(1e6, root_at(-700), -600, 600);
         assert!(x > 0.0 && y == 0.0);
         let (x, y) = amounts(1e6, 1.0, -600, 600);
@@ -1309,16 +1555,53 @@ mod tests {
         let (_, w1) = minimums(None, 1e9, root_at(605), -600, 600, 0.003);
         let (_, y) = amounts(1e9, root_at(605), -600, 600);
         assert!((w1 as f64) < y * 0.999 && w1 > 0);
+        // large amounts (18 decimals): the minimum is under the float's amount by more than the float's error
+        let (_, w1) = minimums(None, 1e20, root_at(-59_800), -60_060, -59_880, 0.003);
+        let (_, y) = amounts(1e20, root_at(-59_800), -60_060, -59_880);
+        assert!((w1 as f64) < y * (1.0 - 0.5e-9), "{w1} {y}");
     }
 
     #[test]
-    fn amounts_and_the_book_read_back() {
+    fn the_book_reads_back_whole_or_not_at_all() {
         assert_eq!((raw_of("1000", 6), raw_of("1000.5", 6), raw_of("0.000001", 6)), (Some(1_000_000_000), Some(1_000_500_000), Some(1)));
         assert_eq!((raw_of("1_0", 6), raw_of("NaN", 6), raw_of("-1", 6), raw_of("1.0000001", 6), raw_of("", 6), raw_of("1e3", 6)), (None, None, None, None, None, None));
-        let b = Book { chain: 1, pool: [7; 20], me: [9; 20], begun0: 5, begun1: 1_000_000_000, begun_root: 1.25e-3, gas_wei: 77, position: Some(1_424_396), pending: vec![(3, [0xab; 32], "mint".into())] };
-        assert_eq!(Book::read(&b.text()), Some(b.clone()));
-        let none = Book { position: None, pending: vec![], ..b };
+        let b = Book {
+            chain: 1,
+            pool: [7; 20],
+            me: [9; 20],
+            begun0: 5,
+            begun1: 1_000_000_000,
+            begun_root: 1.25e-3,
+            gas_wei: 77,
+            acted_at: 26_650_388,
+            position: Some(1_424_396),
+            stopped: true,
+            pending: vec![Pending { nonce: 3, hash: [0xab; 32], what: "close".into(), extra: "12/null".into() }],
+        };
+        let text = b.text();
+        assert_eq!(Book::read(&text), Some(b.clone()));
+        let none = Book { position: None, pending: vec![], stopped: false, ..b };
         assert_eq!(Book::read(&none.text()), Some(none));
+        // cut anywhere: no book
+        for cut in [text.len() / 3, text.find("\"pending\":[").unwrap() + 11, text.len() - 4] {
+            assert_eq!(Book::read(&text[..cut]), None, "{}", &text[..cut]);
+        }
         assert_eq!(Book::read("{\"chain\":1}"), None);
+        // written and read back through its file
+        let p = std::env::temp_dir().join(format!("evm-shard-book-{}", std::process::id()));
+        b.save(p.to_str().unwrap()).unwrap();
+        assert_eq!(Book::read(&std::fs::read_to_string(&p).unwrap()), Some(b));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn only_its_own_flags_and_switches_without_values() {
+        let a = |w: &str| Args::of(w.split_whitespace().map(str::to_string));
+        assert!(flags_ok(&a("keep --pool 0x1 --send")).is_ok());
+        assert!(flags_ok(&a("keep --send false")).is_err());
+        assert!(flags_ok(&a("keep --size=10")).is_err());
+        assert!(flags_ok(&a("keep --size 10 --size 20")).is_err());
+        assert!(flags_ok(&a("keep --size 10 --size 10")).is_ok());
+        assert!(flags_ok(&a("keep --size")).is_err());
     }
 }

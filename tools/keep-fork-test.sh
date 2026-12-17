@@ -26,12 +26,13 @@ WBTC=0x2260fac5e5542a773aa44fbcfedf7c193bc2c599
 POOL=0x99ac8ca7087fa4a2a1fb6357269965a2014abc35
 ROUTER=0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45
 SIG='exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))'
+STOP=2000
 cast() { docker run --rm --network host "$IMG" "cast $*"; }
 keeper() {
     ~/bin/rrun --rm --name evm-shard-keep-test --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
         -v "$PWD/src/evm-shard/target/release:/bin-shard:ro" -v "$PWD/out:/out" -w /out rust:1-slim \
         /bin-shard/evm-shard keep --rpc 127.0.0.1:8545 --chain-id 31337 --pool $POOL --key /out/keep-test.key \
-        --half-width 60 --size 1000 --max-size 1000 --recenter-after 3 --stop-bp 2000 --eth-in1 "$ETH_IN1" \
+        --half-width 60 --size 1000 --max-size 1000 --recenter-after 3 --stop-bp "$STOP" --eth-in1 "$ETH_IN1" \
         --log /out/keep-test.log "$@"
 }
 seen() { grep -c "\"event\":\"$1\"" out/keep-test.log || true; }
@@ -57,8 +58,13 @@ BAL0=$(cast call $USDC "'balanceOf(address)(uint256)'" $A0 --rpc-url $RPC | cut 
 ETH_IN1=$(awk "BEGIN { printf \"%.6e\", $BAL0 / 1e18 }")
 echo "the keeper holds $BAL0 raw USDC; a wei of gas is $ETH_IN1 raw USDC"
 printf '%s\n' $K0 > out/keep-test.key && chmod 600 out/keep-test.key
-rm -f out/keep-test.log out/keep-test.book out/keep-test.book.tmp out/keep-test-none.book
+rm -f out/keep-test.log out/keep-test-2b.log out/keep-test.book out/keep-test-none.book out/keep-test-stop.book
 touch out/keep-test.log
+
+# 0. not sending: nothing sent, no book written
+rm -f out/keep-test-dry.book
+keeper --book /out/keep-test-dry.book --blocks 3 > out/keep-test-0.out 2>&1
+[ ! -e out/keep-test-dry.book ] && echo "0. not sending: $(seen would_send) steps said, no book written" || { echo "0. a book was written"; exit 1; }
 
 # 1. open, then killed
 keeper --book /out/keep-test.book --blocks 1000 --send > out/keep-test-1.out 2>&1 &
@@ -79,6 +85,15 @@ keeper --book /out/keep-test.book --blocks 45 --send > out/keep-test-2.out 2>&1 
 KEEP=$!
 until_seen status $((n + 3)) 60
 echo "   with its book: watching NFT $(grep -o '"position":"[0-9]*"' out/keep-test.book), opened $(seen opened) time(s) so far"
+set +e
+~/bin/rrun --rm --name evm-shard-keep-test-2 --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$PWD/src/evm-shard/target/release:/bin-shard:ro" -v "$PWD/out:/out" -w /out rust:1-slim \
+    /bin-shard/evm-shard keep --rpc 127.0.0.1:8545 --chain-id 31337 --pool $POOL --key /out/keep-test.key \
+    --eth-in1 "$ETH_IN1" --log /out/keep-test-2b.log --book /out/keep-test.book --blocks 3 --send > out/keep-test-2b.out 2>&1
+code=$?
+set -e
+echo "   a second keeper on the same book: exit $code -- $(grep -h 'another keeper' out/keep-test-2b.out | head -1)"
+[ "$code" -eq 2 ] || { cat out/keep-test-2b.out; exit 1; }
 
 # 3. pushed out of its range: 1,500 ETH into USDC, then that USDC into WBTC through this pool (WBTC's price up)
 cast send $ROUTER "'$SIG'" "'($WETH,$USDC,500,$A1,1500000000000000000000,0,0)'" --value 1500ether --private-key $K1 --rpc-url $RPC >/dev/null
@@ -92,6 +107,13 @@ cast send $WBTC "'approve(address,uint256)'" $ROUTER 200000 --private-key $K1 --
 cast send $ROUTER "'$SIG'" "'($WBTC,$USDC,3000,$A1,200000,0,0)'" --private-key $K1 --rpc-url $RPC >/dev/null
 echo "   swapped back 0.002 WBTC"
 wait $KEEP || true
+
+# 4. its day stop: a new book, a stop of 0 bp (the open's own swap fee and gas pass it); then the same book again
+STOP=0
+keeper --book /out/keep-test-stop.book --blocks 30 --send > out/keep-test-4.out 2>&1 || true
+o=$(seen opened)
+keeper --book /out/keep-test-stop.book --blocks 30 --send > out/keep-test-4b.out 2>&1 || true
+echo "4. the stop: book $(cat out/keep-test-stop.book | grep -o '"stopped":[a-z]*'); started again: opened $(seen opened) (was $o)"
 
 echo "--- the keeper's log, statuses left out"
 grep -v '"status"' out/keep-test.log
@@ -108,5 +130,7 @@ for c in closed:
     print(f"  close of {c['id']} ({c['why']}): paid {c['fees0_paid']}/{c['fees1_paid']}, "
           f"counted {c['fees0_counted']}/{c['fees1_counted']}: {'EQUAL' if same else 'DIFFER'}")
 book = json.load(open("out/keep-test.book"))
-print("book at the end: position", book["position"], "pending", book["pending"])
+print("book at the end: position", book["position"], "pending", book["pending"], "acted_at", book["acted_at"])
+stop = json.load(open("out/keep-test-stop.book"))
+print("the stop's book:", "stopped", stop["stopped"], "position", stop["position"], "pending", stop["pending"])
 EOF

@@ -52,6 +52,11 @@ impl Args {
         self.flags.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str()).collect()
     }
 
+    /// The names of the flags given, in order (a name given twice is here twice).
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.flags.iter().map(|(n, _)| n.as_str())
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.flags.iter().any(|(n, _)| n == name)
     }
