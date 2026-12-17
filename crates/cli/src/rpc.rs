@@ -375,8 +375,11 @@ pub(crate) fn elements(list: &str) -> Vec<&str> {
 /// One question at a door: the result as written, or the error's words. `params`: each as JSON.
 pub fn call(addr: &str, method: &str, params: &[String]) -> Result<String, String> {
     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
-    let mut s = TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
+    // bounded at every step: the connection, the request, and each read of the answer
+    let to = std::net::ToSocketAddrs::to_socket_addrs(addr).map_err(|e| format!("{addr}: {e}"))?.next().ok_or_else(|| format!("{addr}: no address"))?;
+    let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(10)).map_err(|e| format!("{addr}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(20)));
     s.write_all(format!("POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
     let (answer, _) = body_of(&mut s, &mut Vec::new(), MAX_ANSWER).ok_or_else(|| format!("{addr}: no answer"))?;
     match member(&answer, "result") {

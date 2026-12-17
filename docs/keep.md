@@ -121,6 +121,9 @@ The keeper also stops with exit 3:
 - **Head age:** the head is read just before signing. It may be no older than `--stale` seconds.
 - **Unsettled transactions:** one not settled within 5 minutes stops the keeper with exit 3. It stays in the book. A
   timeout is never read as a cancel.
+- **The book's own changes** are made on a copy, written, and only then taken as the book. A write that fails before a
+  send means nothing was sent. One that fails after a send is unresolved (exit 3).
+- **The nonce** the book expects is kept in the book. A start whose key's nonce is not that one stops with exit 3.
 - **Exit codes:** 0 done; 2 an error or a step refused three times; 3 something left out there, which the message
   names. When a position stays open, the message gives its NFT. The next start takes it up.
 - **The key:** a hex file, opened once without following a link. The opened file must be a regular file owned by this
@@ -142,6 +145,19 @@ well-known test keys. Nothing signed there is valid on mainnet.
 
 Each close's fees paid matched its counted fees exactly (2026-12-17): the move 1,243,953 raw USDC, the end 1 raw WBTC,
 the stop 0.
+
+## Known limits (Codex pass 4, left for the live step)
+
+- **Floats, not the pool's integers.** Amounts and minimums are computed with float tick roots, then taken down by margins
+  (1e-9, four Q64.96 units at the liquidity, one unit). This holds near ordinary ticks. At extreme ticks (|tick| near
+  600,000 and beyond), the manager's intermediate integer rounding can still make a mint's minimum unreachable, and the
+  stop's valuation can be off by a unit of a tiny position. The fix is the pool's own `TickMath` and amount-delta
+  integers.
+- **A close's residual after a crash.** Liquidity someone adds to the NFT between the keeper's reading and its close is
+  closed again on the spot. After a crash at that moment, a start watches the residual as an ordinary position instead.
+- **The node's read timeouts are per read** (20 s), not one deadline for a whole answer.
+- **A pending transaction whose nonce another took** is never dropped by the keeper. It stops with exit 3 and says so;
+  a person takes it out of the book.
 
 ## Not yet: needed before it sends on mainnet
 
