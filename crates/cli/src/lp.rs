@@ -407,6 +407,8 @@ struct Book {
     /// receipts not had): since this reader began.
     by_swaps: u64,
     without_swaps: u64,
+    /// Whether this reader reads the receipts (`--receipts`): fees by swaps.
+    receipts: bool,
     infos: HashMap<String, Info>,
     last: HashMap<String, Last>,
     /// Each position's centre (a root), by pool.
@@ -1237,7 +1239,7 @@ fn board(b: &Book, size_usd: f64) -> String {
         let liquidity_usd_1pct = u1.map_or(f64::NAN, |u| worth(root, 100.0) * l.liquidity as f64 * u);
         // volume is the fees over the rate the liquidity keeps: not known where that rate is not (no fee, or a fee
         // its hooks set swap by swap)
-        let volume_known = b.by_swaps > 0 || (l.lp_fee > 0 && !(info.v4 && info.fee & 0x80_0000 != 0));
+        let volume_known = b.receipts || (l.lp_fee > 0 && !(info.v4 && info.fee & 0x80_0000 != 0));
         let continuous = |from: u64| b.rebased.get(k).is_none_or(|t| *t < from);
         let said = |w: &Window, from: u64| -> (String, f64) {
             let seconds = b.followed(k, from);
@@ -1376,7 +1378,7 @@ fn board(b: &Book, size_usd: f64) -> String {
         n(size_usd),
         // a position's fees: the part of each swap's move inside it (cochain's receipts); a block without them, the
         // part of the move from its first price to its last
-        if b.by_swaps > 0 { "swaps" } else { "block prices" },
+        if b.receipts { "swaps" } else { "block prices" },
         b.by_swaps,
         b.without_swaps,
         off.join(","),
@@ -1505,6 +1507,7 @@ pub fn run(a: &Args) {
     let (mut lost, mut describe_again) = (0u64, false);
     // blocks read whole from the node's ring, waiting for their swaps (in order; the first waits RECEIPTS_WAIT at most)
     let mut queue: VecDeque<(rec::Block, Vec<rec::Pool>, bool, Instant)> = VecDeque::new();
+    b.receipts = feed.is_some();
     let mut watched = (0u64, 0u64);
     loop {
         match ring.poll() {
