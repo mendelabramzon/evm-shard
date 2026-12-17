@@ -737,14 +737,19 @@ impl Book {
 
     /// The seconds of a window (from `from`) that a pool was followed for: the time covered since it came in.
     fn followed(&self, key: &str, from: u64) -> f64 {
-        let born = self.born.get(key).copied().unwrap_or(0);
+        let born = self.born.get(key).copied().unwrap_or(0) as f64;
         self.cover
             .range(from..)
             .map(|(h, s)| {
-                if born <= *h {
+                // an hour's cover is taken as one stretch running to its end -- the hour going on, to now -- as a start
+                // or a pool's first sight makes it: only the part before the pool was first seen is not its own (a
+                // reader begun at 10:38 covered 22 minutes of the hour, all of them its pools')
+                let end = if *h == self.hour { self.time.max(*h) } else { h + 3600 } as f64;
+                let first = (end - s).max(*h as f64);
+                if born <= first {
                     *s
-                } else if born < h + 3600 {
-                    s * ((h + 3600 - born) as f64 / 3600.0)
+                } else if born < end {
+                    s * (end - born) / (end - first).max(1.0)
                 } else {
                     0.0
                 }
@@ -1911,6 +1916,16 @@ mod tests {
         b.born.insert(key.into(), t + 22 * 3600 + 1800);
         assert_eq!(b.followed(key, t), 3600.0);
         assert_eq!(b.followed("0xnone", t), 23.0 * 3600.0 + 1800.0);
+        // a reader begun at 38 minutes past: the hour's 22 minutes covered are all its pools' (seen first then)
+        let mut b = book(key);
+        (b.hour, b.time) = (t + 3600, t + 3600 + 600);
+        b.cover.insert(t, 1320.0);
+        b.cover.insert(t + 3600, 600.0);
+        b.born.insert(key.into(), t + 2280);
+        assert_eq!(b.followed(key, t), 1920.0);
+        // a pool first seen 10 minutes after that: the hour's last 12 minutes are its own
+        b.born.insert(key.into(), t + 2880);
+        assert_eq!(b.followed(key, t), 720.0 + 600.0);
     }
 
     #[test]
