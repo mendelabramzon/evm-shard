@@ -46,7 +46,7 @@ side. The lower side is the farther one in ticks: 150 bp is 152 ticks.
 2. The pool is read again.
 3. The position is minted with at most `--size` of token1, valued at the price. `--size` is capped at `--max-size`.
    - The minimums are what the desired amounts would take at a price `--tol-bp` higher (token0) or lower (token1).
-     They are then taken down by 1e-9 and one unit, because a float of a tick's root is not the pool's integer one.
+     They are then taken down by 1e-9, by four units of the pool's Q64.96 roots at that liquidity, and by one unit, because a float of a tick's root is not the pool's integer one. Both minimums must be at least one unit, so a mint of one token only reverts.
    - A swap whose floor would round to zero is refused, and so is a mint that would lack either token.
 
 **Move.** If the price is out of range for `--recenter-after` blocks in a row, the keeper closes the position, checks the
@@ -103,7 +103,7 @@ On start, the keeper first settles the book's pending transactions:
 - one still out there stops the keeper with exit 3. If it never left, remove it from the book.
 
 The keeper also stops with exit 3:
-- if the key has transactions waiting in the pool that no book names;
+- if the key has transactions waiting in the pool that no book names. Before every signature the key's nonce must also be the one the book expects; any other means a transaction no book names, and the keeper stops with exit 3;
 - if the key holds a live position in this pool that the book does not name. `--adopt` takes up the newest such position
   when the book names none. With no book, its tokens and what it would collect count as part of the starting tokens;
 - if the key holds more than 200 of the manager's NFTs, since they would not all be looked at.
@@ -112,8 +112,12 @@ The keeper also stops with exit 3:
 
 - **Gas:** the base fee may not exceed `--max-fee-gwei`. The cap is `min(2 × base + tip, --max-fee-gwei)`. The gas
   estimate may not exceed `--max-gas`. Gas limit × fee cap may not exceed `--max-tx-eth`.
-- **ETH for the way out:** a transaction other than a close is sent only if the wallet holds ETH for it and also for a
-  close at `--max-tx-eth`.
+- **ETH for the way out:** every transaction needs ETH for its own worst cost. One other than a close also needs a
+  close's worth at `--max-tx-eth` left over.
+- **A node's refusal:** if the node answers a send with an error, the transaction never left, so it comes out of the
+  book. "Already known" counts as sent. If the node does not answer, the transaction is unresolved (exit 3).
+- **Files:** the key, the book, the log and the lock must be four different files, by name and by the file a name points
+  to.
 - **Head age:** the head is read just before signing. It may be no older than `--stale` seconds.
 - **Unsettled transactions:** one not settled within 5 minutes stops the keeper with exit 3. It stays in the book. A
   timeout is never read as a cancel.

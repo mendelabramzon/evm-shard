@@ -4,7 +4,8 @@
 
 pub struct Args {
     pub cmd: String,
-    flags: Vec<(String, String)>,
+    /// Each flag: its name, its value (empty for a switch), and whether a value was given (an empty one too).
+    flags: Vec<(String, String, bool)>,
 }
 
 impl Args {
@@ -35,30 +36,35 @@ impl Args {
             if !w.starts_with("--") {
                 crate::die(&format!("'{w}': a flag begins with --"));
             }
-            let value = match words.peek() {
-                Some(v) if !v.starts_with("--") => words.next().unwrap(),
-                _ => String::new(),
+            let (value, given) = match words.peek() {
+                Some(v) if !v.starts_with("--") => (words.next().unwrap(), true),
+                _ => (String::new(), false),
             };
-            flags.push((w, value));
+            flags.push((w, value, given));
         }
         Args { cmd, flags }
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.flags.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+        self.flags.iter().rev().find(|(n, ..)| n == name).map(|(_, v, _)| v.as_str())
     }
 
     pub fn all(&self, name: &str) -> Vec<&str> {
-        self.flags.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str()).collect()
+        self.flags.iter().filter(|(n, ..)| n == name).map(|(_, v, _)| v.as_str()).collect()
     }
 
     /// The names of the flags given, in order (a name given twice is here twice).
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.flags.iter().map(|(n, _)| n.as_str())
+        self.flags.iter().map(|(n, ..)| n.as_str())
+    }
+
+    /// Whether a value was given to the flag anywhere (an empty word is a value given: `--send ""` is not a switch).
+    pub fn valued(&self, name: &str) -> bool {
+        self.flags.iter().any(|(n, _, given)| n == name && *given)
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.flags.iter().any(|(n, _)| n == name)
+        self.flags.iter().any(|(n, ..)| n == name)
     }
 
     pub fn num(&self, name: &str, default: u64) -> u64 {
