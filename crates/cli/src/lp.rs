@@ -38,6 +38,7 @@ use crate::args::Args;
 use crate::hex::{hex, unhex};
 use crate::pools::{after, v4_state};
 use crate::rpc::{call, elements, member};
+use crate::swaps::{Feed, PoolBlock, Said, Swap};
 use crate::uni::{root_price, sub, x128};
 use shard_base::rec::shard as rec;
 use shard_base::ring::{Poll, Reader};
@@ -48,6 +49,8 @@ use std::time::{Duration, Instant};
 
 /// The half-widths of the positions weighed, in basis points (0: the whole range).
 const BANDS: [f64; 8] = [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 0.0];
+/// How long a block waits for its receipts (cochain has them a second or two after the node has the block).
+const RECEIPTS_WAIT: Duration = Duration::from_secs(30);
 const NB: usize = BANDS.len();
 /// Gas a position's move takes (its liquidity taken out, its fees collected, put in again elsewhere): an estimate.
 const GAS_PER_MOVE: f64 = 450_000.0;
@@ -214,6 +217,52 @@ fn kept_rate(lp_fee: u32, protocol_fee: u32, v4: bool, zero_for_one: bool) -> f6
     }
 }
 
+/// What a pool's liquidity keeps of a swap's gross amount in, and the swap's whole fee, both as fractions: v4 -- of a
+/// swap whose whole fee was `total` (its event's, the protocol's part in it; none: the pool's static fee) -- the whole
+/// less the protocol's p; v3 its fee less the protocol's 1/n.
+fn kept_of(total: Option<u32>, lp_fee: u32, protocol_fee: u32, v4: bool, zero_for_one: bool) -> (f64, f64) {
+    if v4 {
+        let p = (if zero_for_one { protocol_fee & 0xfff } else { protocol_fee >> 12 }) as u64;
+        let l = lp_fee as u64;
+        let total = total.map_or(p + l - p * l / 1_000_000, |t| t as u64);
+        (total.saturating_sub(p) as f64 / 1e6, total as f64 / 1e6)
+    } else {
+        (kept_rate(lp_fee, protocol_fee, false, zero_for_one), lp_fee as f64 / 1e6)
+    }
+}
+
+/// A key's hash, folded: what tells one set of pools from another.
+pub(crate) fn fingerprint(key: &str) -> u64 {
+    let h = shard_base::keccak::keccak256(key.as_bytes());
+    u64::from_le_bytes(h[..8].try_into().unwrap())
+}
+
+/// A move of the price's root within a block (one swap's, or the block's first price to its last), with what a unit
+/// of liquidity in its way keeps of its net amount in.
+struct Leg {
+    from: f64,
+    to: f64,
+    keep: f64,
+}
+
+/// What a unit of liquidity in [lo, hi] (roots of the price) was paid along `legs`: token0 and token1 raw, and the
+/// token0 valued in token1 at the price it was paid at. Within a band the liquidity is constant, and a move of the root
+/// from a to b takes L*(b-a) of token1 in (up) or L*(1/b-1/a) of token0 (down), which at the leg's own price (a*b) is
+/// L*(a-b) of token1. Only the part of each move inside the band counts.
+fn paid_by(legs: &[Leg], lo: f64, hi: f64) -> (f64, f64, f64) {
+    let (mut t0, mut t1, mut v0) = (0.0, 0.0, 0.0);
+    for l in legs {
+        let (a, b) = (l.from.clamp(lo, hi), l.to.clamp(lo, hi));
+        if b > a {
+            t1 += (b - a) * l.keep;
+        } else if a > b && b > 0.0 {
+            t0 += (1.0 / b - 1.0 / a) * l.keep;
+            v0 += (a - b) * l.keep;
+        }
+    }
+    (t0, t1, v0)
+}
+
 impl Hour {
     fn open(start: u64, last: &Last) -> Hour {
         let r = last.root();
@@ -354,6 +403,10 @@ fn hour_of(t: u64) -> u64 {
 /// Everything the reader keeps.
 #[derive(Default)]
 struct Book {
+    /// Pool-blocks credited by their swaps (cochain's receipts), and by the block's first and last price alone (the
+    /// receipts not had): since this reader began.
+    by_swaps: u64,
+    without_swaps: u64,
     infos: HashMap<String, Info>,
     last: HashMap<String, Last>,
     /// Each position's centre (a root), by pool.
@@ -398,7 +451,7 @@ impl Book {
     /// A pool's words after a block (or as the door says them now): what it earned since its last, and what its
     /// positions did, into the hour kept open -- or, not `credit`ed, begun from. Words older than those held are
     /// passed over (a pool begun from the door's newer words while older blocks are still read).
-    fn take(&mut self, key: &str, new: Last, credit: bool, base_fee: u64) {
+    fn take(&mut self, key: &str, new: Last, credit: bool, base_fee: u64, swaps: Option<(&[Swap], (bool, bool))>) {
         let Some(last) = self.last.get(key).cloned() else {
             self.born.entry(key.to_string()).or_insert(new.time);
             self.centers.insert(key.to_string(), [new.root(); NB]);
@@ -434,6 +487,59 @@ impl Book {
         let value1 = f1 + f0 * r0 * r1;
         let dln = 2.0 * (r1 / r0).ln();
         let lvr1 = mid * dln * dln / 4.0;
+        // the block's path: each swap's move, from where the last one left the price, with what a unit of liquidity in
+        // its way keeps of its net amount in (its own fee; its direction by what went in) -- or, the swaps not had, the
+        // block's first price to its last (what is sure to have been paid: less than was, where the price went to and
+        // fro). A swap with nothing in moved the price through liquidity nobody had: it paid nobody.
+        // A counter that fell (a block taken back): what it had been credited is not known here, so the block that
+        // replaced it is not credited either (the two about even); its loss and moves, by its prices, still count
+        let fell = f0 < 0.0 || f1 < 0.0;
+        // (receipts that name no swap of a pool whose price moved are not the block's: as if not had)
+        let swaps = swaps.filter(|(sw, _)| !sw.is_empty() || r0 == r1);
+        let mut legs: Vec<Leg> = Vec::new();
+        let (mut sw_fee0, mut sw_fee1, mut sw_vol0, mut sw_vol1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let by_swaps = swaps.is_some() && !fell;
+        let mut paid = (false, false);
+        // a fee its hooks set swap by swap: without the swaps, what was paid where is not known at all
+        let dynamic = v4 && info.is_some_and(|i| i.fee & 0x80_0000 != 0);
+        match swaps {
+            Some((sw, p)) if !fell => {
+                paid = p;
+                let mut s = r0;
+                for x in sw {
+                    let s1 = root_price(&x.sqrt);
+                    if s1 <= 0.0 {
+                        continue;
+                    }
+                    let (i0, i1) = x.amounts_in(v4);
+                    if let Some(zfo) = x.zero_for_one(v4) {
+                        let (kept, total) = kept_of(x.fee, last.lp_fee, last.protocol_fee, v4, zfo);
+                        if total < 1.0 {
+                            legs.push(Leg { from: s, to: s1, keep: kept / (1.0 - total) });
+                        }
+                        (sw_fee0, sw_fee1, sw_vol0, sw_vol1) = (sw_fee0 + i0 * kept, sw_fee1 + i1 * kept, sw_vol0 + i0, sw_vol1 + i1);
+                    }
+                    s = s1;
+                }
+            }
+            _ if !fell && !dynamic => {
+                let zfo = r1 < r0;
+                let (kept, total) = kept_of(None, last.lp_fee, last.protocol_fee, v4, zfo);
+                if total < 1.0 && r0 != r1 {
+                    legs.push(Leg { from: r0, to: r1, keep: kept / (1.0 - total) });
+                }
+            }
+            _ => {}
+        }
+        // what the counters grew by that no swap paid -- a flash loan's fee, a donation (said by the receipts) -- is
+        // paid to the liquidity at the price: to a position holding it at the block's end. Each token apart, raw
+        let (all0, all1, _) = paid_by(&legs, 0.0, f64::INFINITY);
+        let unpaid = if by_swaps { (if paid.0 { (f0 - all0).max(0.0) } else { 0.0 }, if paid.1 { (f1 - all1).max(0.0) } else { 0.0 }) } else { (0.0, 0.0) };
+        if by_swaps {
+            self.by_swaps += 1;
+        } else if !fell {
+            self.without_swaps += 1;
+        }
         if h.records == 0 {
             h.first_block = new.block;
         }
@@ -449,15 +555,20 @@ impl Book {
         h.root_low = h.root_low.min(r1);
         h.l_last = new.liquidity;
         h.l_sum += new.liquidity as f64;
-        let l = last.liquidity as f64;
-        h.fees0 += f0 * l;
-        h.fees1 += f1 * l;
-        let (k0, k1) = (kept_rate(last.lp_fee, last.protocol_fee, v4, true), kept_rate(last.lp_fee, last.protocol_fee, v4, false));
-        if k0 > 0.0 {
-            h.vol0 += f0 * l / k0;
-        }
-        if k1 > 0.0 {
-            h.vol1 += f1 * l / k1;
+        if by_swaps {
+            // the pool's own: each swap's amount in, and its liquidity's part of it
+            (h.fees0, h.fees1, h.vol0, h.vol1) = (h.fees0 + sw_fee0, h.fees1 + sw_fee1, h.vol0 + sw_vol0, h.vol1 + sw_vol1);
+        } else if !fell {
+            let l = last.liquidity as f64;
+            h.fees0 += f0 * l;
+            h.fees1 += f1 * l;
+            let (k0, k1) = (kept_rate(last.lp_fee, last.protocol_fee, v4, true), kept_rate(last.lp_fee, last.protocol_fee, v4, false));
+            if k0 > 0.0 {
+                h.vol0 += f0 * l / k0;
+            }
+            if k1 > 0.0 {
+                h.vol1 += f1 * l / k1;
+            }
         }
         h.lp_fee = new.lp_fee;
         h.protocol_fee = new.protocol_fee;
@@ -483,16 +594,29 @@ impl Book {
                 centers[i] = r0;
             }
             let c = centers[i];
+            let v = worth(c, *bp);
+            // what it earned in the block: each leg's part inside it, each token never more than its counter grew by
+            // (what any unit of liquidity anywhere was paid), and what no swap paid if it held the price at the end
+            let earned = if fell {
+                0.0
+            } else {
+                let r = (1.0 + bp / 1e4).sqrt();
+                // (token0 valued in token1 at each leg's own price; what no swap paid, at the block's last)
+                let (mut t0, mut t1, mut v0) = paid_by(&legs, c / r, c * r);
+                if within(r1, c, *bp) {
+                    (t0, t1, v0) = (t0 + unpaid.0, t1 + unpaid.1, v0 + unpaid.0 * r1 * r1);
+                }
+                let cap = |t: f64, f: f64| if t > 0.0 { (f.max(0.0) * (1.0 + 1e-6) / t).min(1.0) } else { 1.0 };
+                t1 * cap(t1, f1) + v0 * cap(t0, f0)
+            };
+            b.fee += earned / v;
             if within(r0, c, *bp) && within(r1, c, *bp) {
-                let v = worth(c, *bp);
-                b.fee += value1 / v;
                 b.lvr += lvr1 / v;
                 b.inside += 1;
             } else {
                 // left above: all token1, paid in (one for zero); below: all token0
                 let up = r1 > c;
-                // the part of the move inside it before it left: its loss counted (the block's fees, not to be told
-                // apart, are not)
+                // the part of the move inside it before it left: its loss counted (its fees there are in `earned`)
                 if within(r0, c, *bp) {
                     let r = (1.0 + bp / 1e4).sqrt();
                     let edge = if up { c * r } else { c / r };
@@ -748,7 +872,7 @@ pub(crate) fn ask_pools(door: &str) -> Result<(u64, [u8; 32], u64, Vec<(Info, La
 fn describe_pools(b: &mut Book, pools: Vec<(Info, Last)>) {
     for (info, last) in pools {
         if !b.last.contains_key(&info.key) {
-            b.take(&info.key, last, false, 0);
+            b.take(&info.key, last, false, 0, None);
         }
         b.infos.insert(info.key.clone(), info);
     }
@@ -797,7 +921,7 @@ fn resync(b: &mut Book, door: &str, why: &str) -> bool {
     for (info, last) in pools {
         let key = info.key.clone();
         b.infos.insert(key.clone(), info);
-        b.take(&key, last, short, base_fee);
+        b.take(&key, last, short, base_fee, None);
     }
     if !short {
         b.recenter();
@@ -1108,7 +1232,7 @@ fn board(b: &Book, size_usd: f64) -> String {
         let liquidity_usd_1pct = u1.map_or(f64::NAN, |u| worth(root, 100.0) * l.liquidity as f64 * u);
         // volume is the fees over the rate the liquidity keeps: not known where that rate is not (no fee, or a fee
         // its hooks set swap by swap)
-        let volume_known = l.lp_fee > 0 && !(info.v4 && info.fee & 0x80_0000 != 0);
+        let volume_known = b.by_swaps > 0 || (l.lp_fee > 0 && !(info.v4 && info.fee & 0x80_0000 != 0));
         let continuous = |from: u64| b.rebased.get(k).is_none_or(|t| *t < from);
         let said = |w: &Window, from: u64| -> (String, f64) {
             let seconds = b.followed(k, from);
@@ -1233,7 +1357,7 @@ fn board(b: &Book, size_usd: f64) -> String {
         })
         .collect();
     format!(
-        "{{\"at\":{},\"block\":{},\"hash\":\"0x{}\",\"since\":{},\"window_h\":{},\"hour_h\":{},\"eth_usd\":{},\"btc_usd\":{},\"base_fee_gwei\":{},\"gas_per_move\":{GAS_PER_MOVE},\"move_usd\":{},\"size_usd\":{},\"priced_off_peg\":[{}],\"pools\":[{}]}}",
+        "{{\"at\":{},\"block\":{},\"hash\":\"0x{}\",\"since\":{},\"window_h\":{},\"hour_h\":{},\"eth_usd\":{},\"btc_usd\":{},\"base_fee_gwei\":{},\"gas_per_move\":{GAS_PER_MOVE},\"move_usd\":{},\"size_usd\":{},\"fees_from\":\"{}\",\"pool_blocks_by_swaps\":{},\"pool_blocks_without_swaps\":{},\"priced_off_peg\":[{}],\"pools\":[{}]}}",
         b.time,
         b.block,
         hex(&b.hash),
@@ -1245,6 +1369,11 @@ fn board(b: &Book, size_usd: f64) -> String {
         if b.base_fee > 0 { n(b.base_fee as f64 / 1e9) } else { "null".to_string() },
         n(move_usd),
         n(size_usd),
+        // a position's fees: the part of each swap's move inside it (cochain's receipts); a block without them, the
+        // part of the move from its first price to its last
+        if b.by_swaps > 0 { "swaps" } else { "block prices" },
+        b.by_swaps,
+        b.without_swaps,
         off.join(","),
         rows.iter().map(|r| r.json.as_str()).collect::<Vec<_>>().join(",")
     )
@@ -1259,7 +1388,7 @@ fn words(p: &rec::Pool, blk: &rec::Block) -> Last {
 /// none of them was missed): taken where it starts from the reader's state, else the door asked. A block whose
 /// records list every pool (the first after a writer began) says which pools its writer holds: one it does not is let
 /// go; one new to the reader is begun from its words there.
-fn on_block(b: &mut Book, blk: &rec::Block, mine: Vec<rec::Pool>, whole: bool, door: &str) {
+fn on_block(b: &mut Book, blk: &rec::Block, mine: Vec<rec::Pool>, whole: bool, door: &str, swaps: Option<&HashMap<String, PoolBlock>>) {
     if whole && (blk.base_number, blk.base_hash) == (b.block, b.hash) {
         // (a block of another branch may carry an earlier time: the reader's time does not go back)
         let dt = blk.time.saturating_sub(b.time);
@@ -1286,7 +1415,15 @@ fn on_block(b: &mut Book, blk: &rec::Block, mine: Vec<rec::Pool>, whole: bool, d
                 // a pool the door has not described yet: what it is is asked of the door again; its words kept now
                 b.infos.insert(key.clone(), Info { key: key.clone(), name: key.clone(), v4: p.id != [0; 32], holder: p.holder, id: p.id, fee: p.lp_fee, spacing: None, t0: None, t1: None, proved: false });
             }
-            b.take(&key, words(&p, blk), !long, blk.base_fee);
+            // (a whole block's receipts that name no event of a pool: it had none; an event that does not read, or its
+            // protocol fee set anew within the block: its swaps not taken)
+            let sw = match swaps.map(|m| m.get(&key)) {
+                None => None,
+                Some(None) => Some((&[][..], (false, false))),
+                Some(Some(pb)) if pb.bad || pb.fee_set => None,
+                Some(Some(pb)) => Some((pb.swaps.as_slice(), pb.paid)),
+            };
+            b.take(&key, words(&p, blk), !long, blk.base_fee, sw);
         }
         if long {
             b.recenter();
@@ -1309,6 +1446,10 @@ pub fn run(a: &Args) {
     let out = std::path::PathBuf::from(a.get("--out").unwrap_or_else(|| crate::die("--out DIR: where the hours and the checkpoint are kept")));
     let (size_usd, board_every) = (a.num("--size-usd", 1000) as f64, Duration::from_secs(a.num("--board-every", 60).clamp(1, 86_400)));
     let status = a.get("--status").map(str::to_string);
+    // cochain's receipts (every receipt of a block, checked against its header): each block's swaps, so that a
+    // position is credited with the part of each swap's move inside it. Without them, a block's first and last price
+    let manager: [u8; 20] = unhex(crate::pools::V4_POOL_MANAGER).unwrap_or([0; 20]);
+    let mut feed = a.get("--receipts").map(|path| Feed::open(path, manager).unwrap_or_else(|e| crate::die(&format!("{path}: {e}"))));
     // the board where its readers are let read it (cochain's MCP: /dev/shm/evm-shard is open to them; the state is not)
     let board_path = a.get("--board").map_or_else(|| out.join("board.json"), std::path::PathBuf::from);
     std::fs::create_dir_all(out.join("hours")).unwrap_or_else(|e| crate::die(&format!("{}: {e}", out.display())));
@@ -1357,6 +1498,9 @@ pub fn run(a: &Args) {
     let (mut pending, mut pending_block, mut boundary, mut first_whole): (Vec<rec::Pool>, u64, bool, Option<bool>) = (Vec::new(), 0, false, None);
     let (mut looked, mut asked, mut wrote, mut owed_at, mut due) = (Instant::now(), Instant::now(), Instant::now(), Instant::now(), true);
     let (mut lost, mut describe_again) = (0u64, false);
+    // blocks read whole from the node's ring, waiting for their swaps (in order; the first waits RECEIPTS_WAIT at most)
+    let mut queue: VecDeque<(rec::Block, Vec<rec::Pool>, bool, Instant)> = VecDeque::new();
+    let mut watched = (0u64, 0u64);
     loop {
         match ring.poll() {
             Poll::Empty => {
@@ -1411,18 +1555,45 @@ pub fn run(a: &Args) {
                     if blk.chain != chain {
                         continue;
                     }
-                    let hour = b.hour;
-                    on_block(&mut b, &blk, mine, whole, &door);
-                    if b.hour != hour {
-                        // an hour ended: the checkpoint first (it holds the hours ended and the days due), then the days'
-                        // files, then the checkpoint again (nothing due)
-                        save(&b, &out);
-                        b.write_days(&out);
-                        save(&b, &out);
-                    }
+                    queue.push_back((blk, mine, whole, Instant::now()));
                 }
                 _ => {}
             },
+        }
+        // the blocks waiting, in order: each once its swaps are had (or will not be, or were waited for long enough);
+        // one that changed no pool, or is not to be credited, at once
+        if let Some(f) = feed.as_mut() {
+            // the pools read: named anew whenever the reader's pools are others (a pool for another of the same count)
+            let ids = b.infos.keys().fold((b.infos.len() as u64, 0u64), |(n, x), k| (n, x ^ crate::lp::fingerprint(k)));
+            if ids != watched {
+                f.watch_all(b.infos.values().map(|i| (i.key.as_str(), i.v4, i.holder, i.id)));
+                watched = ids;
+            }
+            f.pump();
+        }
+        while let Some((blk, mine, whole, at)) = queue.front() {
+            // (a block's receipts are its own: only a block whose records begin at its parent is credited by them --
+            // not a stretch of blocks, nor a turn of the chain)
+            let child = blk.base_number.checked_add(1) == Some(blk.number) && blk.base_hash == blk.parent && (blk.base_number, blk.base_hash) == (b.block, b.hash);
+            let swaps = match feed.as_mut() {
+                Some(f) if !mine.is_empty() && *whole && child => match f.said(blk.number, blk.hash) {
+                    Said::Whole(m) => Some(m),
+                    Said::Gone => None,
+                    Said::Wait if at.elapsed() >= RECEIPTS_WAIT => None,
+                    Said::Wait => break,
+                },
+                _ => None,
+            };
+            let Some((blk, mine, whole, _)) = queue.pop_front() else { break };
+            let hour = b.hour;
+            on_block(&mut b, &blk, mine, whole, &door, swaps.as_ref());
+            if b.hour != hour {
+                // an hour ended: the checkpoint first (it holds the hours ended and the days due), then the days'
+                // files, then the checkpoint again (nothing due)
+                save(&b, &out);
+                b.write_days(&out);
+                save(&b, &out);
+            }
         }
         // a resync the door did not answer: asked again, however quiet the ring
         if b.owed.is_some() && owed_at.elapsed() >= Duration::from_secs(5) {
@@ -1453,7 +1624,7 @@ pub fn run(a: &Args) {
             }
             if let Some(s) = &status {
                 let line = format!(
-                    "{{\"block\":{},\"time\":{},\"pools\":{},\"records\":{},\"begun_again\":{},\"resyncs\":{},\"owed\":{},\"lost\":{lost},\"open_hours\":{},\"covered_h_24\":{},\"at\":{}}}",
+                    "{{\"block\":{},\"time\":{},\"pools\":{},\"records\":{},\"begun_again\":{},\"resyncs\":{},\"owed\":{},\"lost\":{lost},\"open_hours\":{},\"covered_h_24\":{},\"pool_blocks_by_swaps\":{},\"pool_blocks_without_swaps\":{},\"waiting_for_receipts\":{},\"at\":{}}}",
                     b.block,
                     b.time,
                     b.infos.len(),
@@ -1463,6 +1634,9 @@ pub fn run(a: &Args) {
                     b.owed.is_some(),
                     b.open.len(),
                     n(b.cover.range(b.hour.saturating_sub(24 * 3600)..).map(|(_, s)| *s).sum::<f64>() / 3600.0),
+                    b.by_swaps,
+                    b.without_swaps,
+                    queue.len(),
                     shard_base::now_ns() / 1_000_000_000
                 );
                 let _ = put(Path::new(s), &line);
@@ -1495,16 +1669,108 @@ mod tests {
         b
     }
 
+    /// A swap that pushes the price far through a range holding almost nothing and another that brings it back: the
+    /// counters leap, and a position at the price is paid only the part of the two moves inside it.
+    #[test]
+    fn a_position_is_paid_the_part_of_each_swap_inside_it() {
+        let (key, t) = ("0xpool", 1_797_400_800u64);
+        let mut b = book(key);
+        b.hour = t;
+        b.take(key, last(10, t + 12, 1.0, 0, 1000), true, 0, None);
+        // the fee 0.01% (no protocol part): a unit of liquidity keeps 1e-4 / (1 - 1e-4) of the net amount in
+        let k = 1e-4 / (1.0 - 1e-4);
+        // the root of the price up to 1.2 (token1 in), then back to 1.0 (token0 in); the counters say both legs
+        let (up, down) = (0.2 * k, (1.0 - 1.0 / 1.2) * k);
+        let g1 = (up * 2f64.powi(128)) as u128;
+        let mut next = last(11, t + 24, 1.0, g1, 1000);
+        let mut g0 = [0u8; 32];
+        g0[16..].copy_from_slice(&((down * 2f64.powi(128)) as u128).to_be_bytes());
+        next.fg0 = g0;
+        let sqrt = |root: f64| {
+            let mut s = [0u8; 20];
+            s[4..].copy_from_slice(&((root * 2f64.powi(96)) as u128).to_be_bytes());
+            s
+        };
+        let l = 1000.0;
+        let swaps = [
+            Swap { sqrt: sqrt(1.2), fee: None, a0: -1, a1: (l * 0.2 / (1.0 - 1e-4)) as i128 },
+            Swap { sqrt: sqrt(1.0), fee: None, a0: (l * (1.0 - 1.0 / 1.2) / (1.0 - 1e-4)) as i128, a1: -1 },
+        ];
+        b.take(key, next, true, 0, Some((&swaps, (false, false))));
+        let h = b.open.get(key).unwrap().clone();
+        assert_eq!(b.by_swaps, 1);
+        // the 1 bp position: up to its edge (token1) and back (token0, valued where it was paid), nothing of the rest
+        let edge = 1.0001f64.sqrt();
+        let want = 2.0 * (edge - 1.0) * k / worth(1.0, 1.0);
+        assert!((h.bands[0].fee - want).abs() < want * 1e-6, "{} {want}", h.bands[0].fee);
+        // the old way (the counters' growth over its worth) would have said thousands of times more
+        let counters = (up + down) / worth(1.0, 1.0);
+        assert!(counters > 1000.0 * want);
+        // the 500 bp position: its own width both ways; the whole range: the counters' growth
+        let r = 1.05f64.sqrt();
+        let want500 = 2.0 * (r - 1.0) * k / worth(1.0, 500.0);
+        assert!((h.bands[6].fee - want500).abs() < want500 * 1e-6, "{} {want500}", h.bands[6].fee);
+        assert!((h.bands[NB - 1].fee - (up + down) / worth(1.0, 0.0)).abs() < 1e-12);
+        // the pool's fees and volume: each swap's amount in, its liquidity's part of it
+        assert!((h.vol1 - l * 0.2 / (1.0 - 1e-4)).abs() < 1.0 && (h.fees1 - h.vol1 * 1e-4).abs() < 1e-9);
+        assert!((h.vol0 - l * (1.0 - 1.0 / 1.2) / (1.0 - 1e-4)).abs() < 1.0);
+        // receipts that name no swap of a pool whose price moved: as if the swaps were not had
+        let mut moved = last(12, t + 36, 1.0001, g1 * 2, 1000);
+        moved.fg0 = g0;
+        b.take(key, moved, true, 0, Some((&[], (false, false))));
+        assert_eq!((b.by_swaps, b.without_swaps), (1, 1));
+    }
+
+    /// The mirror (down 20% and back up), a swap that paid nothing in, and a donation: no growth is taken for a
+    /// donation unless the receipts say one was made.
+    #[test]
+    fn down_and_back_and_what_no_swap_paid() {
+        let (key, t) = ("0xpool", 1_797_400_800u64);
+        let k = 1e-4 / (1.0 - 1e-4);
+        let sqrt = |root: f64| {
+            let mut s = [0u8; 20];
+            s[4..].copy_from_slice(&((root * 2f64.powi(96)) as u128).to_be_bytes());
+            s
+        };
+        let counters = |down: f64, up: f64, block: u64, at: u64| {
+            let mut x = last(block, at, 1.0, (up * 2f64.powi(128)) as u128, 1000);
+            let mut g0 = [0u8; 32];
+            g0[16..].copy_from_slice(&((down * 2f64.powi(128)) as u128).to_be_bytes());
+            x.fg0 = g0;
+            x
+        };
+        let (down, up) = ((1.0 / 0.8 - 1.0) * k, 0.2 * k);
+        // (nothing in: the price moved through liquidity nobody had -- the counters did not grow there, and the band
+        // at the price is paid nothing of it)
+        let with_empty = [Swap { sqrt: sqrt(0.8), fee: None, a0: 250, a1: -1 }, Swap { sqrt: sqrt(0.7), fee: None, a0: 0, a1: 0 }, Swap { sqrt: sqrt(1.0), fee: None, a0: -1, a1: 300 }];
+        let plain = [Swap { sqrt: sqrt(0.8), fee: None, a0: 250, a1: -1 }, Swap { sqrt: sqrt(1.0), fee: None, a0: -1, a1: 300 }];
+        // growth beyond the swaps' (5e-6 of token1 a unit): taken only where the receipts say a donation was made.
+        // (Where a swap's move crosses a range nobody holds, the path says more than the counters: what no swap paid
+        // is then said less, never more)
+        // (a donation in token0 alone does not let token1's growth through)
+        for (swaps, paid, extra, credited) in [(&with_empty[..], (false, false), 0.0, 0.0), (&plain[..], (false, false), 5e-6, 0.0), (&plain[..], (true, false), 5e-6, 0.0), (&plain[..], (false, true), 5e-6, 5e-6)] {
+            let mut b = book(key);
+            b.hour = t;
+            b.take(key, last(10, t + 12, 1.0, 0, 1000), true, 0, None);
+            b.take(key, counters(down, up + extra, 11, t + 24), true, 0, Some((swaps, paid)));
+            let h = b.open.get(key).unwrap().clone();
+            let edge = 1.0001f64.sqrt();
+            // down to its lower edge (token0, valued where paid) and back up (token1); nothing of the rest
+            let want = 2.0 * (1.0 - 1.0 / edge) * k / worth(1.0, 1.0) + credited / worth(1.0, 1.0);
+            assert!((h.bands[0].fee - want).abs() < want * 1e-5, "paid {paid:?} extra {extra}: {} {want}", h.bands[0].fee);
+        }
+    }
+
     #[test]
     fn a_pools_growth_is_its_hours_and_a_position_out_of_range_is_moved() {
         let (key, t) = ("0xpool", 1_797_400_800u64); // an hour's start
         let mut b = book(key);
         b.hour = t;
-        b.take(key, last(10, t + 12, 1.0, 0, 1000), true, 0);
+        b.take(key, last(10, t + 12, 1.0, 0, 1000), true, 0, None);
         assert_eq!(b.born.get(key), Some(&(t + 12)));
         // a counter's growth of 2^128 * 1e-6: a unit of liquidity earned 1e-6 of token1
         let g = (2f64.powi(128) * 1e-6) as u128;
-        b.take(key, last(11, t + 24, 1.0, g, 1000), true, 1_000_000_000);
+        b.take(key, last(11, t + 24, 1.0, g, 1000), true, 1_000_000_000, None);
         let h = b.open.get(key).unwrap().clone();
         assert_eq!((h.records, h.first_block, h.last_block, h.block_open, h.start), (1, 11, 11, 10, t));
         assert!((h.fee1 - 1e-6).abs() < 1e-15 && (h.fee_value1 - 1e-6).abs() < 1e-15 && h.lvr1 == 0.0);
@@ -1514,33 +1780,36 @@ mod tests {
         // every position in range took it: over the value of a unit of its liquidity
         let full = h.bands[NB - 1];
         assert!((full.fee - 1e-6 / 2.0).abs() < 1e-15 && full.inside == 1 && full.moves == 0);
-        assert!((h.bands[0].fee - 1e-6 / worth(1.0, 1.0)).abs() < 1e-12);
+        // a narrow position: without the block's swaps, only the move from its first price to its last counts -- none
+        // here (growth with no move: paid where, the counters cannot say)
+        assert!(h.bands[0].fee == 0.0 && h.bands[0].inside == 1);
         // the price moves 3 bp up: the 1 bp position leaves its range and is moved -- its gas at this block's base fee,
         // its swap (token1 paid in) at the pool's fee
-        b.take(key, last(12, t + 36, 1.0003f64.sqrt(), g, 1000), true, 2_000_000_000);
+        b.take(key, last(12, t + 36, 1.0003f64.sqrt(), g, 1000), true, 2_000_000_000, None);
         let h = b.open.get(key).unwrap().clone();
         assert_eq!((h.bands[0].moves, h.bands[1].moves, h.bands[1].inside), (1, 0, 2));
         assert!((h.bands[0].gas_eth - GAS_PER_MOVE * (2e9 + TIP_WEI) / 1e18).abs() < 1e-15 && (h.bands[0].swap - 0.5 * 100e-6).abs() < 1e-15);
         let dln = 1.0003f64.ln();
         assert!((h.lvr1 - 1.0003f64.powf(0.25) * dln * dln / 4.0).abs() < 1e-18 && h.bands[1].lvr > 0.0);
-        // the 1 bp position bore the loss of the move up to its edge, and took no fee for the block it left in
+        // the 1 bp position bore the loss of the move up to its edge; its fee for the block, the counters' growth at the
+        // most (none: the test's counters stood still)
         let edge = 1.0001f64.sqrt();
         let want = edge.sqrt() * 1.0001f64.ln().powi(2) / 4.0 / worth(1.0, 1.0);
-        assert!((h.bands[0].lvr - want).abs() < 1e-15 && (h.bands[0].fee - 1e-6 / worth(1.0, 1.0)).abs() < 1e-12, "{} {want}", h.bands[0].lvr);
+        assert!((h.bands[0].lvr - want).abs() < 1e-15 && h.bands[0].fee == 0.0, "{} {want}", h.bands[0].lvr);
         // a listing that says a pool again as it was is no activity; its fees' settings alone changed are said in its hour
         let mut fee_only = last(13, t + 48, 1.0003f64.sqrt(), g, 1000);
         fee_only.protocol_fee = 0x44;
-        b.take(key, fee_only, true, 0);
+        b.take(key, fee_only, true, 0, None);
         assert_eq!((b.open.get(key).unwrap().records, b.open.get(key).unwrap().protocol_fee), (2, 0x44));
         // older words than those held are passed over
-        b.take(key, last(12, t + 36, 2.0, 0, 1), true, 0);
+        b.take(key, last(12, t + 36, 2.0, 0, 1), true, 0, None);
         assert_eq!(b.last.get(key).unwrap().block, 13);
         // the chain took a block back: the counter falls, and what it had added is taken back
-        b.take(key, last(14, t + 60, 1.0003f64.sqrt(), g / 2, 1000), true, 0);
-        b.take(key, last(15, t + 72, 1.0003f64.sqrt(), g, 1000), true, 0);
+        b.take(key, last(14, t + 60, 1.0003f64.sqrt(), g / 2, 1000), true, 0, None);
+        b.take(key, last(15, t + 72, 1.0003f64.sqrt(), g, 1000), true, 0, None);
         assert!((b.open.get(key).unwrap().fee1 - 1e-6).abs() < 1e-15, "the counters' own difference: {}", b.open.get(key).unwrap().fee1);
         // not credited (a stretch too long): begun from, nothing taken, said
-        b.take(key, last(16, t + 2000, 1.0, g * 5, 1000), false, 0);
+        b.take(key, last(16, t + 2000, 1.0, g * 5, 1000), false, 0, None);
         assert!((b.open.get(key).unwrap().fee1 - 1e-6).abs() < 1e-15 && b.begun_again == 1 && b.rebased.get(key) == Some(&(t + 2000)));
         // a row is written and read back as it was
         let h = b.open.get(key).unwrap().clone();
@@ -1608,20 +1877,20 @@ mod tests {
         let pool = |holder: u8, fg1: u128, flags: u32| rec::Pool { number: 0, holder: [holder; 20], id: [0; 32], flags, sqrt_price: last(0, 0, 1.0, 0, 0).sqrt, tick: 0, liquidity: 1000, fee_growth0: [0; 32], fee_growth1: last(0, 0, 1.0, fg1, 0).fg1, lp_fee: 100, protocol_fee: 0 };
         let blk = |n: u64, base: u64, base_hash: [u8; 32], time: u64| rec::Block { chain: 1, number: n, time, hash: [n as u8; 32], parent: base_hash, state_root: [0; 32], flags: 0, changed: 1, base_number: base, base_hash, base_fee: 3 };
         // from the reader's state, whole: taken, and the 12 seconds covered
-        on_block(&mut b, &blk(101, 100, [1; 32], t + 22), vec![pool(1, 1 << 100, 0)], true, "127.0.0.1:1");
+        on_block(&mut b, &blk(101, 100, [1; 32], t + 22), vec![pool(1, 1 << 100, 0)], true, "127.0.0.1:1", None);
         assert_eq!((b.block, b.records, b.cover.get(&t).copied(), b.base_fee), (101, 1, Some(12.0), 3));
         // a block whose records may not all have been read, the door not answering: nothing taken, the resync owed
-        on_block(&mut b, &blk(102, 101, [101; 32], t + 34), vec![pool(1, 1 << 101, 0)], false, "127.0.0.1:1");
+        on_block(&mut b, &blk(102, 101, [101; 32], t + 34), vec![pool(1, 1 << 101, 0)], false, "127.0.0.1:1", None);
         assert_eq!((b.block, b.records, b.owed.is_some()), (101, 1, true));
         b.owed = None;
         // an older block: passed over
-        on_block(&mut b, &blk(99, 98, [98; 32], t), vec![pool(1, 1, 0)], true, "127.0.0.1:1");
+        on_block(&mut b, &blk(99, 98, [98; 32], t), vec![pool(1, 1, 0)], true, "127.0.0.1:1", None);
         assert_eq!(b.block, 101);
         // after a long stretch the node's next block, whole: its pools begun from, the stretch not covered
-        on_block(&mut b, &blk(160, 101, [101; 32], t + 22 + 720), vec![pool(1, 1 << 102, 0)], true, "127.0.0.1:1");
+        on_block(&mut b, &blk(160, 101, [101; 32], t + 22 + 720), vec![pool(1, 1 << 102, 0)], true, "127.0.0.1:1", None);
         assert_eq!((b.block, b.records, b.begun_again, b.cover.values().sum::<f64>()), (160, 1, 1, 12.0));
         // a writer's listing of every pool: one it does not hold is let go, one new to the reader is begun from
-        on_block(&mut b, &blk(161, 160, [160; 32], t + 22 + 732), vec![pool(2, 5, rec::POOL_ALL)], true, "127.0.0.1:1");
+        on_block(&mut b, &blk(161, 160, [160; 32], t + 22 + 732), vec![pool(2, 5, rec::POOL_ALL)], true, "127.0.0.1:1", None);
         let other = format!("0x{}", hex(&[2u8; 20]));
         assert!(!b.last.contains_key(key) && b.last.contains_key(&other) && b.infos.get(&other).is_some_and(|i| !i.proved));
         assert_eq!(b.born.get(&other), Some(&(t + 22 + 732)));

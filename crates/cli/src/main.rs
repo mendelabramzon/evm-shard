@@ -72,6 +72,7 @@ mod rpc;
 mod run;
 mod sizes;
 mod store;
+mod swaps;
 mod sync;
 mod tail;
 mod uni;

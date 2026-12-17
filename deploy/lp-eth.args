@@ -2,7 +2,10 @@
 # restart). docs/lp.md says what it reads and writes.
 --ring /dev/shm/evm-shard/eth.ring               # the node's ring: its POOL and BLOCK records
 --rpc 127.0.0.1:8547                             # the node's door: what each pool is, and its words to begin from
---out /var/lib/evm-shard/lp                      # an hour a row (hours/DAY.tsv) and the checkpoint (state.tsv)
+--receipts /dev/shm/cochain/ethereum-receipts.ring   # cochain's receipts, read only: each block's swaps (fees where paid)
+--out /var/lib/evm-shard/lp-swaps               # an hour a row (hours/DAY.tsv) and the checkpoint (state.tsv); a new
+                                                 # folder since fees are credited by swaps (2026-12-17): the old one's
+                                                 # hours were credited by the counters (too much in thin pools)
 --board /dev/shm/evm-shard/eth-lp.json           # the board, every minute: readable by cochain
 --status /dev/shm/evm-shard/eth-lp.status
 --size-usd 1000                                  # the position the board ranks by: its dollars a day less its moves' gas

@@ -24,25 +24,45 @@ The node's POOL records hold each pool's words after every block that changed th
 These words come from storage proved against each block's state root. The node's RPC endpoint tells the reader what
 each pool is (its tokens, their decimals, its tick spacing) and what its words were when the reader started.
 
+With `--receipts RING` (cochain's receipts: every receipt of a block, checked against its header) it also reads each
+block's Swap events of the watched pools: the price after each swap, its fee, its amounts. A block waits for them up
+to 30 seconds (cochain has them a second or two after the node has the block); a block without them is credited by
+its first and last price alone (below), and counted (`pool_blocks_without_swaps`).
+
 ## What it says
 
-* **Fees, exactly.** A pool's fee counter for a token grows at every swap that pays that token in. It grows by the
-  fee paid to liquidity divided by the liquidity in range. So the counter's growth between two blocks is exactly
-  what one unit of liquidity in range earned between them.
-  * Liquidity added just before a swap and removed just after takes a share of the fee. The counter already shows
-    that, since it grows by less.
-  * The protocol's share is not included.
-  * Fees paid in token0 are valued in token1 at each block's price.
+* **Fees, exactly -- where they were paid.** A pool's fee counter grows at every swap by the fee over the liquidity
+  where the price passed. A swap that pushes the price through a range holding almost nothing makes it leap, and
+  none of that leap is paid to liquidity where the price ends the block. (Found 2026-12-17 by `tools/lp-check.py`:
+  in pools like v4 USDS/USDG and USDe/USDC a $48 swap moved the price 58% and back within a block; the counters said
+  4,000 bp a day for a position at ±1 bp, the swaps 0.65, and a real ±3 bp position earned 0.6.) So a position is
+  credited with what its own band earned:
+  * within a band the liquidity is the pool's own and constant, and a unit of it takes the fee on the net amount
+    that moved the price across the band: the move of the price's root inside the band, times what liquidity keeps
+    of a net amount in (the fee less the protocol's part, over one less the fee) -- in token1 at the leg's own price;
+  * each swap moves the price from where the last one left it to where its event says: the band is paid the part of
+    each move inside it, whatever happened outside;
+  * growth no swap paid (a flash loan's fee, a donation) goes to positions holding the price at the block's end;
+  * a block whose swaps are not had: the move from its first price to its last, inside the band -- what is sure to
+    have been paid there (less than was, where the price went to and fro: the board then understates, never
+    overstates); never more than the counters grew by;
+  * the whole range is paid the counters' growth (every leg is inside it);
+  * a block the chain took back (a counter that fell) is taken back by the counters, as before.
+  * The pool's fees and volume are its swaps' own: each amount in, and liquidity's part of it.
+  * Liquidity added just before a swap and removed just after takes a share of the fee. The fee per unit of
+    liquidity already shows that, since it is less.
+  * Fees paid in token0 are valued in token1 at the price where they were paid.
 * **What arbitrage took.** Liquidity in range loses to arbitrage as the price moves. Per unit of liquidity the loss
   is a quarter of the root of the price, times the square of the move in the price's logarithm. This is
   loss-versus-rebalancing (Milionis, Moallemi, Roughgarden, Zhang). It is measured block by block, from the
   pool's own price.
 * **Positions.** It models a position for each half-width: 1, 5, 10, 25, 50, 100 and 500 bp, and the whole range.
   * Each position starts centred on the price.
-  * It earns fees and bears the arbitrage loss only in blocks where the price stays inside it.
+  * It earns the fees of the swaps inside it (above), and bears the arbitrage loss in blocks where the price stays
+    inside it.
   * The first block the price leaves it, the position is moved, centred on the new price. Each move counts. In that
-    block it bears the loss of the move up to its edge and takes none of the block's fees (they cannot be told
-    apart).
+    block it bears the loss of the move up to its edge, and takes the fees of the part of the block's swaps inside
+    it.
   * Its fees and loss are divided by what one unit of its liquidity is worth at its centre. That gives the share
     of the position's value it earned and lost.
   * Widths narrower than the pool's tick spacing allows are skipped. One tick is about one basis point, and the
@@ -70,6 +90,8 @@ each pool is (its tokens, their decimals, its tick spacing) and what its words w
 ```text
 at, block, hash, since (the first block it read), window_h (hours in the 24-hour window, fewer while it is young),
 eth_usd, btc_usd, base_fee_gwei, gas_per_move, move_usd, size_usd,
+fees_from ("swaps": cochain's receipts; "block prices": none had), pool_blocks_by_swaps, pool_blocks_without_swaps
+(since the reader began),
 priced_off_peg: tokens priced more than 2x away from their peg (wrong decimals or a thin pool),
 pools: best first, each:
   key, name, v4, fee, spacing, token0 and token1 (symbol, address, decimals, usd), tokens_proved (by the pool's code
@@ -77,10 +99,10 @@ pools: best first, each:
   liquidity, liquidity_usd_1pct (the liquidity in range at the price, valued as if it stood across 1% either side:
   where it ends sooner there is less -- the door's shard_pool walks the ticks), lp_fee, protocol_fee,
   h24 and h1:
-    hours (the time this pool was followed in the window), changes, fees_usd and volume_usd (fees: the growth times
-    the liquidity in range before each block; volume: fees over the rate its liquidity keeps -- null where that rate
-    is not known: no fee, or a fee its hooks set swap by swap), fee_full_bp_day and lvr_full_bp_day (the whole
-    range), vol_day_pct,
+    hours (the time this pool was followed in the window), changes, fees_usd and volume_usd (each swap's amount in
+    and liquidity's part of it; a block without its swaps: the counters' growth times the liquidity in range before
+    it, and fees over the rate its liquidity keeps -- null where that rate is not known), fee_full_bp_day and
+    lvr_full_bp_day (the whole range), vol_day_pct,
     bands: each half_width_bp, fee_bp_day, lvr_bp_day, net_bp_day (per unit of liquidity: as for a position small
     beside the pool), moves_day, gas_usd_day, rebalance_usd_day, in_range (the share of the pool's changes the position
     was in range for), share (the size's liquidity over the liquidity in range with it), usd_day,
@@ -116,6 +138,18 @@ fees stay the counters' own difference. The first block after a writer began lis
 longer holds is let go, one new is begun from its words there.
 
 ## What it does not say
+
+* **Fees by swaps** (`--receipts`), what is not exact:
+  * a swap whose move crosses a range nobody holds: a band there is credited what a position would have earned
+    had it been there, alone (its dollars are then small: its share would be all);
+  * growth no swap paid is credited only where the receipts show a flash loan's fee or a donation in that token; a
+    swap's fee rounded up to a whole unit is not (nothing in dollars at a pool's usual liquidity);
+  * a block taken back by the chain: what it was credited stays, and the block that replaced it is not credited
+    (about even; the node's undo, E4, will make it exact);
+  * a pool-block whose protocol fee was set anew within it, or whose events do not read, or that is not the child
+    of the reader's last block (a stretch, a turn), or whose receipts did not come within 30 s: the first-to-last
+    price fallback (counted: `pool_blocks_without_swaps`), none for a pool whose hooks set the fee swap by swap;
+  * receipts read before a pool was named (the writer's pools changed): that pool's block falls back.
 
 * The arbitrage loss is computed from the pool's own price block by block, not from an outside price. It counts no
   moves within a block, and none the pool has not followed yet.
