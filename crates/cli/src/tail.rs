@@ -44,7 +44,7 @@ pub fn run(a: &Args) {
                     let Some(b) = rec::Block::read(r.data) else { continue };
                     blocks += 1;
                     println!(
-                        "BLOCK   {} {} state {} time {}, from the state of block {} ({}): {} held contracts changed{}{} (written {:.2} s after its time)",
+                        "BLOCK   {} {} state {} time {}, from the state of block {} ({}): {} held contracts changed{}{}{}{} (written {:.2} s after its time)",
                         b.number,
                         short(&b.hash),
                         short(&b.state_root),
@@ -54,6 +54,8 @@ pub fn run(a: &Args) {
                         b.changed,
                         if b.flags & rec::FROM_GOSSIP != 0 { ", from the gossip" } else { "" },
                         if b.flags & rec::NOT_THE_CHILD != 0 { ", NOT the child of the block before" } else { "" },
+                        if b.flags & rec::BY_LIST != 0 { ", by its access list" } else { "" },
+                        if b.flags & rec::FROM_PAYLOAD != 0 { ", its payload from the gossip" } else { "" },
                         r.ts_ns as f64 / 1e9 - b.time as f64
                     );
                 }

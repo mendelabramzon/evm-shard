@@ -140,9 +140,14 @@ pub mod shard {
         }
     }
 
-    /// BLOCK's flags.
+    /// BLOCK's flags. FROM_GOSSIP: the consensus layer named the block (its gossip); NOT_THE_CHILD: the records
+    /// begin at another block than its parent (blocks between, or a chain that turned); BY_LIST: the block was
+    /// followed by its access list (and any blocks between by theirs); FROM_PAYLOAD: the block came whole from the
+    /// consensus layer (a builder's envelope, Glamsterdam on), its list with it.
     pub const FROM_GOSSIP: u32 = 1;
     pub const NOT_THE_CHILD: u32 = 2;
+    pub const BY_LIST: u32 = 4;
+    pub const FROM_PAYLOAD: u32 = 8;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Block {

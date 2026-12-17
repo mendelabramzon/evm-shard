@@ -18,6 +18,11 @@
 //!     arbitrage took, for positions of several widths -- an hour a row, and a board of the last 24 hours
 //! evm-shard replay --snapshot FILE --ring PATH
 //!     a snapshot brought forward by the ring alone: every changed contract's root must be the one proved
+//! evm-shard gloas --dir DIR
+//!     beacon blocks and payload envelopes of Glamsterdam (SSZ, as a beacon node's API serves them): each read, its
+//!     header rebuilt and hashed, set against its block's bid
+//! evm-shard feed --dir DIR --ring PATH --network N
+//!     a stand-in for a consensus listener: the blocks and envelopes tools/beacon-poll.py leaves in DIR, on a ring
 //! evm-shard v4-ids --rpc ADDR --ids FILE --tokens FILE [--majors FILE --only-majors] [--known FILE] [--out FILE]
 //!     v4 pools by id (hooks, fees off the grid): those the PoolManager holds
 //!
@@ -53,6 +58,7 @@ mod chain;
 mod check;
 mod crew;
 mod fees;
+mod gloas;
 mod heal;
 mod history;
 mod hex;
@@ -100,6 +106,9 @@ fn main() {
         "replay" => replay::run(&a),
         "v4-ids" => pools::v4_ids(&a),
         "tail" => tail::run(&a),
+        "gloas" if a.get("--ring").is_some() => gloas::cmd_ring(&a),
+        "gloas" => gloas::cmd(&a),
+        "feed" => gloas::feed(&a),
         "--version" | "version" => println!("evm-shard {} ({BUILD})", env!("CARGO_PKG_VERSION")),
         _ => {
             let text = include_str!("main.rs");

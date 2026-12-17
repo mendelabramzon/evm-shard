@@ -97,8 +97,11 @@ bytes is an older writer's, with no base fee.
   the slots it cares for once and matches on (address, key). `value` zero: the slot holds nothing.
 * **Values are what holds AFTER the block, never differences.**
 * BLOCK `flags` bit 0: the block was learned from the consensus layer's gossip. Bit 1: it is NOT the child of its
-  base -- blocks between were not followed, or the chain turned. What is held is this block's all the same: the
-  SLOT records before it say every slot that differs from the base.
+  base -- blocks between were not followed one by one (filled in by their access lists, or walked over), or the
+  chain turned (blocks it left taken back). What is held is this block's all the same: the SLOT records before it
+  say every slot that differs from the base. Bit 2: followed by its access list (from Glamsterdam on; bit 1 set
+  too if blocks between were filled in by theirs). Bit 3: the block came whole from the consensus layer's gossip --
+  a builder's envelope (`execution_payload`), its list with it: nothing was asked of a node but the proofs.
 * ACCOUNT: a held contract's account after the block (its storage root is the root the block's slots bring it to);
   CODE: its code changed (the ACCOUNT record names the new code's hash).
 * HELD: **the ring does not carry the contract at this block** -- nothing else of it is in the block. A reader
@@ -159,10 +162,14 @@ the token0 to move it down, walked across those ticks as a swap would.
 ## The status (`--status FILE`, `shard_status`)
 
 One line of JSON, rewritten every block: `chain`, `head`, `hash`, `state_root`, `head_time`; `contracts`, `slots`;
-`blocks_followed`; `blocks_between` (blocks passed over between two followed ones: a gap is walked over, not lost);
-`gossiped_never_held` (blocks the gossip named and no node came to hold); `walked_again` (a walk that came out with
-another root than the chain's and was done again: should stay 0); `last_block_ms`, `last_block_bytes`; `by` (trie
-nodes, or access lists); `heads` (gossip, or the serving node); `sessions` (each: `node`, `client`, `eth`, `snap`,
+`blocks_followed`; `blocks_between` (blocks passed over between two followed ones: a gap is walked over, or filled
+in by the blocks' lists, not lost); `blocks_filled` (of those, filled in by their access lists); `blocks_taken_back`
+(blocks the chain left, undone by what they replaced: the last 64 followed by lists are kept for it);
+`from_payloads` (blocks that came whole from the gossip's envelopes); `gossiped_never_held` (blocks the gossip named
+and no node came to hold); `walked_again` (a contract that came out with another root than the chain's and was taken
+again -- by a walk, or whole: should stay 0 but at a start from an old file); `last_block_ms`, `last_block_bytes`;
+`by` (trie nodes, or access lists: the block's own); `heads` (gossip; node; or "node (the gossip silent)": no block
+gossiped for 36 s, the serving nodes' headers followed until it speaks again); `sessions` (each: `node`, `client`, `eth`, `snap`,
 `lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`, `sessions_let_go` (slow
 ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`.
 
@@ -174,13 +181,39 @@ that a node grown nearer is found. A node whose answer does not check is let go,
 then for another. The nodes that let it in are remembered (`--remember`, the newest 32) and knocked at first; the
 nodes the DNS list named (`--known`, the newest 3,000) next, so that a start does not wait for a walk of the list.
 
+## At the fork (Glamsterdam: mainnet targeted 2027-01-26; Hoodi since 2026-12-15)
+
+Nothing is changed by hand. The node follows each block by what its header commits to:
+
+* **A header with an access list** (EIP-7928; field 21) is followed by that list: the slots, balances, nonces and
+  code the block left are applied, and only the watched contracts the list names are proved against the block's
+  state root (a few KB, where proving every contract took 1.4 MB). The first such block switches the sessions it
+  wants: from snap/1 nodes that give trie nodes to nodes that give lists (`eth/71`, or `snap/2`); snap/2 is offered
+  from then on (`--snap` given: as given).
+* **Blocks not followed one by one** -- missed, or since a restart -- are filled in by their lists (headers asked
+  back from the block to what is held, then their lists, each against its header's hash). **A chain that turned**:
+  the blocks it left are taken back by what they replaced (the last 64 are kept), then the new blocks applied.
+  Either way the ring is told one BLOCK whose base is the block it last told (bit 1 set). Past 1,024 blocks, or
+  where no list is given, every contract is proved at the block and those that changed are taken whole.
+* **Heads** (`--heads RING`, cochain's beacon listener): before the fork a beacon block carries its execution block;
+  after it, a beacon block carries a builder's bid (the block's hash and parent: the header is asked of a node by its
+  hash), and the block itself comes in the builder's envelope on the `execution_payload` topic, which the ring
+  carries as GOSSIP code 10 once the listener takes it. An envelope is taken only if the header rebuilt from it
+  hashes to its block hash -- then its list is the header's, and the block is followed with no round trip but the
+  proofs. Both layouts are read; which one a block has is told by its bid naming its own slot and parent. With no
+  block gossiped for 36 s (a listener that does not know the fork yet) the serving nodes' headers are followed.
+* `evm-shard gloas --dir DIR` checks the readers on blocks and envelopes as a beacon node's API serves them;
+  `gloas --ring RING` rebuilds the headers of a listener's pre-fork blocks; `feed` and `tools/beacon-poll.py` stand
+  in for a listener where none runs (the Hoodi rehearsal).
+
 ## The snapshot (`--snapshot FILE`)
 
 The whole held state as of one block, written every `--snapshot-every` seconds (600) -- and at a stop when there is
 no ring: `crates/cli/src/store.rs` says the format. It ends in its own hash; a file cut short is not read. A node
-started from it brings it forward by its ring, then walks from the chain's head down to what changed since,
-however old it is. (On a chain followed by access lists the lists between are not asked for yet: contracts that
-changed since the file are taken whole again.)
+started from it brings it forward by its ring, then -- on a chain without access lists -- walks from the chain's head
+down to what changed since, however old it is. On a chain with them (Glamsterdam on) the blocks between are filled in
+by their lists, up to 1,024 blocks (~3.4 hours of mainnet; nodes keep lists about two months); further, or across
+the fork, every contract is proved at the head and those that changed are taken whole again.
 
 ## What it proves, and what it takes on trust
 

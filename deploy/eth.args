@@ -2,7 +2,6 @@
 # with no change to the unit). docs/interface.md says what each gives.
 --network 1
 --tree all.mainnet.ethdisco.net
---snap 1                                        # trie nodes are snap/1's (until the fork, then the access lists)
 --sessions 3
 --peers /var/lib/evm-shard/peers-eth.txt        # the nodes that let it in before: knocked at first
 --remember /var/lib/evm-shard/peers-eth.txt

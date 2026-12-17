@@ -9,6 +9,15 @@ them on their word.
 It is a product of its own, built alone (`cargo build`: it needs no other repository). cochain is its first user:
 `docs/interface.md` says what a user is given and how to take it.
 
+**Ready for Glamsterdam** (E3, 2026-12-17; mainnet's fork targeted for 2027-01-26): the node follows each block by
+what its header commits to -- a trie walk before the fork, the block's access list (EIP-7928) from the first block
+that has one, with nothing changed by hand. Only the watched contracts a list names are proved (a few KB a block,
+where proving all 372 took 1.4 MB); blocks missed, or since a restart, are filled in by their lists; blocks the chain
+leaves are taken back by what they replaced. It reads the consensus layer's new layout (ePBS, EIP-7732): a beacon
+block's bid, and the builder's envelope that carries the block whole -- taken only if the header rebuilt from it
+hashes to its block hash, so a block is followed with no round trip but the proofs. Rehearsed on Hoodi, which forked
+on 2026-12-15 (below).
+
 **Where providing liquidity paid** (E2, 2026-12-16): the node says every Uniswap pool it holds as a POOL record each
 block that changes it -- price, liquidity, and the fee counters, the fees a unit of liquidity in range has earned,
 read from proved storage. `evm-shard lp` turns them into a board of the last 24 hours and the last hour: for each
@@ -18,7 +27,7 @@ fees are held against the pools' own Swap events in cochain's verified receipts 
 of a swap's steps, block after block. cochain's owner asks it over MCP (`rank_lp_pools`, `get_lp_pool`).
 
 ```sh
-evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --contracts data/pools-ethereum.txt \
+evm-shard run --network 1 --tree all.mainnet.ethdisco.net --contracts data/pools-ethereum.txt \
     --heads /dev/shm/cochain/beacon.ring --ring eth.ring --status eth.status --snapshot eth.snap --rpc 127.0.0.1:8547
 ```
 
@@ -154,6 +163,18 @@ So from this machine, by announcements alone, about one transaction in fifty rea
 other peers brought it: the share an average peer of fifty has. Why that matters is in
 `docs/full-node-for-a-part.md`: a go-ethereum node sheds a random peer every few minutes while it is full, but
 never one of the tenth that brought it most of the transactions that got into blocks.
+
+**Glamsterdam, rehearsed on Hoodi** (E3, 2026-12-17; 16 contracts -- the 15 its blocks write most, and the deposit
+contract -- 597,143 slots):
+
+| | |
+|---|---|
+| the new layout read | 77 envelopes from a beacon node's API: the header rebuilt from each hashes to its block hash, and is the bid's of its beacon block (76 of 76); the same rebuilding, without Glamsterdam's two fields, of 44 of 44 mainnet blocks from cochain's beacon ring (up to 453 transactions) |
+| a block from its envelope | the block and its list taken from the gossip ring (a stand-in: `tools/beacon-poll.py` and `evm-shard feed`), nothing asked but the proofs of the contracts it changed: 2-6 contracts, 7-22 KB, one round trip (~100 ms to the Hoodi node) |
+| a restart | down two minutes: the snapshot and the ring brought it to its last block, the 9 blocks between filled in by their lists in one step (528 ms, 57 KB, nothing taken whole) |
+| an old file | a day old (past the 1,024 blocks filled in by lists): every contract proved at the head, the 2 that changed taken whole |
+| the gossip silent | 36 s without a block: the serving nodes' headers followed until it spoke again |
+| sessions | Geth 1.17.11, `eth/72`, snap/1 and snap/2 (offered from the first block with a list) |
 
 **Access lists on Hoodi** (48 blocks, each list's hash equal to its header's field): 3.3 KB a block, 50 accounts (38
 changed), 16 slots written. Hoodi is nearly empty; on mainnet the specification's own measurement is ~92 KiB a block
@@ -355,14 +376,16 @@ Done since the first day: the node itself (`run`: watch list, snapshot and resta
 stablecoin and ETH/BTC pools found and held, the accounts by a walk, evm-shard built alone; (E1) a service on the
 box, kept by several sessions at once, its ring a history a reader can trust across restarts, set against cochain's
 receipts; (E2) the pools said as POOL records, their ticks and depth at the door, the LP board, its fees held against
-the Swap events, and v4 pools with hooks.
+the Swap events, and v4 pools with hooks; (E3) Glamsterdam: blocks by their access lists from the fork on, only what
+changed proved, gaps filled and turns taken back by lists, the consensus layer's new layout and envelopes read.
 `docs/full-node-for-a-part.md` goes through a full node's functions and the ideas; what is next:
 
 1. **Heads proved by consensus**: the roots come from the beacon ring; missing are the signatures (the proposer's
    at arrival, the sync committee's a slot later). And a source of heads of its own, for running without cochain.
-2. **The fork** (mainnet targeted 2027-01-26): the consensus layer's new block layout, the access list read from
-   its gossip (zero round trips), and the lists between two blocks asked for (a restart on such a chain takes
-   changed contracts whole again today).
+2. **The fork** (mainnet targeted 2027-01-26): the node is ready (E3). What remains is cochain's beacon listener
+   taking the fork's topics -- its new digest, the Gloas beacon block, and the `execution_payload` envelopes as ring
+   code 10 (until it does, the node follows the serving nodes' headers after 36 s of silence) -- and a look on the
+   day.
 3. **Sessions**: a port others can dial (the nodes near are full more often than not); whole transactions passed
    on.
 4. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (revm) and the slots of big

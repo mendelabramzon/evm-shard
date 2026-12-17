@@ -239,13 +239,15 @@ pub fn run(a: &Args) {
         // node that serves the state names them
         let found: Vec<(Block, Option<u64>)> = match heads.as_mut() {
             Some(h) => {
-                let Some(s) = h.next() else {
+                let Some(heard) = h.next() else {
                     if let Err(f) = peer.idle(Duration::from_millis(40)) {
                         eprintln!("watch: {} ({}): {f}: another node is looked for", peer.addr, peer.client.chars().take(32).collect::<String>());
                         peer = pool.session(good).unwrap_or_else(|| crate::die(&format!("no node left ({})", pool.said())));
                     }
                     continue;
                 };
+                // a block of before the fork, or an envelope after it (a bid alone names no state root: passed over)
+                let Some(s) = heard.seen() else { continue };
                 // what the gossip says is not yet checked by a signature: a block is taken as the next only where
                 // it fits what is held, or where the node that serves the state knows it too
                 let b = Block { number: s.number, hash: s.hash, parent: s.parent, state_root: s.state_root, bal_hash: None, time: s.time, gas_used: 0, base_fee: 0, fields: 0 };

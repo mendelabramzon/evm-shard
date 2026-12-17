@@ -18,3 +18,4 @@ shard-net.workspace = true
 secp256k1.workspace = true
 libc.workspace = true
 snap = "1"
+sha2 = "0.10"
