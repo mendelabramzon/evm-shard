@@ -231,6 +231,53 @@ fn kept_of(total: Option<u32>, lp_fee: u32, protocol_fee: u32, v4: bool, zero_fo
     }
 }
 
+/// Whether `s` is one JSON value whose brackets and strings close (what another program wrote is not trusted to be
+/// whole: a board with a broken part is no board).
+fn json_whole(s: &str) -> bool {
+    let (mut depth, mut in_str, mut esc) = (0i64, false, false);
+    for ch in s.chars() {
+        if in_str {
+            match (esc, ch) {
+                (true, _) => esc = false,
+                (false, '\\') => esc = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && !in_str && s.trim_start().starts_with('{') && s.trim_end().ends_with('}')
+}
+
+/// The pools' real positions' record (`--realized FILE`): each pool's object by its key; none if the file does not
+/// read whole.
+fn read_realized(path: &str) -> Option<HashMap<String, String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if !json_whole(&text) {
+        return None;
+    }
+    let pools = member(&text, "pools")?;
+    let mut out = HashMap::new();
+    for p in elements(pools) {
+        let key = member(p, "key")?.trim_matches('"').to_ascii_lowercase();
+        if json_whole(p) {
+            out.insert(key, p.to_string());
+        }
+    }
+    Some(out)
+}
+
 /// A key's hash, folded: what tells one set of pools from another.
 pub(crate) fn fingerprint(key: &str) -> u64 {
     let h = shard_base::keccak::keccak256(key.as_bytes());
@@ -409,6 +456,8 @@ struct Book {
     without_swaps: u64,
     /// Whether this reader reads the receipts (`--receipts`): fees by swaps.
     receipts: bool,
+    /// What real positions made, by pool (`--realized FILE`, tools/lp-realized.py): each pool's object as written.
+    realized: HashMap<String, String>,
     infos: HashMap<String, Info>,
     last: HashMap<String, Last>,
     /// Each position's centre (a root), by pool.
@@ -1318,7 +1367,7 @@ fn board(b: &Book, size_usd: f64) -> String {
             "[\"0x1\",\"0x2\"]".to_string()
         };
         let json = format!(
-            "{{\"key\":{},\"name\":{},\"v4\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"tokens_proved\":{},\"price\":{},\"tick\":{},\"liquidity\":\"{}\",\"liquidity_usd_1pct\":{},\"lp_fee\":{},\"protocol_fee\":{},\"h24\":{d24},\"h1\":{d1h},\"counters\":{{\"holder\":\"0x{}\",\"slots\":{slots},\"block\":{},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}}}}",
+            "{{\"key\":{},\"name\":{},\"v4\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"tokens_proved\":{},\"price\":{},\"tick\":{},\"liquidity\":\"{}\",\"liquidity_usd_1pct\":{},\"lp_fee\":{},\"protocol_fee\":{},\"h24\":{d24},\"h1\":{d1h},\"counters\":{{\"holder\":\"0x{}\",\"slots\":{slots},\"block\":{},\"fee_growth0\":\"0x{}\",\"fee_growth1\":\"0x{}\"}},\"realized\":{}}}",
             quoted(&info.key),
             quoted(&info.name),
             info.v4,
@@ -1336,7 +1385,8 @@ fn board(b: &Book, size_usd: f64) -> String {
             hex(&info.holder),
             l.block,
             hex(&l.fg0),
-            hex(&l.fg1)
+            hex(&l.fg1),
+            b.realized.get(&info.key).map_or("null", |x| x.as_str()),
         );
         rows.push(Row { rank_usd, json });
     }
@@ -1508,6 +1558,8 @@ pub fn run(a: &Args) {
     // blocks read whole from the node's ring, waiting for their swaps (in order; the first waits RECEIPTS_WAIT at most)
     let mut queue: VecDeque<(rec::Block, Vec<rec::Pool>, bool, Instant)> = VecDeque::new();
     b.receipts = feed.is_some();
+    let realized_path = a.get("--realized").map(str::to_string);
+    let mut realized_at: Option<std::time::SystemTime> = None;
     let (mut watched, mut watch_at) = ((0u64, 0u64), Instant::now() - Duration::from_secs(10));
     loop {
         match ring.poll() {
@@ -1630,6 +1682,19 @@ pub fn run(a: &Args) {
         }
         if (due || wrote.elapsed() >= board_every) && b.time > 0 {
             (wrote, due) = (Instant::now(), false);
+            // what real positions made: read again when its file changed
+            if let Some(p) = &realized_path {
+                let m = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                if m.is_some() && m != realized_at {
+                    match read_realized(p) {
+                        Some(r) => {
+                            println!("lp: {p}: what real positions made, {} pools", r.len());
+                            (b.realized, realized_at) = (r, m);
+                        }
+                        None => eprintln!("lp: {p}: does not read whole: the last one kept"),
+                    }
+                }
+            }
             save(&b, &out);
             if let Err(e) = put(&board_path, &board(&b, size_usd)) {
                 eprintln!("lp: {}: {e}", board_path.display());
@@ -1906,6 +1971,18 @@ mod tests {
         let other = format!("0x{}", hex(&[2u8; 20]));
         assert!(!b.last.contains_key(key) && b.last.contains_key(&other) && b.infos.get(&other).is_some_and(|i| !i.proved));
         assert_eq!(b.born.get(&other), Some(&(t + 22 + 732)));
+    }
+
+    #[test]
+    fn what_real_positions_made_is_read_whole_or_not_at_all() {
+        assert!(json_whole("{\"a\":[1,{\"b\":\"x}]\\\"\"}]}") && !json_whole("{\"a\":[1,2}") && !json_whole("{\"a\":\"}") && !json_whole("[1]"));
+        let d = std::env::temp_dir().join(format!("evm-shard-realized-{}", std::process::id()));
+        std::fs::write(&d, "{\"at\":1,\"pools\":[{\"key\":\"0xAB\",\"by_width\":{\"<=150\":{\"net_bp_day\":3.5}}},{\"key\":\"0xcd\",\"by_width\":{}}]}").unwrap();
+        let r = read_realized(d.to_str().unwrap()).unwrap();
+        assert_eq!((r.len(), r.get("0xab").map(|x| x.contains("3.5"))), (2, Some(true)));
+        std::fs::write(&d, "{\"at\":1,\"pools\":[{\"key\":\"0xab\"").unwrap();
+        assert!(read_realized(d.to_str().unwrap()).is_none());
+        let _ = std::fs::remove_file(&d);
     }
 
     #[test]

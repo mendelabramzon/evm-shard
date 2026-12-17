@@ -208,15 +208,28 @@ def fg_inside(pool, tl, tu, block):
     return _inside[k]
 
 
+_glob, _ticks = {}, {}
+
+
+def _tick_outside(pool, t, block):
+    """A v3 tick's fee growth outside (both tokens) at a block; read once."""
+    k = (pool["key"], t, block)
+    if k not in _ticks:
+        w = words(call(pool["key"], sel("ticks(int24)") + word(t), block))
+        _ticks[k] = (int(w[2], 16), int(w[3], 16))
+    return _ticks[k]
+
+
 def _fg_inside(pool, tl, tu, block):
     if pool["v4"]:
         w = words(call(STATE_VIEW, sel("getFeeGrowthInside(bytes32,int24,int24)") + pool["key"][2:] + word(tl) + word(tu), block))
         return int(w[0], 16), int(w[1], 16)
-    g0 = int(call(pool["key"], sel("feeGrowthGlobal0X128()"), block), 16)
-    g1 = int(call(pool["key"], sel("feeGrowthGlobal1X128()"), block), 16)
+    gk = (pool["key"], block)
+    if gk not in _glob:
+        _glob[gk] = (int(call(pool["key"], sel("feeGrowthGlobal0X128()"), block), 16), int(call(pool["key"], sel("feeGrowthGlobal1X128()"), block), 16))
+    g0, g1 = _glob[gk]
     tick = slot0(pool, block)[1]
-    lo, hi = (words(call(pool["key"], sel("ticks(int24)") + word(t), block)) for t in (tl, tu))
-    o = [[int(lo[2], 16), int(lo[3], 16)], [int(hi[2], 16), int(hi[3], 16)]]
+    o = [list(_tick_outside(pool, tl, block)), list(_tick_outside(pool, tu, block))]
     res = []
     for k, g in enumerate((g0, g1)):
         below = o[0][k] if tick >= tl else g - o[0][k]
