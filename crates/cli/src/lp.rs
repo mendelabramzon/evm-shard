@@ -1508,7 +1508,7 @@ pub fn run(a: &Args) {
     // blocks read whole from the node's ring, waiting for their swaps (in order; the first waits RECEIPTS_WAIT at most)
     let mut queue: VecDeque<(rec::Block, Vec<rec::Pool>, bool, Instant)> = VecDeque::new();
     b.receipts = feed.is_some();
-    let mut watched = (0u64, 0u64);
+    let (mut watched, mut watch_at) = ((0u64, 0u64), Instant::now() - Duration::from_secs(10));
     loop {
         match ring.poll() {
             Poll::Empty => {
@@ -1572,10 +1572,14 @@ pub fn run(a: &Args) {
         // one that changed no pool, or is not to be credited, at once
         if let Some(f) = feed.as_mut() {
             // the pools read: named anew whenever the reader's pools are others (a pool for another of the same count)
-            let ids = b.infos.keys().fold((b.infos.len() as u64, 0u64), |(n, x), k| (n, x ^ crate::lp::fingerprint(k)));
-            if ids != watched {
-                f.watch_all(b.infos.values().map(|i| (i.key.as_str(), i.v4, i.holder, i.id)));
-                watched = ids;
+            // -- looked at once a second (the ring's backlog is read a record a turn)
+            if watch_at.elapsed() >= Duration::from_secs(1) {
+                watch_at = Instant::now();
+                let ids = b.infos.keys().fold((b.infos.len() as u64, 0u64), |(n, x), k| (n, x ^ crate::lp::fingerprint(k)));
+                if ids != watched {
+                    f.watch_all(b.infos.values().map(|i| (i.key.as_str(), i.v4, i.holder, i.id)));
+                    watched = ids;
+                }
             }
             f.pump();
         }
