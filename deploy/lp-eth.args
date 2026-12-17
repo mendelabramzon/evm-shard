@@ -9,3 +9,5 @@
 --board /dev/shm/evm-shard/eth-lp.json           # the board, every minute: readable by cochain
 --status /dev/shm/evm-shard/eth-lp.status
 --size-usd 1000                                  # the position the board ranks by: its dollars a day less its moves' gas
+--realized /var/lib/evm-shard-realized/realized-7d.json   # what real positions made, 7 days by width (tools/lp-realized-daily.sh,
+                                                 # quant's cron, 01:15 UTC): each pool's record put on the board as "realized"
