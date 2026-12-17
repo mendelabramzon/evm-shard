@@ -47,13 +47,20 @@ until_seen() { # an event, how many, within how many seconds
 trap 'docker rm -f evm-shard-anvil evm-shard-keep-test >/dev/null 2>&1 || true' EXIT
 
 docker rm -f evm-shard-anvil evm-shard-keep-test >/dev/null 2>&1 || true
-~/bin/rrun -d --rm --name evm-shard-anvil --network host -m 2g --cpus 1 "$IMG" \
-    "anvil --fork-url $FORK --host 127.0.0.1 --port 8545 --block-time 2 --chain-id 31337 --silent"
-for i in $(seq 1 60); do cast block-number --rpc-url $RPC >/dev/null 2>&1 && break; sleep 1; done
+# the fork (started again, up to three times, if it does not answer: its upstream can be slow to give the fork's state)
+for try in 1 2 3; do
+    docker rm -f evm-shard-anvil >/dev/null 2>&1 || true
+    ~/bin/rrun -d --name evm-shard-anvil --network host -m 2g --cpus 1 "$IMG" \
+        "anvil --fork-url $FORK --host 127.0.0.1 --port 8545 --block-time 2 --chain-id 31337 --silent" >/dev/null
+    for i in $(seq 1 45); do cast block-number --rpc-url $RPC >/dev/null 2>&1 && break 2; sleep 1; done
+    echo "the fork did not answer (try $try): $(docker logs evm-shard-anvil 2>&1 | tail -2)"
+done
 echo "fork at block $(cast block-number --rpc-url $RPC), chain $(cast chain-id --rpc-url $RPC)"
+# the fork's chain, and nothing signed here for another
+[ "$(cast chain-id --rpc-url $RPC)" = 31337 ] || { echo "127.0.0.1:8545 is not the fork"; exit 1; }
 
 # the keeper's USDC: 1 ETH in (the router wraps it); what a wei is worth in raw USDC, from that
-cast send $ROUTER "'$SIG'" "'($WETH,$USDC,500,$A0,1000000000000000000,0,0)'" --value 1ether --private-key $K0 --rpc-url $RPC >/dev/null
+cast send $ROUTER "'$SIG'" "'($WETH,$USDC,500,$A0,1000000000000000000,0,0)'" --value 1ether --chain 31337 --private-key $K0 --rpc-url $RPC >/dev/null
 BAL0=$(cast call $USDC "'balanceOf(address)(uint256)'" $A0 --rpc-url $RPC | cut -d' ' -f1)
 ETH_IN1=$(awk "BEGIN { printf \"%.6e\", $BAL0 / 1e18 }")
 echo "the keeper holds $BAL0 raw USDC; a wei of gas is $ETH_IN1 raw USDC"
@@ -96,15 +103,15 @@ echo "   a second keeper on the same book: exit $code -- $(grep -h 'another keep
 [ "$code" -eq 2 ] || { cat out/keep-test-2b.out; exit 1; }
 
 # 3. pushed out of its range: 1,500 ETH into USDC, then that USDC into WBTC through this pool (WBTC's price up)
-cast send $ROUTER "'$SIG'" "'($WETH,$USDC,500,$A1,1500000000000000000000,0,0)'" --value 1500ether --private-key $K1 --rpc-url $RPC >/dev/null
+cast send $ROUTER "'$SIG'" "'($WETH,$USDC,500,$A1,1500000000000000000000,0,0)'" --value 1500ether --chain 31337 --private-key $K1 --rpc-url $RPC >/dev/null
 BAL=$(cast call $USDC "'balanceOf(address)(uint256)'" $A1 --rpc-url $RPC | cut -d' ' -f1)
-cast send $USDC "'approve(address,uint256)'" $ROUTER $BAL --private-key $K1 --rpc-url $RPC >/dev/null
-cast send $ROUTER "'$SIG'" "'($USDC,$WBTC,3000,$A1,$BAL,0,0)'" --private-key $K1 --rpc-url $RPC >/dev/null
+cast send $USDC "'approve(address,uint256)'" $ROUTER $BAL --chain 31337 --private-key $K1 --rpc-url $RPC >/dev/null
+cast send $ROUTER "'$SIG'" "'($USDC,$WBTC,3000,$A1,$BAL,0,0)'" --chain 31337 --private-key $K1 --rpc-url $RPC >/dev/null
 echo "3. pushed: $BAL raw USDC into WBTC"
 until_seen opened 2 90
 # a small swap back through the new range: 0.002 WBTC into USDC (fees for the new position)
-cast send $WBTC "'approve(address,uint256)'" $ROUTER 200000 --private-key $K1 --rpc-url $RPC >/dev/null
-cast send $ROUTER "'$SIG'" "'($WBTC,$USDC,3000,$A1,200000,0,0)'" --private-key $K1 --rpc-url $RPC >/dev/null
+cast send $WBTC "'approve(address,uint256)'" $ROUTER 200000 --chain 31337 --private-key $K1 --rpc-url $RPC >/dev/null
+cast send $ROUTER "'$SIG'" "'($WBTC,$USDC,3000,$A1,200000,0,0)'" --chain 31337 --private-key $K1 --rpc-url $RPC >/dev/null
 echo "   swapped back 0.002 WBTC"
 wait $KEEP || true
 

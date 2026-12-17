@@ -266,11 +266,15 @@ pub fn amounts_at(p: W, a: W, b: W, l: u128, up: bool) -> Option<(u128, u128)> {
 /// bits, which reverts there past them: none here).
 pub fn liquidity_for(p: W, a: W, b: W, d0: u128, d1: u128) -> Option<u128> {
     let (a, b) = if a > b { (b, a) } else { (a, b) };
+    if a == b || a.is_zero() {
+        return None;
+    }
     let for0 = |a: W, b: W| mul_div(W::from_u128(d0), mul_div(a, b, q96()), b.sub(a)).to_u128();
     let for1 = |a: W, b: W| mul_div(W::from_u128(d1), q96(), b.sub(a)).to_u128();
     if p <= a {
         for0(a, b)
     } else if p < b {
+        // (p strictly between: neither difference is zero)
         Some(for0(p, b)?.min(for1(a, p)?))
     } else {
         for1(a, b)

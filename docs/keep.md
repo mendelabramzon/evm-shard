@@ -13,7 +13,9 @@ evm-shard keep --pool 0xPOOL --chain-id 1 --key FILE --book FILE --rpc URL [--st
 
 A URL is `host:port` (plain HTTP, as the node's door is asked), `http://host[:port][/path]`, or
 `https://host[:port][/path]`. HTTPS is rustls with Mozilla's roots, and the server's certificate and name are checked.
-An answer is read whole, whether by its length, in chunks, or to the connection's close, within 60 s. `--send-to` is
+An answer is read whole, whether by its one length, in chunks (to the trailers' end), or to a clean close. Interim
+answers are passed over, and a redirect is refused, never followed. The name's lookup, the TLS handshake and every
+read and write are bounded, and the whole is within 60 s. The keeper takes answers of up to 16 MiB. `--send-to` is
 where transactions go: a private relay keeps them out of the public mempool (MEV Blocker, Flashbots Protect). Its chain
 id must match. Reads and receipts stay at `--rpc`.
 
@@ -55,7 +57,13 @@ side. The lower side is the farther one in ticks: 150 bp is 152 ticks.
      periphery's LiquidityAmounts). They are the least of what the desired amounts would take, as the manager makes
      their liquidity and the pool rounds the tokens up, at the price, at a price `--tol-bp` higher, and at one `--tol-bp`
      lower; then one unit under. Both minimums must be at least one unit, so a mint of one token only reverts.
-   - The size is checked against what the mint would take, computed the same way.
+   - A mint's liquidity anywhere in the tolerance is at least the least the manager makes at the interval's ends (it
+     rises, then falls, with the price), less a unit. The minimums are that liquidity's tokens at the interval's ends,
+     rounded down, then a unit under.
+   - The size bounds the mint's worth at the highest price its minimums admit, where token0 is dearest:
+     `(d0 + 1) × price × (1 + tol) + d1 + 1 ≤ size`.
+   - The liquidity's burn must be readable anywhere in its range (all token0 at its foot, all token1 at its top), and a
+     close's principal plus its fees must fit the manager's 128-bit sums.
    - A swap whose floor would round to zero is refused, and so is a mint that would lack either token.
 
 **Move.** If the price is out of range for `--recenter-after` blocks in a row, the keeper closes the position, checks the
@@ -70,6 +78,8 @@ stop again, and opens a new one. A skipped block restarts the count.
 - The wallet counts its tokens, the position, and the fees owed, less gas.
 - Gas is converted at `--eth-in1`: raw units of token1 per wei. For USDC with ETH at $3,000 this is `3e-9`. It is
   required with `--send`.
+- How far it trails is taken from each token's change since the start, in integers, then valued at the price, so a
+  small loss is not lost in two large floats.
 - If the wallet trails holding by more than `--stop-bp` of the size, the keeper closes and stops. It marks the book
   `stopped` before the close leaves. A stopped book is never used to open again: a start with it closes whatever it
   holds and opens nothing. Trading again needs a new book.
@@ -123,8 +133,14 @@ The keeper also stops with exit 3:
   estimate may not exceed `--max-gas`. Gas limit × fee cap may not exceed `--max-tx-eth`.
 - **ETH for the way out:** every transaction needs ETH for its own worst cost. One other than a close also needs a
   close's worth at `--max-tx-eth` left over.
-- **A node's refusal:** if the node answers a send with an error, the transaction never left, so it comes out of the
-  book. "Already known" counts as sent. If the node does not answer, the transaction is unresolved (exit 3).
+- **A node's refusal:** an answer is taken only whole: status 200, one JSON object, version 2.0, this call's id, and
+  a result or an error (a code and a message), not both. Only the node's own refusals that cannot follow a send that
+  left take the transaction out of the book: insufficient funds, intrinsic gas too low, a fee under the base fee, past
+  the block's gas limit, an invalid sender. "Already known" counts as sent. Anything else is unresolved (exit 3),
+  "nonce too low" and "underpriced" included: a relay that passed the transaction on and tried again can say them of
+  one already in a block.
+- **A call's own deadline** (the router's and the manager's) must have a minute left at the head's time just before
+  signing, or the step is built again.
 - **Files:** the key, the book, the log and the lock must be four different files, by name and by the file a name points
   to.
 - **Head age:** the head is read just before signing. It may be no older than `--stale` seconds.

@@ -373,15 +373,44 @@ pub(crate) fn elements(list: &str) -> Vec<&str> {
     out
 }
 
+/// What went wrong with a call: the node's own JSON-RPC error (its error object, as written), or anything else -- no
+/// answer, a status but 200, an answer that is not one whole JSON-RPC answer to this call.
+#[derive(Debug)]
+pub enum Failure {
+    Rpc(String),
+    Other(String),
+}
+
 /// One question at a door (`host:port`), or at any JSON-RPC (`http://...`, `https://...`): the result as written, or
-/// the error's words (the whole answer where it has neither). `params`: each as JSON.
-pub fn call(addr: &str, method: &str, params: &[String]) -> Result<String, String> {
+/// what went wrong. The answer is taken only whole: status 200, one JSON object, version 2.0, this call's id, a result
+/// or an error (a code and a message), not both. `params`: each as JSON; `max`: the answer's bytes at the most.
+pub fn call_typed(addr: &str, method: &str, params: &[String], max: usize) -> Result<String, Failure> {
     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
-    let answer = crate::web::post(addr, &body, Duration::from_secs(60))?;
-    match member(&answer, "result") {
-        Some(r) => Ok(r.to_string()),
-        None => Err(member(&answer, "error").unwrap_or(&answer).to_string()),
+    let a = crate::web::post(addr, &body, Duration::from_secs(60), max).map_err(Failure::Other)?;
+    let text = a.body.trim();
+    let short = || text.chars().take(200).collect::<String>();
+    if a.status != 200 {
+        return Err(Failure::Other(format!("{addr}: HTTP {}: {}", a.status, short())));
     }
+    if !crate::lp::json_whole(text) || !crate::keep::one_object(text) {
+        return Err(Failure::Other(format!("{addr}: not one whole JSON answer: {}", short())));
+    }
+    let (version, id) = (member(text, "jsonrpc").map(|v| v.trim_matches('"')), member(text, "id").map(|v| v.trim_matches('"')));
+    if version != Some("2.0") || id != Some("1") {
+        return Err(Failure::Other(format!("{addr}: not an answer to this call: {}", short())));
+    }
+    match (member(text, "result"), member(text, "error")) {
+        (Some(r), None) => Ok(r.to_string()),
+        (None, Some(e)) if member(e, "code").is_some_and(|c| c.trim().parse::<i64>().is_ok()) && member(e, "message").is_some_and(|m| m.starts_with('"')) => Err(Failure::Rpc(e.to_string())),
+        _ => Err(Failure::Other(format!("{addr}: neither a result nor an error, or both: {}", short()))),
+    }
+}
+
+/// `call_typed`, its failures as words, its answer up to 256 MiB.
+pub fn call(addr: &str, method: &str, params: &[String]) -> Result<String, String> {
+    call_typed(addr, method, params, 256 << 20).map_err(|f| match f {
+        Failure::Rpc(e) | Failure::Other(e) => e,
+    })
 }
 
 /// `evm-shard ask --rpc ADDR --method M [--param P ..]`: one question at the door, its answer printed.
@@ -390,8 +419,9 @@ pub fn ask(a: &crate::args::Args) {
     let method = a.get("--method").unwrap_or_else(|| crate::die("--method NAME, then --param for each of its parameters"));
     let params: Vec<String> = a.all("--param").iter().map(|p| if matches!(*p, "true" | "false" | "null") || p.starts_with('[') { p.to_string() } else { format!("\"{p}\"") }).collect();
     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
-    match crate::web::post(addr, &body, Duration::from_secs(60)) {
-        Ok(answer) => println!("{answer}"),
+    match crate::web::post(addr, &body, Duration::from_secs(60), 256 << 20) {
+        Ok(a) if a.status == 200 => println!("{}", a.body),
+        Ok(a) => crate::die(&format!("{addr}: HTTP {}: {}", a.status, a.body)),
         Err(e) => crate::die(&e),
     }
 }
