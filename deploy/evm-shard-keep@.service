@@ -1,0 +1,54 @@
+# evm-shard keep on the Tokyo box: one Uniswap v3 position, kept (docs/keep.md). An instance a position:
+# evm-shard-keep@NAME reads its flags from /etc/evm-shard/keep-NAME.args (deploy/keep-NAME.args.example shows one) and
+# keeps its key, book, lock and log in /var/lib/evm-shard-keep/NAME (its state folder, its user's alone; the key put
+# there by a person: owner evm-shard-keep, mode 600). Real money: not installed or started by tools/box.sh unit -- a
+# person does, with the user's yes (tools/box.sh keep-unit puts the file in place, enables nothing).
+# Exit 0 (done, or stopped for the day) and exit 3 (something out there a person must look at: a transaction not
+# settled, a position no book names) are not started again; exit 2 (an error, or a step refused three times) is,
+# 30 s later, six times an hour at the most. No daemon-reload on this box: a unit new to systemd is read when first named.
+[Unit]
+Description=evm-shard keep %i: one Uniswap v3 position, kept (docs/keep.md)
+Documentation=https://github.com/mendelabramzon/evm-shard/blob/main/docs/keep.md
+After=network-online.target evm-shard-eth.service
+Wants=network-online.target
+StartLimitIntervalSec=3600
+StartLimitBurst=6
+
+[Service]
+User=evm-shard-keep
+Group=evm-shard-keep
+Slice=cochain.slice
+ExecStart=/opt/evm-shard/bin/evm-shard keep --args /etc/evm-shard/keep-%i.args
+WorkingDirectory=/var/lib/evm-shard-keep/%i
+StateDirectory=evm-shard-keep/%i
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=3
+TimeoutStopSec=30
+MemoryMax=200M
+TasksMax=16
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

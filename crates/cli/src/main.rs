@@ -79,7 +79,9 @@ mod swaps;
 mod sync;
 mod tail;
 mod uni;
+mod v3math;
 mod watch;
+mod web;
 
 /// What build this is: the commit it was built from (`EVM_SHARD_REV` at build time), or "dev".
 pub const BUILD: &str = match option_env!("EVM_SHARD_REV") {

@@ -15,6 +15,8 @@
 #   tools/box.sh install REV [lp]  # that tested binary put in place (/opt/evm-shard/bin), the services restarted
 #                                  # (lp: the LP reader alone; the node takes the binary at its next restart)
 #   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
+#   tools/box.sh keep-unit         # the keeper's unit (deploy/evm-shard-keep@.service) and its user put in place:
+#                                  # nothing enabled or started (real money: a person starts it, docs/keep.md)
 #   tools/box.sh seed              # the research node's state and the nodes that let it in -> the service's (stopped)
 #   tools/box.sh svc start|stop|restart [lp]   # the node (or, with lp, the LP board's reader)
 #   tools/box.sh status            # what the services say of themselves
@@ -155,6 +157,20 @@ REMOTE
 }
 
 # the research node's state and the nodes that let it in, given to the service (stopped) to start from
+keep_unit() {
+    $SSH "$BOX" "mkdir -p $DIR/deploy"
+    rsync -a -e "$SSH" deploy/evm-shard-keep@.service deploy/keep-wbtc-usdc.args.example "${BOX}:$DIR/deploy/"
+    $SSH "$BOX" "sh -eu -s -- $DIR" <<'REMOTE'
+d="$HOME/$1/deploy"
+getent passwd evm-shard-keep >/dev/null || sudo useradd --system --no-create-home --home-dir /var/lib/evm-shard-keep --shell /usr/sbin/nologin evm-shard-keep
+if [ -f /etc/systemd/system/evm-shard-keep@.service ] && ! cmp -s "$d/evm-shard-keep@.service" /etc/systemd/system/evm-shard-keep@.service; then
+    echo "box: the keeper's unit text changed: an instance already started keeps its old text until the box's next daemon-reload" >&2
+fi
+sudo install -m 0644 "$d/evm-shard-keep@.service" /etc/systemd/system/evm-shard-keep@.service
+echo "box: /etc/systemd/system/evm-shard-keep@.service in place; nothing enabled or started (docs/keep.md: going live)"
+REMOTE
+}
+
 seed() {
     $SSH "$BOX" "sh -eu -s -- $DIR" <<'REMOTE'
 dir=$1
@@ -200,6 +216,7 @@ ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Sta
 release) release ;;
 install) install_rev "${1:-}" "${2:-}" ;;
 unit) unit ;;
+keep-unit) keep_unit ;;
 seed) seed ;;
 svc)
     case "${2:-}" in "") u=evm-shard-eth ;; lp) u=evm-shard-lp-eth ;; *) die "svc start|stop|restart [lp]: '${2:-}' is neither" ;; esac

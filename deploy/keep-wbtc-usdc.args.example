@@ -1,0 +1,22 @@
+# evm-shard-keep@wbtc-usdc's flags: copied to /etc/evm-shard/keep-wbtc-usdc.args only with the user's yes, wallet,
+# amount and day stop (L1 step 3). docs/keep.md says what each does. Paths are of its state folder,
+# /var/lib/evm-shard-keep/wbtc-usdc.
+--pool 0x99ac8ca7087fa4a2a1fb6357269965a2014abc35   # Uniswap v3 WBTC/USDC 0.3%: step 1's pick (2026-12-17 replay)
+--chain-id 1
+--state 127.0.0.1:8547                              # the node's door: the pool's storage, proved at its head
+--rpc https://ethereum-rpc.publicnode.com           # reads and receipts
+--send-to https://rpc.mevblocker.io                 # sends: a private relay, not the public mempool
+--key key                                           # the wallet's key (hex): owner evm-shard-keep, mode 600
+--book book
+--log keep.log
+--half-width 300                                    # bp each side (step 1: 150-500 bp did best)
+--size 1000                                         # USDC at work (the user's amount)
+--max-size 1000
+--stop-bp 300                                       # the day stop: behind holding by 3% of the size (the user's)
+--recenter-after 5
+--tol-bp 30
+--eth-in1 0.0000000014                              # raw USDC a wei of gas: ETH at about $1,440 (set at the start)
+--max-fee-gwei 30
+--max-gas 900000
+--max-tx-eth 0.01
+--send                                              # without it nothing is sent: a dry run first

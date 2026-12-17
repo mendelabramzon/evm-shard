@@ -19,3 +19,6 @@ secp256k1.workspace = true
 libc.workspace = true
 snap = "1"
 sha2 = "0.10"
+# HTTPS for a JSON-RPC caller (web.rs: the keeper's reads and sends at public or relay endpoints); ring, no OpenSSL
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"

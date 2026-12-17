@@ -290,6 +290,7 @@ fn reply(body: &str, held: &RwLock<Held>) -> String {
 
 /// A request's body at the most (what the door is asked), and an answer's (what a caller of a door takes).
 const MAX_REQUEST: usize = 1 << 20;
+#[cfg(test)]
 const MAX_ANSWER: usize = 256 << 20;
 
 /// One HTTP message off `s` (its body `max` bytes at the most): its body, and whether its sender asked for the
@@ -372,16 +373,11 @@ pub(crate) fn elements(list: &str) -> Vec<&str> {
     out
 }
 
-/// One question at a door: the result as written, or the error's words. `params`: each as JSON.
+/// One question at a door (`host:port`), or at any JSON-RPC (`http://...`, `https://...`): the result as written, or
+/// the error's words (the whole answer where it has neither). `params`: each as JSON.
 pub fn call(addr: &str, method: &str, params: &[String]) -> Result<String, String> {
     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
-    // bounded at every step: the connection, the request, and each read of the answer
-    let to = std::net::ToSocketAddrs::to_socket_addrs(addr).map_err(|e| format!("{addr}: {e}"))?.next().ok_or_else(|| format!("{addr}: no address"))?;
-    let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(10)).map_err(|e| format!("{addr}: {e}"))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(20)));
-    s.write_all(format!("POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
-    let (answer, _) = body_of(&mut s, &mut Vec::new(), MAX_ANSWER).ok_or_else(|| format!("{addr}: no answer"))?;
+    let answer = crate::web::post(addr, &body, Duration::from_secs(60))?;
     match member(&answer, "result") {
         Some(r) => Ok(r.to_string()),
         None => Err(member(&answer, "error").unwrap_or(&answer).to_string()),
@@ -394,12 +390,9 @@ pub fn ask(a: &crate::args::Args) {
     let method = a.get("--method").unwrap_or_else(|| crate::die("--method NAME, then --param for each of its parameters"));
     let params: Vec<String> = a.all("--param").iter().map(|p| if matches!(*p, "true" | "false" | "null") || p.starts_with('[') { p.to_string() } else { format!("\"{p}\"") }).collect();
     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
-    let mut s = TcpStream::connect(addr).unwrap_or_else(|e| crate::die(&format!("{addr}: {e}")));
-    s.write_all(format!("POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap_or_else(|e| crate::die(&format!("{addr}: {e}")));
-    let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-    match body_of(&mut s, &mut Vec::new(), MAX_ANSWER) {
-        Some((answer, _)) => println!("{answer}"),
-        None => crate::die(&format!("{addr}: no answer")),
+    match crate::web::post(addr, &body, Duration::from_secs(60)) {
+        Ok(answer) => println!("{answer}"),
+        Err(e) => crate::die(&e),
     }
 }
 

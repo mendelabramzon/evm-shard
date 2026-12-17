@@ -30,7 +30,8 @@
 use crate::args::Args;
 use crate::hex::{hex, unhex};
 use crate::rpc::{call, elements, member};
-use crate::uni::{root_at, root_price, small, sub, times};
+use crate::uni::{root_at, small, sub, times};
+use crate::v3math::{self, W};
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 use shard_base::keccak::keccak256;
 use shard_base::rlp;
@@ -45,6 +46,7 @@ const MAX_TICK: i32 = 887_272;
 /// Blocks over a transaction's own before it counts as done (its block still the chain's at its height).
 const CONFIRM: u64 = 2;
 /// What a float's amount is taken down by before it is a minimum (floats of tick roots err by ~1e-13).
+/// What the size is taken down by, for the floats that value a position by the price.
 const MARGIN: f64 = 1e-9;
 
 // ------------------------------------------------------------------------------------------------- encoding
@@ -263,10 +265,12 @@ struct Receipt {
     logs: Vec<([u8; 20], Vec<[u8; 32]>, Vec<u8>)>,
 }
 
-/// What is asked of the chain: the pool's storage at `state`, the rest at `rpc` (one address on a fork, two on the box).
+/// What is asked of the chain: the pool's storage at `state`, the rest at `rpc` (one address on a fork, two on the box),
+/// and its transactions sent to `send_to` (a private relay, or the RPC).
 struct Chain {
     state: String,
     rpc: String,
+    send_to: String,
 }
 
 impl Chain {
@@ -330,7 +334,7 @@ impl Chain {
     }
 
     fn send(&self, raw: &[u8]) -> Result<[u8; 32], String> {
-        let r = call(&self.rpc, "eth_sendRawTransaction", &[quoted(raw)])?;
+        let r = call(&self.send_to, "eth_sendRawTransaction", &[quoted(raw)])?;
         word_of(&r).ok_or_else(|| format!("a hash that does not read: {r}"))
     }
 
@@ -444,6 +448,8 @@ struct Snap {
     time: u64,
     hash: [u8; 32],
     parent: [u8; 32],
+    /// The pool's root of the price (Q64.96, exact), and its float.
+    sqrt: W,
     root: f64,
     tick: i32,
     inside: Option<([u8; 32], [u8; 32])>,
@@ -488,12 +494,16 @@ fn snapshot(c: &Chain, p: &Pool, range: Option<(i32, i32)>, stale: u64) -> Resul
         }
         let read = || -> Result<Snap, String> {
             let s0 = c.storage(&p.addr, &slot(0), at.number)?;
-            let mut sqrt = [0u8; 20];
-            sqrt.copy_from_slice(&s0[12..]);
-            if sqrt == [0; 20] {
+            let sqrt = W::from_be(&s0[12..]);
+            if sqrt.is_zero() {
                 return Err("a pool whose price is not set".into());
             }
             let tick = i32::from_be_bytes([s0[9], s0[10], s0[11], 0]) >> 8;
+            // its price inside its tick by this tick math (at a tick's root from above, the pool's tick is the one under)
+            let inside_tick = v3math::sqrt_at(tick).is_some_and(|lo| lo <= sqrt) && (tick == v3math::MAX_TICK || v3math::sqrt_at(tick + 1).is_some_and(|hi| sqrt <= hi));
+            if !inside_tick {
+                return Err(format!("the pool's price is not inside its tick {tick} by this tick math"));
+            }
             let inside = match range {
                 None => None,
                 Some((tl, tu)) => {
@@ -511,7 +521,7 @@ fn snapshot(c: &Chain, p: &Pool, range: Option<(i32, i32)>, stale: u64) -> Resul
                     Some((f(&g0, &lo.0, &hi.0), f(&g1, &lo.1, &hi.1)))
                 }
             };
-            Ok(Snap { number: at.number, time: at.time, hash: at.hash, parent: at.parent, root: root_price(&sqrt), tick, inside })
+            Ok(Snap { number: at.number, time: at.time, hash: at.hash, parent: at.parent, sqrt, root: v3math::root_f(sqrt), tick, inside })
         };
         match read() {
             Ok(s) if !same()? || !state_same() => last = format!("block {}: taken back (or passed) while it was read", s.number),
@@ -540,47 +550,27 @@ fn amounts(liq: f64, root: f64, tl: i32, tu: i32) -> (f64, f64) {
     }
 }
 
-/// The liquidity desired amounts give at a root (the lesser of what each token allows), as the manager takes it.
-fn liquidity_for(d0: f64, d1: f64, root: f64, tl: i32, tu: i32) -> f64 {
-    let (x, y) = amounts(1.0, root, tl, tu);
-    match (x > 0.0, y > 0.0) {
-        (true, true) => (d0 / x).min(d1 / y),
-        (true, false) => d0 / x,
-        (false, true) => d1 / y,
-        _ => 0.0,
+/// The least each token can be, as the pool computes it (its own integers), at a price `tol` higher, where it is, and
+/// `tol` lower: of a mint (`d`, the desired amounts: the liquidity the manager makes of them at each price, the tokens
+/// rounded up), or of a burn of `liq` (rounded down). Token0 is least where the price is highest, token1 where it is
+/// lowest; a unit under, for the floors between. None where an amount does not fit.
+fn minimums(d: Option<(u128, u128)>, liq: u128, sqrt: W, tl: i32, tu: i32, tol: f64) -> Option<(u128, u128)> {
+    let (a, b) = (v3math::sqrt_at(tl)?, v3math::sqrt_at(tu)?);
+    let mut least = (u128::MAX, u128::MAX);
+    for p in [v3math::scaled(sqrt, (1.0 + tol).sqrt()), sqrt, v3math::scaled(sqrt, (1.0 - tol).sqrt())] {
+        let (l, up) = match d {
+            Some((d0, d1)) => (v3math::liquidity_for(p, a, b, d0, d1)?, true),
+            None => (liq, false),
+        };
+        let (x, y) = v3math::amounts_at(p, a, b, l, up)?;
+        least = (least.0.min(x), least.1.min(y));
     }
+    Some((least.0.saturating_sub(1), least.1.saturating_sub(1)))
 }
 
-/// The least each token can be at a price `tol` higher or lower: of a mint (`d`, the desired amounts: what they give
-/// there), or of a withdrawal of `liq`. Token0 is least where the price is highest, token1 where it is lowest. Taken
-/// down by MARGIN and one unit (a float of a tick's root is not the pool's integer one).
-fn minimums(d: Option<(f64, f64)>, liq: f64, root: f64, tl: i32, tu: i32, tol: f64) -> (u128, u128) {
-    let (up, down) = (root * (1.0 + tol).sqrt(), root * (1.0 - tol).sqrt());
-    let l_at = |r: f64| match d {
-        Some((d0, d1)) => liquidity_for(d0, d1, r, tl, tu),
-        None => liq,
-    };
-    let (sa, sb, q) = (root_at(tl), root_at(tu), 2f64.powi(96));
-    let lo = |v: f64, e: f64| {
-        let m = v * (1.0 - MARGIN) - e - 1.0;
-        if m >= 1.0 {
-            m.floor() as u128
-        } else {
-            0
-        }
-    };
-    // the pool's roots are Q64.96 integers, two units of each root an amount is of at the liquidity: token1's amount
-    // is L times a difference of roots; token0's L times a difference of reciprocals, whose error is two units over
-    // each root squared (the price's root clamped into the range)
-    let m0 = |r: f64| {
-        let (l, c) = (l_at(r), r.clamp(sa, sb));
-        lo(amounts(l, r, tl, tu).0, l * 2.0 / q * (1.0 / (c * c) + 1.0 / (sb * sb)))
-    };
-    let m1 = |r: f64| {
-        let l = l_at(r);
-        lo(amounts(l, r, tl, tu).1, l * 4.0 / q)
-    };
-    (m0(up).min(m0(root)), m1(down).min(m1(root)))
+/// What a burn of a position's liquidity gives at a snapshot, as the pool computes it.
+fn burnt(p: &Pos, s: &Snap) -> Option<(u128, u128)> {
+    v3math::amounts_at(s.sqrt, v3math::sqrt_at(p.tl)?, v3math::sqrt_at(p.tu)?, p.liquidity, false)
 }
 
 /// The ticks a price `bp` lower is from a price (the farther side: a lower bound `bp` under the price is farther in
@@ -1251,15 +1241,21 @@ impl Keeper {
         let unit = u0 * price + u1;
         let worth = (b0 as f64 * price + b1 as f64).min(cap);
         let (mut d0, mut d1) = (((u0 * worth / unit).floor() as u128).min(b0), ((u1 * worth / unit).floor() as u128).min(b1));
-        let value = d0 as f64 * price + d1 as f64;
-        if value > cap {
-            let k = cap / value;
+        // what the mint takes of them, as the pool computes it, kept under the size
+        let (ra, rb) = (v3math::sqrt_at(tl).ok_or("a range past the ticks")?, v3math::sqrt_at(tu).ok_or("a range past the ticks")?);
+        for _ in 0..4 {
+            let took = v3math::liquidity_for(s.sqrt, ra, rb, d0, d1).and_then(|l| v3math::amounts_at(s.sqrt, ra, rb, l, true)).ok_or("amounts past what is read here")?;
+            let value = took.0 as f64 * price + took.1 as f64;
+            if value <= cap {
+                break;
+            }
+            let k = cap / value * (1.0 - 1e-6);
             (d0, d1) = ((d0 as f64 * k).floor() as u128, (d1 as f64 * k).floor() as u128);
         }
         if d0 == 0 || d1 == 0 {
             return Err(format!("amounts {d0} and {d1}: no position in range of both tokens to mint").into());
         }
-        let (m0, m1) = minimums(Some((d0 as f64, d1 as f64)), 0.0, s.root, tl, tu, self.tol);
+        let (m0, m1) = minimums(Some((d0, d1)), 0, s.sqrt, tl, tu, self.tol).ok_or("a mint's minimums that do not fit")?;
         // both tokens held to a minimum: a mint of one only (the price moved past the range meanwhile) reverts
         if m0 == 0 || m1 == 0 {
             return Err(format!("minimums {m0} and {m1}: too little to mint with both held").into());
@@ -1332,7 +1328,7 @@ impl Keeper {
             return self.let_go_if_empty(id);
         }
         let counted = pos.due(&s.inside.ok_or("no growth inside read")?);
-        let (m0, m1) = minimums(None, pos.liquidity as f64, s.root, tl, tu, self.tol);
+        let (m0, m1) = minimums(None, pos.liquidity, s.sqrt, tl, tu, self.tol).ok_or("a close's minimums that do not fit")?;
         let mut calls = Vec::new();
         if pos.liquidity > 0 {
             calls.push(data("decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))", &[w_u(id), w_u(pos.liquidity), w_u(m0), w_u(m1), w_u(s.time as u128 + 120)]));
@@ -1354,9 +1350,9 @@ impl Keeper {
         let at = Some(s.number);
         let (mut v0, mut v1) = (self.c.balance(&self.pool.t0, &self.me, at)? as f64, self.c.balance(&self.pool.t1, &self.me, at)? as f64);
         if let Some(p) = pos {
-            let (x, y) = amounts(p.liquidity as f64, s.root, p.tl, p.tu);
+            let (x, y) = burnt(p, s).ok_or("a position's amounts that do not fit")?;
             let (f0, f1) = p.due(&s.inside.ok_or("no growth inside read")?);
-            (v0, v1) = (v0 + x.floor() + f0.unwrap_or(0) as f64, v1 + y.floor() + f1.unwrap_or(0) as f64);
+            (v0, v1) = (v0 + x as f64 + f0.unwrap_or(0) as f64, v1 + y as f64 + f1.unwrap_or(0) as f64);
         }
         let held = self.book.begun0 as f64 * price + self.book.begun1 as f64;
         Ok((v0 * price + v1 - self.book.gas_wei as f64 * self.eth_in1, held))
@@ -1443,9 +1439,9 @@ impl Keeper {
             let (mut b0, mut b1) = (self.c.balance(&self.pool.t0, &self.me, at)?, self.c.balance(&self.pool.t1, &self.me, at)?);
             if let Some(id) = adopted {
                 let (p, ..) = self.position_at(id, at)?;
-                let (x, y) = amounts(p.liquidity as f64, s.root, p.tl, p.tu);
+                let (x, y) = burnt(&p, &s).ok_or("a position's amounts that do not fit")?;
                 let (f0, f1) = p.due(&s.inside.ok_or("no growth inside read")?);
-                (b0, b1) = (b0 + x as u128 + f0.unwrap_or(0), b1 + y as u128 + f1.unwrap_or(0));
+                (b0, b1) = (b0 + x + f0.unwrap_or(0), b1 + y + f1.unwrap_or(0));
             }
             self.still(&s)?;
             self.book = Book { chain: self.chain, pool: self.pool.addr, me: self.me, begun0: b0, begun1: b1, begun_root: s.root, position: self.book.position, ..Book::default() };
@@ -1594,8 +1590,8 @@ fn key_from(path: &str) -> Result<(SecretKey, (u64, u64)), String> {
 }
 
 /// The keeper's flags: those that take a value, and the switches.
-const VALUED: [&str; 20] = [
-    "--pool", "--chain-id", "--key", "--book", "--rpc", "--state", "--half-width", "--size", "--max-size", "--tol-bp", "--recenter-after", "--stop-bp", "--eth-in1", "--blocks", "--log", "--tip-gwei", "--max-fee-gwei", "--max-gas", "--max-tx-eth", "--stale",
+const VALUED: [&str; 21] = [
+    "--pool", "--chain-id", "--key", "--book", "--rpc", "--state", "--send-to", "--half-width", "--size", "--max-size", "--tol-bp", "--recenter-after", "--stop-bp", "--eth-in1", "--blocks", "--log", "--tip-gwei", "--max-fee-gwei", "--max-gas", "--max-tx-eth", "--stale",
 ];
 const SWITCHES: [&str; 2] = ["--send", "--adopt"];
 
@@ -1618,7 +1614,7 @@ fn flags_ok(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// `evm-shard keep --pool 0xPOOL --chain-id N --key FILE --book FILE --rpc HOST:PORT [--state HOST:PORT]
+/// `evm-shard keep --pool 0xPOOL --chain-id N --key FILE --book FILE --rpc URL [--state URL] [--send-to URL]
 /// [--half-width 150] [--size 1000] [--max-size 1000] [--tol-bp 30] [--recenter-after 5] [--stop-bp 300] [--eth-in1 X]
 /// [--blocks N] [--log FILE] [--tip-gwei 0.05] [--max-fee-gwei 30] [--max-gas 900000] [--max-tx-eth 0.01] [--stale 60]
 /// [--adopt] [--send]` -- exit 0 done, 2 an error or a step refused, 3 something left out there (said).
@@ -1650,11 +1646,19 @@ fn keep(a: &Args) -> Result<(), Halt> {
     };
     let rpc = a.get("--rpc").ok_or("--rpc HOST:PORT: the chain's JSON-RPC (on a fork: the fork)")?.to_string();
     let state = a.get("--state").unwrap_or(&rpc).to_string();
-    let c = Chain { state, rpc };
+    let send_to = a.get("--send-to").unwrap_or(&rpc).to_string();
+    let c = Chain { state, rpc, send_to };
     let want: u64 = a.get("--chain-id").and_then(|v| v.parse().ok()).ok_or("--chain-id N: the chain the transactions are for")?;
     let chain = c.chain_id()?;
     if chain != want {
         return Err(format!("the RPC's chain is {chain}, not {want}").into());
+    }
+    // the relay's chain too (a relay that does not answer it is not sent to)
+    if c.send_to != c.rpc {
+        let theirs = call(&c.send_to, "eth_chainId", &[]).ok().and_then(|r| num_of(&r));
+        if theirs != Some(want as u128) {
+            return Err(format!("--send-to {}: its chain is {theirs:?}, not {want}", c.send_to).into());
+        }
     }
     let pool = pool_of(&c, unhex::<20>(a.get("--pool").ok_or("--pool 0xPOOL")?).ok_or("--pool: an address")?)?;
     let key_path = a.get("--key").ok_or("--key FILE: the signing key (hex), a file only its owner reads")?;
@@ -1837,26 +1841,22 @@ mod tests {
         let (x, y) = amounts(1e6, 1.0, -600, 600);
         assert!((x - y).abs() / y < 1e-6);
         // a mint's minimums: what is used at a price 30 bp either way, never more than what is given
-        let (d0, d1) = amounts(1e9, 1.0, -600, 600);
-        let (m0, m1) = minimums(Some((d0, d1)), 0.0, 1.0, -600, 600, 0.003);
-        assert!((m0 as f64) < d0 && (m1 as f64) < d1 && (m0 as f64) > d0 * 0.85 && (m1 as f64) > d1 * 0.85, "{m0} {m1} {d0} {d1}");
-        // a withdrawal all in token1 (above the range): its token1 kept to within the tolerance, token0 none
-        let (w0, w1) = minimums(None, 1e9, root_at(700), -600, 600, 0.003);
-        let (_, y) = amounts(1e9, root_at(700), -600, 600);
-        assert!(w0 == 0 && (w1 as f64) <= y && (w1 as f64) > y * 0.99);
+        let at = |t: i32| v3math::sqrt_at(t).unwrap();
+        let (d0, d1) = v3math::amounts_at(at(0), at(-600), at(600), 1_000_000_000_000, true).unwrap();
+        let (m0, m1) = minimums(Some((d0, d1)), 0, at(0), -600, 600, 0.003).unwrap();
+        assert!(m0 < d0 && m1 < d1 && m0 > d0 / 100 * 85 && m1 > d1 / 100 * 85, "{m0} {m1} {d0} {d1}");
+        // a withdrawal all in token1 (above the range): its token1 kept to a unit, token0 none
+        let (_, y) = v3math::amounts_at(at(700), at(-600), at(600), 1_000_000_000, false).unwrap();
+        assert_eq!(minimums(None, 1_000_000_000, at(700), -600, 600, 0.003), Some((0, y - 1)));
         // one just above its range: a price back inside it gives less token1, and the minimum allows that
-        let (_, w1) = minimums(None, 1e9, root_at(605), -600, 600, 0.003);
-        let (_, y) = amounts(1e9, root_at(605), -600, 600);
-        assert!((w1 as f64) < y * 0.999 && w1 > 0);
-        // large amounts (18 decimals): the minimum is under the float's amount by more than the float's error
-        let (_, w1) = minimums(None, 1e20, root_at(-59_800), -60_060, -59_880, 0.003);
-        let (_, y) = amounts(1e20, root_at(-59_800), -60_060, -59_880);
-        assert!((w1 as f64) < y * (1.0 - 0.5e-9), "{w1} {y}");
-        // near the lowest ticks (Codex's case): the pool's integer roots give 999,999,999; the minimum is under it
-        let (_, w1) = minimums(None, 8.566_385_122_453_421e29, root_at(-886_460), -886_980, -886_560, 0.003);
-        assert!(w1 <= 999_999_999, "{w1}");
+        let (_, y) = v3math::amounts_at(at(605), at(-600), at(600), 1_000_000_000, false).unwrap();
+        let (_, w1) = minimums(None, 1_000_000_000, at(605), -600, 600, 0.003).unwrap();
+        assert!(w1 < y / 1000 * 999 && w1 > 0);
+        // near the lowest ticks (Codex's case): the pool's burn gives 999,999,999; the minimum is under it
+        let (_, w1) = minimums(None, 856_638_512_245_342_133_263_217_205_532, at(-886_460), -886_980, -886_560, 0.003).unwrap();
+        assert_eq!(w1, 999_999_998);
         // a full-range position at price 1: its token0 still held to a minimum (Codex's case)
-        let (m0, _) = minimums(None, 1e12, 1.0, -887_220, 887_220, 0.003);
+        let (m0, _) = minimums(None, 1_000_000_000_000, at(0), -887_220, 887_220, 0.003).unwrap();
         assert!(m0 > 998_000_000_000, "{m0}");
     }
 

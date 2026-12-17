@@ -5,11 +5,17 @@ moves it when the price has left its range, and closes it at a stop. It builds a
 Each action is written to a JSON-lines log that can be checked against the chain.
 
 ```
-evm-shard keep --pool 0xPOOL --chain-id 1 --key FILE --book FILE --rpc HOST:PORT [--state HOST:PORT]
+evm-shard keep --pool 0xPOOL --chain-id 1 --key FILE --book FILE --rpc URL [--state URL] [--send-to URL]
     [--half-width 150] [--size 1000] [--max-size 1000] [--tol-bp 30] [--recenter-after 5] [--stop-bp 300]
     [--eth-in1 X] [--blocks N] [--log FILE] [--tip-gwei 0.05] [--max-fee-gwei 30] [--max-gas 900000]
     [--max-tx-eth 0.01] [--stale 60] [--adopt] [--send]
 ```
+
+A URL is `host:port` (plain HTTP, as the node's door is asked), `http://host[:port][/path]`, or
+`https://host[:port][/path]`. HTTPS is rustls with Mozilla's roots, and the server's certificate and name are checked.
+An answer is read whole, whether by its length, in chunks, or to the connection's close, within 60 s. `--send-to` is
+where transactions go: a private relay keeps them out of the public mempool (MEV Blocker, Flashbots Protect). Its chain
+id must match. Reads and receipts stay at `--rpc`.
 
 Without `--send` nothing is sent and the book is not written. Each step is simulated (`eth_call`) and logged as
 `would_send` with what the simulation returned. A step that depends on an earlier one (a swap before its approval) shows
@@ -45,8 +51,11 @@ side. The lower side is the farther one in ticks: 150 bp is 152 ticks.
    `multicall(deadline, …)`, and its minimum output is `--tol-bp` under the pool's price, less the fee.
 2. The pool is read again.
 3. The position is minted with at most `--size` of token1, valued at the price. `--size` is capped at `--max-size`.
-   - The minimums are what the desired amounts would take at a price `--tol-bp` higher (token0) or lower (token1).
-     They are then taken down by 1e-9, by four units of the pool's Q64.96 roots at that liquidity, and by one unit, because a float of a tick's root is not the pool's integer one. Both minimums must be at least one unit, so a mint of one token only reverts.
+   - The minimums are computed in the pool's own integers (`v3math.rs`: TickMath, SqrtPriceMath, FullMath, the
+     periphery's LiquidityAmounts). They are the least of what the desired amounts would take, as the manager makes
+     their liquidity and the pool rounds the tokens up, at the price, at a price `--tol-bp` higher, and at one `--tol-bp`
+     lower; then one unit under. Both minimums must be at least one unit, so a mint of one token only reverts.
+   - The size is checked against what the mint would take, computed the same way.
    - A swap whose floor would round to zero is refused, and so is a mint that would lack either token.
 
 **Move.** If the price is out of range for `--recenter-after` blocks in a row, the keeper closes the position, checks the
@@ -146,22 +155,48 @@ well-known test keys. Nothing signed there is valid on mainnet.
 Each close's fees paid matched its counted fees exactly (2026-12-17): the move 1,243,953 raw USDC, the end 1 raw WBTC,
 the stop 0.
 
-## Known limits (Codex pass 4, left for the live step)
+## The pool's own integers
 
-- **Floats, not the pool's integers.** Amounts and minimums are computed with float tick roots, then taken down by margins
-  (1e-9, four Q64.96 units at the liquidity, one unit). This holds near ordinary ticks. At extreme ticks (|tick| near
-  600,000 and beyond), the manager's intermediate integer rounding can still make a mint's minimum unreachable, and the
-  stop's valuation can be off by a unit of a tiny position. The fix is the pool's own `TickMath` and amount-delta
-  integers.
+`v3math.rs` does the pool's price math in 512-bit words: `sqrt_at` (TickMath.getSqrtRatioAtTick), the amount deltas
+with their rounding, FullMath's `mulDiv`, and the manager's liquidity for amounts. Its twenty factors were checked
+against exact arithmetic to half a unit. It gives the pool's documented end roots, Codex's extreme-tick cases (999,999,999
+of token1 at the lowest ticks) and fifteen roots computed apart. Every snapshot checks it too: the pool's price must lie
+inside its tick by this tick math, or the snapshot is refused. Floats stay only where a target is aimed at: the split
+before a swap, and a dollar's worth at the price.
+
+## Known limits (left for later)
+
 - **A close's residual after a crash.** Liquidity someone adds to the NFT between the keeper's reading and its close is
   closed again on the spot. After a crash at that moment, a start watches the residual as an ordinary position instead.
-- **The node's read timeouts are per read** (20 s), not one deadline for a whole answer.
 - **A pending transaction whose nonce another took** is never dropped by the keeper. It stops with exit 3 and says so;
   a person takes it out of the book.
 
-## Not yet: needed before it sends on mainnet
+- **Replacing a stuck transaction** (same nonce, higher fee) is an operator action.
+- **A private relay may drop a transaction instead of landing a revert.** The keeper then sees no receipt for 5 minutes
+  and stops with exit 3, and a person looks.
 
-- **HTTPS.** The JSON-RPC client speaks plain HTTP with a `Content-Length`. A public or private-relay endpoint needs TLS
-  (for example a local forwarding proxy) and chunked replies.
-- **Supervision.** A unit that restarts the keeper after exit 2 but not after exit 3 (`RestartPreventExitStatus=3`).
-- **Replacing a stuck transaction** (same nonce, higher fee). This is an operator action for now.
+## Under systemd
+
+`deploy/evm-shard-keep@.service` is a unit template, one instance per position: `evm-shard-keep@NAME` reads
+`/etc/evm-shard/keep-NAME.args`. Its user is `evm-shard-keep`, and its state folder `/var/lib/evm-shard-keep/NAME`
+holds the key, book, lock and log, readable by that user alone. It runs in `cochain.slice` with a strict file system
+and system calls. It is restarted 30 s after exit 2, six times an hour at most, and never after exit 0 or exit 3.
+`tools/box.sh keep-unit` puts the unit file in place and creates its user; it enables and starts nothing.
+
+`tools/keep-unit-test.sh` gives those same settings to a transient unit on an anvil fork (no unit file, no
+daemon-reload). Results, 2026-12-17:
+1. Killed: started again, it took its position up, with no second mint.
+2. With the fork frozen, each start failed (exit 2) and was started again, three times. With the fork back, it went on.
+3. With an unknown pending transaction put in its book: exit 3, not started again.
+4. Run to its end: it closed and exited 0, not started again.
+
+## Going live (L1 step 3: only with the user's yes, wallet, amount and day stop)
+
+1. Release and install the build (`tools/box.sh release`, then `install REV`); run `tools/box.sh keep-unit`.
+2. Put the wallet's key in place: `sudo install -d -o evm-shard-keep -g evm-shard-keep -m 0700
+   /var/lib/evm-shard-keep/wbtc-usdc`, then `sudo install -o evm-shard-keep -g evm-shard-keep -m 0600 KEYFILE
+   /var/lib/evm-shard-keep/wbtc-usdc/key`.
+3. Copy `deploy/keep-wbtc-usdc.args.example` to `/etc/evm-shard/keep-wbtc-usdc.args` with the user's size and day stop,
+   **first without `--send`**. Start the unit and read the dry run's `would_send` and `would_open` lines.
+4. Add `--send`, then start: `sudo systemctl start evm-shard-keep@wbtc-usdc`. Its log is
+   `/var/lib/evm-shard-keep/wbtc-usdc/keep.log`.
