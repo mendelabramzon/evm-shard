@@ -250,7 +250,15 @@ fn from_gossip(heard: Heard, payloads: bool, crew: &Crew<Peer>, head: &Block) ->
             if b.number <= head.number || (b.parent == head.hash && b.number != head.number + 1) {
                 return None;
             }
-            Some(Found { b, heard: Some(heard_ns), jumped: false, list: Some(e.list) })
+            // followed once a node has it: its header by its hash, saying its number, parent and state root (an
+            // envelope says only what its builder made; a node that has the block took it from the chain)
+            match known(crew, b.hash, KNOWN_WAIT, &|h| h.number == b.number && h.parent == b.parent && h.state_root == b.state_root) {
+                Some(_) => Some(Found { b, heard: Some(heard_ns), jumped: false, list: Some(e.list) }),
+                None => {
+                    println!("an envelope of block {} ({}): no node asked has a header of its hash that says what it said: passed over", b.number, short(&b.hash));
+                    None
+                }
+            }
         }
         Heard::Bid(bid, heard_ns) => {
             if payloads || bid.block_hash == head.hash || shard_base::now_ns().saturating_sub(heard_ns) > BID_STALE_NS {
@@ -741,6 +749,15 @@ pub fn run(a: &Args) {
             }
             if heard.is_none() && !jumped && b.number != head.number.saturating_add(1) {
                 break;
+            }
+            // no Ethereum block leaves the state as it was (each writes the beacon roots' contract): a block that names
+            // the head's state root is not taken, from wherever it came
+            if b.state_root == head.state_root {
+                println!("#{} ({}) names the state root of block {}: passed over", b.number, short(&b.hash), head.number);
+                if heard.is_none() {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                continue;
             }
             let (t_block, root) = (Instant::now(), b.state_root);
             let mut last_bytes = 0u64;
@@ -1533,16 +1550,6 @@ fn follow_list(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, recent: &mut VecDequ
     // 1. the block's list: the consensus layer's, or a node's -- with the accounts of the contracts the last blocks
     //    changed, in the same round trip (a guess: a node that gives the list and not those is asked the list alone)
     let mut proved: HashMap<usize, Account> = HashMap::new();
-    // a block from the gossip is followed once a node has it: its header by its hash, saying its number, parent and
-    // state root (no Ethereum block leaves the state as it was: each writes the beacon roots' contract)
-    if given.is_some() {
-        if b.state_root == head.state_root {
-            return Listed::Failed(Miss::Bad("a gossiped block that names the state root of the block before"));
-        }
-        if known(crew, b.hash, pause * tries, &|h| h.number == b.number && h.parent == b.parent && h.state_root == b.state_root).is_none() {
-            return Listed::NotHeld;
-        }
-    }
     let raw = match given {
         Some(l) => l,
         None => {

@@ -277,10 +277,10 @@ pub fn cmd(a: &crate::args::Args) {
     for (slot, e, txs) in &envs {
         let b = crate::chain::read(&e.header);
         match bids.get(slot) {
-            Some(bid) if bid.block_hash == e.hash => agree += 1,
+            Some(bid) if bid.block_hash == e.hash && b.as_ref().is_some_and(|b| b.parent == bid.parent_block_hash) => agree += 1,
             Some(bid) => {
                 differ += 1;
-                println!("slot {slot}: the envelope's block {} is not the bid's {}", crate::hex::short(&e.hash), crate::hex::short(&bid.block_hash));
+                println!("slot {slot}: the envelope's block {} (its parent {}) is not the bid's {} (parent {})", crate::hex::short(&e.hash), b.as_ref().map_or("?".to_string(), |b| crate::hex::short(&b.parent)), crate::hex::short(&bid.block_hash), crate::hex::short(&bid.parent_block_hash));
             }
             None => alone += 1,
         }
