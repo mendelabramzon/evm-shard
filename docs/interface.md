@@ -177,10 +177,10 @@ in by the blocks' lists, not lost); `blocks_filled` (of those, filled in by thei
 `from_payloads` (blocks that came whole from the gossip's envelopes); `gossiped_never_held` (blocks the gossip named
 and no node came to hold); `walked_again` (a contract that came out with another root than the chain's and was taken
 again -- by a walk, or whole: should stay 0 but at a start from an old file); `last_block_ms`, `last_block_bytes`;
-`by` (trie nodes, or access lists: the block's own); `heads` (gossip; node; or "node (the gossip silent)": no block
-gossiped for 36 s, the serving nodes' headers followed until it speaks again; on Polygon peers); `sessions` (each:
-`node`, `client`, `eth`, `snap`, `lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`,
-`sessions_let_go` (slow ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`.
+`by` (trie nodes, or access lists: the block's own); `heads` (gossip; peers; node; or "node (the gossip silent)": no block
+gossiped for 36 s, the serving nodes' headers followed until it speaks again); `sessions` (each: `node`, `client`, `eth`, `snap`,
+`lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`, `sessions_let_go` (slow
+ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`.
 
 ## Sessions
 
