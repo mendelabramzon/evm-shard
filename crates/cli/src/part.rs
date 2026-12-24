@@ -642,6 +642,16 @@ pub struct StateOf<'a> {
 }
 
 /// Nitro's own contracts: code of the node itself, at addresses of their own (0x64 .. 0x74, 0xff).
+static ARBOS: [Address; 18] = {
+    let (mut all, mut i) = ([[0; 20]; 18], 0);
+    while i < 18 {
+        all[i][19] = if i < 17 { 0x64 + i as u8 } else { 0xff };
+        i += 1;
+    }
+    all
+};
+
+/// Which of them an address is, by its last byte.
 pub fn arbos(a: &Address) -> Option<u8> {
     (a[..19] == [0; 19] && matches!(a[19], 0x64..=0x74 | 0xff)).then_some(a[19])
 }
@@ -654,17 +664,23 @@ fn bases_own(a: &Address) -> bool {
 
 /// ArbSys (0x64) as far as contracts ask it for the chain's own block number and id. Asked for anything else, it reads a slot
 /// of its own: that is how it is seen here ([`StateOf`]) that the call needs what is not here.
+///
+/// It takes as much gas for that as it does there, 803: a look at ArbOS's state (800), and 3 for a word that is handed back. What
+/// the code here takes less goes for nothing: 710 for a power of nought whose exponent has 14 bytes, and 1 for each `JUMPDEST`.
 fn arbsys(number: u64, chain: u64) -> Vec<u8> {
     let mut c = vec![0x5f, 0x35, 0x60, 0xe0, 0x1c]; // the selector
-    for (selector, to) in [([0xa3, 0xb1, 0xb3, 0x1d], 0x1c), ([0xd1, 0x27, 0xf5, 0x4a], 0x2d)] {
+    for (selector, to) in [([0xa3, 0xb1, 0xb3, 0x1d], 0x1c), ([0xd1, 0x27, 0xf5, 0x4a], 0x63)] {
         c.extend([0x80, 0x63]);
         c.extend(selector);
         c.extend([0x14, 0x60, to, 0x57]); // is it this one: go
     }
     c.extend([0x5f, 0x54, 0xfe]);
-    for (at, answer) in [(0x1c, number), (0x2d, chain)] {
+    for (at, left, answer) in [(0x1c, 36, number), (0x63, 14, chain)] {
         debug_assert_eq!(c.len(), at, "where the answer begins");
-        c.extend([0x5b, 0x67]);
+        c.extend(std::iter::repeat_n(0x5b, 1 + left));
+        c.push(0x6d);
+        c.extend([0xff; 14]);
+        c.extend([0x5f, 0x0a, 0x50, 0x67]);
         c.extend(answer.to_be_bytes());
         c.extend([0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
         c.push(0xfe);
@@ -708,6 +724,10 @@ impl shard_evm::State for StateOf<'_> {
 
     fn block_hash(&self, n: u64) -> Option<Word> {
         (self.hashes)(n)
+    }
+
+    fn own(&self) -> &[Address] {
+        if self.nitro { &ARBOS } else { &[] }
     }
 }
 
@@ -1050,10 +1070,14 @@ mod tests {
         to[19] = 0x64;
         let s = Only(arbsys(535_800_000, 42_161));
         let env = Env { chain: 42_161, gas_limit: 1 << 50, ..Env::default() };
-        let ask = |signature: &str| shard_evm::run(&s, &env, &shard_evm::Call { to: Some(to), data: keccak256(signature.as_bytes())[..4].to_vec(), gas: 1_000_000, ..Default::default() }).unwrap().out;
+        let run = |signature: &str| shard_evm::run(&s, &env, &shard_evm::Call { to: Some(to), data: keccak256(signature.as_bytes())[..4].to_vec(), gas: 1_000_000, ..Default::default() }).unwrap();
+        let ask = |signature: &str| run(signature).out;
         assert_eq!(ask("arbBlockNumber()"), shard_evm::Out::Returned(n(535_800_000).to_vec()));
         assert_eq!(ask("arbChainID()"), shard_evm::Out::Returned(n(42_161).to_vec()));
         assert!(matches!(ask("withdrawEth(address)"), shard_evm::Out::Halted(_)));
         assert!(arbos(&to).is_some() && arbos(&[0x64; 20]).is_none());
+        // for as much gas as there (beside that of any transaction, and of its four bytes)
+        assert_eq!(["arbBlockNumber()", "arbChainID()"].map(|m| run(m).gas), [21_000 + 4 * 16 + 803; 2]);
+        assert!(ARBOS.iter().all(|a| arbos(a).is_some()) && (0..=255).filter(|x| arbos(&core::array::from_fn(|i| if i == 19 { *x } else { 0 })).is_some()).count() == ARBOS.len());
     }
 }

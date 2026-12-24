@@ -477,7 +477,7 @@ impl Node {
     pub fn call(&self, view: &View, next: Option<&Next>, call: &Call, until: Instant) -> Result<(shard_evm::Ran, usize), Refusal> {
         let mut env = view.env(self.chain, self.nitro);
         if let Some(n) = next {
-            (env.time, env.number) = (n.time, if self.nitro { n.l1_block } else { n.block });
+            (env.time, env.number, env.base_fee) = (n.time, if self.nitro { n.l1_block } else { n.block }, n.base_fee.unwrap_or(env.base_fee));
         }
         (env.floor, env.tips) = (env.floor && (!self.nitro || self.floor.load(Relaxed)), !self.nitro || self.tips.load(Relaxed));
         let own = |a: &Address| self.nitro && crate::part::arbos(a).is_some();
