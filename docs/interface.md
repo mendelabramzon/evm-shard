@@ -53,6 +53,7 @@ a web page in a browser asks is answered 415.
 | `eth_getStorageAt` (address, slot) | the slot's 32 bytes |
 | `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount` (address) | of a held contract's account |
 | `eth_call`, `eth_estimateGas` | with `--calls` only, and with it the two lines above for any address: see below |
+| `eth_sendRawTransaction`, `shard_tx`, and `eth_getTransactionCount` at `pending` | with `--send` only: see below |
 | `shard_status` | the status line below |
 | `shard_attested` | with `--attest`: the newest block signed by its proposer, the newest signed by two thirds of the sync committee, each with its slot, root, execution block and how long into the slot that was known; and the final one, its slot and root (`docs/attest.md`); without the switch `null` |
 | `shard_held` | every held contract: address, name, slots, storage root |
@@ -72,7 +73,7 @@ What makes it a node of a PART:
   otherwise refused until the first block.
 
 Not yet behind the door: `eth_getProof` (the storage half is ready, the account half needs the trie nodes on the
-watched accounts' ways kept), logs, sending transactions.
+watched accounts' ways kept), logs, receipts.
 
 ### Calls, and any account (`--calls`)
 
@@ -130,6 +131,95 @@ answer would be another than the chain's.
   meanwhile were applied in 305 ms in the median, the twelve before, without a question, in 303.
 * An account or a slot comes with some 3 KB of proof. Where calls read many slots of contracts that change with every block, the
   512 that are proved again at each block come to some 1.7 MB a block -- until the blocks bring their lists.
+
+### Sending (`--send`)
+
+With `--send` (it needs `--rpc`) the door takes signed transactions, gives them to the nodes it has sessions with, and tells
+what becomes of them. Without it these methods are refused as any that the door has not.
+
+| method | answer |
+|---|---|
+| `eth_sendRawTransaction` (bytes) | its hash, once somebody has it |
+| `shard_tx` (hash, wait in ms) | what became of a transaction sent from here: below. With a wait it answers when that is known: a block has it, something else used its number, or it is over. It waits 30 seconds at the most; twelve callers wait at once, one more is told to ask again |
+| `eth_getTransactionCount` (address, `pending`) | the number of the sender's next one, those counted that went from here and are in no block yet. For any address, with `--calls` or without. What he sent another way is not known here |
+
+* **It is looked at here first.** A node ends its session with whoever gives it a transaction that cannot be valid, and one that
+  is given many which it has no use for stops listening. So before anybody is given it, the door looks at its kind (0, 1, 2 and 4;
+  one with blobs goes another way, and is refused), its chain, its signature and its size (128 KB); at the gas it has to offer at the
+  least and may offer at the most, by the rules of the head (Amsterdam's from the first block on that names its access list); at
+  its sender's account, proved against the head's state root like any other: his next number, whether he can pay for it and for those
+  before it, whether he is one who may send; and at its price, held to the base fee of the next block, which the head's
+  header tells. What is refused by any of this **has not left this machine**: another may be signed in its place.
+* **Then it goes out**, whole and at once: to all sessions but one of three or four, or two of five or more. These are kept
+  silent, the farthest. A node does not tell whoever gave it a transaction, so when one that was kept silent tells of this one, it
+  has come round by the network: the sign that it spreads. Of one or two sessions none is kept silent, and nothing is known of that.
+* **With each new block** it is given to the sessions that have not had it: those that are new, and one kept silent that has told
+  nothing for four seconds. No node is given one twice, some hold that against whoever does it. After 25 blocks without it (five
+  minutes on Ethereum) it is given to nobody any more, its number counts as free, and it can be sent again; should a block have it
+  within the hour, that is told all the same.
+* **What became of it is told by the blocks.** When its sender's number has gone past its own, the blocks since are asked for their
+  transactions, which are held to the root in the header: there it is, with its place, or the one that was there instead. A
+  block that the chain leaves has nothing of it any more, and it is out as before: for 32 blocks this is watched.
+* **Several of one sender** go out one after the other, each when those before it are out (16 of one sender at a time, 64 in all; of
+  an account that has taken on code by EIP-7702 one, since the nodes keep no more). One with the number of another that is out takes
+  its place if it offers 10% more of both, the fee and the tip.
+* **`--send-to URL`** (as often as wanted; none if not given): somebody who is given each transaction too, by `eth_sendRawTransaction`
+  over HTTPS: a builder of blocks, or a relay. He is asked again with the next block only if he did not say yes or no. The request is
+  signed (`X-Flashbots-Signature`) with a key that is made when the node begins and is nobody's: BuilderNet takes nothing without. What
+  comes after the host in a URL may be a key, and is shown nowhere.
+
+`shard_tx` tells, in this order:
+
+| | |
+|---|---|
+| `hash`, `sent` | when it went out (nanoseconds since 1970); null: it did not go from here, or nobody remembers (10,000 are, and those of the last hour; none over a restart), and so is all the rest |
+| `taken_after_ms` | how long after that the first had it |
+| `block`, `index`, `heard_after_ms` | the block that has it, its place there, and when that was found out |
+| `counted` | whether it is on its way still |
+| `from`, `nonce`, `block_hash` | |
+| `spread_after_ms` | when a node told of it that did not have it from here |
+| `replaced_by` | the transaction that used its number, if one was found |
+| `why` | why it is given to nobody any more, or not at this block: what its sender can no longer pay for, or a price below the next base fee |
+| `places` | everybody it was meant for: `to`; `client`, as a node names itself; `is`: `taken` (written to the node, or the builder's yes: `after_ms`), `silent`, `going`, `lost` (the session ended before), `refused` or `unsure` (the builder's no, or no answer that says it: `said`); `told_after_ms`: when the node told of it |
+
+| refused with | because |
+|---|---|
+| `-32602` | it is no transaction that could be sent from here: not signed for this chain, of a kind that is not passed on, too large, or it does not read |
+| `-32000` | the rules or its sender's account speak against it, in geth's words where geth has some; `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). Or every builder refused it and there is no session |
+| `-32006` | there is no session with a node at this moment: it has not gone |
+| `-32007` | nobody said that he has it, and it may be out all the same: it is followed, `shard_tx` tells. The same may be sent again; do not sign another with its number before that |
+| `-32010` | **ask again**: as many are out as may be (above), or his account is not to be had with a proof at this moment |
+
+**What it does not do.** What goes to nodes is public: whoever listens sees it before a block has it, and can act on it. `--send-to` does
+not change that: it goes to both. `taken` says that a node was given it, not that it kept it: a node does not say so, and its pool may
+have rules of its own. A gap in the numbers is refused, for no node passes on what comes behind one: who sends some transactions
+another way has to send the next that way too, until they are in a block. There are no receipts: whether it went well is read from
+what it changed. Chains that reckon the base fee another way than Ethereum are refused at the start (BSC, Polygon).
+
+Builders that take single transactions (2026-12-22; these three built 62 of 70 blocks looked at). Each keeps what he is given to
+himself by his word alone:
+
+```text
+--send-to https://rpc.titanbuilder.xyz    (nearer ones: us. eu. ap.rpc.titanbuilder.xyz)
+--send-to https://rpc.buildernet.org      (direct-us. direct-eu. direct-ap.buildernet.org)
+--send-to https://rpc.quasar.win
+```
+
+**Measured** (2026-12-24). NO transaction that could enter a block of a public network has been sent, and so it is not known how soon
+one from here is in a block of mainnet; nor has a builder been asked.
+
+* On a private network of three geths (1.17.11), one of them making the blocks: 276 transactions at the bounds of the rules, by those
+  of today and by Amsterdam's -- of every kind, with one unit of gas less than needed and with just enough, one byte too long, one wei
+  too poor -- were put to this door and to geth's: 115 were taken by both and 155 refused by both. Six more this door refuses and
+  geth keeps for later: a number too high, a fee below the next block's.
+* There, in each of 24 tries, the geth that was kept silent told of the transaction: after some 20 ms in the median, 0.6 s at the most.
+  Each transaction was found in the block and at the place where geth says it is; 63 of 63 senders sent at once were answered
+  within 0.4 s, and were in the next block. The same after the chain left the block, and across the fork.
+* On mainnet and Hoodi 351 transactions that had long been in final blocks were put to the door: each was refused for the reason that
+  is true, nearly all with "nonce too low", which is said after all else but the price has been looked at. The numbers and balances
+  it proved of 80 of their senders were those of a public JSON-RPC at the same block.
+* The look at a transaction took 18 ms in the median on mainnet for a sender nobody had asked for before (90%: 152), and 1 ms for
+  one that was: ask for the sender's `pending` number first, as whoever signs has to.
 
 ## The ring (`--ring PATH`)
 
@@ -240,7 +330,9 @@ gossiped for 36 s, the serving nodes' headers followed until it speaks again); `
 ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`. With `--calls`, at its end,
 `calls`: the door's questions of that kind `answered` (a revert is an answer) and `refused`, those `begun_again` because the
 head had moved; the accounts, slots and codes `asked` of the network, those proved again at each block among them, and the
-`asked_bytes` that came; the `accounts` and `slots` remembered when the last block came.
+`asked_bytes` that came; the `accounts` and `slots` remembered when the last block came. With `--send`, at its very end, `sending`:
+the transactions that are `out` now, and since the start those `taken` by somebody, `refused` (at the door, or by everybody), found
+`in_blocks`, and `passed_by` something else that used their number.
 
 ## Sessions
 
@@ -290,6 +382,8 @@ Every account, slot and code it holds is proved against the state root of the bl
 root itself is taken from the consensus layer's gossip (`--heads`) or from the serving node, and the node does not wait
 for the validators' signatures of it: with `--attest`, `shard_attested` says which blocks have them (`docs/attest.md`).
 A reader that needs more than the newest should wait for that, or a block or two, as it would with any node's head.
+In which block a transaction sent from here is, is proved by that block's own transactions; who has it before that is the word of
+whoever says so.
 
 ## What it costs (mainnet, 372 contracts: 371 Uniswap v3 pools and the v4 PoolManager)
 
