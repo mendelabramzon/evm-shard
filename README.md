@@ -30,6 +30,12 @@ of a swap's steps, block after block. cochain's owner asks it over MCP (`rank_lp
 proposer as a block arrives, two thirds of the sync committee some 8 to 9 s into the slot, then finality -- from one
 trusted root on, before and after the fork (`docs/attest.md`).
 
+**Polygon by its peers alone** (2026-12-24): `evm-shard run --network 137` is one process that joins Polygon's network,
+hears its blocks from its nodes and holds each to its producer's signature, takes whole contracts from them, and proves
+every slot. Which blocks are final it proves from Polygon's second chain. Eight v3 pools and all of v4, 857,000 slots,
+were whole in six seconds; of ten minutes every block was followed, a third of a second after its time, in 230 MB of
+memory (`docs/peers-only.md`).
+
 **Rollups too** (2026-12-22): `evm-shard part` keeps chosen slots of Arbitrum One, Robinhood Chain, Base and other OP
 Stack chains, where no peer hands out state. It hears each block signed by whoever makes it, takes the slots from any
 JSON-RPC with their proofs, runs the blocks' transactions ahead of the proofs, answers `eth_call`, and sends
@@ -197,7 +203,7 @@ who offers only that); Nethermind 2.2 and 2.3 `eth/72`.
 | Ethereum mainnet | 9 in 10 are full. One run: no session in 250 dials; another: one in 996 (it lasted 28 blocks); two more were let in at their 10th and 11th dial, by two nodes of one network near the box, and kept | Geth, Nethermind: `snap`, proofs, trie nodes. Reth: `eth` only, no `snap` |
 | Hoodi | 2 in ~110 | Geth 1.17.11: `eth/72`, `snap/2`, access lists |
 | BSC | 4 in 200 | none offered `snap` (a small sample) |
-| Polygon | 1 in 200 | no `snap` (one archive node) |
+| Polygon | 1 in 200 met by a walk; 26 of the 304 on its own list, knocked at once each (2026-12-24) | that one no `snap`; 13 of the 26 `snap/1`: proofs, trie nodes |
 
 ## How it works
 
@@ -262,7 +268,9 @@ hears already:
   a signature.
 * OP Stack chains (Base, Ink), Arbitrum, Robinhood: the sequencer's signature on each block, before anything is taken:
   `evm-shard part` -- and with `--attested` that the key is the chain's, proved from a block Ethereum's validators signed.
-* BSC, Polygon: the validator's seal on the header, which cochain's listener already recovers. Not built.
+* Polygon: `run --network 137` (`docs/peers-only.md`). No block is followed that the producer whose turn it is did not
+  sign; which blocks are final is proved from Heimdall, its second chain, and said at `shard_attested`.
+* BSC: the validator's seal on the header, which cochain's listener already recovers. Not built.
 
 What a part-node cannot prove alone, ever: that the block as a whole was executed rightly -- it lacks the rest of the
 state. It trusts the chain's validators for that, as every light client does. (Zero-knowledge proofs of whole blocks
@@ -277,8 +285,8 @@ node" of May 2025.)
 | Hoodi, Sepolia | same | `snap` (measured) | access lists (measured) | works today |
 | Arbitrum, Robinhood | the sequencer's feed, each block's hash signed (measured) | no peer network at all: slots by `eth_getProof` of any JSON-RPC (measured) | the block's transactions run here, then proofs (measured); no access lists, by design | **works: `evm-shard part`** |
 | Base, OP Mainnet, Unichain, Ink, World Chain | the chain's gossip, each block signed whole (measured on Base) | **no `snap` anywhere**: op-geth is ended, op-reth refuses it, none of ~385 nodes offered it; slots as above | as above; Base's peers also give receipts; only World Chain streams access lists | **works: `evm-shard part`**; on Base the forecast is worth little yet, and the first minutes are uneven |
+| Polygon | its nodes' own gossip, each block signed by its producer; final by milestones of 2/3 of the stake, proved (measured) | `snap/1`: 857,000 slots, 44 MB, in 5.9 s (measured) | trie nodes (measured); a root's state is kept 128 blocks, 3.2 min | **works: `evm-shard run --network 137`** |
 | BSC | the validators' BLS votes in the headers | `snap/1` with proofs, from about a fifth of the nodes: a pool of 189,394 slots, 10.2 MB, in 4.3 s | trie nodes; a root's state is kept 128 blocks, 58 s | peers alone would do; not built |
-| Polygon | the producer's seal, then milestones of 2/3 of the stake | `snap/1` from all that were asked: 293,481 slots, 16.4 MB, in 7.5 s | trie nodes; kept 128 blocks, 3.2 min | the same, and the easiest |
 | Gnosis | beacon chain, as Ethereum | `snap/1` from 2 of 2 | trie nodes | the same; hardly any trade |
 | HyperEVM, Monad, MegaETH | | no state root in the header / no proofs / the operator's alone | | do not work |
 
@@ -332,6 +340,7 @@ crates/evm     shard-evm     a call run over state that may have holes: its answ
 crates/opp2p   shard-opp2p   an OP Stack network's gossip, as one of its peers (cochain's files, copied)
 crates/beacon  shard-beacon  Ethereum's consensus as far as signatures prove it: the sync committee and its votes, a block's
                              proposer, the final block; SSZ and the BLS check (blst), before and after Glamsterdam
+crates/polygon shard-polygon who makes Polygon's blocks and which are final: a producer's seal; a light client of Heimdall
 crates/cli     evm-shard     the node (run: the follow loop, the door, the ring, the snapshot; ask, tail), the
                              Uniswap pools held (uni: their words, ticks, depth), the LP board (lp) and its checks
                              (check-swaps, check-fees), the keeper (keep), the node for a rollup's slots (part), who
@@ -340,6 +349,7 @@ crates/cli     evm-shard     the node (run: the follow loop, the door, the ring,
 data/                        the stablecoins looked for (a registry's list, with its date), the pools found, the
                              tokens' decimals and pegs
 docs/interface.md            what a user of the node is given: the door, the ring's records, the status, the snapshot
+docs/peers-only.md           `run` on Polygon: a chain's own nodes and nobody else; what is proved, what is taken on trust
 docs/part.md                 `evm-shard part`: its door, its switches, what it proves, what was measured
 docs/attest.md               which of Ethereum's newest blocks its validators signed: what that proves, what is asked of whom
 docs/other-chains.md         chain by chain: what works, what is proposed, in what order; what is not worth it
