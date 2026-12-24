@@ -96,6 +96,8 @@ const CULL_YOUNG: Duration = Duration::from_secs(120);
 /// help, up to this: on a small network there may be no near node that has room.
 const FAR_FIRST: Duration = Duration::from_secs(120);
 const FAR_LAST: Duration = Duration::from_secs(3600);
+/// A near session that has been there for so long is one to count on.
+const NEAR_FOR: Duration = Duration::from_secs(300);
 
 /// Why a session is let go for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,25 +112,40 @@ enum Why {
 
 /// Which of these sessions (round trip in ms, age) is let go now, if one is, and why.
 fn too_slow(of: &[(f64, Duration)]) -> Option<(usize, Why)> {
-    let fastest = of.iter().map(|x| x.0).fold(f64::MAX, f64::min);
-    let (i, slow) = of.iter().enumerate().filter(|(_, x)| x.1 >= CULL_YOUNG).max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
-    match slow.0 {
-        _ if of.len() < 2 => None,
-        ms if ms > (CULL_TIMES * fastest).max(CULL_FLOOR) => Some((i, Why::Beside)),
-        _ if fastest > CULL_FLOOR => Some((i, Why::Far)),
-        _ => None,
+    if of.len() < 2 {
+        return None;
     }
+    let slower = |a: &(usize, &(f64, Duration)), b: &(usize, &(f64, Duration))| a.1 .0.total_cmp(&b.1 .0);
+    let fastest = of.iter().map(|x| x.0).fold(f64::MAX, f64::min);
+    let (i, old) = of.iter().enumerate().filter(|(_, x)| x.1 >= CULL_YOUNG).max_by(slower)?;
+    if old.0 > (CULL_TIMES * fastest).max(CULL_FLOOR) {
+        return Some((i, Why::Beside));
+    }
+    // (the slowest of all, or none while that one is young: else the first that came would go, however near it is beside the others)
+    let (i, slowest) = of.iter().enumerate().max_by(slower)?;
+    (fastest > CULL_FLOOR && slowest.1 >= CULL_YOUNG).then_some((i, Why::Far))
 }
 
 /// When the next session is let go because all are far.
 struct Patience {
     since: Instant,
     wait: Duration,
+    /// Since when a near one is there.
+    near: Option<Instant>,
 }
 
 impl Patience {
     fn new(now: Instant) -> Patience {
-        Patience { since: now, wait: FAR_FIRST }
+        Patience { since: now, wait: FAR_FIRST, near: None }
+    }
+
+    /// Whether a near session is there at `now`: once one has been for a while, all begins anew. (One whose round trip is now a
+    /// little under the line and now a little over it is none.)
+    fn seen(&mut self, near: bool, now: Instant) {
+        self.near = near.then(|| self.near.unwrap_or(now));
+        if self.near.is_some_and(|t| now.duration_since(t) >= NEAR_FOR) {
+            (self.since, self.wait) = (now, FAR_FIRST);
+        }
     }
 
     /// Whether the time has come, at `now`; if so the next is twice as far off.
@@ -240,9 +257,7 @@ impl<S: Session> Crew<S> {
                         culled_at = Instant::now();
                         let m = keeper.members.lock().unwrap();
                         let measured: Vec<(&Member<S>, f64)> = m.iter().filter(|x| x.alive.load(Relaxed) && !x.retire.load(Relaxed)).filter_map(|x| x.rtt.map(|r| (x, r))).collect();
-                        if measured.iter().any(|x| x.1 <= CULL_FLOOR) {
-                            far = Patience::new(culled_at);
-                        }
+                        far.seen(measured.iter().any(|x| x.1 <= CULL_FLOOR), culled_at);
                         let of: Vec<(f64, Duration)> = measured.iter().map(|(x, r)| (*r, x.since.elapsed())).collect();
                         if let Some((i, why)) = too_slow(&of) {
                             if why == Why::Beside || far.spent(culled_at) {
@@ -422,17 +437,32 @@ mod tests {
         for none in [vec![], vec![(753.0, old)], vec![(15.0, old), (753.0, young)], vec![(15.0, old), (140.0, old)], vec![(100.0, old), (160.0, old), (290.0, old)]] {
             assert_eq!(too_slow(&none), None, "{none:?}");
         }
-        // all are far, and none far slower than the fastest: the slowest makes room
+        // all are far, and none far slower than the fastest: the slowest makes room, once it has had its time
         assert_eq!(too_slow(&[(269.0, old), (288.0, old), (753.0, old)]), Some((2, Why::Far)));
-        assert_eq!(too_slow(&[(269.0, young), (288.0, old), (753.0, young)]), Some((1, Why::Far)));
+        assert_eq!(too_slow(&[(269.0, young), (753.0, old), (288.0, young)]), Some((1, Why::Far)));
+        // never another in its place: the first that came is the only old one for a while, and may be the nearest
+        for none in [[(200.0, old), (250.0, young), (590.0, young)], [(200.0, young), (250.0, old), (590.0, young)]] {
+            assert_eq!(too_slow(&none), None, "{none:?}");
+        }
     }
 
     #[test]
     fn where_no_near_node_is_to_be_had_sessions_are_let_go_less_and_less_often() {
         let t = Instant::now();
         let mut far = Patience::new(t);
-        let gone: Vec<u64> = (0..=4 * 60).filter(|m| far.spent(t + Duration::from_secs(60 * m))).collect();
-        assert_eq!(gone, [2, 6, 14, 30, 62, 122, 182]);
+        let minute = |m: u64| t + Duration::from_secs(60 * m);
+        let mut gone = |from: u64, to: u64, near: &dyn Fn(u64) -> bool| -> Vec<u64> {
+            (from..=to)
+                .filter(|m| {
+                    far.seen(near(*m), minute(*m));
+                    !near(*m) && far.spent(minute(*m))
+                })
+                .collect()
+        };
+        // (one that is near at every other look is not one to count on)
+        assert_eq!(gone(0, 240, &|m| m % 2 == 1), [2, 6, 14, 30, 62, 122, 182]);
+        // once one has been there for some minutes and goes, all begins anew
+        assert_eq!(gone(241, 260, &|m| m <= 250), [252, 256]);
     }
 
     #[test]
