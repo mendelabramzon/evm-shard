@@ -2,6 +2,8 @@
 # its flags from /etc/evm-shard/part-NAME.args (the repository's deploy/part-NAME.args) and, if there is one, from
 # /etc/evm-shard/private/part-NAME.args, which only root and the service can read: the addresses that have somebody's key
 # in them (--far https://.../KEY), and nothing else.
+# Its user is its own (evm-shard-part): it reads what strangers say all day, and can write nothing of the Ethereum node's --
+# its state is in /var/lib/evm-shard-part/NAME, its rings and statuses in /dev/shm/evm-shard-part (evm-shard-part.tmpfiles).
 # Installed by tools/box.sh part-unit NAME; the binary by tools/box.sh install REV (a tested build of a pushed commit).
 # On that box no daemon-reload is done (it puts back the swap of Docker's containers that should have none): the unit
 # is enabled with --no-reload and started by name, and a change to THIS file waits for the next reload the box's
@@ -13,8 +15,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=evm-shard
-Group=evm-shard
+User=evm-shard-part
+Group=evm-shard-part
 Slice=cochain.slice
 ExecStart=/opt/evm-shard/bin/evm-shard part --args /etc/evm-shard/part-%i.args --args-if /etc/evm-shard/private/part-%i.args
 Restart=always
@@ -43,9 +45,8 @@ SystemCallFilter=@system-service
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-StateDirectory=evm-shard
+StateDirectory=evm-shard-part/%i
 StateDirectoryMode=0750
-ReadWritePaths=/dev/shm/evm-shard
 
 [Install]
 WantedBy=multi-user.target

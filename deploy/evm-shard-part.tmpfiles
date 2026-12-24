@@ -1,0 +1,2 @@
+# the rings and statuses of the rollups' nodes (evm-shard-part@NAME): in memory, readable by all
+d /dev/shm/evm-shard-part 0755 evm-shard-part evm-shard-part -

@@ -12,7 +12,7 @@
 #
 # The service (Ethereum mainnet, deploy/evm-shard-eth.service):
 #   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- built and tested there from its tree alone
-#   tools/box.sh install REV [WHICH]  # that tested binary put in place (/opt/evm-shard/bin), the services restarted
+#   tools/box.sh install REV [WHICH]  # that tested binary put in place (/opt/evm-shard/bin), the services that run restarted
 #                                  # (WHICH: one alone -- eth, lp, or a rollup's NAME -- or none; the others take the
 #                                  # binary at their next restart)
 #   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
@@ -123,9 +123,12 @@ for f in /etc/evm-shard/part-*.args; do
 done
 for u in $units; do
     [ "$only" = all ] || [ "$only" = "$u" ] || continue
-    if systemctl cat "$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u.service"; then
-        if sudo systemctl restart "$u.service"; then echo "$u restarted"; else echo "box: $u did not restart" >&2; rc=1; fi
-    fi
+    systemctl cat "$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u.service" || continue
+    # (one that somebody stopped, or that nobody started yet, is not started by a new binary; one that fails and is tried
+    # again by systemd takes it by itself)
+    if ! systemctl is-active -q "$u.service"; then
+        echo "$u does not run ($(systemctl is-active "$u.service" || true)): left so"
+    elif sudo systemctl restart "$u.service"; then echo "$u restarted"; else echo "box: $u did not restart" >&2; rc=1; fi
 done
 exit $rc
 REMOTE
@@ -182,13 +185,15 @@ part_unit() {
     $SSH "$BOX" "sh -eu -s -- $DIR$(quoted "$@")" <<'REMOTE'
 d="$HOME/$1/deploy"; shift
 [ -x /opt/evm-shard/bin/evm-shard ] || { echo "box: no binary in place: tools/box.sh install REV" >&2; exit 1; }
-getent passwd evm-shard >/dev/null || { echo "box: no user evm-shard: tools/box.sh unit" >&2; exit 1; }
+getent passwd evm-shard-part >/dev/null || sudo useradd --system --no-create-home --home-dir /var/lib/evm-shard-part --shell /usr/sbin/nologin evm-shard-part
+sudo install -m 0644 "$d/evm-shard-part.tmpfiles" /etc/tmpfiles.d/evm-shard-part.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/evm-shard-part.conf
 u=/etc/systemd/system/evm-shard-part@.service
 if [ -f "$u" ] && ! cmp -s "$d/evm-shard-part@.service" "$u"; then
     echo "box: the rollups' unit text changed: an instance already started keeps its old text until the box's next daemon-reload" >&2
 fi
 sudo install -m 0644 "$d/evm-shard-part@.service" "$u"
-sudo install -d -m 0750 -o root -g evm-shard /etc/evm-shard/private
+sudo install -d -m 0750 -o root -g evm-shard-part /etc/evm-shard/private
 for n in "$@"; do
     sudo install -m 0644 "$d/pools-$n.txt" "$d/tokens-$n.txt" "$d/part-$n.args" /etc/evm-shard/
     sudo systemctl enable --no-reload "evm-shard-part@$n.service"
@@ -269,13 +274,13 @@ svc)
     case "${1:-}" in start | stop | restart) $SSH "$BOX" "rc=0; sudo systemctl $1 $u.service || rc=\$?; systemctl is-active $u.service || true; exit \$rc" ;; *) die "svc start|stop|restart [eth|lp|NAME]" ;; esac ;;
 status)
     $SSH "$BOX" "sh -s" <<'REMOTE'
-say() { systemctl status "$1.service" --no-pager -n 0 2>/dev/null | head -5; cat "/dev/shm/evm-shard/$2.status" 2>/dev/null; echo; }
-say evm-shard-eth eth
-say evm-shard-lp-eth eth-lp
+say() { systemctl status "$1.service" --no-pager -n 0 2>/dev/null | head -5; cat "/dev/shm/$2.status" 2>/dev/null; echo; }
+say evm-shard-eth evm-shard/eth
+say evm-shard-lp-eth evm-shard/eth-lp
 for f in /etc/evm-shard/part-*.args; do
     [ -f "$f" ] || continue
     n=${f##*/part-}; n=${n%.args}
-    say "evm-shard-part@$n" "$n"
+    say "evm-shard-part@$n" "evm-shard-part/$n"
 done
 REMOTE
     ;;
