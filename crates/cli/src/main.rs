@@ -2,10 +2,11 @@
 //!
 //! ```text
 //! evm-shard run --tree .. --network 1 --snap 1 --contracts FILE --heads RING --snapshot FILE --ring PATH
-//!               --status FILE --rpc 127.0.0.1:8547 [--calls]
+//!               --status FILE --rpc 127.0.0.1:8547 [--calls] [--send [--send-to URL ..]]
 //!     the node: the contracts held and kept true for as long as it runs; every change on a ring, a door that
 //!     answers as a node does for what is held, its state in a file and read back at the next start (--calls: eth_call,
-//!     eth_estimateGas and any other account at the door too, what is not held fetched from the peers with its proof)
+//!     eth_estimateGas and any other account at the door too, what is not held fetched from the peers with its proof;
+//!     --send: signed transactions passed on to the peers, and to the builders named, and followed into their block)
 //! evm-shard run --network 137 --contracts FILE [--trust HEIGHT:0xHASH] [--trust-file FILE] [--heimdall URL ..] [--named 2] ..
 //!     the same for Polygon PoS, by its own nodes and no ring: its blocks as they tell each other of them, each held to the
 //!     seal of the producer whose turn it is, and to what Heimdall's validators signed as final
@@ -96,6 +97,7 @@ mod lp;
 mod madeup;
 mod nitro;
 mod node;
+mod offer;
 mod part;
 mod peers;
 mod polygon;
@@ -105,6 +107,7 @@ mod relay;
 mod replay;
 mod rpc;
 mod run;
+mod send;
 mod sent;
 mod sizes;
 mod store;

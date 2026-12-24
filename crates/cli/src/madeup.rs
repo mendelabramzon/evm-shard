@@ -1,15 +1,18 @@
 //! Nodes of the network made up for tests: each at an address of this machine, speaking the real protocol (RLPx, `eth`,
 //! `snap`) about a chain whose states are tries of our own ([`World`]). They answer as clients do -- a range is cut as Geth
-//! cuts it -- a round trip late, lie or hold back when told to, and remember what they were asked.
+//! cuts it -- a round trip late, lie or hold back when told to, and remember what they were asked and what transactions they
+//! were given.
 
 use crate::chain::{self, Block};
 use crate::crew::Crew;
 use crate::far::testing::World;
+use crate::gloas::ordered_root;
 use crate::run::Held;
 use crate::watch::Watched;
 use secp256k1::{PublicKey, SecretKey};
 use shard_base::keccak::keccak256;
 use shard_base::rlp;
+use shard_net::peer::Lookout;
 use shard_net::{snap, Peer};
 use shard_p2p::ecies::{new_key, random, secp};
 use shard_p2p::frame::Frames;
@@ -19,9 +22,9 @@ use shard_state::Account;
 use shard_trie::{Trie, EMPTY_ROOT};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +35,8 @@ type Word = [u8; 32];
 pub struct Made {
     pub b: Block,
     pub world: World,
+    /// Its transactions, each as its hash is taken of it.
+    txs: Vec<Vec<u8>>,
     state: Trie,
     /// By the hash of the account.
     storage: HashMap<Word, Trie>,
@@ -47,13 +52,13 @@ pub struct Chain {
 }
 
 /// A header of Ethereum's: of Osaka's fields, or (`list`: what its access list hashes to) of Amsterdam's.
-fn header(number: u64, parent: &Word, root: &Word, excess: u64, list: Option<Word>) -> Vec<u8> {
+fn header(number: u64, parent: &Word, (root, txs): (&Word, &Word), excess: u64, list: Option<Word>) -> Vec<u8> {
     let (mut f, mut out, z) = (Vec::new(), Vec::new(), [0u8; 256]);
     rlp::put_bytes(parent, &mut f);
     rlp::put_bytes(&z[..32], &mut f);
     rlp::put_bytes(&[0xcb; 20], &mut f);
     rlp::put_bytes(root, &mut f);
-    rlp::put_bytes(&z[..32], &mut f);
+    rlp::put_bytes(txs, &mut f);
     rlp::put_bytes(&z[..32], &mut f);
     rlp::put_bytes(&z, &mut f);
     for n in [0, number, 60_000_000, 21_000, time_of(number)] {
@@ -83,6 +88,11 @@ pub fn time_of(number: u64) -> u64 {
 impl Chain {
     /// The next block (the first is number 1000), whose state is `w`; `list`: its access list, where it is one of Amsterdam's.
     pub fn add(&mut self, w: &World, list: Option<&[u8]>) -> Block {
+        self.add_with(w, list, &[])
+    }
+
+    /// The same, with these transactions. (The state after it is as it is said to be: nothing is run.)
+    pub fn add_with(&mut self, w: &World, list: Option<&[u8]>, txs: &[Vec<u8>]) -> Block {
         let (number, parent) = self.blocks.last().map_or((1000, [9; 32]), |m| (m.b.number + 1, m.b.hash));
         let (mut state, mut storage) = (w.state(), HashMap::new());
         for (a, (_, _, code)) in &w.contracts {
@@ -91,10 +101,11 @@ impl Chain {
             storage.insert(keccak256(a), t);
             self.codes.insert(keccak256(code), code.clone());
         }
-        let raw = header(number, &parent, &state.root(), w.excess.unwrap_or(0), list.map(keccak256));
+        let of_txs = if txs.is_empty() { EMPTY_ROOT } else { ordered_root(txs.iter().map(|t| &t[..])).unwrap() };
+        let raw = header(number, &parent, (&state.root(), &of_txs), w.excess.unwrap_or(0), list.map(keccak256));
         let b = chain::read(&raw).unwrap();
         self.lists.extend(list.map(|l| (b.hash, l.to_vec())));
-        self.blocks.push(Made { b: b.clone(), world: w.clone(), state, storage });
+        self.blocks.push(Made { b: b.clone(), world: w.clone(), txs: txs.to_vec(), state, storage });
         b
     }
 
@@ -139,9 +150,12 @@ pub enum Lie {
     Other,
     /// A whole storage, it says, and proves nothing: a slot is missing.
     Short,
-    /// A byte of a code; of a header.
+    /// A byte of a code; of a header; of a block's first transaction.
     Code,
     Header,
+    Body,
+    /// No lie, but little: of the accounts and slots it is asked for together it gives the first, and has not the others, it says.
+    Little,
 }
 
 /// What a node was asked: keys as the tries have them.
@@ -152,8 +166,12 @@ pub enum Asked {
     Slot(Word, Word, Word),
     Code(Word),
     List(Word),
+    Body(Word),
     Other(u64),
 }
+
+/// What a session's thread is to say: when, the message's id and data, and whether it is compressed.
+type Says = (Instant, u64, Vec<u8>, bool);
 
 pub struct Node {
     pub chain: Arc<Mutex<Chain>>,
@@ -162,14 +180,19 @@ pub struct Node {
     /// Where it is, for whoever dials it.
     pub at: shard_p2p::nodes::Node,
     pub asked: Mutex<Vec<Asked>>,
+    /// When it was last asked for an account or a slot.
+    last: Mutex<Option<Instant>>,
+    /// The transactions it was given whole, unasked: of each message, all.
+    given: Mutex<Vec<Vec<Vec<u8>>>>,
     /// How long after a request its answer goes (ms): those asked together are answered together.
     pub away: AtomicU64,
     pub lies: Mutex<Option<Lie>>,
     /// The newest block it has; and whether it reads what it is asked and says nothing.
     pub knows: AtomicU64,
     pub silent: AtomicBool,
-    /// Sessions it was dialled for.
+    /// Sessions it was dialled for; and those that began, each with who speaks there.
     dialled: AtomicU64,
+    open: Mutex<Vec<(Sender<Says>, TcpStream)>>,
 }
 
 /// A message's fields after its request id: `[id, ..]`.
@@ -235,11 +258,14 @@ impl Node {
             eth,
             at: shard_p2p::nodes::Node { key: PublicKey::from_secret_key(secp(), &key), addr, udp: addr.port() },
             asked: Mutex::default(),
+            last: Mutex::default(),
+            given: Mutex::default(),
             away: AtomicU64::new(0),
             lies: Mutex::default(),
             knows: AtomicU64::new(u64::MAX),
             silent: AtomicBool::new(false),
             dialled: AtomicU64::new(0),
+            open: Mutex::default(),
         });
         let n = node.clone();
         std::thread::spawn(move || {
@@ -256,6 +282,38 @@ impl Node {
         std::mem::take(&mut self.asked.lock().unwrap())
     }
 
+    /// The transactions it was given since the last time this was looked at: of each message, all.
+    pub fn given(&self) -> Vec<Vec<Vec<u8>>> {
+        std::mem::take(&mut self.given.lock().unwrap())
+    }
+
+    /// It tells whoever it has a session with that it has these transactions.
+    pub fn tell(&self, hashes: &[Word]) {
+        let (mut sizes, mut all, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for h in hashes {
+            rlp::put_num(120, &mut sizes);
+            rlp::put_bytes(h, &mut all);
+        }
+        rlp::put_bytes(&vec![2; hashes.len()], &mut items);
+        rlp::put_list(&sizes, &mut items);
+        rlp::put_list(&all, &mut items);
+        if self.eth >= 72 {
+            items.push(0x80);
+        }
+        rlp::put_list(&items, &mut out);
+        self.open.lock().unwrap().iter().for_each(|(to, _)| _ = to.send((Instant::now(), wire::NEW_POOLED, out.clone(), true)));
+    }
+
+    /// It ends its sessions, and none comes back before [`Node::back`].
+    pub fn hang_up(&self) {
+        self.open.lock().unwrap().drain(..).for_each(|(_, s)| _ = s.shutdown(Shutdown::Both));
+    }
+
+    /// The crew may dial it again.
+    pub fn back(&self) {
+        self.dialled.store(0, Relaxed);
+    }
+
     /// One session. It ends when the other side does.
     fn serve(&self, mut s: TcpStream, key: SecretKey) -> Option<()> {
         let mut auth = vec![0u8; 2];
@@ -269,8 +327,8 @@ impl Node {
         s.write_all(&ack).ok()?;
         let frames = Arc::new(Mutex::new(Frames::new(secrets(false, &my_eph, &eph, &nonce, &my_nonce, &auth, &ack))));
         // (what it says goes out on a thread of its own, each thing at its time)
-        let (tx, rx) = channel::<(Instant, u64, Vec<u8>, bool)>();
-        let (mut out, f) = (s.try_clone().ok()?, frames.clone());
+        let (tx, rx) = channel::<Says>();
+        let (line, mut out, f) = (s.try_clone().ok()?, s.try_clone().ok()?, frames.clone());
         std::thread::spawn(move || {
             for (when, id, data, packed) in rx {
                 std::thread::sleep(when.saturating_duration_since(Instant::now()));
@@ -293,6 +351,7 @@ impl Node {
         recv(false)?;
         tx.send((Instant::now(), wire::HELLO, hello(self.eth), false)).ok()?;
         let head = self.chain.lock().unwrap().head();
+        self.open.lock().unwrap().push((tx.clone(), line));
         tx.send((Instant::now(), wire::STATUS, status(self.eth, &head), true)).ok()?;
         loop {
             let (id, q) = recv(true)?;
@@ -300,6 +359,12 @@ impl Node {
                 wire::STATUS | wire::PONG => None,
                 wire::PING => Some((wire::PONG, vec![0xc0])),
                 wire::DISCONNECT => return None,
+                wire::TRANSACTIONS => {
+                    let mut all = Vec::new();
+                    wire::read_txs(&q, false, |raw| all.push(raw.to_vec()))?;
+                    self.given.lock().unwrap().push(all);
+                    None
+                }
                 _ => self.answer(id, &q),
             };
             if let Some((id, a)) = answer.filter(|_| !self.silent.load(Relaxed)) {
@@ -310,7 +375,7 @@ impl Node {
 
     fn answer(&self, id: u64, q: &[u8]) -> Option<(u64, Vec<u8>)> {
         // (`snap`'s ids follow those of the `eth` spoken)
-        let first_of_snap = wire::ETH + if self.eth >= 71 { 20 } else { 18 };
+        let first_of_snap = wire::ETH + match self.eth { 68 => 17, 69 | 70 => 18, 71 => 20, _ => 22 };
         let (g, lie) = (self.chain.lock().unwrap(), *self.lies.lock().unwrap());
         let known: Vec<&Made> = g.blocks.iter().filter(|m| m.b.number <= self.knows.load(Relaxed)).collect();
         let request = wire::request_id(q)?;
@@ -347,6 +412,15 @@ impl Node {
             let raws = if lie == Some(Lie::Header) { raws.into_iter().map(|mut r| { let n = r.len() - 40; flip(&mut r, n); r }).collect() } else { raws };
             return Some((wire::BLOCK_HEADERS, wire::reply_items(request, &raws)));
         }
+        if id == wire::GET_BLOCK_BODIES {
+            let (mut hashes, mut bodies) = (rlp::take(&mut fields)?.body, Vec::new());
+            while !hashes.is_empty() {
+                let h: Word = rlp::take(&mut hashes)?.bytes()?.try_into().ok()?;
+                asked(Asked::Body(h));
+                bodies.extend(known.iter().find(|m| m.b.hash == h).map(|m| body(&m.txs, lie == Some(Lie::Body))));
+            }
+            return Some((wire::BLOCK_BODIES, wire::reply_items(request, &bodies)));
+        }
         if id == GET_LISTS && self.eth >= 71 {
             let (mut hashes, mut lists, mut rest) = (rlp::take(&mut fields)?.body, Vec::new(), Vec::new());
             while !hashes.is_empty() {
@@ -362,12 +436,16 @@ impl Node {
             asked(Asked::Other(id));
             return None;
         };
+        // (what is asked for together comes at once: only the first of it has nothing right before it)
+        let states = matches!(snap_id, snap::GET_ACCOUNT_RANGE | snap::GET_STORAGE_RANGES);
+        let alone = !states || self.last.lock().unwrap().replace(Instant::now()).is_none_or(|t| t.elapsed() >= Duration::from_millis(4));
+        let gives = lie != Some(Lie::Little) || alone;
         match snap_id {
             snap::GET_ACCOUNT_RANGE => {
                 let (root, origin, limit) = (word()?, word()?, word()?);
                 asked(Asked::Account(root, origin));
                 let bytes = rlp::take(&mut fields)?.uint()?;
-                let Some(m) = known.iter().find(|m| m.b.state_root == root) else { return Some((first_of_snap + snap::ACCOUNT_RANGE, with_id(request, &[0xc0, 0xc0]))) };
+                let Some(m) = known.iter().find(|m| gives && m.b.state_root == root) else { return Some((first_of_snap + snap::ACCOUNT_RANGE, with_id(request, &[0xc0, 0xc0]))) };
                 let (run, proof) = range(&m.state, &origin, &limit, bytes);
                 let (mut items, mut rest) = (Vec::new(), Vec::new());
                 for (k, v) in run {
@@ -389,7 +467,7 @@ impl Node {
                 let (origin, limit) = (word()?, word()?);
                 asked(Asked::Slot(root, account, origin));
                 let bytes = rlp::take(&mut fields)?.uint()?;
-                let storage = known.iter().find(|m| m.b.state_root == root).and_then(|m| m.storage.get(&account)).filter(|t| !t.is_empty());
+                let storage = known.iter().find(|m| gives && m.b.state_root == root).and_then(|m| m.storage.get(&account)).filter(|t| !t.is_empty());
                 let Some(t) = storage else { return Some((first_of_snap + snap::STORAGE_RANGES, with_id(request, &[0xc0, 0xc0]))) };
                 let (run, proof) = if lie == Some(Lie::Short) {
                     (range(t, &[0; 32], &[0xff; 32], u64::MAX).0.into_iter().filter(|(k, _)| *k != origin).collect(), Vec::new())
@@ -447,30 +525,64 @@ fn hello(eth: u64) -> Vec<u8> {
     out
 }
 
-/// The Status since eth/69, of network 1: version, network, genesis, fork id, earliest, latest, latest's hash.
+/// The Status of network 1. Since eth/69: version, network, genesis, fork id, earliest, latest, latest's hash; before it: version,
+/// network, difficulty, head, genesis, fork id.
 fn status(eth: u64, head: &Block) -> Vec<u8> {
     let (mut b, mut fork, mut out) = (Vec::new(), Vec::new(), Vec::new());
     rlp::put_num(eth, &mut b);
     rlp::put_num(1, &mut b);
+    if eth <= 68 {
+        rlp::put_num(17, &mut b);
+        rlp::put_bytes(&head.hash, &mut b);
+    }
     rlp::put_bytes(&[0x25; 32], &mut b);
     rlp::put_bytes(&[1, 2, 3, 4], &mut fork);
     rlp::put_num(0, &mut fork);
     rlp::put_list(&fork, &mut b);
-    rlp::put_num(0, &mut b);
-    rlp::put_num(head.number, &mut b);
-    rlp::put_bytes(&head.hash, &mut b);
+    if eth >= 69 {
+        rlp::put_num(0, &mut b);
+        rlp::put_num(head.number, &mut b);
+        rlp::put_bytes(&head.hash, &mut b);
+    }
     rlp::put_list(&b, &mut out);
+    out
+}
+
+/// A block's body: `[transactions, uncles, withdrawals]`, a transaction with a type as a string, one without as the list it is.
+fn body(txs: &[Vec<u8>], lies: bool) -> Vec<u8> {
+    let (mut all, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, t) in txs.iter().enumerate() {
+        let mut t = t.clone();
+        if lies && i == 0 {
+            *t.last_mut().unwrap() ^= 1;
+        }
+        if t[0] < 0x80 {
+            rlp::put_bytes(&t, &mut all);
+        } else {
+            all.extend(t);
+        }
+    }
+    rlp::put_list(&all, &mut items);
+    items.extend([0xc0, 0xc0]);
+    rlp::put_list(&items, &mut out);
     out
 }
 
 /// A crew of one session with each of these nodes, the first the nearest to it, and what ends it. One that is let go does not
 /// come back.
 pub fn crew_of(nodes: &[Arc<Node>]) -> (Arc<Crew<Peer>>, &'static AtomicBool) {
-    let (all, stop) = (nodes.to_vec(), &*Box::leak(Box::new(AtomicBool::new(false))));
+    crew_that_looks(nodes, &Default::default())
+}
+
+/// The same, its sessions looking out for transactions there.
+pub fn crew_that_looks(nodes: &[Arc<Node>], looked: &Arc<Lookout>) -> (Arc<Crew<Peer>>, &'static AtomicBool) {
+    let (all, looked, stop) = (nodes.to_vec(), looked.clone(), &*Box::leak(Box::new(AtomicBool::new(false))));
     let dial = move |_: &AtomicBool| {
         let n = all.iter().find(|n| n.dialled.load(Relaxed) == 0)?;
         n.dialled.fetch_add(1, Relaxed);
-        Some(Peer::dial(&n.at, &new_key(), "evm-shard/test", &[1], Some(1)).expect("a made-up node lets everybody in"))
+        let mut p = Peer::dial(&n.at, &new_key(), "evm-shard/test", &[1], Some(1)).expect("a made-up node lets everybody in");
+        p.look_out(looked.clone());
+        Some(p)
     };
     let crew = Arc::new(Crew::new(nodes.len(), None, Box::new(dial), stop));
     let t = Instant::now();

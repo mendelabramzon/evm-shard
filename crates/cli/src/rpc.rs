@@ -18,7 +18,8 @@
 //! it sends JSON, which a browser asks leave for, and to an address.)
 //!
 //! Who answers is whoever is asked ([`Answers`]): the node that holds whole contracts (above), the same with what it does not
-//! hold fetched and calls run (`--calls`: [`crate::calls`]), or one that holds slots ([`crate::node`]).
+//! hold fetched and calls run (`--calls`: [`crate::calls`]) or with transactions passed on (`--send`: [`crate::send`]), or one
+//! that holds slots ([`crate::node`]).
 
 use crate::hex::{hex, unhex};
 use crate::run::Held;

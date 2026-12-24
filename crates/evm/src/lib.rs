@@ -12,10 +12,11 @@
 use revm::bytecode::opcode::BLOBBASEFEE;
 use revm::context::result::{ExecutionResult, Output};
 use revm::context::{BlockEnv, CfgEnv, Context, ContextTr, JournalTr, TxEnv};
+use revm::context_interface::cfg::gas_params::{Eip2780TxInfo, GasParams};
 use revm::database_interface::Database;
 use revm::interpreter::{Host, Instruction, InstructionContext, InstructionResult, InterpreterTypes};
 use revm::primitives::hardfork::SpecId;
-use revm::primitives::{Address, Bytes, TxKind, B256, U256};
+use revm::primitives::{eip3860, eip7825, eip7954, Address, Bytes, TxKind, B256, U256};
 use revm::state::{AccountInfo, Bytecode};
 use revm::{ExecuteEvm, MainBuilder, MainContext};
 use shard_base::keccak::keccak256;
@@ -359,6 +360,29 @@ pub fn run<S: State + ?Sized>(state: &S, env: &Env, call: &Call) -> Result<Ran, 
     Ok(Ran { out, gas, logs, writes, read, missing, unpriced })
 }
 
+/// What the rules ask of a signed transaction before any of it is run ([`least`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Least {
+    /// What it costs before its first step, and what its data costs at the least (EIP-7623): it has to offer both.
+    pub intrinsic: u64,
+    pub floor: u64,
+    /// The most gas that one may offer (EIP-7825); from Amsterdam on it may offer more, for new state (EIP-8037), and it is
+    /// those two that may not pass this.
+    pub cap: u64,
+    /// The longest code that makes a contract (EIP-3860, EIP-7954).
+    pub initcode: usize,
+}
+
+/// `to`: none, a contract's creation. `listed`: how many accounts and slots its access list names; `sets`: how many accounts it
+/// lets take on code (EIP-7702). By Amsterdam's rules, or Osaka's.
+pub fn least(amsterdam: bool, from: &[u8; 20], to: Option<&[u8; 20]>, value: &[u8; 32], data: &[u8], listed: (u64, u64), sets: u64) -> Least {
+    let spec = if amsterdam { SpecId::AMSTERDAM } else { SpecId::OSAKA };
+    let sends = amsterdam.then(|| Eip2780TxInfo { value: U256::from_be_bytes(*value), is_self_transfer: to == Some(from) });
+    let gas = GasParams::new_spec(spec).initial_tx_gas(data, to.is_none(), listed.0, listed.1, sets, sends);
+    let initcode = if amsterdam { eip7954::MAX_INITCODE_SIZE } else { eip3860::MAX_INITCODE_SIZE };
+    Least { intrinsic: gas.initial_total_gas(), floor: gas.floor_gas(), cap: eip7825::TX_GAS_LIMIT_CAP, initcode }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +509,34 @@ mod tests {
         };
         assert_eq!([1, 0x64, 0x65].map(|n| gas(vec![], n)), [200, 2700, 2700]);
         assert_eq!([1, 0x64, 0x65].map(|n| gas(vec![at(0x64)], n)), [200, 200, 2700]);
+    }
+
+    /// The least a transaction may offer is what it cannot be run without: a unit less, and it does not begin.
+    #[test]
+    fn a_transaction_offers_at_the_least_what_the_rules_ask_before_its_first_step() {
+        let (me, you) = ([9; 20], [0xaa; 20]);
+        let of = |amsterdam: bool, to: Option<&[u8; 20]>, value: u64, data: &[u8], listed: (u64, u64), sets: u64| least(amsterdam, &me, to, &w(value), data, listed, sets);
+        let both = |l: Least| (l.intrinsic, l.floor);
+        // Osaka's: 21,000; 4 a zero byte and 16 another, or 10 and 40 (EIP-7623); 2,400 an account and 1,900 a slot named
+        // beforehand; 25,000 for each account that takes on code; 32,000 for a contract, and 2 for each word of its code
+        assert_eq!(both(of(false, Some(&you), 1, &[], (0, 0), 0)), (21_000, 21_000));
+        assert_eq!(both(of(false, Some(&you), 0, &[0, 0, 0, 7], (0, 0), 0)), (21_000 + 28, 21_000 + 70));
+        assert_eq!(both(of(false, Some(&you), 0, &[], (2, 3), 1)), (21_000 + 4_800 + 5_700 + 25_000, 21_000));
+        assert_eq!(both(of(false, None, 0, &[1; 33], (0, 0), 0)), (21_000 + 32_000 + 33 * 16 + 4, 21_000 + 33 * 40));
+        // Amsterdam's: 12,000, and 3,000 for coming to another account, and 6,000 for sending it something (EIP-2780)
+        assert_eq!([(me, 5), (you, 0), (you, 5)].map(|(to, value)| of(true, Some(&to), value, &[], (0, 0), 0).intrinsic), [12_000, 15_000, 21_000]);
+        assert_eq!((of(false, None, 0, &[], (0, 0), 0).cap, of(false, None, 0, &[], (0, 0), 0).initcode, of(true, None, 0, &[], (0, 0), 0).initcode), (1 << 24, 49_152, 131_072));
+        let mut m = Mem::default();
+        m.accounts.insert(me, Acct { balance: w(1 << 60), ..NOBODY });
+        m.accounts.extend([you, [0; 20]].map(|a| (a, NOBODY)));
+        for amsterdam in [false, true] {
+            let env = Env { chain: 1, number: 8, gas_limit: 1 << 50, floor: true, slot: 5, amsterdam, ..Default::default() };
+            for (to, value, data) in [(Some(you), 1, vec![]), (Some(you), 0, vec![1; 3_000]), (Some(me), 1, vec![0; 10]), (None, 0, vec![0; 100])] {
+                let l = of(amsterdam, to.as_ref(), value, &data, (0, 0), 0);
+                let begins = |gas: u64| run(&m, &env, &Call { from: me, to, value: w(value), data: data.clone(), gas, ..Default::default() }).is_ok();
+                assert_eq!([l.intrinsic.max(l.floor), l.intrinsic.max(l.floor) - 1].map(begins), [true, false], "{amsterdam} {to:?} {value} {}", data.len());
+            }
+        }
     }
 
     #[test]

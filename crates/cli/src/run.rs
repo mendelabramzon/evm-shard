@@ -12,7 +12,9 @@
 //!   raced to the two nearest and the first answer that checks is taken ([`crate::crew`]).
 //! * **What it gives**: every change on a ring (`--ring PATH`: `shard_base::rec::shard` says the records), a door
 //!   that answers as a node does for what is held (`--rpc ADDR`) and, with `--calls`, runs calls and answers for any
-//!   account, what is not held fetched with its proof ([`crate::calls`]), its state in a line of JSON (`--status FILE`),
+//!   account, what is not held fetched with its proof ([`crate::calls`]), and with `--send` takes signed transactions, gives
+//!   them to the nodes and to whoever `--send-to` names, and follows them ([`crate::send`]); its state in a line of JSON
+//!   (`--status FILE`),
 //!   and the snapshot, written every `--snapshot-every` seconds (600), and when it is told to stop if it keeps no ring
 //!   (`--save-at-stop`: even then; a ring holds every block since the snapshot, brought onto it at the next start).
 //!
@@ -32,13 +34,14 @@ use crate::heal;
 use crate::hex::{hex, ms, short, size, unhex};
 use crate::peers::head_of;
 use crate::pool::Pool;
+use crate::send::Sending;
 use crate::store;
 use crate::sync::{self, Miss, WAIT};
 use crate::watch::Watched;
 use shard_base::keccak::keccak256;
 use shard_base::rec::shard as rec;
 use shard_base::ring::Writer;
-use shard_net::peer::Start;
+use shard_net::peer::{Lookout, Start};
 use shard_net::{snap, Fail, Peer};
 use shard_state::bal::word;
 use shard_state::contract::slot_word;
@@ -567,6 +570,23 @@ pub fn run(a: &Args) {
     if a.has("--calls") && a.get("--rpc").is_none() {
         crate::die("--calls: with --rpc ADDR: they are asked at the door");
     }
+    if a.has("--send") && a.get("--rpc").is_none() {
+        crate::die("--send: with --rpc ADDR: transactions are taken at the door");
+    }
+    // (a transaction is held to what the next block's gas costs, reckoned as Ethereum does: these reckon otherwise)
+    if a.has("--send") && matches!(chain, 56 | 137) {
+        crate::die("--send: not on this chain: what the next block's gas costs is not reckoned as on Ethereum");
+    }
+    if a.valued("--send") {
+        crate::die("--send takes no value: a builder or a relay is named with --send-to URL");
+    }
+    let send_to: Vec<String> = a.all("--send-to").iter().map(|s| s.to_string()).collect();
+    if !send_to.is_empty() && !a.has("--send") {
+        crate::die("--send-to: with --send: the transactions taken at the door go there too");
+    }
+    for url in &send_to {
+        crate::web::parse(url).unwrap_or_else(|e| crate::die(&format!("--send-to {e}")));
+    }
 
     // the ring, taken for writing first (one writer: no other process can add to it while its history is read) -- one
     // of another chain, or of another size, set aside
@@ -708,7 +728,12 @@ pub fn run(a: &Args) {
         let on = lists_on.clone();
         Arc::new(move |p: &Peer| if on.load(Relaxed) { p.snap >= 1 && p.has_access_lists() } else { p.snap == 1 })
     };
+    // (the transactions sent from here: what the nodes tell of them is written down there)
+    let looked = a.has("--send").then(|| Arc::new(Lookout::default()));
     let first = if good(&first) {
+        if let Some(l) = &looked {
+            first.look_out(l.clone());
+        }
         Some(first)
     } else {
         first.leave();
@@ -716,7 +741,7 @@ pub fn run(a: &Args) {
     };
     // the crew: the nodes asked, kept by a thread of its own that dials as the pool lets it
     let said = Arc::new(Mutex::new(String::new()));
-    let (said_, good_, on_) = (said.clone(), good.clone(), lists_on.clone());
+    let (said_, good_, on_, looked_) = (said.clone(), good.clone(), lists_on.clone(), looked.clone());
     let mut offered = lists_on.load(Relaxed);
     let crew: Arc<Crew<Peer>> = Arc::new(Crew::new(
         a.num("--sessions", of.sessions) as usize,
@@ -735,8 +760,11 @@ pub fn run(a: &Args) {
             }
             let got = pool.session(&*good_);
             *said_.lock().unwrap() = pool.said();
-            if got.is_some() {
-                return got;
+            if let Some(mut p) = got {
+                if let Some(l) = &looked_ {
+                    p.look_out(l.clone());
+                }
+                return Some(p);
             }
             eprintln!("run: no node lets this side in ({}): the same nodes again in 30 s", pool.said());
             for _ in 0..30 {
@@ -836,11 +864,16 @@ pub fn run(a: &Args) {
     // every contract the file's, brought by the ring to one block: the door answers for that block from now
     let start_head = loaded_block.filter(|_| have.len() == watched.len());
     let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new(), pools, tokens, attested }));
-    // the door; and what is not held, for whoever asks there (what a block needs of the sessions goes before it)
-    let calls = a.has("--calls").then(|| Calls::new(held.clone(), crew.clone()));
-    match (a.get("--rpc"), &calls) {
-        (Some(addr), Some(c)) => crate::rpc::serve(addr, c.clone()),
-        (Some(addr), None) => crate::rpc::serve(addr, held.clone()),
+    // the door; and what is not held, for whoever asks there and for whoever sends (what a block needs of the sessions goes before it)
+    let calls = (a.has("--calls") || looked.is_some()).then(|| Calls::new(held.clone(), crew.clone()));
+    let answers: Arc<dyn crate::rpc::Answers> = match &calls {
+        Some(c) if a.has("--calls") => c.clone(),
+        _ => held.clone(),
+    };
+    let sending = looked.zip(calls.as_ref()).map(|(l, c)| Sending::new(chain, c.clone(), crew.clone(), answers.clone(), send_to, l));
+    match (a.get("--rpc"), &sending) {
+        (Some(addr), Some(s)) => crate::rpc::serve(addr, s.clone()),
+        (Some(addr), None) => crate::rpc::serve(addr, answers),
         (None, _) => {}
     }
 
@@ -1198,7 +1231,7 @@ pub fn run(a: &Args) {
                     .collect();
                 let (joined, culled) = crew.counts();
                 g.status = format!(
-                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"blocks_followed\":{followed},\"blocks_between\":{between},\"blocks_filled\":{filled},\"blocks_taken_back\":{taken_back},\"from_payloads\":{from_payloads},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}{}{}}}",
+                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"blocks_followed\":{followed},\"blocks_between\":{between},\"blocks_filled\":{filled},\"blocks_taken_back\":{taken_back},\"from_payloads\":{from_payloads},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}{}{}{}}}",
                     b.number,
                     hex(&b.hash),
                     hex(&b.state_root),
@@ -1214,8 +1247,9 @@ pub fn run(a: &Args) {
                     sessions.join(","),
                     crate::BUILD,
                     now / 1_000_000_000,
-                    calls.as_ref().map_or(String::new(), |c| format!(",\"calls\":{}", c.say())),
-                    board.as_ref().map_or(String::new(), |b| format!(",\"attested\":{}", b.say()))
+                    calls.as_ref().filter(|_| a.has("--calls")).map_or(String::new(), |c| format!(",\"calls\":{}", c.say())),
+                    board.as_ref().map_or(String::new(), |b| format!(",\"attested\":{}", b.say())),
+                    sending.as_ref().map_or(String::new(), |s| format!(",\"sending\":{}", s.say()))
                 );
                 if let Some(path) = &status_file {
                     let tmp = format!("{path}.tmp");
@@ -1224,6 +1258,9 @@ pub fn run(a: &Args) {
             }
             if let Some(c) = &calls {
                 c.wake();
+            }
+            if let Some(s) = &sending {
+                s.wake();
             }
             let lag = heard.unwrap_or(now) as f64 / 1e9 - b.time as f64;
             println!(
