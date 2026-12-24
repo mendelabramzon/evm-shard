@@ -65,9 +65,10 @@ const LULL: Duration = Duration::from_millis(10);
 /// of a hundred bytes may be answered with five thousand).
 const CHALLENGES: u32 = 10;
 const TOLD: (usize, usize) = (8 << 10, 64 << 10);
-/// Handshakes that are wrong, in a second: after so many no more are read in it. (To check one is to check two signatures, and to send
-/// one is nothing: two thousand a second would keep a quarter of a processor busy.)
-const WRONG: u32 = 200;
+/// Handshakes that are wrong, in a second, of one address and of all: after so many no more are read in it. (To check one is to check
+/// two signatures, and to send one is nothing: two thousand a second would keep a quarter of a processor busy. By address first, or
+/// four of them would see to it that nobody else gets a session.)
+const WRONG: (u32, u32) = (10, 500);
 /// Nodes known of one address, and sessions with one: keys cost nothing.
 const KNOWN_OF_ONE: usize = 2;
 const SESSIONS_OF_ONE: usize = 8;
@@ -547,7 +548,7 @@ struct St {
 }
 
 /// What one address had in the current second: packets read, and those beside them because it was asked; challenges; bytes of
-/// others' records. And, under no address, how many handshakes of all were wrong.
+/// others' records; handshakes that were wrong (and under no address those of all).
 #[derive(Default)]
 struct OfOne {
     read: u32,
@@ -578,9 +579,20 @@ impl St {
         room
     }
 
-    /// How many handshakes were wrong in this second.
-    fn wrong(&mut self) -> &mut u32 {
-        &mut self.came.entry(Ipv4Addr::UNSPECIFIED).or_default().wrong
+    /// Whether another handshake of this address is checked in this second. It counts among the wrong ones until it is [`St::right`].
+    fn checks(&mut self, from: &Ipv4Addr) -> bool {
+        let of = |st: &St, ip: &Ipv4Addr| st.came.get(ip).map_or(0, |x| x.wrong);
+        let may = of(self, from) < WRONG.0 && of(self, &Ipv4Addr::UNSPECIFIED) < WRONG.1;
+        for ip in [*from, Ipv4Addr::UNSPECIFIED] {
+            self.came.entry(ip).or_default().wrong += may as u32;
+        }
+        may
+    }
+
+    fn right(&mut self, from: &Ipv4Addr) {
+        for ip in [*from, Ipv4Addr::UNSPECIFIED] {
+            self.came.entry(ip).and_modify(|x| x.wrong = x.wrong.saturating_sub(1));
+        }
     }
 
     /// Whether so many bytes of others' records may be told to this address in this second. (Then they are counted.)
@@ -845,10 +857,9 @@ impl Node {
         }
         let (sig, eph, rec_raw) = (&a[34..34 + ss], &a[34 + ss..34 + ss + es], &a[34 + ss + es..]);
         let Some((caddr, cdata, _)) = st.challenges.get(&src).cloned() else { return };
-        if caddr != from || *st.wrong() >= WRONG {
+        if caddr != from || !st.checks(from.ip()) {
             return;
         }
-        *st.wrong() += 1; // (until it is known to be right)
         let rec = if rec_raw.is_empty() { None } else { verify_record(rec_raw) };
         let Some(pk) = rec.as_ref().map(|r| r.key).or_else(|| st.known.get(&src).map(|k| k.rec.key)) else { return };
         if node_id(&pk) != src {
@@ -869,7 +880,7 @@ impl Node {
         let mut ad = p.iv.to_vec();
         ad.extend_from_slice(&p.header);
         let Some(pt) = gcm_open(&ik, &p.nonce, p.message, &ad) else { return };
-        *st.wrong() -= 1;
+        st.right(from.ip());
         st.challenges.remove(&src);
         drop_oldest_of(&mut st.sessions, SESSIONS_OF_ONE, |id, x| *id != src && x.addr.ip() == from.ip(), |x| x.at);
         drop_oldest(&mut st.sessions, |x| x.at);
@@ -1340,6 +1351,12 @@ mod tests {
         assert_eq!((0..5000).filter(|_| st.reads(&asked, now)).count(), OF_ASKED as usize);
         assert!(!st.reads(&SocketAddrV4::new(*asked.ip(), 1), now), "and nobody else at that address");
         assert!(st.reads(&SocketAddrV4::new(*asked.ip(), 1), now + Duration::from_secs(1)));
+        // handshakes that are wrong keep nobody else from his: only fifty addresses with ten each do, for a second
+        let checked = |st: &mut St, ip: u32| (0..100).filter(|_| st.checks(&Ipv4Addr::from(ip))).count();
+        assert_eq!((1..=4).map(|ip| checked(&mut st, ip)).collect::<Vec<_>>(), [WRONG.0 as usize; 4]);
+        assert!((0..50).all(|_| st.checks(asked.ip()) && { st.right(asked.ip()); true }), "and those that are right do not count");
+        assert_eq!((5..200).map(|ip| checked(&mut st, ip)).sum::<usize>(), (WRONG.1 - 4 * WRONG.0) as usize);
+        assert!(!st.checks(asked.ip()));
         // of others' records so much is told, to one and to all
         let told = |st: &mut St, ip: u32| (0..100).filter(|_| st.tells(&Ipv4Addr::from(ip), 1000)).count();
         assert_eq!((told(&mut st, 1), (2..100).map(|ip| told(&mut st, ip)).sum::<usize>()), (8, 57));
@@ -1370,6 +1387,27 @@ mod tests {
         st.came.entry(Ipv4Addr::LOCALHOST).or_default().told = TOLD.0;
         drop(st);
         assert_eq!(ask(&[d, 0, 0, 0, 0]), 1, "and once, however often he asks for it");
+    }
+
+    /// Five addresses, forged or not, that send as many wrong handshakes as are read of them keep nobody else from a session.
+    #[test]
+    fn a_few_addresses_that_shake_hands_wrongly_keep_nobody_out() {
+        let b = local([0x2c; 32], None);
+        // (in a second that does not end so soon)
+        b.st.lock().unwrap().second = (Instant::now() + Duration::from_secs(60), 0);
+        for who in 1..=5u8 {
+            let from = SocketAddrV4::new(Ipv4Addr::new(127, 9, 9, who), 9222);
+            let mut header = static_header(FLAG_MSG, &[who; 12], 32);
+            header.extend_from_slice(&[who; 32]);
+            b.on_packet(&packet(&b.id(), &[who; 16], &header, &[0; 20]), from);
+            let mut header = static_header(FLAG_HANDSHAKE, &[who; 12], 131);
+            header.extend_from_slice(&[&[who; 32][..], &[64, 33], &[0; 97]].concat());
+            let wrong = packet(&b.id(), &[who; 16], &header, &[0; 20]);
+            (0..60).for_each(|_| b.on_packet(&wrong, from));
+        }
+        let a = local([0x2d; 32], None);
+        let to_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, b.port());
+        assert_eq!(a.find(to_b, &pk_of([0x2c; 32]), &[0], Duration::from_secs(2)).len(), 1);
     }
 
     /// Packets that come one after another without a pause are not all looked at; and below ten thousand a second none waits.

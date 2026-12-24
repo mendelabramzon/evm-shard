@@ -60,9 +60,10 @@ impl Call {
     pub fn of(end: &End, lasted: Duration, cost: u64, brought: bool, quiet: bool) -> Call {
         match end {
             _ if brought && lasted > KEPT => Call::Held,
+            // (whatever it cost: by a clock that is wrong the blocks he sent are of another time, and weigh nothing)
+            End::Idle if quiet => Call::Blameless,
             _ if cost > LITTLE => Call::Nothing,
             End::GoAway if lasted < FULL => Call::Blameless,
-            End::Idle if quiet => Call::Blameless,
             _ => Call::Nothing,
         }
     }
@@ -204,7 +205,8 @@ mod tests {
         assert_eq!([of(End::Idle, 20_000, false, true), of(End::Idle, 20_000, false, false), of(End::Idle, long, true, false)], [Call::Blameless, Call::Nothing, Call::Held]);
         assert_eq!([of(End::Io("not a multistream line".into()), 10, false, true), of(End::Silent, 10_000, false, true)], [Call::Nothing; 2]);
         let sent = |end: End, ms: u64, brought: bool| Call::of(&end, Duration::from_millis(ms), 1 << 20, brought, true);
-        assert_eq!([sent(End::GoAway, 200, false), sent(End::Idle, 20_000, false), sent(End::GoAway, long, true)], [Call::Nothing, Call::Nothing, Call::Held], "a megabyte is no hanging up");
+        assert_eq!([sent(End::GoAway, 200, false), sent(End::Idle, 20_000, false), sent(End::GoAway, long, true)], [Call::Nothing, Call::Blameless, Call::Held], "a megabyte is no hanging up; but it may be blocks, and this machine's clock wrong");
+        assert_eq!(Call::of(&End::Idle, Duration::from_secs(20), 1 << 20, false, false), Call::Nothing, "while others bring blocks it was none");
     }
 
     #[test]

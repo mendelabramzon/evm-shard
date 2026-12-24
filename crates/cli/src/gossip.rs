@@ -145,6 +145,9 @@ const FEW: usize = 3;
 /// these. (At first that may be this machine's own line. A chain that stands still for a day has two hundred nodes that need not
 /// be called each half a minute for that.)
 const HURRY: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(900));
+/// So many calls in a row that nobody answered at all, and it is this machine's own line that is down. (Of a hundred calls on Base ten
+/// or fifteen end like that.) Nobody is troubled by such calls, and nothing says that the chain stands still.
+const NOBODY: u32 = 20;
 /// How soon a port that another program has is tried again.
 const SHUT: Duration = Duration::from_secs(60);
 /// A session that lasted longer than this was one.
@@ -362,10 +365,15 @@ pub struct Net {
     keys: Mutex<HashSet<[u8; 33]>>,
     /// The bytes of all blocks heard, each once: what a session may cost is measured by them.
     weight: AtomicU64,
+    /// The same of blocks that are of another time by this machine's clock, while none of the present come: whom we dialled is measured
+    /// by these too, or who stays for them would be left for their bytes. And the highest number among them.
+    astray: (AtomicU64, AtomicU64),
     /// What may be given now (bytes), and when that was so.
     purse: Mutex<(f64, Instant)>,
     /// How sessions ended.
     ends: Mutex<BTreeMap<String, u32>>,
+    /// How many calls in a row nobody answered; and until when they were so many ([`NOBODY`]).
+    line: Mutex<(u32, Instant)>,
     told: Mutex<Told>,
 }
 
@@ -386,8 +394,10 @@ impl Net {
             began: now,
             keys: Mutex::default(),
             weight: AtomicU64::new(0),
+            astray: Default::default(),
             purse: Mutex::new((PURSE, now)),
             ends: Mutex::default(),
+            line: Mutex::new((0, now)),
             told: Mutex::default(),
         })
     }
@@ -397,11 +407,25 @@ impl Net {
         Told { sessions: open, callers: open.saturating_sub(self.own.load(Relaxed)), ..self.told.lock().unwrap().clone() }
     }
 
-    /// While nobody has brought a block for a while: how soon the same address is dialled again.
+    /// While nobody has brought a block for a while: how soon the same address is dialled again. (The time in which this machine's own
+    /// line was down does not count: when it is back the nodes are called as soon as if the last block had come just now.)
     fn quiet(&self) -> Option<Duration> {
         let last = self.seen.lock().unwrap().blocks.back().map(|b| b.1);
-        let since = last.unwrap_or(self.began).elapsed();
-        (last.is_none() || since > NO_NEWS).then(|| (since / 10).clamp(HURRY.0, HURRY.1))
+        let since = last.unwrap_or(self.began);
+        let still = since.max(self.line.lock().unwrap().1);
+        (last.is_none() || since.elapsed() > NO_NEWS).then(|| (still.elapsed() / 10).clamp(HURRY.0, HURRY.1))
+    }
+
+    /// One that this node called is gone: whether anybody was there at all.
+    fn called(&self, end: &End) {
+        let mut g = self.line.lock().unwrap();
+        g.0 = if matches!(end, End::Io(_) | End::Silent) { g.0.saturating_add(1) } else { 0 };
+        g.1 = if g.0 >= NOBODY { Instant::now() } else { g.1 };
+    }
+
+    /// What the blocks weighed until now by which a session is measured.
+    fn weighs(&self, called: bool) -> u64 {
+        self.weight.load(Relaxed) + if called { 0 } else { self.astray.0.load(Relaxed) }
     }
 
     /// Whether nobody more has to be dialled: there are the sessions wanted, and a few of them are of our own choosing. (Those
@@ -515,7 +539,7 @@ fn note<const N: usize>(ids: &mut VecDeque<[u8; N]>, id: &[u8; N]) {
 
 impl Ear {
     fn new(net: &Arc<Net>, called: bool) -> Ear {
-        let (weighed, upto) = (net.weight.load(Relaxed), net.seen.lock().unwrap().count);
+        let (weighed, upto) = (net.weighs(called), net.seen.lock().unwrap().count);
         let now = Instant::now();
         Ear { net: net.clone(), called, brings: false, meshed: false, pushes: false, others: 0, left: FREE as i64, weighed, has: VecDeque::new(), gave: VecDeque::new(), named: VecDeque::new(), upto, told: now, later: None, since: now - ONE_EVERY, signs: false, stays: false }
     }
@@ -616,7 +640,7 @@ impl Sink for Ear {
         }
         match read(topic, data, &self.net.chain, now, self.largest()) {
             Some(Some(b)) => {
-                let block = b.hash;
+                let (block, number) = (b.hash, b.number);
                 self.signs = true;
                 if self.net.heads.signed(b) {
                     let usual = usual(topic, data);
@@ -625,6 +649,9 @@ impl Sink for Ear {
                         let plain = snap::raw::decompress_len(data).unwrap_or(0);
                         self.net.weight.fetch_add(data.len().min(plain) as u64, Relaxed);
                     }
+                } else if self.net.quiet().is_some() && self.net.heads.newest().is_none_or(|h| number > h.0) && self.net.astray.1.fetch_max(number, Relaxed) < number {
+                    // (each number once, and none that was passed: who says old ones again adds nothing)
+                    self.net.astray.0.fetch_add(data.len() as u64, Relaxed);
                 }
                 return;
             }
@@ -634,11 +661,12 @@ impl Sink for Ear {
         self.others += 1;
     }
 
-    /// (Whoever says old blocks again, or anything of its own, tells nothing. Nor does he who says again what he was given here, or
-    /// says he has what he was told of: the block itself he would have to have from elsewhere.)
+    /// (Whoever says old blocks again, or anything of its own, tells nothing. Nor does he who says again what he was given here; nor
+    /// one who called and says he has what he was told of: the block itself he would have to have from elsewhere. One of our own
+    /// choosing that has us in no mesh says only now and then what he has, and mostly he was told of it first.)
     fn news(&mut self, id: &[u8; 20], whole: bool) -> bool {
         let block = self.net.seen.lock().unwrap().is_news(id);
-        let is = block.is_some_and(|b| !self.gave.contains(&b) && (whole || !self.named.contains(&b)));
+        let is = block.is_some_and(|b| !self.gave.contains(&b) && (whole || !self.called || !self.named.contains(&b)));
         if is && !self.brings {
             self.brings = true;
             self.net.open.fetch_add(1, Relaxed);
@@ -668,7 +696,7 @@ impl Sink for Ear {
     }
 
     fn came(&mut self, bytes: usize) {
-        let weight = self.net.weight.load(Relaxed);
+        let weight = self.net.weighs(self.called);
         let more = FOLD * (weight - std::mem::replace(&mut self.weighed, weight));
         self.left = (self.left + more as i64).min(SAVED as i64) - bytes as i64;
         self.net.told.lock().unwrap().bytes += bytes as u64;
@@ -945,6 +973,7 @@ pub fn listen(chain: Chain, want: usize, heads: Arc<Heads>, open: Option<Open>, 
             let end = peer::run(SocketAddr::V4(SocketAddrV4::new(ip, tcp)), Some(&r.key), &me, None, &mut Ear::new(&net, false));
             net.keys.lock().unwrap().remove(&r.key.serialize());
             net.ended(&end, false);
+            net.called(&end);
             let quiet = net.quiet();
             let (rest, fails) = again(&end, t.elapsed(), quiet, fails);
             net.nodes.lock().unwrap().over(r, Instant::now(), rest, fails, quiet.is_some());
@@ -1183,6 +1212,30 @@ mod tests {
         assert!(all.iter_mut().all(|e| e.idle()), "now that others bring some, who brings none is left");
     }
 
+    /// Where nobody at all answers for a while it is this machine's own line that is down: the nodes are called as soon as at first
+    /// then, and when it is back. But where one says now and then that it is full, it is the chain that stands still.
+    #[test]
+    fn the_time_in_which_the_own_line_was_down_is_no_silence_of_the_chain() {
+        let net = Net::new(chain_of("base").unwrap(), 5, Arc::default());
+        let ago = |s: u64| Instant::now() - Duration::from_secs(s);
+        net.seen.lock().unwrap().blocks = [([1; 32], ago(3600))].into();
+        net.line.lock().unwrap().1 = ago(90_000);
+        let quiet = || net.quiet().map(|q| q.as_secs());
+        assert_eq!(quiet(), Some(360));
+        for _ in 0..3 {
+            (1..NOBODY).for_each(|_| net.called(&End::Io("timed out".into())));
+            net.called(&End::GoAway);
+        }
+        assert_eq!(quiet(), Some(360));
+        (0..NOBODY).for_each(|_| net.called(&End::Silent));
+        assert_eq!(quiet(), Some(30));
+        net.called(&End::GoAway);
+        net.line.lock().unwrap().1 -= Duration::from_secs(1000);
+        assert_eq!(quiet(), Some(100), "from when it was back on it counts again");
+        net.seen.lock().unwrap().blocks.push_back(([2; 32], Instant::now()));
+        assert_eq!(quiet(), None);
+    }
+
     const TOPIC: &[u8] = b"/optimism/8453/3/blocks";
 
     /// A block signed by `key` as a message's data is before it is packed: its hash and its state root are its number, the one
@@ -1280,6 +1333,35 @@ mod tests {
         assert_eq!(net.heads.newest().map(|b| b.0), Some(8));
     }
 
+    /// Where this machine's clock is wrong those of our own choosing stay for the blocks that it takes for old ones, however many bytes
+    /// these are, and whoever of them brings each first. Who called is measured by blocks of the present alone; and blocks that were
+    /// passed already weigh nothing.
+    #[test]
+    fn who_stays_for_blocks_of_another_time_is_not_left_for_their_bytes() {
+        let key = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let net = Net::new(Chain { signer: crate::keep::address_of(&key), ..chain_of("base").unwrap() }, 8, Arc::default());
+        let [mut first, mut second, mut called] = [false, false, true].map(|called| Ear::new(&net, called));
+        let much: Vec<u8> = (0..3000u32).flat_map(|i| keccak256(&i.to_be_bytes())).collect();
+        let block = |n: u64, ms: u64| pack(&signed(&key, 8453, n, ms, &much));
+        for n in 100..200u64 {
+            let data = block(n, 1_797_900_000_200);
+            [&mut first, &mut second, &mut called].into_iter().for_each(|e| e.came(data.len()));
+            first.message(&wire::op_id(TOPIC, &data, MAX_MSG), TOPIC, &data);
+            assert!(first.enough().is_none() && second.enough().is_none(), "{n}");
+        }
+        assert!(called.enough().is_some() && net.weight.load(Relaxed) == 0 && net.heads.newest().is_none());
+        let bring = |ear: &mut Ear, n: u64, ms: u64| {
+            let (was, data) = (net.astray.0.load(Relaxed), block(n, ms));
+            ear.message(&wire::op_id(TOPIC, &data, MAX_MSG), TOPIC, &data);
+            net.astray.0.load(Relaxed) - was
+        };
+        assert_eq!([bring(&mut second, 99, 1_797_900_000_400), bring(&mut second, 199, 1_797_900_000_400)], [0, 0]);
+        assert!(bring(&mut second, 200, 1_797_900_000_400) > 0);
+        // (a block of the present: what comes from another time after that is old)
+        assert_eq!((bring(&mut first, 300, now_ms()), bring(&mut second, 301, 1_797_900_000_400)), (0, 0));
+        assert!(net.weight.load(Relaxed) > 0);
+    }
+
     /// Who has blocks of us alone brings none, however often he says them again: not what he was given, nor the ids that he was told.
     /// Now and then one is kept back for a second, and whoever has that one has them from elsewhere.
     #[test]
@@ -1287,6 +1369,7 @@ mod tests {
         let key = SecretKey::from_slice(&[0x21; 32]).unwrap();
         let net = Net::new(Chain { signer: crate::keep::address_of(&key), ..chain_of("base").unwrap() }, 8, Arc::default());
         let [mut brings, mut echo, mut slow, mut told] = [(); 4].map(|_| Ear::new(&net, true));
+        let mut own = Ear::new(&net, false);
         assert!(echo.grafted(TOPIC) && slow.grafted(TOPIC));
         let ids: Vec<[u8; 20]> = (1..=10u64).map(|n| {
             let data = pack(&signed(&key, 8453, n, now_ms(), &[n as u8; 300]));
@@ -1304,6 +1387,10 @@ mod tests {
         assert!(ids[1..].iter().all(|id| !told.news(id, false)));
         assert!(told.wanted(&ids[3]).is_some() && told.wanted(&ids[3]).is_none() && !told.news(&ids[3], true));
         assert!(told.news(&ids[4], true) && told.brings);
+        // (one of our own choosing keeps his place by it: he did not ask for one)
+        own.told = Instant::now() - TELL_EVERY;
+        assert_eq!(own.announce().iter().map(|n| n.1.len()).sum::<usize>(), 9);
+        assert!(ids[1..].iter().all(|id| own.news(id, false)) && own.brings);
         // the one kept back is given in its time, but not to whom has shown to have it
         std::thread::sleep(LATER);
         told.told = Instant::now() - TELL_EVERY;
