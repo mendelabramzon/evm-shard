@@ -6,14 +6,17 @@
 //! time. So such a one is asked when it has just got a block. When that is, its answers say: the block they are of had come
 //! there by then, and the next one had not; and when that block came here is known.
 //!
-//! One block may be heard late, for reasons of the network that brings it here. They are made evenly: so when one came is told
-//! by the last ones together ([`Rhythm`]).
+//! A block may be heard late, for reasons of the network that brings it here, and where one slow peer is all there is many are,
+//! each by another while. But they are made evenly, and none is heard early: so when one should have come is told by the earliest
+//! of the last ones ([`Rhythm`]).
 
 use std::time::Duration;
 
-/// So many of the last blocks tell how far apart they are, and so many when the newest came.
+/// So many of the last blocks tell how far apart they are, and so many when the newest should have come: by the latest of the
+/// earliest eighth of them (the very first of all may be a slip of the clock).
 pub const LAST: usize = 120;
-const PHASE: usize = 30;
+const PHASE: usize = 60;
+const EARLIEST: usize = 8;
 /// Where so little of the time between two blocks is left beside a round, no moment is better than another.
 const LITTLE: f64 = 0.1;
 /// So many ms after a block should have been heard nobody brings them, it seems.
@@ -30,9 +33,10 @@ pub struct Rhythm {
     apart: f64,
 }
 
-fn middle(mut of: Vec<f64>) -> Option<f64> {
+/// Of these, put in order, the one at the end of the first `nth` part (2: the middle).
+fn end_of(nth: usize, mut of: Vec<f64>) -> Option<f64> {
     of.sort_by(f64::total_cmp);
-    of.get(of.len() / 2).copied()
+    of.get(of.len() / nth).copied()
 }
 
 impl Rhythm {
@@ -41,8 +45,8 @@ impl Rhythm {
         let (number, heard) = *last.first()?;
         // (over as many blocks as can be: then what is wrong with one of them is little)
         let steps = last.iter().zip(&last[last.len().div_ceil(2)..]).filter(|(b, a)| b.0 > a.0);
-        let apart = middle(steps.map(|(b, a)| (b.1 as f64 - a.1 as f64) / (b.0 - a.0) as f64).collect()).filter(|x| *x > 0.0)?;
-        let off = middle(last.iter().take(PHASE).map(|(n, t)| (*t as f64 - heard as f64) + number.saturating_sub(*n) as f64 * apart).collect())?;
+        let apart = end_of(2, steps.map(|(b, a)| (b.1 as f64 - a.1 as f64) / (b.0 - a.0) as f64).collect()).filter(|x| *x > 0.0)?;
+        let off = end_of(EARLIEST, last.iter().take(PHASE).map(|(n, t)| (*t as f64 - heard as f64) + number.saturating_sub(*n) as f64 * apart).collect())?;
         Some(Rhythm { number, at: heard as f64 + off, apart })
     }
 
@@ -128,10 +132,12 @@ mod tests {
 
     /// Asked every half a second, and sooner where a view came to nothing, for blocks 200 ms apart, each of which is there `later`
     /// than here (its way there and the question's taken together), every view in two rounds: of how many in a hundred the second
-    /// was too late. Here one block in twenty is heard up to 400 ms later than it should be.
-    fn late(later: impl Fn(f64) -> f64, round: f64, uneven: f64, timed: bool) -> f64 {
+    /// was too late. Here one block in twenty is heard up to 400 ms later than it should be; and of each eighty the last forty come
+    /// `slow` later, by another peer.
+    fn late(later: impl Fn(f64) -> f64, round: f64, uneven: f64, slow: f64, timed: bool) -> f64 {
         let (mut b, mut t, mut n, mut dice) = (Beat::default(), 5000.0, [0u32; 2], Dice(7));
-        let here: Vec<f64> = (0..2000).map(|i| 1000.0 + i as f64 * 200.0 + uneven * dice.next() + if dice.next() < 0.05 { 400.0 * dice.next() } else { 0.0 }).collect();
+        let here = |i: i32| 1000.0 + f64::from(i) * 200.0 + f64::from(i / 40 % 2) * slow;
+        let here: Vec<f64> = (0..2000).map(|i| here(i) + uneven * dice.next() + if dice.next() < 0.05 { 400.0 * dice.next() } else { 0.0 }).collect();
         let there: Vec<f64> = (0..2000).map(|i| 1000.0 + i as f64 * 200.0 + later(i as f64) + 20.0 * dice.next()).collect();
         let newest = |t: f64| there.iter().rposition(|x| *x <= t).unwrap();
         while t < 390_000.0 {
@@ -149,20 +155,21 @@ mod tests {
         100.0 * n[1] as f64 / (n[0] + n[1]) as f64
     }
 
-    /// Whether the blocks are there before or long after they are here, and also when that changes: it is found out when to ask,
-    /// and few second rounds are too late, where at any moment a quarter to three quarters of them would be.
+    /// Whether the blocks are there before or long after they are here, and also when that changes, or when they come here most
+    /// unevenly: it is found out when to ask, and few second rounds are too late, where at any moment a quarter to three quarters
+    /// of them would be.
     #[test]
     fn it_is_learned_when_one_has_just_got_a_block() {
         let mut bad = Vec::new();
         for later in [-90.0, -20.0, 0.0, 60.0, 150.0, 900.0] {
-            for (round, uneven, most) in [(50.0, 20.0, 3.0), (100.0, 20.0, 5.0), (100.0, 80.0, 8.0), (140.0, 20.0, 12.0)] {
-                let [timed, any] = [true, false].map(|timed| late(|_| later, round, uneven, timed));
-                let is = format!("{later} ms later, rounds of {round}, heard up to {uneven} apart: {timed:.1} % too late, at any moment {any:.1} %");
+            for (round, uneven, slow, most) in [(50.0, 20.0, 0.0, 3.0), (100.0, 20.0, 0.0, 5.0), (100.0, 80.0, 0.0, 5.0), (140.0, 20.0, 0.0, 5.0), (100.0, 300.0, 0.0, 6.0), (100.0, 20.0, 200.0, 5.0)] {
+                let [timed, any] = [true, false].map(|timed| late(|_| later, round, uneven, slow, timed));
+                let is = format!("{later} ms later, rounds of {round}, heard up to {uneven} apart and by turns {slow} later: {timed:.1} % too late, at any moment {any:.1} %");
                 println!("{is}");
                 bad.extend(Some(is).filter(|_| timed > most || any < 20.0 || timed > any / 3.0));
             }
         }
-        let changes = late(|i| if i < 900.0 { -20.0 } else { 80.0 }, 100.0, 20.0, true);
+        let changes = late(|i| if i < 900.0 { -20.0 } else { 80.0 }, 100.0, 20.0, 0.0, true);
         println!("it changes in the middle: {changes:.1} % too late");
         assert!(bad.is_empty() && changes < 7.0, "{changes:.1} %; {}", bad.join("\n"));
     }
