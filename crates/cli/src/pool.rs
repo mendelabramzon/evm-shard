@@ -41,6 +41,10 @@ const ROAM_FROM: usize = 400;
 const ROAM_AGAIN: Duration = Duration::from_secs(120);
 /// How long a node that has let this side in is listened to before it is taken for a session.
 const SETTLE: Duration = Duration::from_millis(700);
+/// One that let this side in when nobody was looked for any more is kept for so long, and then left: it has room for others.
+const SPARE: Duration = Duration::from_secs(5);
+/// Somebody waits for a session if this has been said since so long ago.
+const WANTED: Duration = Duration::from_millis(250);
 
 /// What is asked of a node that let this side in before it is taken for a session, on the thread that dialled it: why it is
 /// not wanted, or nothing.
@@ -70,6 +74,10 @@ pub struct Pool {
     /// chain's `rest`, by turns with those not tried yet.
     full: VecDeque<(Instant, Node)>,
     full_next: bool,
+    /// The nodes there is a session with, for as long as there is: they are not knocked at. And when a session was last waited
+    /// for ([`SPARE`]). (Both only where the nodes are known by their fork id.)
+    with: Vec<([u8; 33], std::sync::Weak<()>)>,
+    wanted: std::sync::Arc<std::sync::Mutex<Instant>>,
     tree: Option<String>,
     candidates: VecDeque<Node>,
     /// Every node ever named, in the order learned: knocked at again when the lists have no more.
@@ -140,6 +148,8 @@ impl Pool {
             met: Vec::new(),
             full: VecDeque::new(),
             full_next: false,
+            with: Vec::new(),
+            wanted: std::sync::Arc::new(std::sync::Mutex::new(Instant::now())),
             tree: a.get("--tree").map(str::to_string).or(if a.has("--bootnodes") { None } else { chain.tree.map(str::to_string) }),
             candidates: VecDeque::new(),
             all: Vec::new(),
@@ -413,8 +423,10 @@ impl Pool {
         (self.walks, self.dry) = (0, 0);
     }
 
+    /// Whether a node may be knocked at: not for a while, and there is no session with it.
     fn rested(&self, n: &Node) -> bool {
-        self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= self.chain.rest)
+        let key = n.key.serialize();
+        self.knocked.get(&key).is_none_or(|t| t.elapsed() >= self.chain.rest) && !self.with.iter().any(|(k, live)| *k == key && live.strong_count() > 0)
     }
 
     /// The node to knock at next.
@@ -422,18 +434,15 @@ impl Pool {
         if self.forks.is_empty() {
             return self.candidates.pop_front();
         }
-        let rested = self.full.front().is_some_and(|(t, _)| t.elapsed() >= self.chain.rest);
-        self.full_next = rested && !self.full_next;
-        if self.full_next || (rested && self.candidates.is_empty()) {
-            return self.full.pop_front().map(|(_, n)| n);
-        }
-        // (one may wait in both)
-        while let Some(n) = self.candidates.pop_front() {
+        loop {
+            let rested = self.full.front().is_some_and(|(t, _)| t.elapsed() >= self.chain.rest);
+            self.full_next = rested && !self.full_next;
+            let n = if self.full_next || (rested && self.candidates.is_empty()) { self.full.pop_front().map(|(_, n)| n) } else { self.candidates.pop_front() }?;
+            // (one may wait in both)
             if self.rested(&n) {
                 return Some(n);
             }
         }
-        None
     }
 
     /// The newest `KNOWN` nodes named, written to `--known` whole (then moved into place).
@@ -461,6 +470,7 @@ impl Pool {
     pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
         let mut said = Instant::now();
         loop {
+            *self.wanted.lock().unwrap() = Instant::now();
             if self.verbose && said.elapsed() >= Duration::from_secs(10) {
                 said = Instant::now();
                 eprintln!("pool: {}; {} nodes known, {} to be knocked at", self.said(), self.all.len(), self.candidates.len());
@@ -541,18 +551,24 @@ impl Pool {
         }
         // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
         let (key, client, eths, snaps, network, tx) = (self.key, self.client.clone(), self.eths.clone(), self.snaps.clone(), self.network, self.tx.clone());
-        let greet = self.greet.clone();
+        let (greet, wanted) = (self.greet.clone(), (!self.forks.is_empty()).then(|| self.wanted.clone()));
         let dial = move |n: Node| {
             let began = Instant::now();
             let settled = |mut p: Peer| {
                 p.idle(SETTLE)?;
-                match greet.as_ref().map_or(Ok(()), |g| g(&mut p)) {
-                    Ok(()) => Ok(p),
-                    Err(why) => {
-                        p.leave();
-                        Err(Fail::Protocol(why))
-                    }
+                if let Err(why) = greet.as_ref().map_or(Ok(()), |g| g(&mut p)) {
+                    p.leave();
+                    return Err(Fail::Protocol(why));
                 }
+                let since = Instant::now();
+                while wanted.as_ref().is_some_and(|w| w.lock().unwrap().elapsed() > WANTED) {
+                    if since.elapsed() > SPARE {
+                        p.leave();
+                        return Err(Fail::Protocol("let in when nobody was looked for any more"));
+                    }
+                    p.idle(Duration::from_millis(20))?;
+                }
+                Ok(p)
             };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Peer::dial_with(&n, &key, &client, &eths, &snaps, network).and_then(settled))).unwrap_or(Err(Fail::Protocol("the dial failed")));
             let _ = tx.send((n, r, Instant::now(), began));
@@ -584,6 +600,10 @@ impl Pool {
                     return None;
                 }
                 self.note("session");
+                if !self.forks.is_empty() {
+                    self.with.retain(|(_, live)| live.strong_count() > 0);
+                    self.with.push((node.key.serialize(), std::sync::Arc::downgrade(&p.live)));
+                }
                 if self.verbose {
                     eprintln!("pool: {} {} eth/{} snap/{}", p.addr, p.client, p.eth, p.snap);
                 }
@@ -660,6 +680,14 @@ mod tests {
         let order: Vec<u8> = std::iter::from_fn(|| p.next()).map(|n| n.addr.ip().octets()[3]).collect();
         assert_eq!(order, [8, 1, 9, 2, 3]);
         assert_eq!(p.full.len(), 1);
+        // nor is one there is a session with, for as long as there is
+        let live = std::sync::Arc::new(());
+        p.with.push((node(1).key.serialize(), std::sync::Arc::downgrade(&live)));
+        p.candidates.push_back(node(1));
+        assert!(p.next().is_none());
+        drop(live);
+        p.candidates.push_back(node(1));
+        assert_eq!(p.next(), Some(node(1)));
         // on Ethereum a full node waits for the next round, as ever
         let mut p = pool("--tree one.example");
         p.add((1..=2).map(node).collect());

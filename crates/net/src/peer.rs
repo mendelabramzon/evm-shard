@@ -226,6 +226,8 @@ pub struct Peer {
     ear: Option<Box<dyn Ear>>,
     /// The requests made for it.
     ear_asked: VecDeque<u64>,
+    /// Gone when the session is: whoever holds a `Weak` of it knows whether there still is one with this node.
+    pub live: std::sync::Arc<()>,
 }
 
 /// A request for `amount` headers from `from` on, but for its number.
@@ -295,6 +297,7 @@ impl Peer {
             relay: Relay::default(),
             ear: None,
             ear_asked: VecDeque::new(),
+            live: Default::default(),
         };
         p.greet(key, client, eths, snaps, network)?;
         Ok(p)
