@@ -9,8 +9,9 @@
 --contracts /etc/evm-shard/pools-eth.txt
 --tokens /etc/evm-shard/tokens-eth.txt          # the pools' tokens: decimals and pegs (the door's prices in whole tokens)
 --heads /dev/shm/cochain/beacon.ring            # cochain's consensus gossip, read only
---attest                                        # who signed the newest blocks, by the votes on that ring (docs/attest.md):
-                                                # told at the door (shard_attested), waited for by nothing
+--attest                                        # a gossiped block that the validator whose turn it was did not sign is not followed;
+                                                # who else signed the newest ones is told at the door (shard_attested) and waited for
+                                                # by nothing (docs/attest.md). Two public beacon nodes are asked for proofs
 --trust-file /var/lib/evm-shard/trust-eth       # the root that begins from: the last final block's, written once an epoch
 --ring /dev/shm/evm-shard/eth.ring
 --ring-mb 64
@@ -18,3 +19,10 @@
 --snapshot /var/lib/evm-shard/eth.snap
 --snapshot-every 600
 --rpc 127.0.0.1:8547
+--calls                                         # the door runs eth_call and eth_estimateGas and answers for any account: what is not
+                                                # held is fetched from the sessions with its proof, behind the blocks' own questions
+--send                                          # the door takes signed transactions (eth_sendRawTransaction): given to the sessions,
+                                                # followed into their block (shard_tx). Nothing is ever sent that nobody put there
+--send-to https://rpc.titanbuilder.xyz          # and to these: builders of blocks, who say they keep it to themselves
+--send-to https://rpc.buildernet.org
+--send-to https://rpc.quasar.win

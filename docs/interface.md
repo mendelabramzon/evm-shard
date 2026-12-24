@@ -348,7 +348,8 @@ head had moved; the accounts, slots and codes `asked` of the network, those prov
 the transactions that are `out` now, and since the start those `taken` by somebody, `refused` (at the door, or by everybody), found
 `in_blocks`, and `passed_by` something else that used their number. With `--attest`, at its very end, `proposers`: the gossiped blocks
 that were `signed` by the validator whose turn it was; those `refused` because they were not, and so not followed; those of which it was
-`not_known`; and `check_ms`, how long the check of the last 300 signed ones took (`p50`: half of them no longer; `p90`: nine in ten).
+`not_known`; and of the last 300 signed ones how long the check took (`check_ms`: `p50`, half of them no longer; `p90`, nine in ten) and
+how long they waited for it (`waited_ms`: next to nothing, for it is done while the nodes are asked for the block).
 
 ## Sessions
 
@@ -379,6 +380,15 @@ Nothing is changed by hand. The node follows each block by what its header commi
   hashes to its block hash -- then its list is the header's, and the block is followed with no round trip but the
   proofs. Both layouts are read; which one a block has is told by its bid naming its own slot and parent. With no
   block gossiped for 36 s (a listener that does not know the fork yet) the serving nodes' headers are followed.
+* **`--attest`**: whose turns the first slots after the fork are is said by the state before it, so the first block is checked as the
+  last one was. Both names under which validators sign are tried for every block: a fork that comes sooner or later than the
+  time written in the program has nothing refused. While the listener does not know the fork there is nothing to check,
+  and `shard_attested` stands still.
+* **`--calls` and `--send`** go by Amsterdam's rules from the first header on that has an access list.
+* **What was tried of these three.** The proposer check: with made-up states from before the fork of both networks, and blocks signed
+  after it; and with a real state, key and block of Hoodi's from after it. Calls: on Hoodi, against a public JSON-RPC. Sending: on
+  a private network of three nodes that went over with transactions out. All three at once on Hoodi: @@T4@@. **Not
+  tried**: all three together at the moment of a fork itself; the public networks that have gone over did so before this was written.
 * `evm-shard gloas --dir DIR` checks the readers on blocks and envelopes as a beacon node's API serves them;
   `gloas --ring RING` rebuilds the headers of a listener's pre-fork blocks; `feed` and `tools/beacon-poll.py` stand
   in for a listener where none runs (the Hoodi rehearsal).

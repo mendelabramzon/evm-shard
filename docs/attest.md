@@ -35,10 +35,15 @@ evm-shard part --chain arbitrum .. --ethereum https://any-rpc --attested     # t
 ## What the node does with it (`run --attest`)
 
 * **A gossiped block that is proved not to be by the validator whose turn it was is not followed.** Whose turn each slot is, and
-  that one's key, are known here minutes before the slot begins. So a block is held to them the moment it is heard, before any node is
-  asked about it: one that names another validator, or whose signature is not his, is as if it had not been heard. It is
-  no sign that the gossip speaks, and after the fork no builder's envelope is taken for its bid. The log says it once for a slot, and
-  `proposers` in the status counts: `signed`, `refused`, `not_known`, and in `check_ms` how long the check took of late.
+  that one's key, are known here minutes before the slot begins, so a block is held to them the moment it is heard. One that names
+  another validator, or whose signature is not his, is as if it had not been heard: it is no sign that the gossip
+  speaks, and after the fork no builder's envelope is taken for its bid. The log says it once for a slot, and `proposers` in the
+  status counts: `signed`, `refused`, `not_known`.
+* **It does not hold a block up.** To hash a block and check its signature is some milliseconds of work (`check_ms`). It is done while
+  the nodes are asked for the block, which takes longer: they have to run it first. How long blocks waited for it after all is
+  `waited_ms`. For an hour after a false block the check comes first, so that no number of them has the nodes asked after blocks
+  that nobody has; a block then waits as long as the check takes. After the fork it is done when the bid comes, a second
+  or more before the execution block.
 * **What it is worth.** Before, anybody who reached the listener could have the node ask after a block that nobody has, for up to eight
   seconds, while the true one waited; and with a serving node of his own he could have it follow one. Now he needs the key of the one
   validator whose turn it is, who loses his stake if he signs two blocks.

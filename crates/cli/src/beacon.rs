@@ -239,7 +239,7 @@ impl Heads {
         let not = AtomicBool::new(false);
         let (Some(b), Some(judge)) = (self.open.take(), &self.judge) else { return Some(what(&not)) };
         let (done, (is, took), waited) = std::thread::scope(|s| {
-            let look = s.spawn(|| {
+            let look = std::thread::Builder::new().name("whose".into()).spawn_scoped(s, || {
                 let t = Instant::now();
                 let is = judge(&b.ssz);
                 not.store(is == Some(false), Relaxed);
@@ -247,7 +247,8 @@ impl Heads {
             });
             let done = what(&not);
             let t = Instant::now();
-            (done, look.join().unwrap_or((None, Duration::ZERO)), t.elapsed())
+            // (no thread to be had: it is not known whose it is)
+            (done, look.ok().and_then(|l| l.join().ok()).unwrap_or((None, Duration::ZERO)), t.elapsed())
         });
         self.settle(&b, Some(is), took, waited).then_some(done)
     }
