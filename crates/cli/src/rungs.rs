@@ -176,20 +176,37 @@ pub fn registry(w: &[Word]) -> Option<Registry> {
     Some(Registry { factory: part(factory, 12)?, held: part(held, 12)?, kind: u32::from_be_bytes(part(rule, 28)?), after: u64::from_be_bytes(part(rule, 20)?) })
 }
 
+/// Where the registry says that its guardian struck this game off (all zeros: he did not): it counts no more, however it ends.
+pub fn struck(game: &Address) -> Word {
+    crate::pools::map_slot(&word(game), &word(&[5]))
+}
+
 /// The types of games that are read here: Cannon with its proposers named (World), the one over several chains (OP Mainnet,
-/// Unichain, Ink), Base's own (a claim that comes with a proof). Of each the slot that says whether anybody moved against the claim,
-/// and what is there while nobody did (the first two list the moves, the claim itself the first of them).
+/// Unichain, Ink), Base's own (a claim that comes with a proof).
 const CANNON: u32 = 1;
 const SUPER: u32 = 9;
 const BASES: u32 = 621;
 pub const KINDS: [u32; 3] = [CANNON, SUPER, BASES];
 
-pub fn moves(kind: u32) -> Option<(u8, u8)> {
+/// The slots of a game that say how it stands: 0 ([`settled`]), and those of what was done against its claim.
+pub fn stand(kind: u32) -> Option<&'static [u8]> {
     match kind {
-        CANNON => Some((2, 1)),
-        SUPER => Some((1, 1)),
-        BASES => Some((5, 0)),
+        CANNON => Some(&[0, 2]),
+        SUPER => Some(&[0, 1]),
+        BASES => Some(&[0, 5, 7]),
         _ => None,
+    }
+}
+
+/// Whether anybody moved against the claim, by these slots. The first two types list the moves, the claim itself the first of them.
+/// Of Base's the one is not zero once somebody showed the claim to be wrong, and the other counts the proofs that stand behind it (its
+/// 24th byte; before the time when it could be settled): whoever shows that the program which checked one is at fault takes that
+/// away, and moves nothing else. A claim with none left does not hold.
+pub fn moved(kind: u32, w: &[Word]) -> bool {
+    match w {
+        [_, countered, proofs] if kind == BASES => *countered != [0; 32] || proofs[23] == 0,
+        [_, moves] => *moves != word(&[1]),
+        _ => true,
     }
 }
 
@@ -345,9 +362,8 @@ mod tests {
         let line = listed(&list[1]);
         assert_eq!((line.kind, line.made), (621, 1_798_120_979));
         // its code is proved by its account; nobody has settled it, and nobody moved against it
-        let (at, nobody) = moves(line.kind).unwrap();
-        let (hash, own) = proved(&ethereum, &nodes, &line.game, &[[0; 32], word(&[at])]).unwrap();
-        assert_eq!((hash, low(&own[0]), settled(&own[0]), own[1]), (keccak256(&code), line.made, (0, false), word(&[nobody])));
+        let (hash, own) = proved(&ethereum, &nodes, &line.game, &[[0; 32], word(&[5])]).unwrap();
+        assert_eq!((hash, low(&own[0]), settled(&own[0]), own[1]), (keccak256(&code), line.made, (0, false), [0; 32]));
         let c = claim(&code, line.kind, 8453).unwrap();
         assert_eq!((c.of, Some(c.root)), (Which::Block(block.block.number), output_root(&block)));
         assert!(one_wrong(&ethereum, &nodes, &line.game, &[[0; 32]]) >= 5);
@@ -366,6 +382,21 @@ mod tests {
             assert!(claim(&wrong, 9, 10).is_none(), "{at}");
         }
         assert!((0..code.len()).all(|n| claim(&code[..n], 9, 10).is_none()));
+    }
+
+    /// (Base's three words as its newest game had them on 2026-12-24, and as its contract leaves them when a proof is taken away: no
+    /// time at which the claim could be settled, and nobody who countered it.)
+    #[test]
+    fn what_was_done_against_a_claim_is_read_by_its_type() {
+        let w = |x: &str| unhex::<32>(&format!("{x:0>64}")).unwrap();
+        let (made, proved, none) = (w("101000000000000000000000000006b2d7113"), w("1000000006b340893"), w("ffffffffffffffff"));
+        assert_eq!([(0, proved), (3, proved), (0, none)].map(|(by, proofs)| moved(BASES, &[made, word(&[by]), proofs])), [false, true, true]);
+        assert_eq!([0, 1, 2].map(|moves| [CANNON, SUPER].map(|kind| moved(kind, &[made, word(&[moves])]))), [[true; 2], [false; 2], [true; 2]]);
+        // (what was asked for is what is judged)
+        assert!(KINDS.iter().all(|k| stand(*k).is_some_and(|s| s[0] == 0 && s.len() == if *k == BASES { 3 } else { 2 })) && stand(77).is_none());
+        // the map of what was struck off is the registry's slot 5
+        let game = unhex("0x7dab484f9d54c2aaa46be203acab9345483f27aa").unwrap();
+        assert_eq!(struck(&game), keccak256(&[word(&game), word(&[5])].concat()));
     }
 
     #[test]

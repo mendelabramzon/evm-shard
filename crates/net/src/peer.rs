@@ -70,6 +70,10 @@ const MAX_FRAME: usize = 16 << 20;
 const MAX_MESSAGE: usize = 16 << 20;
 /// A Status is a couple of hundred bytes. One larger is not a Status, and is not said back.
 const MAX_STATUS: usize = 2048;
+/// No header is as long as this (of the chains known here the longest are those of BNB Smart Chain that name its validators: 2.3 KB,
+/// and with as many as can vote 5 KB). An ear is given none that is, since what it hears it may keep: a message has room for one of
+/// 16 MB, which takes a fraction of that on the way.
+pub const MAX_HEADER: usize = 16 << 10;
 /// An answer may be this much larger than the bytes asked for (a proof's nodes, the one item past the limit).
 const SLACK: usize = 256 << 10;
 /// An account asked for alone: its proof (a dozen nodes) and the account. A slot asked for alone comes with the proofs of
@@ -645,20 +649,21 @@ impl Peer {
                 // `[[header, transactions, uncles ..], difficulty]`
                 let block = rlp::item(msg).filter(|(m, _)| m.list).and_then(|(m, _)| rlp::item(m.body));
                 let header = block.filter(|(b, _)| b.list).and_then(|(b, _)| rlp::item(b.body));
-                ear.header(header.ok_or(Fail::Protocol("a block does not read"))?.0.raw, true);
+                let raw = header.ok_or(Fail::Protocol("a block does not read"))?.0.raw;
+                if raw.len() > MAX_HEADER {
+                    return Err(Fail::Protocol("a header longer than any is"));
+                }
+                ear.header(raw, true);
             }
             wire::BLOCK_HEADERS => {
                 if let Some(i) = self.ear_wanted.iter().position(|(r, _)| Some(*r) == wire::request_id(msg)) {
                     let (_, amount) = self.ear_wanted.remove(i).unwrap();
-                    let headers = shard_base::header::first_items(msg, amount as usize).ok_or(Fail::Protocol("headers do not read"))?;
-                    headers.into_iter().for_each(|h| ear.header(h, false));
-                    return Ok(());
+                    return headers_for(ear, msg, amount);
                 }
                 // (an answer that came too late for whoever asked is nobody's)
                 let Some(i) = self.ear_asked.iter().position(|r| Some(*r) == wire::request_id(msg)) else { return Ok(()) };
                 self.ear_asked.remove(i);
-                let headers = shard_base::header::first_items(msg, 1).ok_or(Fail::Protocol("headers do not read"))?;
-                headers.into_iter().for_each(|h| ear.header(h, false));
+                headers_for(ear, msg, 1)?;
             }
             _ => {
                 let blocks = wire::read_block_hashes(msg, EAR_ASKED).ok_or(Fail::Protocol("the blocks it names do not read"))?;
@@ -974,6 +979,21 @@ impl Peer {
         };
         snap::read_access_lists(&msg, blocks.len()).ok_or(Fail::Protocol("access lists do not read"))
     }
+}
+
+/// An answer of headers that were asked for on an ear's behalf, `amount` of them at the most.
+fn headers_for(ear: &mut dyn Ear, msg: &[u8], amount: u64) -> Result<(), Fail> {
+    // (looked at before they are counted: of items of one byte a message has room for sixteen million)
+    if msg.len() > 4 * headers_size(amount) {
+        return Err(Fail::Protocol("an answer larger than was asked for"));
+    }
+    for h in shard_base::header::first_items(msg, amount as usize).ok_or(Fail::Protocol("headers do not read"))? {
+        if h.len() > MAX_HEADER {
+            return Err(Fail::Protocol("a header longer than any is"));
+        }
+        ear.header(h, false);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1295,6 +1315,58 @@ mod tests {
         };
         assert_eq!(end, Fail::Protocol("an answer larger than was asked for"));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_header_longer_than_any_reaches_no_ear_and_ends_the_session() {
+        // (the longest that is taken, and one a little longer)
+        let (most, long) = (list(&[0x01; MAX_HEADER - 3]), list(&[0x01; MAX_HEADER]));
+        // sent as a new block's; as the answer for a block that was named; in a run that was wanted; and a run that is of too many
+        for (what, why) in [(0, "a header longer than any is"), (1, "a header longer than any is"), (2, "a header longer than any is"), (3, "an answer larger than was asked for")] {
+            let (most, long) = (most.clone(), long.clone());
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+            let (node_key, my_key) = (new_key(), new_key());
+            let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+            let t = std::thread::spawn(move || {
+                let mut p = Node_::accept(l, node_key);
+                p.recv();
+                p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+                p.hello = true;
+                p.send(wire::STATUS, &status69(56, 9, [7; 32]));
+                p.recv();
+                if what == 0 {
+                    for header in [most, long] {
+                        p.send(wire::NEW_BLOCK, &list(&[list(&[header, vec![0xc0], vec![0xc0]].concat()), vec![0x05]].concat()));
+                    }
+                    return p;
+                }
+                if what == 1 {
+                    let mut b = Vec::new();
+                    rlp::put_bytes(&[1; 32], &mut b);
+                    rlp::put_num(11, &mut b);
+                    p.send(wire::NEW_BLOCK_HASHES, &list(&list(&b)));
+                }
+                let (id, asked) = p.recv();
+                assert_eq!(id, wire::GET_BLOCK_HEADERS);
+                let answer = [vec![long.clone()], vec![most, long], vec![vec![0x01; 1_200_000]]][what - 1].clone();
+                p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&asked).unwrap(), &answer));
+                p
+            });
+            let mut p = Peer::dial(&node, &my_key, "x", &[1], Some(56)).unwrap();
+            let heard = Heard::default();
+            p.listen(Box::new(heard.clone()));
+            if what > 1 {
+                heard.2.lock().unwrap().push((Start::Number(20), 2));
+            }
+            let (t0, mut last) = (Instant::now(), Ok(()));
+            while last.is_ok() && t0.elapsed() < Duration::from_secs(5) {
+                last = p.idle(Duration::from_millis(20));
+            }
+            assert_eq!(last, Err(Fail::Protocol(why)), "{what}");
+            assert_eq!(heard.0.lock().unwrap().iter().map(|(h, _)| h.len()).collect::<Vec<_>>(), [vec![MAX_HEADER], vec![], vec![MAX_HEADER], vec![]][what]);
+            t.join().unwrap();
+        }
     }
 
     #[test]

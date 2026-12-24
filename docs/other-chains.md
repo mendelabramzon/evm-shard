@@ -140,13 +140,15 @@ contracts from them and proves every slot (**run**, 2026-12-24):
 | with nodes far away | 200 ms: 0.85 s, and three at the most | 163 ms: 0.57 s, and one at the most |
 | against public JSON-RPCs at the same blocks | 270 words of the pools, 720 slots at random: the same | 480 words, 880 slots: the same |
 
-**Polygon**: a block is followed if two nodes named it and the producer whose turn it is sealed it. Whose turn it is, and
+**Polygon**: a block is followed if two nodes named it, the producer whose turn it is sealed it, and it is built on the last
+final one. Whose turn it is, and
 which blocks are final, the chain's own state does not say (any more). Polygon's second chain, Heimdall, does; it is asked
 over HTTPS and proved from one trusted header of it on, by the signatures of two thirds of the stake. The milestones' 99
 votes need not be fetched and counted: Heimdall's state says the same with one proof.
 
-**BSC**: a block is followed if one of the validators sealed it. The votes of two thirds of them for the block before stand
-in each header (BLS), so a block is known to be final two blocks later, 0.9 s, by nothing but the headers that go round.
+**BSC**: a block is followed if one of the validators sealed it and it is built on the last final one. The votes of two thirds
+of them for the block before stand in each header (BLS), so a block is known to be final two blocks later, 0.9 s, by nothing
+but the headers that go round.
 Who the validators are is proved from one trusted header on, an epoch of a thousand blocks at a time. BSC trades $702M a
 day, Polygon $97M.
 
@@ -177,7 +179,8 @@ block that two thirds of Ethereum's sync committee signed (2026-12-24; `docs/par
 
 * **That the rungs are of one ladder** is proved too: each of these chains keeps the hashes of its own last blocks in
   a contract, so one slot says whether the asserted block is in the chain that is signed now. It was on all seven
-  (run). Walking there by the blocks' parents would have been 14,000 headers an hour on Arbitrum One.
+  (run). Walking there by the blocks' parents would have been 14,000 headers an hour on Arbitrum One. Of the confirmed
+  block it is known once the node has run for as long as that took: nobody proves a state so old for nothing (run).
 * It costs an Ethereum JSON-RPC two to four calls every five minutes, and one of the chain's a single one.
 * What was thought to be missing is not: the claims of OP Mainnet, Unichain and Ink, which are for several chains at
   once, are read too (their code holds the list of the roots; run).

@@ -33,6 +33,8 @@ pub struct Rhythm {
     number: u64,
     at: f64,
     apart: f64,
+    /// When it did come.
+    heard: f64,
 }
 
 /// Of these, put in order, the one at the end of the first `nth` part (2: the middle).
@@ -53,13 +55,14 @@ impl Rhythm {
         let whole = (apart / HUNDREDTH).round() * HUNDREDTH;
         let apart = if (apart - whole).abs() < apart / 100.0 { whole } else { apart };
         let off = end_of(EARLIEST, last.iter().take(PHASE).map(|(n, t)| (*t as f64 - heard as f64) + number.saturating_sub(*n) as f64 * apart).collect())?;
-        Some(Rhythm { number, at: heard as f64 + off, apart })
+        Some(Rhythm { number, at: heard as f64 + off, apart, heard: heard as f64 })
     }
 
     /// Whether the next block should have been heard long since. Then a newest block is not to be asked for: it is one of those
-    /// that nobody told of, and what is proved of it could be held to nothing.
+    /// that nobody told of, and what is proved of it could be held to nothing. (By when the newest was heard, too: after a pause of
+    /// the chain itself the blocks before it say for as long as they count here that all of those after it are late.)
     pub fn silent(&self, now: u64) -> bool {
-        self.age(self.number + 1, now) > SILENT
+        self.age(self.number + 1, now) > SILENT && now as f64 - self.heard > self.apart + SILENT * 1e6
     }
 
     /// How long before `now` this block came, in ms (less than 0: it comes after it).
@@ -184,7 +187,7 @@ mod tests {
     /// enough; and never longer than for the next block.
     #[test]
     fn it_is_waited_only_where_that_helps() {
-        let of = |apart: f64| Rhythm { number: 1000, at: 1e18, apart: apart * MS };
+        let of = |apart: f64| Rhythm { number: 1000, at: 1e18, apart: apart * MS, heard: 1e18 };
         let at = |ms: f64| (1e18 + ms * MS) as u64;
         let wait = |b: &Beat, age: f64, apart: f64| b.wait(&of(apart), at(age)).as_secs_f64() * 1e3;
         let mut b = Beat::default();
@@ -205,6 +208,21 @@ mod tests {
         assert_eq!([0.0, 50.0, 99.0].map(|age| wait(&b, age, 105.0)), [0.0; 3], "too little is left of the time");
         // and a block that does not come for a second is not waited for by asking for it, however far apart they are
         assert_eq!([(1190.0, 200.0), (1210.0, 200.0), (2900.0, 2000.0), (3100.0, 2000.0)].map(|(age, apart)| of(apart).silent(at(age))), [false, true, false, true]);
+    }
+
+    /// The chain stands still for ten seconds and goes on: its blocks come again, and it is not said for as long as those before
+    /// the pause count that nobody brings any. If it stands still once more, that is said (a second later for a while: by the pause
+    /// they seem to be further apart than they are).
+    #[test]
+    fn after_a_pause_the_blocks_that_come_again_are_blocks() {
+        for apart in [200.0, 2000.0] {
+            let here: Vec<f64> = (0..300).map(|i| 1000.0 + f64::from(i) * apart + if i < 100 { 0.0 } else { 10_000.0 }).collect();
+            for i in 60..300 {
+                let of = heard(&here, here[i]);
+                assert!([0.0, apart / 2.0, apart + 900.0].iter().all(|late| !of.silent(((here[i] + late) * MS) as u64)), "{apart} ms apart, the block {i}");
+                assert!(of.silent(((here[i] + apart + 3000.0) * MS) as u64), "{apart} ms apart, nothing after the block {i}");
+            }
+        }
     }
 
     /// One that was heard late, or not at all, changes nothing; and a few are enough to begin with.

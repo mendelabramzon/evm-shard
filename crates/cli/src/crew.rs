@@ -115,7 +115,7 @@ pub struct Crew<S: Session> {
 }
 
 /// A session far slower than the fastest -- this many times, and slower than `CULL_FLOOR` -- is let go (one at a
-/// time, every `CULL_EVERY`, never one younger than `CULL_YOUNG`), and another is looked for.
+/// time, every `CULL_EVERY`, never one younger than `CULL_YOUNG`), and another is looked for, until two are near.
 const CULL_TIMES: f64 = 3.0;
 const CULL_FLOOR: f64 = 150.0;
 const CULL_EVERY: Duration = Duration::from_secs(60);
@@ -138,9 +138,11 @@ enum Why {
     Far,
 }
 
-/// Which of these sessions (round trip in ms, age) is let go now, if one is, and why.
+/// Which of these sessions (round trip in ms, age) is let go now, if one is, and why. None where two are near: a question goes to
+/// the two nearest, and a third is there for when one of them ends. (Where few near nodes have room it was one a minute, each time
+/// for another that is as far.)
 fn too_slow(of: &[(f64, Duration)]) -> Option<(usize, Why)> {
-    if of.len() < 2 {
+    if of.len() < 2 || of.iter().filter(|x| x.0 <= CULL_FLOOR).count() >= 2 {
         return None;
     }
     let slower = |a: &(usize, &(f64, Duration)), b: &(usize, &(f64, Duration))| a.1 .0.total_cmp(&b.1 .0);
@@ -404,11 +406,17 @@ impl<S: Session> Crew<S> {
     /// as not checking (`Miss::Bad`) lets its session go. `small`: the answer is small enough that its time is a
     /// round trip (and is counted as one).
     pub fn race<T: Send + 'static, R>(&self, n: usize, small: bool, fetch: Arc<dyn Fn(&mut S) -> Result<T, Fail> + Send + Sync>, accept: &mut dyn FnMut(T) -> Result<R, Miss>) -> Result<R, Miss> {
+        self.race_by(n, Arc::new(move |_: &T| small), fetch, accept)
+    }
+
+    /// The same, where `small` looks at each answer to say so: one that has nothing of what was asked for comes soon from whoever
+    /// is behind, and its time says nothing of when that one has what is wanted.
+    pub fn race_by<T: Send + 'static, R>(&self, n: usize, small: Arc<dyn Fn(&T) -> bool + Send + Sync>, fetch: Arc<dyn Fn(&mut S) -> Result<T, Fail> + Send + Sync>, accept: &mut dyn FnMut(T) -> Result<R, Miss>) -> Result<R, Miss> {
         let picked = self.pick(n);
         let (rtx, rrx) = channel::<(u64, Result<T, Fail>)>();
         let mut sent = 0;
         for (id, tx, busy) in picked {
-            let (f, rtx, shared) = (fetch.clone(), rtx.clone(), self.shared.clone());
+            let (f, small, rtx, shared) = (fetch.clone(), small.clone(), rtx.clone(), self.shared.clone());
             busy.fetch_add(1, Relaxed);
             let b = busy.clone();
             let work: Work<S> = Box::new(move |s: &mut S| {
@@ -416,7 +424,7 @@ impl<S: Session> Crew<S> {
                 let r = f(s);
                 b.fetch_sub(1, Relaxed);
                 // the time of every answer is noted here, whether its race is over or not
-                shared.timed(id, t0.elapsed(), small, &r);
+                shared.timed(id, t0.elapsed(), r.as_ref().is_ok_and(|t| small(t)), &r);
                 // a session that only took too long goes on (a late answer is read as nobody's); any other failure ends it
                 let keep = matches!(r, Ok(_) | Err(Fail::Timeout));
                 if let (false, Err(e)) = (keep, &r) {
@@ -556,6 +564,15 @@ impl<S: Session> Crew<S> {
     }
 }
 
+/// Asks the `n` nearest sessions by `ask`, and what those have not all of them: the nearest may be behind the chain, and for long,
+/// while others have it.
+pub fn wider<R>(n: usize, ask: &mut dyn FnMut(usize) -> Result<R, Miss>) -> Result<R, Miss> {
+    match ask(n) {
+        Err(Miss::NoState) => ask(usize::MAX),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +632,8 @@ mod tests {
         for none in [vec![], vec![(753.0, old)], vec![(15.0, old), (753.0, young)], vec![(15.0, old), (140.0, old)], vec![(100.0, old), (160.0, old), (290.0, old)]] {
             assert_eq!(too_slow(&none), None, "{none:?}");
         }
+        // two are near: nobody goes, however far the others are
+        assert_eq!(too_slow(&[(13.0, old), (28.0, old), (753.0, old), (190.0, old)]), None);
         // all are far, and none far slower than the fastest: the slowest makes room, once it has had its time
         assert_eq!(too_slow(&[(269.0, old), (288.0, old), (753.0, old)]), Some((2, Why::Far)));
         assert_eq!(too_slow(&[(269.0, young), (753.0, old), (288.0, young)]), Some((1, Why::Far)));
@@ -661,6 +680,32 @@ mod tests {
         assert_eq!(seen[0].tag.addr, "fast");
         assert!(seen[0].rtt_ms.unwrap() < seen[1].rtt_ms.unwrap());
         assert_eq!(crew.race(1, true, ask(), &mut |(_, who)| Ok(who)), Ok("fast"));
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
+    fn what_the_nearest_have_not_is_asked_of_all_and_their_word_that_they_have_it_not_makes_them_no_nearer() {
+        // the two nearest are behind the chain and stay so: nought says that they have not what is asked for
+        let (crew, stop) = crew_of(vec![fake("behind", 5, Ok(0)), fake("behind too", 10, Ok(0)), fake("far", 120, Ok(1)), fake("farther", 180, Ok(1))]);
+        let mut ask_of = |n: usize| crew.race_by(n, Arc::new(|(a, _): &(u32, &str)| *a != 0), ask(), &mut |(a, who)| if a == 0 { Err(Miss::NoState) } else { Ok(who) });
+        // (measured, all of them, when they had it)
+        crew.shared.members.lock().unwrap().iter_mut().zip([5.0, 10.0, 100.0, 150.0]).for_each(|(x, ms)| x.rtt = Some(ms));
+        assert_eq!(ask_of(2), Err(Miss::NoState), "however often these two are asked");
+        assert_eq!(wider(2, &mut ask_of), Ok("far"));
+        std::thread::sleep(Duration::from_millis(250));
+        let seen: Vec<(String, f64)> = crew.seen().into_iter().map(|s| (s.tag.addr, s.rtt_ms.unwrap())).collect();
+        assert_eq!((&seen[0], &seen[1]), (&("behind".to_string(), 5.0), &("behind too".to_string(), 10.0)), "what they said was not timed");
+        assert!(seen[2].1 > 103.0 && seen[3].1 > 155.0, "and the answers of those that had it were: {seen:?}");
+        // what the nearest have is asked of nobody else; nor is it if they did not answer
+        let mut asked = Vec::new();
+        for answer in [Ok(1), Err(Miss::Peer(Fail::Timeout))] {
+            let mut ask = |n: usize| {
+                asked.push(n);
+                answer.clone()
+            };
+            assert_eq!(wider(2, &mut ask), answer);
+        }
+        assert_eq!(asked, [2, 2]);
         stop.store(true, Relaxed);
     }
 

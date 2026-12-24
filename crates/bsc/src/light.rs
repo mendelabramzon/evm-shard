@@ -99,9 +99,15 @@ impl Light {
         self.epoch.0.saturating_add(EPOCH)
     }
 
+    /// The first block that the validators known do not judge, as long as the next epoch's are not known. The votes for one before
+    /// it are the last by which those can be proved.
+    pub fn judged(&self) -> u64 {
+        self.next().saturating_add(self.newest().goes_on())
+    }
+
     /// The validators that judge a block, and vote for it.
     pub fn set(&self, number: u64) -> Result<&Set, Wrong> {
-        let known = number < self.next().saturating_add(self.newest().goes_on());
+        let known = number < self.judged();
         self.sets.iter().rev().find(|(from, _)| known && number >= *from).map(|(_, s)| s).ok_or(Wrong::NoSet(number))
     }
 
@@ -183,7 +189,7 @@ mod tests {
     fn from_one_trusted_epoch_to_the_next_by_the_votes_of_its_validators() {
         let (first, second) = (read(&FIRST), read(&SECOND));
         let mut light = Light::start(&first[0]).unwrap();
-        assert_eq!((light.next(), light.last, light.settled()), (141_228_000, (141_227_000, first[0].hash()), false));
+        assert_eq!((light.next(), light.judged(), light.last, light.settled()), (141_228_000, 141_228_088, (141_227_000, first[0].hash()), false));
         // the epoch's own validators judge from its 88th block on; those before are not known, and those of the next epoch neither
         for (n, known) in [(141_227_000, false), (141_227_087, false), (141_227_088, true), (141_228_087, true), (141_228_088, false)] {
             assert_eq!(light.set(n).is_ok(), known, "{n}");
