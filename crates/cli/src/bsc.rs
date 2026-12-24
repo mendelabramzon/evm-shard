@@ -350,7 +350,7 @@ impl Parlia {
                         }
                         if all {
                             // (if the chain is not that far yet, the votes may still come: they are listened for)
-                            return if head < light.judged() { Ok(began) } else { Err(UNPROVED) };
+                            return if head < light.judged() { Ok(began) } else { Err(if Parlia::shown(&run, light) { UNPROVED } else { SILENT }) };
                         }
                     }
                 }
@@ -358,6 +358,19 @@ impl Parlia {
             }
         }
         Ok(began)
+    }
+
+    /// Whether these are all the headers by which the next epoch could be proved: its first ones in a row, those that the validators
+    /// known judge and the one after, each sealed by one of them who may, and by more than half of them together (the chain lets nobody
+    /// seal more than his turn in so many). A seal covers the votes: without a validator's key nobody makes such a run, nor takes the
+    /// votes out of one.
+    fn shown(run: &[Vec<u8>], light: &Light) -> bool {
+        let all: Vec<Header> = run.iter().filter_map(|r| Header::read(r)).collect();
+        let (first, end) = (light.next(), light.judged());
+        let row = all.len() as u64 == end - first + 1 && all.iter().zip(first..).all(|(h, n)| h.number() == Some(n)) && all.windows(2).all(|w| w[1].parent() == w[0].hash());
+        // (the last one is the next validators', who are not known)
+        let by: Option<HashSet<[u8; 20]>> = all.iter().zip(first..end).map(|(h, n)| sealer(h).ok().filter(|w| light.set(n).is_ok_and(|s| s.may(w, h).is_ok()))).collect();
+        row && by.is_some_and(|by| by.len() > light.newest().len() / 2)
     }
 
     /// What one node knows of the epochs since, taken over if nobody knew as much before.
@@ -625,7 +638,7 @@ mod tests {
         let at = read(141_228_000).fields[12].body.as_ptr() as usize - header!(141228000).as_ptr() as usize;
         other[at + 40] ^= 1;
         let mut liar = |first: u64, step: u64, n: u64| if first == 141_228_000 { Some(vec![other.clone()]) } else { node(first, step, n) };
-        assert!(r.0.since(light(), 141_228_088, &mut liar).unwrap_err().contains("did not vote"));
+        assert!(r.0.since(light(), 141_228_088, &mut liar).unwrap_err().contains("does not give"));
         assert_eq!(epoch(), 141_227_000);
         // (nothing to ask for before the epoch's third block)
         assert_eq!(r.0.since(light(), 141_228_001, &mut |_, _, _| unreachable!()), Ok(()));
@@ -798,6 +811,32 @@ mod tests {
             r.0.known.lock().unwrap().asked.iter_mut().for_each(|a| a.0 = a.0.checked_sub(AGAIN).unwrap());
         }
         assert_eq!(from, [6000, 6016, 6032]);
+    }
+
+    /// Who says that an epoch cannot be proved has to show it, by headers that only its validators can make: three strangers with nothing
+    /// in their hands would have what was proved dropped, for the word of public servers.
+    #[test]
+    fn who_shows_no_headers_or_some_of_his_own_says_nothing_against_what_was_proved() {
+        fn since(r: &Shared, ask: Apart) -> &'static str {
+            let light = r.0.light(Own::time(6060), &mut |_| unreachable!()).unwrap();
+            r.0.since(light, 1_000_000_000, ask).unwrap_err()
+        }
+        let own = Own::new();
+        let r = own.begun(false);
+        // anything in an epoch's place, and then nothing: that costs nobody a key
+        assert_ne!(since(&r, &mut |_, step, _| Some(if step == EPOCH { vec![vec![0xc0]] } else { Vec::new() })), UNPROVED);
+        // the validators' own headers, but not all; and all of them, sealed by one validator alone
+        let none = own.run(6000, 60, |_| None);
+        assert_ne!(since(&r, &mut |f, s, n| has(&none[..48], f, s, n)), UNPROVED);
+        let (mut one, mut on) = (Vec::new(), [9; 32]);
+        for n in 6000..6060 {
+            one.push(own.header(n, on, 0, None));
+            on = keccak256(one.last().unwrap());
+        }
+        assert_ne!(since(&r, &mut |f, s, n| has(&one, f, s, n)), UNPROVED);
+        // all that there is, and nobody voted
+        assert_eq!(since(&r, &mut |f, s, n| has(&none, f, s, n)), UNPROVED);
+        assert_eq!(epoch(&r), 5000);
     }
 
     #[test]
