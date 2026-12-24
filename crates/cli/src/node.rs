@@ -11,8 +11,8 @@
 //!   whatever is asked for at the door: fetched with its proof, answered, and held from then on.
 //! * **Ahead of the proofs**: the feed's own transactions are run on the last proved view as they come
 //!   ([`crate::ahead`]): the tag `pending` answers from that, a forecast that the next proof confirms or not.
-//! * **The door** (`--rpc ADDR`): state as a node answers it, `eth_call` run here ([`shard_evm`]), and
-//!   `eth_sendRawTransaction`, passed to the sequencer, its block told by the feed (`shard_tx`).
+//! * **The door** (`--rpc ADDR`): state as a node answers it, `eth_call` run here ([`shard_evm`]), and what whoever sends
+//!   transactions needs ([`sender`]): `eth_sendRawTransaction`, passed to the sequencer, its block told by the feed (`shard_tx`).
 
 use crate::agreed;
 use crate::ahead::{self, Book, In, Known, Next, Runner, Went};
@@ -44,12 +44,7 @@ use std::time::{Duration, Instant};
 
 use crate::run::STOP;
 
-/// A transaction sent from here: when, and how long after that somebody said that it is taken (None: nobody has).
-#[derive(Clone, Copy)]
-struct Sent {
-    at: u64,
-    took_ms: Option<f64>,
-}
+mod sender;
 
 /// What the door and the follower share.
 pub struct Node {
@@ -70,8 +65,10 @@ pub struct Node {
     lacks: AtomicUsize,
     fars: Vec<String>,
     lines: Mutex<Vec<Far>>,
-    send: Vec<String>,
-    sent: Mutex<HashMap<Word, Sent>>,
+    /// Where transactions go, and which went.
+    out: crate::sent::Out,
+    /// What the last blocks' base fees were, and which transactions changed what is held.
+    seen: crate::tips::Seen,
     pub status: RwLock<String>,
     pools: RwLock<Option<Arc<(Pools, Tokens)>>>,
     window: i32,
@@ -198,6 +195,7 @@ impl Node {
     fn add(&self, v: Arc<View>) {
         // (the block before it is the one its header names: if another was heard there, the chain turned)
         self.heads.linked(v.number(), &v.head.block.parent);
+        self.seen.proved(v.number(), v.head.block.base_fee);
         let mut g = self.views.write().unwrap();
         // the views of blocks that are the chain's no more go: all from its own number on, and those of the other branch
         g.retain(|x| x.number() < v.number() && !self.heads.dead(x.number(), &x.hash()));
@@ -458,17 +456,18 @@ impl Node {
     }
 
     /// What an account's next transaction is numbered: `next` by the view, or more by those of its own heard in the blocks
-    /// after it.
-    fn next_nonce(&self, v: &View, a: &Address, mut next: u64) -> u64 {
-        for t in self.heads.since(v.number()).iter().flat_map(|b| &b.txs) {
-            // (whose it is takes a signature's check: only where its number may be the account's next, or some after those
-            // that were not heard)
-            let near = crate::txs::nonce_of(t).is_some_and(|n| (next..next.saturating_add(64)).contains(&n));
+    /// after it. And when the last of these was heard (0: none was).
+    fn next_nonce(&self, v: &View, a: &Address, mut next: u64) -> (u64, u64) {
+        let mut came = 0;
+        for (b, t) in self.heads.since(v.number()).iter().flat_map(|b| b.txs.iter().map(move |t| (b, t))) {
+            // (whose it is takes a signature's check: only where its number may be the account's last, its next, or some after
+            // those that were not heard)
+            let near = crate::txs::nonce_of(t).is_some_and(|n| (next.saturating_sub(1)..next.saturating_add(64)).contains(&n));
             if let Some(t) = near.then(|| crate::txs::read(t, self.chain)).flatten().filter(|t| t.from == *a) {
-                next = t.nonce + 1;
+                (next, came) = (next.max(t.nonce + 1), b.heard);
             }
         }
-        next
+        (next, came)
     }
 
     /// Runs a call on a view (`next`: with what the transactions after it wrote): again and again while it lacks
@@ -530,12 +529,18 @@ impl Node {
         Ok(u128::from_be_bytes(w[16..].try_into().unwrap()))
     }
 
-    /// What a unit of gas costs in the next block: on a Nitro chain the state says it; elsewhere what the last one took.
-    fn next_fee(&self, v: &View, until: Instant) -> Result<u128, Refusal> {
+    /// What a unit of gas costs in the next block, and how that is known: on a Nitro chain the state says it, on an OP Stack
+    /// chain it follows from the header; elsewhere it is what the last one took.
+    fn next_fee_by(&self, v: &View, until: Instant) -> Result<(u128, &'static str), Refusal> {
         if self.nitro {
-            return self.number_at(v, nitro::ARBOS, nitro::arbos_slot(nitro::NEXT_BASE_FEE), until);
+            return Ok((self.number_at(v, nitro::ARBOS, nitro::arbos_slot(nitro::NEXT_BASE_FEE), until)?, "state"));
         }
-        Ok(v.head.block.base_fee as u128)
+        let next = Header::read(&v.head.raw).and_then(|h| crate::cost::next_base_fee(&h));
+        Ok(next.map_or((v.head.block.base_fee as u128, "last block"), |fee| (fee, "header")))
+    }
+
+    fn next_fee(&self, v: &View, until: Instant) -> Result<u128, Refusal> {
+        self.next_fee_by(v, until).map(|x| x.0)
     }
 
     /// A call as it is asked for, and what it is to be run on.
@@ -581,12 +586,16 @@ impl Node {
         if self.nitro && call.to.is_some_and(|a| nitro::NODE_INTERFACE.contains(&a)) {
             return refuse(-32005, "NodeInterface is no contract of the chain: only Arbitrum's own nodes answer for it");
         }
-        let next = self.ahead_of(r.params.get(1).map(String::as_str));
-        let view = match &next {
-            Some(n) => n.on.clone(),
-            None => self.view(r.params.get(1).map(String::as_str))?,
-        };
+        let (view, next) = self.at(r.params.get(1).map(String::as_str))?;
         Ok((call, view, next))
+    }
+
+    /// What a block tag names: a view, and what is run ahead of it.
+    fn at(&self, tag: Option<&str>) -> Result<(Arc<View>, Option<Arc<Next>>), Refusal> {
+        match self.ahead_of(tag) {
+            Some(n) => Ok((n.on.clone(), Some(n))),
+            None => Ok((self.view(tag)?, None)),
+        }
     }
 
     fn answer_call(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
@@ -606,20 +615,32 @@ impl Node {
             let Some(left) = small(&has).checked_sub(small(&call.value)) else { return refuse(-32000, "insufficient funds for transfer: the sender has less than it sends") };
             call.gas = call.gas.min((left / call.gas_price).min(u64::MAX as u128) as u64);
         }
-        let run = |gas: u64| self.call(&view, next.as_deref(), &Call { gas, ..call.clone() }, until).map(|x| x.0);
-        let ran = match run(call.gas) {
+        let ran = match self.call(&view, next.as_deref(), &call, until).map(|x| x.0) {
             Err(Refusal { code: -32000, why, .. }) if call.gas < CALL_GAS => return refuse(-32000, format!("{why} (with a limit of {} gas: what was asked for, or what the sender can pay for)", call.gas)),
             ran => ran?,
         };
         returned(ran.out)?;
+        let least = self.least_gas(&view, next.as_deref(), &call, ran.gas, until)?;
+        if !self.nitro {
+            return Ok(least);
+        }
+        let price = self.number_at(&view, nitro::ARBOS, nitro::arbos_slot(nitro::BYTES_PRICE), until)?;
+        // (its other fields and its signature: under 180 bytes)
+        let bytes = price * 16 * (call.data.len() as u128 + 180) / self.next_fee(&view, until)?.max(1);
+        Ok(least.saturating_add(bytes as u64))
+    }
+
+    /// The least limit, to 1.5%, at which a call does not fail that did not with the limit it has, and used so much gas then.
+    fn least_gas(&self, view: &View, next: Option<&Next>, call: &Call, used: u64, until: Instant) -> Result<u64, Refusal> {
+        let run = |gas: u64| self.call(view, next, &Call { gas, ..call.clone() }, until).map(|x| x.0);
         // (money sent to an account without code costs what it costs)
         let plain = call.data.is_empty() && call.to.is_some_and(|to| view.account(&to).is_some_and(|x| !x.has_code()));
-        if plain && !self.nitro && run(ran.gas).is_ok_and(|x| matches!(x.out, Out::Returned(_))) {
-            return Ok(ran.gas);
+        if plain && !self.nitro && run(used).is_ok_and(|x| matches!(x.out, Out::Returned(_))) {
+            return Ok(used);
         }
         // (what it used may be less than it needs: some is given back at its end, and a call within is given 63/64)
-        let (mut low, mut high) = (ran.gas.saturating_sub(1), call.gas);
-        let mut mid = (ran.gas + 2300) * 64 / 63;
+        let (mut low, mut high) = (used.saturating_sub(1), call.gas);
+        let mut mid = (used + 2300) * 64 / 63;
         while low + 1 < high && (high - low) as u128 * 1000 > high as u128 * 15 {
             let gas = mid.clamp(low + 1, high - 1);
             match run(gas) {
@@ -630,105 +651,7 @@ impl Node {
             }
             mid = (low + (high - low) / 2).min(low.saturating_mul(2));
         }
-        if !self.nitro {
-            return Ok(high);
-        }
-        let price = self.number_at(&view, nitro::ARBOS, nitro::arbos_slot(nitro::BYTES_PRICE), until)?;
-        // (its other fields and its signature: under 180 bytes)
-        let bytes = price * 16 * (call.data.len() as u128 + 180) / self.next_fee(&view, until)?.max(1);
-        Ok(high.saturating_add(bytes as u64))
-    }
-
-    /// A signed transaction handed to the sequencer (every `--send-to` at once: the first that takes it answers).
-    fn send(&self, raw_hex: &str, until: Instant) -> Result<String, Refusal> {
-        let mut raw = Vec::new();
-        if !raw_hex.starts_with("0x") || !shard_base::put::unhex(raw_hex.as_bytes(), &mut raw) || raw.is_empty() {
-            return refuse(-32602, "a signed transaction's bytes are asked for");
-        }
-        match crate::txs::chain_of(&raw) {
-            Some(Some(c)) if c == self.chain => {}
-            Some(None) => return refuse(-32602, "a transaction signed for no chain (before EIP-155): not passed on"),
-            Some(Some(c)) => return refuse(-32602, format!("a transaction of chain {c}: this is chain {}", self.chain)),
-            None => return refuse(-32602, "not a signed transaction"),
-        }
-        if self.send.is_empty() {
-            return refuse(-32006, "nowhere to send it (--send-to)");
-        }
-        let (hash, at) = (keccak256(&raw), shard_base::now_ns());
-        // (known from before it goes: a block may have it before anybody answers)
-        let again = {
-            let mut sent = self.sent.lock().unwrap();
-            if sent.len() >= 10_000 {
-                sent.retain(|_, s| s.at + 3_600_000_000_000 > at); // (an hour's)
-            }
-            let before = sent.get(&hash).copied();
-            sent.insert(hash, before.unwrap_or(Sent { at, took_ms: None }));
-            before.is_some()
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        for to in &self.send {
-            let (to, tx, p) = (to.clone(), tx.clone(), format!("\"{raw_hex}\""));
-            std::thread::spawn(move || {
-                let got = rpc::call_typed(&to, "eth_sendRawTransaction", &[p], 1 << 20);
-                let _ = tx.send((to, got));
-            });
-        }
-        drop(tx);
-        // (who is told that a transaction was refused may sign another in its place: only where all said so is that said)
-        let (mut why, mut unsure) = (Vec::new(), false);
-        loop {
-            let (to, got) = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(x) => x,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(_) => {
-                    unsure = true;
-                    why.push("no answer in time".to_string());
-                    break;
-                }
-            };
-            match got {
-                Ok(_) => {
-                    if let Some(s) = self.sent.lock().unwrap().get_mut(&hash) {
-                        s.took_ms.get_or_insert((shard_base::now_ns() - at) as f64 / 1e6);
-                    }
-                    return Ok(data(&hash));
-                }
-                Err(rpc::Failure::Rpc(e)) => why.push(format!("{}: {}", crate::web::shown(&to), crate::web::words(&to, &text_of(rpc::member(&e, "message").unwrap_or(&e)), usize::MAX))),
-                Err(rpc::Failure::Other(e)) => {
-                    unsure = true;
-                    why.push(e);
-                }
-            }
-        }
-        if unsure {
-            return refuse(-32007, format!("it may have been taken all the same, shard_tx tells when a block has {}: {}", data(&hash), why.join("; ")));
-        }
-        if !again {
-            self.sent.lock().unwrap().remove(&hash);
-        }
-        refuse(-32000, why.join("; "))
-    }
-
-    /// Where a transaction stands by the feed: the block the sequencer put it in, and how long after it was sent.
-    fn tx(&self, hash: Word, wait_ms: u64, until: Instant) -> Result<String, Refusal> {
-        let may = self.waiting.fetch_add(1, Relaxed) < WAITING;
-        let place = self.heads.wait_for(&hash, until.min(Instant::now() + Duration::from_millis(if may { wait_ms.min(30_000) } else { 0 })));
-        self.waiting.fetch_sub(1, Relaxed);
-        if place.is_none() && wait_ms > 0 && !may {
-            // (not "in no block after so long": that would be taken for an answer)
-            return refuse(-32010, format!("no block has it yet, and {WAITING} others wait for theirs: ask again"));
-        }
-        let sent = self.sent.lock().unwrap().get(&hash).map(|s| (s.at, s.took_ms));
-        let ms = |a: u64, b: u64| format!("{:.1}", (a as f64 - b as f64) / 1e6);
-        Ok(format!(
-            "{{\"hash\":{},\"sent\":{},\"taken_after_ms\":{},\"block\":{},\"index\":{},\"heard_after_ms\":{}}}",
-            data(&hash),
-            sent.map_or("null".into(), |s| s.0.to_string()),
-            sent.and_then(|s| s.1).map_or("null".into(), |t| format!("{t:.1}")),
-            place.map_or("null".into(), |p| p.block.to_string()),
-            place.map_or("null".into(), |p| p.index.to_string()),
-            place.and_then(|p| sent.map(|s| ms(p.heard, s.0))).unwrap_or("null".into())
-        ))
+        Ok(high)
     }
 
     /// A pool's own words, as the contract that the pools' readers read. None: not all of them are held (and what is not
@@ -1082,7 +1005,9 @@ impl Runs {
             let at = In { block: b.number, time: b.time, l1_block: b.l1_block };
             let mut all = shard_evm::Writes::default();
             for tx in &txs {
-                all.join(self.run(tx, at, first));
+                let wrote = self.run(tx, at, first);
+                self.node.seen.ran(b.number, tx.hash, &wrote, |a| self.runner.held.contains(a));
+                all.join(wrote);
             }
             self.wrote.push_back((b.number, all));
             self.ran.push(key);
@@ -1296,7 +1221,7 @@ impl Answers for Node {
     /// block most of what is not held is to be had in no other way.)
     fn answer(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
         let at = match r.method.as_str() {
-            "eth_call" | "eth_estimateGas" | "eth_getCode" | "eth_getBalance" | "eth_getTransactionCount" => 1,
+            "eth_call" | "eth_estimateGas" | "eth_getCode" | "eth_getBalance" | "eth_getTransactionCount" | "shard_cost" => 1,
             "eth_getStorageAt" => 2,
             // (always of the newest)
             "eth_gasPrice" => 0,
@@ -1353,13 +1278,14 @@ impl Node {
                 let v = next.as_ref().map_or_else(|| self.view(param(1)), |n| Ok(n.on.clone()))?;
                 self.state(&v, a, None, until)?;
                 let acct = v.account(&a).ok_or(Refusal::from((-32010, "not held".to_string())))?;
-                // `pending`: as the transactions that were run here leave it, and with those heard of it that were not
+                // `pending`: as the transactions that were run here leave it, and with those heard of it that were not; and its
+                // number with those that went from here and are in no block yet
                 let pending = param(1) == Some("pending");
                 let after = next.as_ref().and_then(|n| n.over.sure_account(&a));
                 match r.method.as_str() {
                     "eth_getTransactionCount" => {
                         let next = acct.nonce.max(after.map_or(0, |x| x.0));
-                        Ok(quantity(if pending { self.next_nonce(&v, &a, next) } else { next }))
+                        Ok(quantity(if pending { self.counted(&v, &a, next) } else { next }))
                     }
                     "eth_getBalance" => {
                         let has = after.map_or_else(|| word(&acct.balance), |x| x.1);
@@ -1380,6 +1306,10 @@ impl Node {
                 let h = param(0).filter(|h| h.len() == 66).and_then(word_of).ok_or(Refusal::from((-32602, "a transaction's hash is asked for".to_string())))?;
                 self.tx(h, param(1).and_then(|w| w.parse().ok()).unwrap_or(0), until)
             }
+            "shard_cost" => self.cost(r, until),
+            "shard_tips" => self.tips_paid(r),
+            "shard_sendIf" => self.send_if(r, until),
+            "shard_ifPrice" => self.if_price(r),
             "shard_status" => Ok(Some(self.status.read().unwrap().clone()).filter(|s| !s.is_empty()).unwrap_or("null".into())),
             "shard_held" => {
                 let v = self.view(None)?;
@@ -1855,7 +1785,7 @@ impl Follower {
         let feed = |l: &Arc<nitro::Line>| format!("{{\"url\":{},\"up\":{},\"told\":{},\"first\":{}}}", text(&crate::web::shown(&l.url)), l.up.load(Relaxed), l.told.load(Relaxed), l.first.load(Relaxed));
         let feeds: Vec<String> = self.node.feeds.iter().map(feed).collect();
         format!(
-            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}],\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now}}}",
+            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}],\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now},\"send\":[{}]}}",
             self.node.chain,
             v.as_ref().map_or(0, |v| v.number()),
             v.as_ref().map_or("null".into(), |v| data(&v.hash())),
@@ -1893,7 +1823,8 @@ impl Follower {
             sides.join(","),
             aside[0],
             aside[1],
-            aside[2]
+            aside[2],
+            self.node.lines_json()
         )
     }
 }
@@ -1955,8 +1886,8 @@ fn same_chain(fars: &[String], chain: u64) {
 }
 
 /// The flags of `part` that take a value, and the switches.
-const VALUED: [&str; 31] = [
-    "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--ring", "--ring-mb", "--status", "--ethereum", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
+const VALUED: [&str; 32] = [
+    "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--warm", "--ring", "--ring-mb", "--status", "--ethereum", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
 ];
 const SWITCHES: [&str; 2] = ["--attested", "--no-ahead"];
 
@@ -2011,7 +1942,7 @@ fn watch_signer(mut now: impl FnMut() -> Result<(Word, String), String> + Send +
 }
 
 pub fn run(a: &Args) {
-    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
+    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--warm 2] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
     flags_ok(a).unwrap_or_else(|e| crate::die(&format!("part: {e} (docs/part.md)")));
     crate::run::stop_on_signals();
     let (feed, op) = (a.get("--chain").and_then(nitro::chain_of), a.get("--chain").and_then(gossip::chain_of));
@@ -2118,8 +2049,8 @@ pub fn run(a: &Args) {
         lacks: AtomicUsize::new(0),
         fars: fars.clone(),
         lines: Mutex::default(),
-        send,
-        sent: Mutex::default(),
+        out: crate::sent::Out::new(&send),
+        seen: Default::default(),
         status: RwLock::default(),
         pools: RwLock::default(),
         window: a.num("--window", 300) as i32,
@@ -2173,6 +2104,8 @@ pub fn run(a: &Args) {
     };
     if let Some(addr) = a.get("--rpc") {
         rpc::serve(addr, node.clone());
+        // (the handshakes are most of the time a transaction takes to a sequencer far away: they are done before there is one)
+        node.out.to.iter().for_each(|to| to.keep(a.num("--warm", 2).min(8) as usize, &STOP));
     }
     if node.nitro {
         node.watch_switches();
@@ -2224,8 +2157,8 @@ mod tests {
     use shard_base::rlp;
     use shard_state::Account;
 
-    fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
-        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), fars, lines: Mutex::default(), send, sent: Mutex::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), size: Default::default() })
+    pub(super) fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
+        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), size: Default::default() })
     }
 
     /// Each far side was seen to have the blocks as soon as they are heard; `floor`: how far apart the views are at the least.
@@ -2236,12 +2169,12 @@ mod tests {
         Follower { fars: node.fars.iter().map(|u| Some(Far::new(u).unwrap())).collect(), counted: vec![[0; 4]; node.fars.len()], looks: channel(), turns, node, list, forget: Duration::from_secs(600), ring: None, listed: false, list_text: String::new(), manager: [0; 20], tokens: Tokens::default(), told: Told::default(), ahead: false, explain: None, near: 0, idle: Duration::ZERO, brought: HashMap::new(), swept: Instant::now(), left: LEFT, less: Wanted::new(), short: Default::default() }
     }
 
-    fn follower(node: Arc<Node>, list: Vec<Address>) -> Follower {
+    pub(super) fn follower(node: Arc<Node>, list: Vec<Address>) -> Follower {
         follower_at(node, list, Duration::ZERO)
     }
 
     /// Steps until one view more has come.
-    fn view(f: &mut Follower) -> Arc<View> {
+    pub(super) fn view(f: &mut Follower) -> Arc<View> {
         let (t, before) = (Instant::now(), f.told.views);
         while f.told.views == before {
             assert!(t.elapsed() < Duration::from_secs(20), "{}", f.say());
@@ -2250,13 +2183,13 @@ mod tests {
         f.node.newest().unwrap()
     }
 
-    fn said(chain: &Mutex<Chain>, txs: Vec<Vec<u8>>) -> Said {
+    pub(super) fn said(chain: &Mutex<Chain>, txs: Vec<Vec<u8>>) -> Said {
         let g = chain.lock().unwrap();
         let b = g.blocks.last().unwrap();
         Said { number: b.0, hash: b.1, parent: None, state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs }
     }
 
-    fn n(i: u64) -> Word {
+    pub(super) fn n(i: u64) -> Word {
         word(&i.to_be_bytes())
     }
 

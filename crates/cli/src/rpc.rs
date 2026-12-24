@@ -499,14 +499,27 @@ pub fn call_typed(addr: &str, method: &str, params: &[String], max: usize) -> Re
 
 /// [`call_typed`], all of it within `wait`.
 pub fn call_within(addr: &str, method: &str, params: &[String], max: usize, wait: Duration) -> Result<String, Failure> {
-    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
-    let a = crate::web::post(addr, &body, wait, max).map_err(Failure::Other)?;
+    let a = crate::web::post(addr, &call_body(method, params), wait, max).map_err(Failure::Other)?;
+    read_answer(addr, &a, false)
+}
+
+/// A call as it is written.
+pub(crate) fn call_body(method: &str, params: &[String]) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","))
+}
+
+/// What an answer to it says, taken only whole ([`call_typed`]). `refusals`: a server's own error may come with a status that says
+/// so too (400 to 499), as the sequencers of the OP Stack's chains send it. (Not one that says that the server waited too long,
+/// or that whoever asked was gone: it may have done what was asked.)
+pub(crate) fn read_answer(addr: &str, a: &crate::web::Answer, refusals: bool) -> Result<String, Failure> {
     let text = a.body.trim();
     let short = || crate::web::words(addr, text, 200);
-    if a.status != 200 {
+    let whole = crate::lp::json_whole(text) && crate::keep::one_object(text);
+    let refused = refusals && whole && matches!(a.status, 400..=407 | 409..=498);
+    if a.status != 200 && !refused {
         return Err(Failure::Other(format!("{}: HTTP {}: {}", crate::web::shown(addr), a.status, short())));
     }
-    if !crate::lp::json_whole(text) || !crate::keep::one_object(text) {
+    if !whole {
         return Err(Failure::Other(format!("{}: not one whole JSON answer: {}", crate::web::shown(addr), short())));
     }
     let (version, id) = (member(text, "jsonrpc").map(|v| v.trim_matches('"')), member(text, "id").map(|v| v.trim_matches('"')));
@@ -514,7 +527,7 @@ pub fn call_within(addr: &str, method: &str, params: &[String], max: usize, wait
         return Err(Failure::Other(format!("{}: not an answer to this call: {}", crate::web::shown(addr), short())));
     }
     match (member(text, "result"), member(text, "error")) {
-        (Some(r), None) => Ok(r.to_string()),
+        (Some(r), None) if !refused => Ok(r.to_string()),
         (None, Some(e)) if member(e, "code").is_some_and(|c| c.trim().parse::<i64>().is_ok()) && member(e, "message").is_some_and(|m| m.starts_with('"')) => Err(Failure::Rpc(e.to_string())),
         _ => Err(Failure::Other(format!("{}: neither a result nor an error, or both: {}", crate::web::shown(addr), short()))),
     }

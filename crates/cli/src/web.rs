@@ -195,11 +195,7 @@ pub struct Answer {
 pub fn post(addr: &str, body: &str, deadline: Duration, max: usize) -> Result<Answer, String> {
     let url = parse(addr)?;
     let request = request(&url, body, "connection: close\r\n");
-    let answer = once(&url, &request, deadline, max).and_then(|r| {
-        let body = String::from_utf8(r.body).map_err(|_| "an answer that is not text")?;
-        Ok(Answer { status: r.status, body })
-    });
-    answer.map_err(|e| format!("{}: {e}", shown(addr)))
+    once(&url, &request, deadline, max).and_then(Raw::text).map_err(|e| format!("{}: {e}", shown(addr)))
 }
 
 /// What a server has at `path` (below what `addr` names), asked for as `accept` says: its status and its bytes (they may
@@ -226,7 +222,7 @@ fn once(url: &Url, request: &str, deadline: Duration, max: usize) -> Result<Raw,
 /// to be reached from here; nothing was said to anybody before one is.) `not`: the one that did not answer the last time,
 /// tried as the last; and afterwards the last that took no connection, so that the next call begins behind it: one that
 /// swallows all the time there was must not have the next call's too.
-fn reach(url: &Url, until: Instant, not: &mut Option<SocketAddr>) -> Result<(Box<dyn Conn>, SocketAddr), String> {
+pub(crate) fn reach(url: &Url, until: Instant, not: &mut Option<SocketAddr>) -> Result<(Box<dyn Conn>, SocketAddr), String> {
     let all = behind(resolve(&url.host, url.port, until)?, *not);
     first_of(&all, until, |to, by| connect(url, to, by).inspect_err(|_| *not = Some(*to)))
 }
@@ -256,7 +252,7 @@ pub(crate) fn first_of<T>(all: &[SocketAddr], until: Instant, mut take: impl FnM
     Err(why)
 }
 
-fn request(url: &Url, body: &str, more: &str) -> String {
+pub(crate) fn request(url: &Url, body: &str, more: &str) -> String {
     format!(
         "POST {} HTTP/1.1\r\nhost: {}\r\nuser-agent: evm-shard\r\ncontent-type: application/json\r\naccept: application/json\r\ncontent-length: {}\r\n{more}\r\n{body}",
         url.path,
@@ -282,8 +278,9 @@ fn connect(url: &Url, to: &SocketAddr, until: Instant) -> Result<Box<dyn Conn>, 
     Ok(Box::new(Tls(rustls::StreamOwned::new(conn, tcp))))
 }
 
-/// One connection kept for call after call -- questions only, never a transaction: a connection found ended when the
-/// next call is written is made again and the call put a second time. Answers are asked for compressed (gzip).
+/// One connection kept for call after call -- questions only, never a transaction ([`crate::warm`] keeps those for one): a
+/// connection found ended when the next call is written is made again and the call put a second time. Answers are asked for
+/// compressed (gzip).
 pub struct Kept {
     addr: String,
     url: Url,
@@ -377,11 +374,12 @@ fn gunzip(b: &[u8], max: usize) -> Option<Vec<u8>> {
     (out.len() as u32 == u32::from_le_bytes(b[b.len() - 4..].try_into().unwrap())).then_some(out)
 }
 
-/// A connection: when its reads and writes are to end, and whether its peer's bare close is a clean end (a TLS peer must
-/// say so).
-trait Conn: Read + Write + Send {
+/// A connection: when its reads and writes are to end, whether its peer's bare close is a clean end (a TLS peer must
+/// say so), and the socket it stands on.
+pub(crate) trait Conn: Read + Write + Send {
     fn until(&mut self, t: Instant);
     fn bare_close_is_an_end(&self) -> bool;
+    fn tcp(&self) -> &TcpStream;
 }
 
 struct Plain(Timed);
@@ -407,6 +405,9 @@ impl Conn for Plain {
     fn bare_close_is_an_end(&self) -> bool {
         true
     }
+    fn tcp(&self) -> &TcpStream {
+        &self.0.tcp
+    }
 }
 impl Read for Tls {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
@@ -427,6 +428,9 @@ impl Conn for Tls {
     }
     fn bare_close_is_an_end(&self) -> bool {
         false
+    }
+    fn tcp(&self) -> &TcpStream {
+        &self.0.sock.tcp
     }
 }
 
@@ -468,15 +472,23 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// An answer as it travelled: its body perhaps compressed, and whether the connection may be used again.
-struct Raw {
+pub(crate) struct Raw {
     status: u16,
     body: Vec<u8>,
     gzip: bool,
-    keep: bool,
+    pub(crate) keep: bool,
+}
+
+impl Raw {
+    /// The answer to a request that did not ask for it compressed, if it is text.
+    pub(crate) fn text(self) -> Result<Answer, String> {
+        let body = String::from_utf8(self.body).map_err(|_| "an answer that is not text")?;
+        Ok(Answer { status: self.status, body })
+    }
 }
 
 /// The request written; the final answer read whole.
-fn exchange(s: &mut dyn Conn, request: &[u8], until: Instant, max: usize) -> Result<Raw, String> {
+pub(crate) fn exchange(s: &mut dyn Conn, request: &[u8], until: Instant, max: usize) -> Result<Raw, String> {
     s.until(until);
     s.write_all(request).and_then(|_| s.flush()).map_err(|e| e.to_string())?;
     let cap = max.saturating_add(MAX_HEAD);
