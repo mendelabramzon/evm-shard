@@ -115,7 +115,7 @@ pub struct Crew<S: Session> {
 }
 
 /// A session far slower than the fastest -- this many times, and slower than `CULL_FLOOR` -- is let go (one at a
-/// time, every `CULL_EVERY`, never one younger than `CULL_YOUNG`), and another is looked for.
+/// time, every `CULL_EVERY`, never one younger than `CULL_YOUNG`), and another is looked for, until two are near.
 const CULL_TIMES: f64 = 3.0;
 const CULL_FLOOR: f64 = 150.0;
 const CULL_EVERY: Duration = Duration::from_secs(60);
@@ -138,9 +138,11 @@ enum Why {
     Far,
 }
 
-/// Which of these sessions (round trip in ms, age) is let go now, if one is, and why.
+/// Which of these sessions (round trip in ms, age) is let go now, if one is, and why. None where two are near: a question goes to
+/// the two nearest, and a third is there for when one of them ends. (Where few near nodes have room it was one a minute, each time
+/// for another that is as far.)
 fn too_slow(of: &[(f64, Duration)]) -> Option<(usize, Why)> {
-    if of.len() < 2 {
+    if of.len() < 2 || of.iter().filter(|x| x.0 <= CULL_FLOOR).count() >= 2 {
         return None;
     }
     let slower = |a: &(usize, &(f64, Duration)), b: &(usize, &(f64, Duration))| a.1 .0.total_cmp(&b.1 .0);
@@ -630,6 +632,8 @@ mod tests {
         for none in [vec![], vec![(753.0, old)], vec![(15.0, old), (753.0, young)], vec![(15.0, old), (140.0, old)], vec![(100.0, old), (160.0, old), (290.0, old)]] {
             assert_eq!(too_slow(&none), None, "{none:?}");
         }
+        // two are near: nobody goes, however far the others are
+        assert_eq!(too_slow(&[(13.0, old), (28.0, old), (753.0, old), (190.0, old)]), None);
         // all are far, and none far slower than the fastest: the slowest makes room, once it has had its time
         assert_eq!(too_slow(&[(269.0, old), (288.0, old), (753.0, old)]), Some((2, Why::Far)));
         assert_eq!(too_slow(&[(269.0, young), (753.0, old), (288.0, young)]), Some((1, Why::Far)));
