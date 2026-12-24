@@ -124,6 +124,11 @@ impl Out {
     pub fn book(&self) -> MutexGuard<'_, Book> {
         self.book.lock().unwrap()
     }
+
+    /// Somebody sends, or asks what one asks who is about to: from now on, and for some minutes, connections stand ready.
+    pub fn sends(&self) {
+        self.to.iter().for_each(|to| to.sends());
+    }
 }
 
 /// How long one that went is counted, and one whose number is not the next is held, on a chain of this kind.

@@ -18,6 +18,7 @@ use crate::agreed;
 use crate::ahead::{self, Book, In, Known, Next, Runner, Went};
 use crate::args::Args;
 use crate::far::{Far, Has, Miss};
+use crate::few::Few;
 use crate::heads::{Heads, Said};
 use crate::gossip;
 use crate::hex::{hex, short, unhex};
@@ -93,6 +94,8 @@ pub struct Node {
     tips: AtomicBool,
     /// Questions at the door that wait for a transaction's block.
     waiting: AtomicUsize,
+    /// The calls that are run for the door at this moment.
+    runs: Few,
     /// How much one question of the door's may ask for.
     size: Mutex<Size>,
     /// How long after a block is heard each far side has given a view of it, as its views went lately.
@@ -155,6 +158,10 @@ const AGAIN: (Duration, Duration) = (Duration::from_secs(15), Duration::from_sec
 const AT_ONCE: usize = 150;
 /// Gas a question may use.
 pub(crate) const CALL_GAS: u64 = 100_000_000;
+/// Calls that are run at once for whoever asks at the door, whatever the number of processors: with that much gas one may take 141 MB
+/// (it writes transient slots until the gas is gone) and 1.6 s, and the door has 32 visitors. What is run ahead of the proofs is none
+/// of these, and does not wait for them.
+const RUNS: usize = 2;
 const WAIT: Duration = Duration::from_secs(8);
 /// Between two tries of what was too much for a far side.
 const MOMENT: Duration = Duration::from_millis(300);
@@ -494,7 +501,13 @@ impl Node {
                 return refuse(-32010, "the call took all the time a request has: what it read is held from now on, if there is room: ask again");
             }
             let state = StateOf { view, nitro: self.nitro, chain: self.chain, hashes: &hashes, over: next.map(|n| &n.over), leaning: false, number: next.map(|n| n.block), foreign: Default::default() };
-            let ran = shard_evm::run(&state, &env, call).map_err(|e| Refusal::from((-32000, e)))?;
+            let ran = {
+                let Some(_place) = self.runs.place(until) else {
+                    return refuse(-32010, format!("{RUNS} calls are run at a time, and others took all the time that this one had: ask again"));
+                };
+                shard_evm::run(&state, &env, call)
+            };
+            let ran = ran.map_err(|e| Refusal::from((-32000, e)))?;
             if ran.missing.is_empty() {
                 if let Some(what) = state.foreign.get() {
                     return refuse(-32005, format!("the call needs {what}: it is not run here"));
@@ -1269,6 +1282,12 @@ impl Node {
     fn answered(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
         let param = |i: usize| r.params.get(i).map(String::as_str);
         let address = |i: usize| -> Result<Address, Refusal> { param(i).and_then(unhex).ok_or_else(|| (-32602, "an address is asked for".to_string()).into()) };
+        // (what one asks who sends, or is about to: from now on the ways to the sequencer stand ready)
+        match r.method.as_str() {
+            "eth_sendRawTransaction" | "shard_sendIf" | "shard_cost" | "shard_tips" => self.out.sends(),
+            "eth_getTransactionCount" if param(1) == Some("pending") => self.out.sends(),
+            _ => {}
+        }
         match r.method.as_str() {
             "eth_chainId" => Ok(quantity(self.chain)),
             "net_version" => Ok(format!("\"{}\"", self.chain)),
@@ -2136,6 +2155,7 @@ pub fn run(a: &Args) {
         floor: AtomicBool::new(true),
         tips: AtomicBool::new(true),
         waiting: AtomicUsize::new(0),
+        runs: Few::new(RUNS),
         size: Default::default(),
         soon: Mutex::default(),
         aside: Default::default(),
@@ -2177,7 +2197,8 @@ pub fn run(a: &Args) {
     };
     if let Some(addr) = a.get("--rpc") {
         rpc::serve(addr, node.clone());
-        // (the handshakes are most of the time a transaction takes to a sequencer far away: they are done before there is one)
+        // (the handshakes are most of the time a transaction takes to a sequencer far away: they are done before there is one, from
+        // the first question of somebody who sends on)
         node.out.to.iter().for_each(|to| to.keep(a.num("--warm", 2).min(8) as usize, &STOP));
     }
     if node.nitro {
@@ -2231,7 +2252,7 @@ mod tests {
     use shard_state::Account;
 
     pub(super) fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
-        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), size: Default::default() })
+        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), runs: Few::new(RUNS), size: Default::default() })
     }
 
     /// Each far side was seen to have the blocks as soon as they are heard; `floor`: how far apart the views are at the least.
@@ -2455,6 +2476,34 @@ mod tests {
         assert!(Val::parse(f.say().as_bytes()).is_some_and(|(_, rest)| rest.is_empty()));
     }
 
+    /// One call may take all the memory that a service has to spare for a few of them: so few are run at once, and one that got no turn
+    /// in its time is told to ask again. What is no call does not wait for them.
+    #[test]
+    fn a_call_waits_while_as_many_are_run_as_there_is_memory_for() {
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        chain.lock().unwrap().add(world());
+        let heads = Arc::new(Heads::default());
+        let node = node(vec![serve(chain.clone())], heads.clone(), vec![]);
+        heads.say(said(&chain, vec![]));
+        view(&mut follower(node.clone(), vec![[1; 20]]));
+        let ask = |method: &str, what: String, ms: u64| node.answer(&Request { id: "1".into(), method: method.into(), written: what.clone(), params: vec![what] }, Instant::now() + Duration::from_millis(ms)).map_err(|e| (e.code, e.why));
+        let call = |ms: u64| ask("eth_call", format!("{{\"to\":\"0x{}\",\"data\":\"0x{}\"}}", hex(&[1; 20]), hex(&n(7))), ms);
+        let is = Ok(data(&n(215)));
+        assert_eq!(call(5000), is);
+        let mut others = [(); RUNS].map(|_| Some(node.runs.place(Instant::now()).unwrap()));
+        let t = Instant::now();
+        assert!(call(200).is_err_and(|e| e.0 == -32010 && e.1.contains("2 calls are run at a time")) && t.elapsed() >= Duration::from_millis(200));
+        assert!(ask("eth_getBalance", format!("0x{}", hex(&[1; 20])), 200).is_ok());
+        // one of them ends while it waits
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| call(5000));
+            std::thread::sleep(Duration::from_millis(50));
+            others[0] = None;
+            assert_eq!(waits.join().unwrap(), is);
+        });
+        assert_eq!(call(5000), is);
+    }
+
     /// What only the nodes of a chain answer for as if it were a contract is told apart from a contract that fails: a call
     /// that goes on after it is refused too.
     #[test]
@@ -2642,6 +2691,8 @@ mod tests {
         let node = node(vec![serve(chain.clone())], heads.clone(), vec![]);
         let mut f = follower(node.clone(), vec![pool]);
         (f.ahead, f.near) = (true, 5);
+        // (whatever is run for the door meanwhile: the forecast waits for none of it)
+        let _busy = [(); RUNS].map(|_| node.runs.place(Instant::now()).unwrap());
         let key = secp256k1::SecretKey::from_slice(&[0x42; 32]).unwrap();
         let to = |to: Address, nonce: u64, data: Vec<u8>| crate::keep::Tx { chain: 4663, nonce, tip: 0, max_fee: 1 << 40, gas: 200_000, to, value: 0, data }.signed(&key).unwrap().0;
         let tx = |nonce: u64| to(pool, nonce, vec![]);

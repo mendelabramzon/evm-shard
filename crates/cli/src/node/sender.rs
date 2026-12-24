@@ -640,6 +640,9 @@ mod tests {
             let (to, asked) = sequencer(&[(0, ""), second]);
             let (node, heads, chain) = sending(to);
             node.out.to[0].keep(1, &STOP);
+            // (whoever asks for the number of his next transaction is about to send it)
+            assert!(count(&node, "latest") == "\"0x5\"" && node.lines_json().ends_with("\"wanted_s\":0}"));
+            assert!(count(&node, "pending") == "\"0x5\"" && node.lines_json().ends_with("\"wanted_s\":599}"));
             let t = Instant::now();
             while !node.lines_json().contains("\"ready\":1") {
                 assert!(t.elapsed() < Duration::from_secs(10), "{}", node.lines_json());

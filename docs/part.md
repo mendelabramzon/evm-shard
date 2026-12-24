@@ -94,7 +94,7 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 | `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
 | `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
 | `-32006`, `-32007` | nowhere to send it; sent, and it is not known whether it was taken: it may have been (`shard_tx` tells) |
-| `-32010` | not to be had with a proof at this moment, or too many wait: **ask again**, some seconds later. (It is tried for up to 8 seconds, in smaller parts where a JSON-RPC says "less often", and for two or three where each says that it has not the block, its state or the contract; where all of them are left alone for longer than that -- a single one for 15 seconds, one of several for two minutes at the most -- it is refused at once.) The same where a call took 30 seconds or lacked something still after 24 runs, and for the rest of a batch that took 30 seconds or 16 MB: ask for that in another |
+| `-32010` | not to be had with a proof at this moment, or too many wait: **ask again**, some seconds later. (It is tried for up to 8 seconds, in smaller parts where a JSON-RPC says "less often", and for two or three where each says that it has not the block, its state or the contract; where all of them are left alone for longer than that -- a single one for 15 seconds, one of several for two minutes at the most -- it is refused at once.) The same where a call took 30 seconds, or had no turn in them, or lacked something still after 24 runs, and for the rest of a batch that took 30 seconds or 16 MB: ask for that in another |
 | `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over; so are conditions that are not well formed); not a request |
 
 In two cases asking again does not help at once. What is not held of a **kept block that no JSON-RPC proves any more** is not
@@ -111,6 +111,11 @@ The door is for programs on the same machine: 32 connections (one more is answer
 there is no password. What a web page in a browser asks is answered 415: it is known by its `Origin`, and one that sends
 JSON (which a browser asks leave for first) is answered only at an address or `localhost`, not at a name that leads
 here.
+
+**Two calls are run at a time**, whatever the number of processors: `eth_call`, `eth_estimateGas` and `shard_cost`. Each has 100
+million gas at the most, and one that writes transient storage until they are gone takes 141 MB and 1.6 seconds (measured on
+2026-12-24). Ten of these at once would be more than the whole service is given. The others wait for their turn, for as long as a request may take. What
+is no call does not wait for them, and neither does the forecast.
 
 ## The list (`--list FILE`, `--contract 0x..`)
 
@@ -205,7 +210,7 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
 | `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest`, `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
-| `--send-to URL` (several), `--warm N` (2) | where transactions go, instead of the chain's own sequencer; how many connections to each stand ready for them (0: none, one is made for each transaction; 8 at the most; only with `--rpc`): "Sending" |
+| `--send-to URL` (several), `--warm N` (2) | where transactions go, instead of the chain's own sequencer; how many connections to each stand ready for them while somebody sends (0: none ever, one is made for each transaction; 8 at the most; only with `--rpc`): "Sending" |
 | `--feed URL`, `--want N` (8), `--lag MS` (500), `--ring-mb N` (16), `--seconds N` | another relay of the sequencer's feed; how many peers of a gossip to keep (1 to 32); how long after a block is heard a JSON-RPC is taken to have it before it was looked at; the ring's size; the time to run |
 | `--listen 0.0.0.0:PORT`, `--at IP` | the OP Stack's chains alone: others may call this node at that port (UDP and TCP), and the address they reach it at, if it is not to be found out: the next section |
 
@@ -271,7 +276,7 @@ now: fewer than 64 where it was told "less often"; `newest`: whether it is asked
 it was, how often all of the answer was of one block, and how often of one that nobody had told of here), `aside` what was
 asked of them for the door and the forecast. `send` says
 of each address that transactions go to how many connections stand `ready`, how many were `made`, found to be `over` and `used`,
-and how long one may stand (`lasts_s`).
+how long one may stand (`lasts_s`), and for how long yet they are kept if nobody asks for more (`wanted_s`; 0: nobody sends).
 `gossip`, on the OP Stack: the `sessions` whose peers bring blocks and how many of these are `callers`; where others reach this
 node (`at`; null: not known, or no `--listen`); how many calls were let in (`called`), how many `turned_away`, and how many of
 the callers `stayed` to bring a block; the bytes `received`; the ids `announced` by peers, how many of them were `known` already
@@ -406,7 +411,11 @@ counts what was proved, then what was heard, then what went from here. What went
 What the same account sends from elsewhere is known here once a block has it.
 
 **Connections stand ready.** The handshakes of a new connection are two or three ways there and back before the first byte of a
-transaction goes. So `--warm` (2) connections to each sequencer are kept, their handshakes done. Measured on 2026-12-24 from
+transaction goes. So `--warm` (2) connections to each sequencer are kept, their handshakes done. They are kept only while somebody
+sends: from the first question on that a sender asks (`eth_sendRawTransaction`, `shard_sendIf`, `eth_getTransactionCount` at
+`pending`, `shard_cost`, `shard_tips`), and for ten minutes after the last. Whoever asks for his next number before he signs so finds
+one ready when he sends. A node that sends nothing makes none (day and night they would be 720 handshakes a day with each server).
+Measured on 2026-12-24 from
 Europe with a transaction of no bytes (`"0x"`, which every sequencer refuses as too short, so that nothing is sent), in ms to the
 answer, the middle one of seven and the least and the most:
 
@@ -423,7 +432,8 @@ answer, the middle one of seven and the least and the most:
 (Arbitrum One's and Base's stand behind a network that ends the connection nearby, whose handshakes are short.)
 
 They are greeted with a `GET` when they are made (Arbitrum One's and Base's end one that never asked anything after 15 seconds),
-replaced before they are four minutes old, and sooner where they are found to end sooner. One is looked at before it is used. If
+replaced before they are four minutes old, and sooner where they are found to end sooner. (A server that ends the connection with its
+answer to the `GET`, or does not answer three in a row, is not greeted for an hour.) One is looked at before it is used. If
 it ends all the same after the transaction was written and before a word came back, nobody knows whether it was read: the same
 signed bytes go once more over a new connection. They are the same transaction however often they come. But what is then said
 against the second is not said of the first (Arbitrum's sequencers call it "nonce too low" once the first has been run): so a

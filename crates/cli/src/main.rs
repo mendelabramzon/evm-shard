@@ -81,6 +81,7 @@ mod check;
 mod cost;
 mod crew;
 mod far;
+mod few;
 mod fees;
 mod gloas;
 mod gossip;

@@ -18,15 +18,21 @@
 //! Mainnet's, Unichain's, Ink's and Robinhood's not within nine minutes.) So each is greeted when it is made -- a `GET`, the least
 //! that a web server can be asked; all of these refuse it and keep the line -- and replaced before it is four minutes old, or
 //! sooner where one was found to end sooner.
+//!
+//! That is some 720 handshakes a day with each server, and nobody is to bear them for a node that sends nothing. So lines are made
+//! and kept only while somebody sends: from the first question of the kind that a sender asks ([`Warm::sends`]; most come some time
+//! before the transaction does), and for ten minutes after the last.
 
 use crate::web::{self, exchange, reach, shown, Answer, Conn, Raw, Url};
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// How long lines are kept after somebody sent or asked what a sender asks.
+const SENDS: Duration = Duration::from_secs(600);
 /// How long a line may stand idle at the most and at the least, whatever was found.
 const LONGEST: Duration = Duration::from_secs(240);
 const SHORTEST: Duration = Duration::from_secs(5);
@@ -36,8 +42,11 @@ const DEAD: Duration = Duration::from_secs(2);
 /// How long the making of one may take, and between two looks at them.
 const MAKING: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_secs(1);
-/// What a server may answer to a greeting.
+/// What a server may answer to a greeting. One that ends the line after its answer, or gives none to so many in a row, is not
+/// greeted for a while: then lines stand only as long as it lets one that never asked anything.
 const GREETED: usize = 64 << 10;
+const UNANSWERED: u32 = 3;
+const UNGREETED: Duration = Duration::from_secs(3600);
 
 /// What became of a body that was posted.
 #[derive(Debug)]
@@ -54,13 +63,18 @@ struct Line {
 }
 
 struct Lines {
-    /// How many are to stand ready (0: none is made, and none kept).
+    /// How many are to stand ready (0: none is made, and none kept); until when (None: nobody has sent anything yet); and whether
+    /// that has just begun.
     most: usize,
+    until: Option<Instant>,
+    begun: bool,
     /// The one that was made or used last is the last.
     idle: VecDeque<Line>,
     /// How long one may stand.
     lasts: Duration,
-    greets: bool,
+    /// How many greetings in a row were not answered; and until when nobody is greeted, if so.
+    unanswered: u32,
+    mute: Option<Instant>,
     /// The address that took no connection the last time.
     not: Option<SocketAddr>,
     /// How often in a row none could be made; and when that is tried again.
@@ -73,6 +87,11 @@ struct Lines {
 }
 
 impl Lines {
+    /// For how long lines are kept yet, if none is asked for before that.
+    fn wanted(&self) -> Duration {
+        self.until.filter(|_| self.most > 0).map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()))
+    }
+
     /// One was found to be over after so long: the next do not stand that long.
     fn is_over(&mut self, after: Duration) {
         self.over += 1;
@@ -92,36 +111,58 @@ pub(crate) struct Warm {
     pub addr: String,
     url: Result<Url, String>,
     lines: Mutex<Lines>,
+    /// Somebody begins to send.
+    begins: Condvar,
 }
 
 impl Warm {
     pub fn new(addr: &str) -> Warm {
-        let lines = Lines { most: 0, idle: VecDeque::new(), lasts: LONGEST, greets: true, not: None, failed: 0, next: None, made: 0, over: 0, used: 0 };
-        Warm { addr: addr.to_string(), url: web::parse(addr), lines: Mutex::new(lines) }
+        let lines = Lines { most: 0, until: None, begun: false, idle: VecDeque::new(), lasts: LONGEST, unanswered: 0, mute: None, not: None, failed: 0, next: None, made: 0, over: 0, used: 0 };
+        Warm { addr: addr.to_string(), url: web::parse(addr), lines: Mutex::new(lines), begins: Condvar::new() }
     }
 
     fn lines(&self) -> MutexGuard<'_, Lines> {
         self.lines.lock().unwrap()
     }
 
-    /// Has so many lines stand ready from now on, for as long as the process runs.
+    /// Has so many lines stand ready while somebody sends, for as long as the process runs.
     pub fn keep(self: &Arc<Self>, most: usize, stop: &'static AtomicBool) {
         self.lines().most = most;
+        if most == 0 {
+            return;
+        }
         let me = self.clone();
         std::thread::spawn(move || {
-            while most > 0 && !stop.load(Relaxed) {
+            while !stop.load(Relaxed) {
                 me.turn();
-                std::thread::sleep(LOOK);
+                // (whoever begins to send has a line made for him at once)
+                me.begins.wait_timeout_while(me.lines(), LOOK, |g| !g.begun).unwrap().0.begun = false;
             }
         });
     }
 
-    /// The lines that are over go; a new one is made where one is wanting, or where the youngest has stood for its share of the
-    /// time, and the oldest goes for it: so they are of different ages, and never all over at once.
+    /// Somebody sends, or asks what one asks who is about to: lines are kept from now on, and for [`SENDS`] after the last time that
+    /// this was said.
+    pub fn sends(&self) {
+        let mut g = self.lines();
+        let begun = g.wanted().is_zero();
+        g.until = Some(Instant::now() + SENDS);
+        if begun {
+            g.begun = true;
+            self.begins.notify_all();
+        }
+    }
+
+    /// The lines that are over go, and all of them where nobody sends any more; a new one is made where one is wanting, or where the
+    /// youngest has stood for its share of the time, and the oldest goes for it: so they are of different ages, and never all over
+    /// at once.
     fn turn(&self) {
         let now = Instant::now();
         let wanting = {
             let mut g = self.lines();
+            if g.wanted().is_zero() {
+                return g.idle.clear();
+            }
             for mut l in std::mem::take(&mut g.idle) {
                 if quiet(&mut *l.conn) {
                     g.idle.push_back(l);
@@ -155,19 +196,30 @@ impl Warm {
     /// A connection of which its server has heard a word.
     fn make(&self, until: Instant) -> Result<Box<dyn Conn>, String> {
         let url = self.url.as_ref().map_err(String::clone)?;
-        let (mut not, greets) = { let g = self.lines(); (g.not, g.greets) };
+        let (mut not, greets) = {
+            let mut g = self.lines();
+            // (how long one lasts that was not greeted says nothing of those that are)
+            if g.mute.is_some_and(|t| t <= Instant::now()) {
+                (g.mute, g.lasts) = (None, LONGEST);
+            }
+            (g.not, g.mute.is_none())
+        };
+        // (one that could not be made says nothing of how a greeting is taken)
         let conn = reach(url, until, &mut not);
         self.lines().not = not;
         let mut conn = conn?.0;
         if greets {
             let hello = format!("GET {} HTTP/1.1\r\nhost: {}\r\nuser-agent: evm-shard\r\naccept: */*\r\n\r\n", url.path, url.authority);
             let said = exchange(&mut *conn, hello.as_bytes(), until, GREETED);
-            // (whoever ends the line for it, or answers nothing that is an answer again and again, is not greeted any more)
+            let mut g = self.lines();
             if !said.as_ref().is_ok_and(|r| r.keep) {
-                let mut g = self.lines();
-                g.greets = said.is_err() && g.failed < 2;
+                g.unanswered += 1;
+                if said.is_ok() || g.unanswered >= UNANSWERED {
+                    (g.unanswered, g.mute) = (0, Some(Instant::now() + UNGREETED));
+                }
                 return Err(said.err().unwrap_or("it ends the connection after its answer".into()));
             }
+            g.unanswered = 0;
         }
         patient(conn.tcp(), DEAD);
         Ok(conn)
@@ -189,6 +241,7 @@ impl Warm {
     /// `body` POSTed over a line that stands ready, or over a new one where none does; all of it within `wait`, and `max` bytes
     /// of an answer at the most.
     pub fn post(&self, body: &str, wait: Duration, max: usize) -> Posted {
+        self.sends();
         let (until, most) = (Instant::now() + wait, self.lines().most);
         let url = match &self.url {
             Ok(u) => u,
@@ -226,7 +279,7 @@ impl Warm {
     /// How they stand, for the status.
     pub fn json(&self) -> String {
         let g = self.lines();
-        format!("{{\"url\":{},\"ready\":{},\"made\":{},\"over\":{},\"used\":{},\"lasts_s\":{}}}", crate::rpc::text(&shown(&self.addr)), g.idle.len(), g.made, g.over, g.used, g.lasts.as_secs())
+        format!("{{\"url\":{},\"ready\":{},\"made\":{},\"over\":{},\"used\":{},\"lasts_s\":{},\"wanted_s\":{}}}", crate::rpc::text(&shown(&self.addr)), g.idle.len(), g.made, g.over, g.used, g.lasts.as_secs(), g.wanted().as_secs())
     }
 }
 
@@ -344,10 +397,11 @@ mod tests {
         (addr, asked)
     }
 
-    /// So many to stand ready, and one made.
+    /// So many to stand ready, somebody sending; and one made.
     fn warm(addr: &str, most: usize) -> Warm {
         let w = Warm::new(addr);
         w.lines().most = most;
+        w.sends();
         w.turn();
         w
     }
@@ -435,9 +489,8 @@ mod tests {
         assert_eq!((count(&w), w.lines().lasts), ((1, 4, 2, 0), SHORTEST));
         // nobody there: the tries become rare, and what is left stands however old it is
         drop(w);
-        let w = Warm::new("127.0.0.1:1");
-        w.lines().most = 1;
-        for _ in 0..3 {
+        let w = warm("127.0.0.1:1", 1);
+        for _ in 0..2 {
             w.turn();
         }
         let (failed, next) = { let g = w.lines(); (g.failed, g.next) };
@@ -449,19 +502,77 @@ mod tests {
         assert_eq!(count(&w), (1, 1, 0, 0));
     }
 
-    /// Who ends the line for a greeting is not greeted again; and a word that nobody asked for makes a line useless.
+    /// Nobody is to bear the handshakes of a node that sends nothing: lines come with the first question of somebody who sends, and
+    /// go some time after the last.
+    #[test]
+    fn lines_stand_ready_only_while_somebody_sends() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let (addr, asked) = serve(&[]);
+        let w = Arc::new(Warm::new(&addr));
+        w.lines().most = 2;
+        w.turn();
+        assert!(count(&w) == (0, 0, 0, 0) && w.json().ends_with("\"wanted_s\":0}"));
+        // the first is made at once, whenever that was last looked at
+        w.keep(2, &STOP);
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        w.sends();
+        while count(&w).0 == 0 {
+            assert!(t.elapsed() < LOOK / 2);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        STOP.store(true, Relaxed);
+        std::thread::sleep(LOOK + Duration::from_millis(200));
+        let (_, made, ..) = count(&w);
+        // asked again within the ten minutes, they are kept for ten from then on; after that all of them go, and none is made
+        w.lines().until = Some(Instant::now() + Duration::from_secs(5));
+        w.sends();
+        assert!(w.json().contains("\"wanted_s\":599") && count(&w).0 > 0);
+        w.lines().until = Some(Instant::now());
+        w.turn();
+        w.turn();
+        assert_eq!((count(&w).0, count(&w).1, seen(&asked).len() as u64), (0, made, made));
+        // (who posts sends; and where none is ever to stand ready, none does)
+        assert!(w.post("{}", SOON, 100).answer.is_ok() && !w.lines().wanted().is_zero());
+        let none = Arc::new(warm(&addr, 0));
+        none.keep(0, &STOP);
+        assert!(none.post("{}", SOON, 100).answer.is_ok() && count(&none) == (0, 0, 0, 0) && none.lines().wanted().is_zero());
+    }
+
+    /// Who ends the line for a greeting is not greeted for an hour; and a word that nobody asked for makes a line useless.
     #[test]
     fn who_does_not_like_to_be_greeted_is_not() {
         let (addr, asked) = serve(&[Ends]);
         let w = warm(&addr, 1);
-        assert!(count(&w).0 == 0 && !w.lines().greets);
+        assert!(count(&w).0 == 0 && w.lines().mute.is_some_and(|t| t > Instant::now() + UNGREETED - LOOK));
         w.lines().next = None;
         w.turn();
         assert!(w.post("{}", SOON, 100).answer.is_ok());
         assert_eq!(seen(&asked), [(0, "hello"), (1, "body")]);
+        // the hour is over: greeted again, and what was found of those that were not is not held against it
+        w.lines().idle.clear();
+        (w.lines().mute, w.lines().lasts) = (Some(Instant::now()), SHORTEST);
+        w.turn();
+        let (mute, lasts) = { let g = w.lines(); (g.mute, g.lasts) };
+        assert_eq!((seen(&asked)[2], mute, lasts), ((2, "hello"), None, LONGEST));
+        // one that says nothing to it, three times in a row; a connection that could not be made is no such time
+        let (addr, asked) = serve(&[Drops, Drops, Keeps, Drops, Drops, Drops]);
+        let w = warm(&addr, 1);
+        let again = |w: &Warm| {
+            w.lines().next = None;
+            w.turn();
+            (count(w).0, w.lines().mute.is_some())
+        };
+        assert_eq!([again(&w), again(&w)], [(0, false), (1, false)]);
+        w.lines().idle.clear();
+        assert_eq!([again(&w), again(&w), again(&w), again(&w)], [(0, false), (0, false), (0, true), (1, true)]);
+        assert_eq!(seen(&asked).len(), 6);
+        let w = warm("127.0.0.1:1", 1);
+        assert_eq!([again(&w), again(&w), again(&w)], [(0, false); 3]);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let w = Warm::new(&l.local_addr().unwrap().to_string());
-        (w.lines().most, w.lines().greets) = (1, false);
+        (w.lines().most, w.lines().mute) = (1, Some(Instant::now() + UNGREETED));
+        w.sends();
         w.turn();
         let mut s = l.accept().unwrap().0;
         assert!(quiet(&mut *w.lines().idle[0].conn));
