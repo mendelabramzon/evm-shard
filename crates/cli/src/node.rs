@@ -1648,16 +1648,16 @@ impl Follower {
                 return false;
             }
         }
+        let ripe = |above| self.node.heads.pick(above, self.turns.sides[i].lag, Instant::now() + Duration::from_millis(100));
+        let age = |b: &Said| Duration::from_nanos(shard_base::now_ns().saturating_sub(b.heard));
+        // (the newest that it may have; or the next one, where it proves none as old as that any more)
+        let Some(said) = ripe(above).and_then(|b| if self.turns.fresh(i, age(&b)) { Some(b) } else { ripe(b.number) }) else { return false };
         // (one that is asked for its newest block: when it has just got it, and while blocks are heard)
         let Some(moment) = self.turns.beat(i, || self.node.heads.rhythm(), shard_base::now_ns(), Instant::now()) else {
             std::thread::sleep(Duration::from_millis(5));
             return false;
         };
         std::thread::sleep(moment);
-        let ripe = |above| self.node.heads.pick(above, self.turns.sides[i].lag, Instant::now() + Duration::from_millis(100));
-        let age = |b: &Said| Duration::from_nanos(shard_base::now_ns().saturating_sub(b.heard));
-        // (the newest that it may have; or the next one, where it proves none as old as that any more)
-        let Some(said) = ripe(above).and_then(|b| if self.turns.fresh(i, age(&b)) { Some(b) } else { ripe(b.number) }) else { return false };
         let mut more = self.more(i, view.as_deref());
         let (drop, beside) = self.less(i, view.as_deref(), &more);
         more.retain(|a, _| !drop.contains(a));
@@ -1681,19 +1681,20 @@ impl Follower {
         let may = |a: &Address, lost: usize| turns.may(&q, a, lost, Instant::now());
         let mut left = Left { may: &may, out: BTreeMap::new(), rounds: 0 };
         let far = self.fars[i].as_mut().expect("nobody is asked for a view while it is looked at");
-        // (which block that was, and for how many ms the word of it was waited for)
-        let (asked, found) = (shard_base::now_ns(), Cell::new(None));
-        let which = |roots: &[Word], until: Instant| {
+        // (which block that was, and for how many ms the word of it was waited for; or whether that did not come)
+        let (asked, found, unheard) = (shard_base::now_ns(), Cell::new(None), Cell::new(false));
+        let which = |roots: &[Word], upto: Option<u64>, until: Instant| {
             let t = Instant::now();
-            let said = self.node.heads.of_roots(roots, above, until.min(t + HEARD));
+            let (said, not) = self.node.heads.of_roots(roots, above, upto, until.min(t + HEARD));
             found.set(said.as_ref().map(|b| (b.number, t.elapsed().as_secs_f64() * 1e3)));
+            unheard.set(not && said.is_none());
             said
         };
         let of = if newest { Of::Newest(&which) } else { Of::Block(&said) };
         let got = bring(far, thinner.as_ref().or(view.as_deref()), of, &more, &drop, told.as_deref(), wait, &mut left);
         let but = std::mem::take(&mut far.but);
         let (out, rounds, took, now) = (left.out, left.rounds, t.elapsed().as_secs_f64() * 1e3, Instant::now());
-        q.partly = rounds > 1;
+        (q.partly, q.unheard) = (rounds > 1, unheard.get());
         if let (Some((number, waited)), Some(rhythm)) = (found.get(), self.node.heads.rhythm()) {
             self.turns.sides[i].beat.met(&rhythm, number, asked, rounds, took - waited, matches!(got, Err(Miss::TooOld)));
         }
@@ -1874,7 +1875,7 @@ impl Follower {
             let ([bodies, calls, slower, received, latest, one], addr) = (self.fars[i].as_ref().map_or(self.counted[i], counted), &self.node.fars[i]);
             let m = self.node.manners(addr);
             let named = m.named.map_or(String::new(), |n| format!("\"names\":{n},"));
-            let newest = if s.newest || latest > 0 { format!("\"newest\":{{\"is\":{},\"asked\":{latest},\"of_one\":{one}}},", s.newest) } else { String::new() };
+            let newest = if s.newest || latest > 0 { format!("\"newest\":{{\"is\":{},\"asked\":{latest},\"of_one\":{one},\"unheard\":{}}},", s.newest, s.unheard) } else { String::new() };
             format!("{{\"url\":{},{named}\"views\":{},\"late\":{},\"too_old\":{},\"slower\":{slower},\"failed\":{},\"lied\":{},{newest}\"lag_ms\":{},\"took_ms\":{:.0},\"bodies\":{bodies},\"calls\":{calls},\"received\":{received},\"ahead_most\":{:.0}}}", text(&crate::web::shown(addr)), s.views, s.late, s.old, s.failed, s.lied, s.lag.as_millis(), s.took, m.purse.rate)
         };
         let sides: Vec<String> = self.turns.sides.iter().enumerate().map(side).collect();

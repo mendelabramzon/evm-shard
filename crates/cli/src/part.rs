@@ -903,7 +903,7 @@ mod tests {
             worlds.push(w.clone());
             chain.lock().unwrap().next.push_back((r.below(9) as usize, w.clone()));
             let above = v.as_ref().map_or(0, |v| v.number());
-            let which = |roots: &[Word], _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| b.number > above && roots.contains(&b.state_root.unwrap()));
+            let which = |roots: &[Word], _: Option<u64>, _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| b.number > above && roots.contains(&b.state_root.unwrap()));
             match bring(&mut far, v.as_ref(), Of::Newest(&which), &more, &none, None, T, &mut Left::none()) {
                 Ok((next, ..)) => {
                     let truth = &worlds[next.number() as usize - 100].contracts;
