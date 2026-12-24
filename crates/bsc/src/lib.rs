@@ -9,10 +9,12 @@
 //! Who the validators are stands in the header of every thousandth block: the first of an epoch. A [`Light`] holds one such header on
 //! trust. The next epoch's is taken when it is final by the votes of the validators known before it, and so on.
 //!
-//! What such signatures are worth. From a validator that sealed two blocks at one height the chain takes 200 BNB of its stake, and
-//! its place, if somebody shows it both within 192,000 blocks: a day. For false votes there is the same rule, and it is switched
-//! off (`enableMaliciousVoteSlash` of the contract 0x..1001 is false; read on 2026-12-24). So a final block is worth the word of
-//! fourteen validators of twenty-one, and no stake.
+//! What such signatures are worth. From a validator that sealed two blocks at one height, on the same parent, the chain takes 200 BNB
+//! of its stake, and its place, if somebody shows it both within 192,000 blocks: a day. Two on different parents are no proof (the
+//! client's `verifyDoubleSignEvidence`): whoever seals blocks on parents that he made up loses nothing. For false votes there is the
+//! same rule, and it is switched off (`enableMaliciousVoteSlash` of the contract 0x..1001 is false; read on 2026-12-24). So a final
+//! block is worth the word of fourteen validators of twenty-one, and no stake; and a seal says nothing of a block whose parent is not
+//! known.
 //!
 //! No clock, no network and no file here: bytes in, what they prove out.
 
@@ -32,8 +34,10 @@ pub type Point = (u64, Root);
 pub const CHAIN: u64 = 56;
 /// The validators are named anew in the header of every so manieth block.
 pub const EPOCH: u64 = 1000;
-/// How old a header that is held on trust may be, in seconds: for so long whoever signs something false can still lose by it
-/// (`felonySlashScope` of the contract 0x..1001: 192,000 blocks. The stake itself is bound for a week after it was called back).
+/// How old a header that is held on trust may be, in seconds. For so long the chain takes a proof that somebody sealed two blocks on
+/// one parent (`felonySlashScope` of the contract 0x..1001: 192,000 blocks. The stake itself is bound for a week after it was called
+/// back). Of a second history, sealed and voted for by those whom the header names, that is the first block alone: the day is no
+/// price that they would pay, but the longer ago the header, the more of them have left the chain and have nothing to lose there.
 pub const LOCKED: u64 = 24 * 3600;
 
 /// Why a header or the votes in it do not count.

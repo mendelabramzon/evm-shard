@@ -17,10 +17,12 @@ use crate::hex::{hex, short, unhex};
 use crate::trust::{self, point, written, Point};
 use shard_base::header::Header;
 use shard_base::json::Val;
+use shard_base::keccak::keccak256;
 use shard_bsc::{sealer, time, Light, Votes, Wrong, EPOCH, LOCKED};
 use shard_net::peer::Start;
 use shard_net::Peer;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,17 +39,23 @@ const WAIT: Duration = Duration::from_secs(5);
 /// The epoch that they are asked for is the last one that began at least so many blocks before the newest: it is final, and its
 /// validators judge already.
 const SETTLED: u64 = 200;
-/// Epochs' headers asked for at once (a node gives up to 1,024 headers, and no more than 2 MB); and the headers from an epoch's first on
-/// where the third one does not have the votes that make it final.
+/// Epochs' headers asked for at once (a node gives up to 1,024 headers, and no more than 2 MB); and, where the third header of one does
+/// not have the votes that make its first one final, headers in a row, from that one on.
 const AT_ONCE: u64 = 192;
 const RUN: u64 = 16;
+/// Of the headers heard of one height so many are kept, whoever made them, and the one that was voted for besides.
+const SAME: usize = 4;
+/// What is said of a node that has all the headers by which an epoch could be proved, and they do not. And how many such nodes are
+/// believed.
+const UNPROVED: &str = "it gives an epoch that its validators did not vote for";
+const LOST: usize = 3;
 /// A block whose time is this many seconds ahead of the clock does not stand yet.
 const AHEAD: u64 = 10;
 /// Nor does one whose number is greater than the last final one's by more than this and a block for each 0.45 s since: whoever's turn it
 /// is could seal one that the chain comes to in hours.
 const FAR: u64 = 100;
 const BLOCK_MS: u64 = 450;
-/// The headers of an epoch that came and did not make its first one final are asked for again after this long.
+/// As long as an epoch that has begun is not proved, headers of it are asked for so often.
 const AGAIN: Duration = Duration::from_secs(1);
 /// The servers that did not agree are asked again after so long.
 const ASK_ANEW: Duration = Duration::from_secs(10);
@@ -59,11 +67,15 @@ type Apart<'a> = &'a mut dyn FnMut(u64, u64, u64) -> Option<Vec<Vec<u8>>>;
 #[derive(Default)]
 struct Known {
     light: Option<Light>,
-    /// Headers heard, from the next epoch's first on, some of each number: what that one is proved by.
+    /// Headers heard, from the next epoch's first on, some of each number: what that one is proved by. And which block of a number
+    /// it was that two thirds voted for.
     heard: BTreeMap<u64, Vec<Vec<u8>>>,
-    /// The highest block heard of that a validator sealed; when the next epoch's headers were last asked for.
+    voted_for: BTreeMap<u64, [u8; 32]>,
+    /// The highest block heard of that a validator sealed; when headers of the next epoch were last asked for, and from which on.
     newest: u64,
-    asked: Option<Instant>,
+    asked: Option<(Instant, u64)>,
+    /// The nodes by whose headers an epoch that is long over could not be proved.
+    lost: HashSet<IpAddr>,
     /// The last final block's number, and a time (ms) at which it was final already.
     at: (u64, u64),
     /// How many voted for the last justified block, and of how many.
@@ -108,7 +120,7 @@ pub fn rule(a: &Args) -> Result<Box<dyn Rule>, String> {
     // (what was proved from another beginning than the one that is given now is of no use)
     let kept = file.as_deref().and_then(trust::Kept::of).filter(|k| given.is_none_or(|g| point(&k.from).is_some_and(|p| p.1 == g)));
     let servers = a.all("--trust-by");
-    let mut hosts = std::collections::HashSet::new();
+    let mut hosts = HashSet::new();
     let mut all = Vec::new();
     for s in if servers.is_empty() { SERVERS.to_vec() } else { servers } {
         // (one that is named twice would agree with itself)
@@ -215,15 +227,20 @@ impl Known {
                 self.voted = v.count(set);
             }
         }
-        // the next epoch's first headers: kept until it is known to be final
+        // the next epoch's headers: kept until one of them is final by the votes of these validators, and its first one so too
         let next = light.next();
-        if (next..next + 2 * RUN).contains(&n) {
-            let same = self.heard.entry(n).or_default();
-            if same.len() < 4 && !same.iter().any(|r| r[..] == *h.raw) {
-                same.push(h.raw.to_vec());
-            }
+        self.voted_for.extend([light.last, light.justified].into_iter().filter(|p| p.0 >= next));
+        if !(next..light.judged()).contains(&n) {
+            return Ok(());
         }
-        if n >= next + 2 {
+        let same = self.heard.entry(n).or_default();
+        // (whoever may make blocks can make any number of one height: the one that was voted for finds room beside them)
+        let room = same.len() < SAME || self.voted_for.get(&n) == Some(&h.hash());
+        if !room || same.iter().any(|r| r[..] == *h.raw) {
+            return Ok(());
+        }
+        same.push(h.raw.to_vec());
+        if self.heard.last_key_value().is_some_and(|(n, _)| *n >= next + 2) {
             let run: Vec<Header> = self.heard.values().flatten().filter_map(|r| Header::read(r)).collect();
             // (of two first ones it is the one that was voted for)
             let firsts = run.iter().take_while(|h| h.number() == Some(next)).count();
@@ -231,13 +248,20 @@ impl Known {
                 let of: Vec<Header> = run.iter().enumerate().filter(|(j, _)| *j == i || *j >= firsts).filter_map(|(_, h)| Header::read(h.raw)).collect();
                 if light.take(&of).is_ok() {
                     println!("the epoch that began with block {} ({}) is final: {} validators", light.epoch.0, short(&light.epoch.1), light.newest().len());
-                    self.heard.clear();
-                    self.asked = None;
+                    self.epoch_known();
                     break;
                 }
             }
         }
         Ok(())
+    }
+
+    /// The next epoch is known: what was kept to prove it by is let go of.
+    fn epoch_known(&mut self) {
+        self.heard.clear();
+        self.voted_for.clear();
+        self.lost.clear();
+        self.asked = None;
     }
 }
 
@@ -298,6 +322,7 @@ impl Parlia {
     /// The epochs between what the light knows and block `head`, by this node (`ask`): when the last of them began (ms), if there was one.
     fn catch_up(light: &mut Light, head: u64, ask: Apart) -> Result<Option<u64>, &'static str> {
         const SILENT: &str = "it does not give the headers of the epochs since";
+        let take = |run: &[Vec<u8>], light: &mut Light| light.take(&run.iter().filter_map(|r| Header::read(r)).collect::<Vec<_>>()).is_ok();
         let mut began = None;
         while light.next() + 2 <= head {
             let (first, n) = (light.next(), ((head - 2 - light.next()) / EPOCH + 1).min(AT_ONCE));
@@ -307,14 +332,29 @@ impl Parlia {
                 return Err(SILENT);
             }
             for (e, a) in epochs.iter().zip(&after) {
-                let read = |raw: &[&Vec<u8>], light: &mut Light| light.take(&raw.iter().filter_map(|r| Header::read(r)).collect::<Vec<_>>());
-                if read(&[e, a], light).is_err() {
-                    let run = ask(light.next(), 1, RUN).ok_or(SILENT)?;
-                    read(&run.iter().collect::<Vec<_>>(), light).map_err(|_| "it gives an epoch that its validators did not vote for")?;
-                    began = run.first().and_then(|r| time(&Header::read(r)?));
-                } else {
-                    began = Header::read(e).and_then(|h| time(&h));
+                let mut run = vec![e.clone(), a.clone()];
+                if !take(&run, light) {
+                    // (the maker of a header puts no votes in it if too few came to him in time, and it may be so for a while. Any later
+                    // one will do, as long as it is these validators who vote: the header after the last block that they judge has the
+                    // votes for that one)
+                    let (first, end) = (light.next(), light.judged() + 1);
+                    run.clear();
+                    loop {
+                        let from = first + run.len() as u64;
+                        let n = RUN.min(end - from);
+                        let more = ask(from, 1, n).ok_or(SILENT)?;
+                        let all = more.len() as u64 != n || from + n == end;
+                        run.extend(more);
+                        if take(&run, light) {
+                            break;
+                        }
+                        if all {
+                            // (if the chain is not that far yet, the votes may still come: they are listened for)
+                            return if head < light.judged() { Ok(began) } else { Err(UNPROVED) };
+                        }
+                    }
                 }
+                began = run.first().and_then(|r| time(&Header::read(r)?));
             }
         }
         Ok(began)
@@ -330,10 +370,31 @@ impl Parlia {
             println!("the validators' votes for the epochs since hold ({n}): the last began with block {} ({}), with {of} validators", at.0, short(&at.1));
             // (the time in a header that is final: what a node says besides is only its word)
             (k.at, k.newest) = ((light.epoch.0, began), k.newest.max(light.last.0));
-            k.heard.clear();
+            k.epoch_known();
             k.light = Some(light);
         }
         Ok(())
+    }
+
+    /// This node (`who`) has all the headers by which the epochs since could be proved, and they do not. It may lie. But if several say so,
+    /// there was an epoch in which two thirds did not vote as long as the validators known could: who came after them is not to be known
+    /// from here. Then where to begin is looked for anew, as if this were the first time. A hash that somebody gave is not dropped for
+    /// that, on the word of strangers: it is said that another is needed.
+    fn lost(&self, who: IpAddr) {
+        let (mut begin, mut k) = (self.begin.lock().unwrap(), self.known.lock().unwrap());
+        let Some(epoch) = k.light.as_ref().map(|l| l.epoch.0) else { return };
+        if !k.lost.insert(who) || k.lost.len() != LOST {
+            return;
+        }
+        let why = format!("who the validators are now cannot be proved from block {epoch} on: {LOST} nodes have an epoch since then without the votes for it");
+        if begin.given.is_some() {
+            println!("trust: {why}. Give the hash of a later epoch's first block (--trust 0xHASH)");
+            k.why = why + ": give a later --trust";
+        } else {
+            println!("trust: {why}. Where to begin is looked for anew");
+            (begin.file, begin.said) = (None, None);
+            (k.light, k.lost) = (None, HashSet::new());
+        }
     }
 
     /// The last epoch whose validators judge already, written down if it is another.
@@ -351,7 +412,11 @@ impl Parlia {
 impl Rule for Shared {
     fn meet(&self, p: &mut Peer, head: &Block) -> Result<(), &'static str> {
         let light = self.0.light(shard_base::now_ns() / 1_000_000_000, &mut |hash| p.headers(Start::Hash(hash), 1, false, WAIT).ok()?.into_iter().next())?;
-        self.0.since(light, head.number, &mut |first, step, n| p.headers_apart(first, step, n, WAIT).ok())
+        let known = self.0.since(light, head.number, &mut |first, step, n| p.headers_apart(first, step, n, WAIT).ok());
+        if known == Err(UNPROVED) {
+            self.0.lost(p.addr.ip());
+        }
+        known
     }
 
     fn judge(&self, h: &Header, now: u64) -> Result<(), Not> {
@@ -382,12 +447,17 @@ impl Rule for Shared {
 
     fn wants(&self) -> Option<(Start, u64)> {
         let mut k = self.0.known.lock().unwrap();
-        let next = k.light.as_ref()?.next();
-        let due = k.newest >= next + 4 && k.asked.is_none_or(|t| t.elapsed() >= AGAIN);
-        due.then(|| {
-            k.asked = Some(Instant::now());
-            (Start::Number(next), RUN)
-        })
+        let (next, end) = k.light.as_ref().map(|l| (l.next(), l.judged()))?;
+        if k.newest < next + 4 || k.asked.is_some_and(|(t, _)| t.elapsed() < AGAIN) {
+            return None;
+        }
+        // (what was not heard, or is not the one that was voted for: after what was asked for last, and then from the first on again)
+        let lacks = |n: &u64| k.heard.get(n).is_none_or(|same| k.voted_for.get(n).is_some_and(|hash| !same.iter().any(|r| keccak256(r) == *hash)));
+        let newest = k.newest.min(end);
+        let after = k.asked.map_or(next, |(_, from)| from + RUN).min(newest);
+        let from = (after..newest).chain(next..after).find(lacks);
+        k.asked = Some((Instant::now(), from.unwrap_or(after)));
+        from.map(|from| (Start::Number(from), RUN.min(end - from)))
     }
 
     fn learn(&self, h: &Header) {
@@ -396,7 +466,7 @@ impl Rule for Shared {
         // (only of the next epoch's first blocks is anything to be learnt before the block itself is judged)
         let due = k.light.as_ref().is_some_and(|l| {
             let sealed = |n| l.set(n).is_ok_and(|s| sealer(h).is_ok_and(|w| s.may(&w, h).is_ok()));
-            h.number().is_some_and(|n| (l.next()..l.next() + 2 * RUN).contains(&n) && sealed(n))
+            h.number().is_some_and(|n| (l.next()..l.judged()).contains(&n) && sealed(n))
         });
         if due {
             if let Err(e) = k.hear(h, votes.as_ref()) {
@@ -438,6 +508,7 @@ impl Rule for Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shard_base::rlp;
 
     macro_rules! header {
         ($n:literal) => {
@@ -565,6 +636,207 @@ mod tests {
         let light = || r.0.light(now, &mut |_| unreachable!()).unwrap();
         let mut gaps = |first: u64, step: u64, n: u64| if first == 141_228_002 { node(141_228_001, 1, 1) } else { node(first, step, n) };
         assert_eq!((r.0.since(light(), 141_228_088, &mut gaps), light().epoch.0), (Ok(()), 141_228_000));
+    }
+
+    /// A chain of the tests' own, for what was not seen on the real one: four validators with turns of sixteen blocks, so that those of
+    /// one epoch judge the first 48 blocks of the next; and votes where a test wants them.
+    struct Own(Vec<([u8; 20], secp256k1::SecretKey, blst::min_pk::SecretKey)>);
+
+    impl Own {
+        const TURN: u64 = 16;
+
+        fn new() -> Own {
+            let one = |i: u8| {
+                let seal = secp256k1::SecretKey::from_slice(&[i; 32]).unwrap();
+                let key = seal.public_key(&secp256k1::Secp256k1::new()).serialize_uncompressed();
+                (keccak256(&key[1..])[12..].try_into().unwrap(), seal, blst::min_pk::SecretKey::key_gen(&[i; 32], &[]).unwrap())
+            };
+            let mut all: Vec<_> = (1..=4).map(one).collect();
+            // (the order in which turns go, and votes are written down)
+            all.sort_by_key(|v: &([u8; 20], _, _)| v.0);
+            Own(all)
+        }
+
+        /// Whose turn a block is.
+        fn turn(&self, number: u64) -> usize {
+            (number / Own::TURN % 4) as usize
+        }
+
+        /// A header that validator `by` sealed, with the votes of all four for a block, since another.
+        fn header(&self, number: u64, parent: [u8; 32], by: usize, votes: Option<(Point, Point)>) -> Vec<u8> {
+            let mut extra = vec![0; 32];
+            if number % EPOCH == 0 {
+                extra.push(4);
+                self.0.iter().for_each(|v| extra.extend([&v.0[..], &v.2.sk_to_pk().compress()].concat()));
+                extra.push(Own::TURN as u8);
+            }
+            if let Some((source, target)) = votes {
+                let (mut data, mut signed, mut f) = (Vec::new(), Vec::new(), Vec::new());
+                for (n, hash) in [source, target] {
+                    rlp::put_num(n, &mut data);
+                    rlp::put_bytes(&hash, &mut data);
+                }
+                rlp::put_list(&data, &mut signed);
+                let sign = |v: &([u8; 20], _, blst::min_pk::SecretKey)| v.2.sign(&keccak256(&signed), b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_", &[]);
+                let each: Vec<_> = self.0.iter().map(sign).collect();
+                let one = blst::min_pk::AggregateSignature::aggregate(&each.iter().collect::<Vec<_>>(), false).unwrap().to_signature();
+                rlp::put_num(0b1111, &mut f);
+                rlp::put_bytes(&one.compress(), &mut f);
+                f.extend(&signed);
+                rlp::put_bytes(&[], &mut f);
+                rlp::put_list(&f, &mut extra);
+            }
+            let like = read(141_227_001);
+            let list = |chain: Option<u64>, extra: &[u8]| {
+                let (mut f, mut out) = (Vec::new(), Vec::new());
+                chain.iter().for_each(|c| rlp::put_num(*c, &mut f));
+                for (i, x) in like.fields.iter().enumerate() {
+                    match i {
+                        0 => rlp::put_bytes(&parent, &mut f),
+                        2 => rlp::put_bytes(&self.0[by].0, &mut f),
+                        7 => rlp::put_num(1 + (by == self.turn(number)) as u64, &mut f),
+                        8 => rlp::put_num(number, &mut f),
+                        11 => rlp::put_num(Own::time(number), &mut f),
+                        12 => rlp::put_bytes(extra, &mut f),
+                        _ => f.extend(x.raw),
+                    }
+                }
+                rlp::put_list(&f, &mut out);
+                out
+            };
+            let seal = secp256k1::Message::from_digest(keccak256(&list(Some(56), &extra)));
+            let (id, seal) = secp256k1::Secp256k1::new().sign_ecdsa_recoverable(&seal, &self.0[by].1).serialize_compact();
+            extra.extend(seal);
+            extra.push(id.to_i32() as u8);
+            list(None, &extra)
+        }
+
+        /// Two blocks a second.
+        fn time(number: u64) -> u64 {
+            1_800_000_000 + number / 2
+        }
+
+        /// So many headers from `first` on, each by whose turn it is, with the votes for a block (since another) that `votes` says.
+        fn run(&self, first: u64, n: u64, votes: impl Fn(u64) -> Option<(u64, u64)>) -> Vec<Vec<u8>> {
+            let mut all: Vec<Vec<u8>> = Vec::new();
+            for number in first..first + n {
+                let hash = |n: u64| n.checked_sub(first).map_or([9; 32], |i| keccak256(&all[i as usize]));
+                let raw = self.header(number, hash(number - 1), self.turn(number), votes(number).map(|(s, t)| ((s, hash(s)), (t, hash(t)))));
+                all.push(raw);
+            }
+            all
+        }
+
+        /// The rule, begun from block 5000 of this chain (by the hash that is given, or else by the servers' word).
+        fn begun(&self, given: bool) -> Shared {
+            let first = self.header(5000, [1; 32], self.turn(5000), None);
+            let rule = parlia(given.then(|| keccak256(&first)));
+            rule.begin.lock().unwrap().said = Some((5000, keccak256(&first)));
+            rule.light(Own::time(5000), &mut |_| Some(first.clone())).unwrap();
+            Shared(Arc::new(rule))
+        }
+    }
+
+    /// What a node with these headers gives.
+    fn has(all: &[Vec<u8>], first: u64, step: u64, n: u64) -> Option<Vec<Vec<u8>>> {
+        let from = Header::read(&all[0]).unwrap().number().unwrap();
+        Some((0..n).map_while(|i| all.get((first + i * step - from) as usize).cloned()).collect())
+    }
+
+    fn judge(r: &Shared, raw: &[u8]) -> Result<(), Not> {
+        let h = Header::read(raw).unwrap();
+        r.judge(&h, h.time().unwrap())
+    }
+
+    fn epoch(r: &Shared) -> u64 {
+        r.0.known.lock().unwrap().light.as_ref().unwrap().epoch.0
+    }
+
+    #[test]
+    fn an_epoch_whose_first_blocks_have_no_votes_is_proved_by_the_first_that_have_them() {
+        let own = Own::new();
+        // for forty blocks nobody has two thirds; then they vote for the one before, since one long ago, and so on from there
+        let late = own.run(6000, 60, |n| match n {
+            6000..=6039 => None,
+            6040 => Some((5990, 6039)),
+            _ => Some((n - 2, n - 1)),
+        });
+        let now = Own::time(6060);
+        // a node that has them: headers in a row until they prove it
+        let r = own.begun(true);
+        let light = |r: &Shared| r.0.light(now, &mut |_| unreachable!()).unwrap();
+        let mut asked = Vec::new();
+        let mut node = |first: u64, step: u64, n: u64| {
+            asked.push((first, step, n));
+            has(&late, first, step, n)
+        };
+        assert_eq!((r.0.since(light(&r), 6059, &mut node), epoch(&r)), (Ok(()), 6000));
+        assert_eq!(asked, [(6000, 1000, 1), (6002, 1000, 1), (6000, 1, 16), (6016, 1, 16), (6032, 1, 16)]);
+        // one whose chain is not that far yet is a node like others; one that is past them all and has no votes is not
+        let r = own.begun(true);
+        assert_eq!((r.0.since(light(&r), 6030, &mut |f, s, n| has(&late[..31], f, s, n)), epoch(&r)), (Ok(()), 5000));
+        let none = own.run(6000, 60, |_| None);
+        assert_eq!(r.0.since(light(&r), 6047, &mut |f, s, n| has(&none[..48], f, s, n)), Ok(()));
+        assert_eq!((r.0.since(light(&r), 6048, &mut |f, s, n| has(&none, f, s, n)), epoch(&r)), (Err(UNPROVED), 5000));
+        // whoever hears the blocks as they come
+        for h in &late {
+            assert_eq!(judge(&r, h), Ok(()), "{:?}", Header::read(h).unwrap().number());
+            assert!(r.wants().is_none(), "nothing is missing");
+        }
+        assert_eq!((epoch(&r), r.last().map(|l| l.0)), (6000, Some(6057)));
+        // and whoever heard only the last ones asks for the others, a run at a time
+        let r = own.begun(true);
+        for h in &late[43..47] {
+            assert_eq!(judge(&r, h), Ok(()));
+        }
+        let mut from = Vec::new();
+        while epoch(&r) == 5000 {
+            let Some((Start::Number(first), n)) = r.wants() else { panic!("asked for: {from:?}") };
+            from.push(first);
+            has(&late, first, 1, n).unwrap().iter().for_each(|h| r.learn(&Header::read(h).unwrap()));
+            // (a second later)
+            r.0.known.lock().unwrap().asked.iter_mut().for_each(|a| a.0 = a.0.checked_sub(AGAIN).unwrap());
+        }
+        assert_eq!(from, [6000, 6016, 6032]);
+    }
+
+    #[test]
+    fn false_headers_in_the_place_of_an_epochs_first_one_do_not_keep_that_one_out() {
+        let (own, r) = (Own::new(), Own::new().begun(true));
+        // whoever may make blocks seals any number of them ahead of the chain, on parents that he made up
+        for i in 0..2 * SAME as u8 {
+            assert_eq!(judge(&r, &own.header(6000, [i + 50; 32], own.turn(6000) ^ 1, None)), Ok(()));
+        }
+        let real = own.run(6000, 8, |n| Some((n - 2, n - 1)));
+        for h in &real[..5] {
+            assert_eq!(judge(&r, h), Ok(()));
+        }
+        assert_eq!(epoch(&r), 5000, "there was no room for it when it came");
+        // by now its hash is known, by the votes for it: it is asked for, and kept
+        let Some((Start::Number(6000), n)) = r.wants() else { panic!() };
+        has(&real, 6000, 1, n).unwrap().iter().for_each(|h| r.learn(&Header::read(h).unwrap()));
+        assert_eq!((epoch(&r), r.0.known.lock().unwrap().heard.len()), (6000, 0));
+    }
+
+    #[test]
+    fn where_an_epoch_cannot_be_proved_it_begins_anew_and_not_on_one_nodes_word_nor_in_place_of_a_hash_that_was_given() {
+        let own = Own::new();
+        let none = own.run(6000, 60, |_| None);
+        for given in [false, true] {
+            let r = own.begun(given);
+            let known = |r: &Shared| r.0.known.lock().unwrap().light.is_some();
+            for (who, still) in [(1u8, true), (1, true), (2, true), (3, given), (4, given)] {
+                if known(&r) {
+                    r.0.lost([10, 0, 0, who].into());
+                }
+                assert_eq!(known(&r), still, "{given} {who}");
+            }
+            assert_eq!(r.say().contains("give a later --trust"), given, "{}", r.say());
+            // what the servers say by then
+            r.0.begin.lock().unwrap().said = Some((6000, keccak256(&none[0])));
+            let light = r.0.light(Own::time(6060), &mut |hash| none.iter().find(|h| keccak256(h) == hash).cloned());
+            assert_eq!(light.map(|l| l.epoch.0), Ok(if given { 5000 } else { 6000 }));
+        }
     }
 
     #[test]

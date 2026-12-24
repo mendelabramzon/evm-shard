@@ -33,11 +33,17 @@ snapshot. What differs is told here. `deploy/peers-polygon.args` and `deploy/pee
 
 A block climbs three rungs, which differ by chain. Every one of them is told (`shard_attested`, below).
 
-**What is followed** is the highest block that is named and sealed. Every slot is proved against that block's state
-root, by the Merkle proofs of `snap/1` when a contract is taken and by the trie's nodes, each by its hash, from then on.
-So a wrong value can come only with a wrong block. A block with another one than the final one among its forebears is
-never followed. If the block that is held turns out to be such a one, because a newer block became final, the highest
-block that is built on the final one is gone to, be it higher or lower: a walk goes from any state to any other.
+**What is followed** is the highest block that is named, sealed, and built on the last final one: every header between
+the two was heard, and each names the one before it by its hash. Every slot is proved against that block's state root,
+by the Merkle proofs of `snap/1` when a contract is taken and by the trie's nodes, each by its hash, from then on. So a
+wrong value can come only with a wrong block.
+
+A seal alone is not enough: whoever may make blocks can seal any number of them on parents that he made up, and it costs
+him nothing. So a header that is missing between is asked for by its hash. Only if no block that is built on the final one
+was heard of for a while (30 seconds on Polygon, 10 on BNB Smart Chain) is one followed whose way down is not known. The
+block that is held is left if the final one turns out not to be among its forebears, because a newer block became final;
+or if nobody gives what it is built on while others come that are linked. Then the highest block that is built on the
+final one is gone to, be it higher or lower: a walk goes from any state to any other.
 
 Whoever acts on a value decides which rung it needs, as with any node's head: the door serves the newest at once.
 
@@ -94,7 +100,7 @@ Everything stands in the headers that the chain's own nodes hand round.
 
 | | says | when (median) | what it is worth |
 |---|---|---|---|
-| **sealed** | the validator whose turn it is signed the header; or another of them, who says that he stands in | known 0.14 s after its time | that one validator's word. Two blocks of his at one height cost him 200 BNB and his place for 30 days, if somebody shows them to the chain within a day. A block that the others do not take earns him nothing |
+| **sealed** | the validator whose turn it is signed the header; or another of them, who says that he stands in | known 0.14 s after its time | that one validator's word. Two blocks of his at one height *on the same parent* cost him 200 BNB and his place for 30 days, if somebody shows them to the chain within a day. That binds the one whose turn it is. Blocks on different parents cost him nothing, and one that the others do not take earns him nothing |
 | **justified** | the next header has the votes of two thirds of the validators for this one | 0.45 s later | at least 14 of 21 have run it and voted for it |
 | **final** | the block after it is justified too | 0.9 s later | what the chain calls final: its nodes never go back behind it. But a false vote costs nothing today: the chain has a rule for it, and it is switched off (`enableMaliciousVoteSlash` of the contract `0x..1001`, read on 2026-12-24) |
 
@@ -107,16 +113,26 @@ What is held on trust:
    shows it. Without the flag five public JSON-RPCs, each of another house, are asked for that hash, and at least three
    have to say it, and none another; the log and `trusted_by` at the door say so. The header itself is given by a peer.
 2. **Fourteen of the twenty-one validators.** Nothing is seen here of who is behind them.
-3. **The one validator** whose block it is, until the next block comes with the votes for it. It can be any of the
+3. **The one validator** whose block it is, until the next one is final, about a second later. It can be any of the
    twenty-one: one who stands in for another is to wait a while, and not to have sealed just before. The chain's nodes see
-   to that before they vote; here it is not looked at.
-4. **This machine's clock.** A header that is older than a day is not gone on from: for so long the chain takes a proof
-   that somebody sealed twice. After that a validator who left could sign another history at no cost. A block whose time
-   is more than ten seconds ahead of the clock waits.
+   to that before they vote; here it is not looked at. So one of them, with a node of his own, could seal a few blocks in a
+   row on the last final one. If they are higher than the chain's own they are followed, until the next block is final and
+   they are not built on it. He could begin again on that one. What must not be his alone to say is to be read of a block
+   that is final.
+4. **This machine's clock.** A header that is older than a day is not gone on from. For so long the chain takes a proof
+   that somebody sealed two blocks on one parent. That covers little: of a second history that fourteen of them signed
+   it would be the first block alone. But the older a header is, the more of those whom it names have left the chain and
+   have nothing to lose there. A block whose time is more than ten seconds ahead of the clock waits.
 
 `--trust-file FILE` keeps the last epoch whose validators judge already. A restart within a day goes on from there and
 asks nobody whom to trust: any node gives the headers of the epochs since. If `--trust` is given too, the file counts
 only if it began with that very block. If nothing was final for a day (the machine slept), the beginning is looked for anew.
+
+As a rule it is the third header of an epoch that has the votes by which the first is final, and the validators in it
+known. Later votes do as well, as long as it is the validators of the epoch before who give them: for its first 88 blocks.
+If none of those became final (forty seconds; not seen), nobody could prove from the old validators who the new ones are.
+Then the beginning is looked for anew, by the public JSON-RPCs' word, once three nodes have shown headers without the votes.
+A hash given with `--trust` is not dropped for that: the log and `validators.trouble` say that a later one is needed.
 
 The votes also go round by themselves, before the next block has them (`bsc/1`). They are not listened to: to offer that
 protocol moves the numbers of all other messages, for a rung that comes 0.45 seconds later anyway.
@@ -143,14 +159,16 @@ this side in.
 **Both:**
 
 * **The nodes that it followed before** (`--peers`, `--remember`) come first. A node is written there once a block that it
-  named is held: that it lets this side in is no sign that it is of this chain.
+  named is final (or held, as long as none is known to be final): that it lets this side in is no sign that it is of this
+  chain.
 * While a session is looked for the discovery is walked again every half hour, and every node of it may be knocked at anew.
 * A node is taken only if it is at the current fork, serves `snap/1`, gives the header of its own head, and that head is
-  less than a minute old: some that answer are months behind. One that was full is knocked at again after 45 seconds; a
-  node that sees the same address sooner than that closes without a word.
-* A session is ended whose node is a minute behind the block that is held; all of them are, for others, if none named a
-  block to follow for a minute (half of one if there is known to be a newer final block). One that is silent altogether is
-  asked for a sign of life after 25 seconds, and ended if none comes.
+  less than a minute old on Polygon, 20 seconds on BNB Smart Chain: some that answer are months behind. One that was full is
+  knocked at again after 45 seconds; a node that sees the same address sooner than that closes without a word. If several
+  let this side in at the same moment one is taken; the others are kept for five seconds, in case another is wanted, and left.
+* A session is ended whose node is so far (a minute, 20 seconds) behind the final block. All of them are, for others, if
+  none named a block to follow for as long, or for half as long if there is known to be a newer final block. One that is
+  silent altogether is asked for a sign of life after 25 seconds, and ended if none comes.
 
 After the chain's next fork the id has to be told until it is written into `crates/cli/src/chains.rs`: `--fork-id
 0x........`. If a fork changes what a header holds, or how it is voted for, the program has to be changed too: on BNB Smart
@@ -162,18 +180,20 @@ Every session listens. A node sends a new block whole to a few of its peers befo
 hash to the rest once it has. All sessions write on one board: which block, named by whom, since when. The first two who
 name one are asked for its header; if it does not come within a quarter of a second, the next who named it.
 
-A block is followed once `--named` sessions named it and its seal is that of somebody who may make it. One after the other
-as long as the node is no more than two behind; further behind it goes on to the newest at once. The chain may turn at any
-time: a higher block on another branch is followed as any other. A block whose number the chain cannot have come to since
-the last final one is not followed, whoever sealed it.
+A block is followed once `--named` sessions named it, its seal is that of somebody who may make it, and it is linked to the
+last final one. One after the other as long as the node is no more than two behind; further behind it goes on to the newest
+at once. The chain may turn at any time: a higher block on another branch of the final one's is followed as any other. A
+block whose number the chain cannot have come to since the last final one is not followed, whoever sealed it.
 
 `--named` is 2 on Polygon, where the seal is all that a block brings with it. On BNB Smart Chain it is 1: a block there has
 the votes of two thirds of the validators for the one before it. A block is refused there that was sealed by nobody of its
 epoch's validators, or that has votes which are not theirs.
 
-What a session may take of the board is its share: 64 blocks that do not stand (yet), whoever else named them, each kept
-for a minute at the most. Who names more than that again and again is let go. So whoever names blocks that are none
-fills no memory, and two of them together keep no others' blocks out.
+What a session may take of the board is its share: 64 blocks that do not stand (yet) or are not linked to the final one,
+whoever else named them, each kept for a minute at the most (18 seconds on BNB Smart Chain). Who names more than that again
+and again is let go. So is who sends a header longer than 16 KB: a message has room for one of 16 MB, and the longest real
+ones are of 2.3 KB (BNB Smart Chain's, of an epoch's first block). So whoever names blocks that are none fills no memory,
+and two of them together keep no others' blocks out.
 
 ## Taking and following at this pace
 
@@ -187,12 +207,17 @@ fills no memory, and two of them together keep no others' blocks out.
   nothing else, since a node counts only by the hash that its parent has for it. A block that changes nothing here is
   one round trip, at times two; one that changes a pool is two if all was guessed (half of them). What was not guessed
   is looked for two levels at a time, each node that is needed with those held below it: four round trips, seldom more.
+* **Whom to ask.** Each question goes to the two nearest sessions, and the first answer counts. A node may be some
+  seconds behind the chain, and stay so: what the two nearest have nothing of is asked of all sessions, for as long as it
+  is this block that is walked to.
 * **Falling behind.** With nodes far away a block can take longer than the next one takes to come, on BNB Smart Chain
   above all. Then one or several are passed over, and one walk brings the changes of all: with the nearest node 163 ms away
   that was one block in fifty, and what was held was never much older than a second.
 * **Starting again.** The snapshot, and the ring behind it, are gone on from: what changed since is walked to. If three
-  blocks in a row could not be walked to, the contracts that changed are taken whole. A snapshot older than 50,000
-  blocks (21 hours on Polygon, 6 on BNB Smart Chain) is not gone on from: everything is taken anew, which takes seconds.
+  blocks in a row could not be walked to though nodes answered, the contracts that changed are taken whole. (That take stays
+  at one block's state, unlike the first one: what does not come while the nodes have it is dropped, and the next blocks
+  are walked to again.) A snapshot older than 50,000 blocks (21 hours on Polygon, 6 on BNB Smart Chain) is not gone on
+  from: everything is taken anew, which takes seconds.
 
 ## At the door and in the status
 
@@ -320,13 +345,13 @@ Live on 2026-12-24, on the same machine. A block's time is the one in its header
 * **Only what is held.** The door answers for the contracts held, as on Ethereum (`docs/interface.md`). How these chains
   run a transaction (their own forks and contracts) was not looked at: a call run here would be run by Ethereum's rules.
 * **Two sessions may be one party.** Nodes cost nothing. That matters little: what they name must be sealed by whoever may
-  make it. What they could do together is to show a block that was sealed and that the network did not take, or to keep a
-  new one back. On Polygon the first ends with the next milestone; the second needs all sessions but one (with `--named 2`
-  a block is followed as soon as two honest ones name it), and ends when Heimdall's final block is half a minute above
-  the held one. On BNB Smart Chain one honest session is enough against both: the chain's own block after it shows which one
-  the validators voted for. If all sessions are one party's, which block is the newest is that party's to say, within
-  what the validators sealed; a minute without a new block and they are left for others.
-  `--named 3 --sessions 8` makes it harder on either.
+  make it, and built on the last final block. What they could do together is to show a block that was sealed and that the
+  network did not take, or to keep a new one back. On Polygon the first ends with the next milestone; the second needs all
+  sessions but one (with `--named 2` a block is followed as soon as two honest ones name it), and ends when half a minute
+  went by without a block to follow, though Heimdall has a newer final one. On BNB Smart Chain one honest session is enough
+  against both: the chain's own blocks after it show which one the validators voted for. If all sessions are one party's,
+  which block is the newest is that party's to say, within what the validators sealed; a minute without a new block (20
+  seconds on BNB Smart Chain) and they are left for others. `--named 3 --sessions 8` makes it harder on either.
 * **A sealed block is not run here.** Whether its transactions were run rightly is its maker's word until two thirds of the
   stake (Polygon) or of the validators (BNB Smart Chain) have voted for it.
 * **Getting in.** The first session came 1 to 9 seconds after the first knock in ten starts on Polygon, but that is luck:
