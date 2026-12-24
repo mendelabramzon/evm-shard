@@ -392,9 +392,9 @@ chains' own registry names as the last that held.
 
 | | of Ethereum's side: the first look, each one after | of the chain's |
 |---|---|---|
-| Arbitrum One | 22 calls with 571 KB, 2 with 32 KB | 3 with 8 KB, 1 with 6 KB |
-| Robinhood | 28 with 942 KB, 2 with 28 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
-| Base | 8 with 54 KB, 4 with 20 KB | 9 with 34 KB (three steps), 1 with 6 KB |
+| Arbitrum One | 22 or 23 calls with 510 to 570 KB, 2 with 30 to 32 KB | 3 with 8 KB, 1 with 6 KB |
+| Robinhood | 28 or 29 with 0.9 to 1 MB, 2 with 28 to 30 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
+| Base | 8 with 48 to 54 KB, 4 to 6 with 20 to 28 KB | 8 or 9 with 28 to 34 KB (three steps), 1 or 2 with 6 to 8 KB |
 | World Chain, Unichain | 8 with 44 to 46 KB | 3 with 8 to 17 KB |
 | Ink | 8 with 49 KB | 11 with 82 KB (five steps) |
 
@@ -410,7 +410,7 @@ that lacked something is made again after a minute, five times at the most, and 
 * **Old events**: the last confirmed assertion is a week old, and most who are asked for nothing give no events of that
   time. Where none of those that are asked does, or none in time, the newest is told all the same; `disputed` and what
   links the confirmed one stay `null`, `lacks` says what each of them answered, and they are asked again at the next two
-  looks and then every ten minutes. (One of two starts on Arbitrum One met that.)
+  looks and then every ten minutes. (One of three starts on Arbitrum One met that.)
 * **On Base** a claim's block is 50 to 100 minutes old and the chain remembers 27. Its own JSON-RPC proves a state of 27
   minutes ago, if the block is named by its number, and none of 33: that is two steps, 54 minutes, and seldom enough. So
   after a start the link takes another JSON-RPC, one that has older states (`--far https://base.drpc.org` did on
