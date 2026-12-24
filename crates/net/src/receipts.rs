@@ -220,7 +220,7 @@ mod tests {
             assert!(read(&all[..cut]).is_none_or(|r| r.len() < 3), "cut at {cut}");
         }
         assert!(read(&list(&[1, 1, 1])).is_none() && read(&[0x05]).is_none());
-        assert_eq!((count(&all), count(&[]), count(&all[1..])), (Some(3), Some(0), None));
+        assert_eq!((count(&all), count(&[]), count(&all[..all.len() - 1])), (Some(3), Some(0), None));
     }
 
     #[test]
