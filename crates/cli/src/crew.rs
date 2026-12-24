@@ -99,7 +99,7 @@ const FAR_LAST: Duration = Duration::from_secs(3600);
 
 /// Why a session is let go for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Slow {
+enum Why {
     /// It is far slower than the fastest.
     Beside,
     /// Even the fastest is far, and this is the slowest. The nodes near by are few and mostly full, so the first that let a
@@ -109,13 +109,13 @@ enum Slow {
 }
 
 /// Which of these sessions (round trip in ms, age) is let go now, if one is, and why.
-fn too_slow(of: &[(f64, Duration)]) -> Option<(usize, Slow)> {
+fn too_slow(of: &[(f64, Duration)]) -> Option<(usize, Why)> {
     let fastest = of.iter().map(|x| x.0).fold(f64::MAX, f64::min);
     let (i, slow) = of.iter().enumerate().filter(|(_, x)| x.1 >= CULL_YOUNG).max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
     match slow.0 {
         _ if of.len() < 2 => None,
-        ms if ms > (CULL_TIMES * fastest).max(CULL_FLOOR) => Some((i, Slow::Beside)),
-        _ if fastest > CULL_FLOOR => Some((i, Slow::Far)),
+        ms if ms > (CULL_TIMES * fastest).max(CULL_FLOOR) => Some((i, Why::Beside)),
+        _ if fastest > CULL_FLOOR => Some((i, Why::Far)),
         _ => None,
     }
 }
@@ -245,7 +245,7 @@ impl<S: Session> Crew<S> {
                         }
                         let of: Vec<(f64, Duration)> = measured.iter().map(|(x, r)| (*r, x.since.elapsed())).collect();
                         if let Some((i, why)) = too_slow(&of) {
-                            if why == Slow::Beside || far.spent(culled_at) {
+                            if why == Why::Beside || far.spent(culled_at) {
                                 measured[i].0.retire.store(true, Relaxed);
                                 keeper.culled.fetch_add(1, Relaxed);
                             }
@@ -417,14 +417,14 @@ mod tests {
     fn the_slowest_session_is_let_go_beside_a_far_faster_one_and_where_all_are_far() {
         let (old, young) = (CULL_YOUNG, CULL_YOUNG / 2);
         // one is near: those that are far slower go; never one that has just come
-        assert_eq!(too_slow(&[(15.0, old), (269.0, old), (753.0, old)]), Some((2, Slow::Beside)));
-        assert_eq!(too_slow(&[(15.0, old), (269.0, old), (753.0, young)]), Some((1, Slow::Beside)));
+        assert_eq!(too_slow(&[(15.0, old), (269.0, old), (753.0, old)]), Some((2, Why::Beside)));
+        assert_eq!(too_slow(&[(15.0, old), (269.0, old), (753.0, young)]), Some((1, Why::Beside)));
         for none in [vec![], vec![(753.0, old)], vec![(15.0, old), (753.0, young)], vec![(15.0, old), (140.0, old)], vec![(100.0, old), (160.0, old), (290.0, old)]] {
             assert_eq!(too_slow(&none), None, "{none:?}");
         }
         // all are far, and none far slower than the fastest: the slowest makes room
-        assert_eq!(too_slow(&[(269.0, old), (288.0, old), (753.0, old)]), Some((2, Slow::Far)));
-        assert_eq!(too_slow(&[(269.0, young), (288.0, old), (753.0, young)]), Some((1, Slow::Far)));
+        assert_eq!(too_slow(&[(269.0, old), (288.0, old), (753.0, old)]), Some((2, Why::Far)));
+        assert_eq!(too_slow(&[(269.0, young), (288.0, old), (753.0, young)]), Some((1, Why::Far)));
     }
 
     #[test]
