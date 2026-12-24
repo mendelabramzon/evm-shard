@@ -290,18 +290,19 @@ anybody disputes it, and how long ago the last look was over that found out all 
 ## As a service
 
 `deploy/evm-shard-part@.service` is one unit for all rollups, an instance a chain: `evm-shard-part@arbitrum`,
-`evm-shard-part@robinhood`.
+`evm-shard-part@robinhood`, `evm-shard-part@base`.
 
 ```sh
-tools/box.sh part-unit arbitrum robinhood     # the unit, deploy/part-NAME.args, the lists of data/; enabled, not started
-tools/box.sh svc start arbitrum               # (or stop, restart)
-tools/box.sh status                           # what each says of itself
+tools/box.sh part-unit arbitrum robinhood base     # the unit, deploy/part-NAME.args, the lists of data/; enabled, not started
+tools/box.sh svc start arbitrum                    # (or stop, restart)
+tools/box.sh status                                # what each says of itself
 ```
 
 | instance | door | ring and status, in `/dev/shm/evm-shard-part/` |
 |---|---|---|
 | `arbitrum` | 127.0.0.1:8557 | `arbitrum.ring`, `arbitrum.status` |
 | `robinhood` | 127.0.0.1:8558 | `robinhood.ring`, `robinhood.status` |
+| `base` | 127.0.0.1:8559 | `base.ring`, `base.status` |
 
 * **An address with a key in it** (a paid JSON-RPC) does not go into `deploy/`: it goes into
   `/etc/evm-shard/private/part-NAME.args` on the machine, as `--far https://...`, beside the free ones. Only root and the
