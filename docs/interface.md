@@ -186,8 +186,9 @@ what becomes of them. Without it these methods are refused as any that the door 
 |---|---|
 | `-32602` | it is no transaction that could be sent from here: not signed for this chain, of a kind that is not passed on, too large, or it does not read |
 | `-32000` | the rules or its sender's account speak against it, in geth's words where geth has some; `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). Or every builder refused it and there is no session |
+| `-32002` | no block is held whole yet |
 | `-32006` | there is no session with a node at this moment: it has not gone |
-| `-32007` | nobody said that he has it, and it may be out all the same: it is followed, `shard_tx` tells. The same may be sent again; do not sign another with its number before that |
+| `-32007` | nobody said that he has it, and it may be out all the same: it is followed, and `shard_tx` tells. The same may be sent again; its number counts as used until then |
 | `-32010` | **ask again**: as many are out as may be (above), or his account is not to be had with a proof at this moment |
 
 **What it does not do.** What goes to nodes is public: whoever listens sees it before a block has it, and can act on it. `--send-to` does
@@ -212,12 +213,15 @@ one from here is in a block of mainnet; nor has a builder been asked.
   of today and by Amsterdam's -- of every kind, with one unit of gas less than needed and with just enough, one byte too long, one wei
   too poor -- were put to this door and to geth's: 115 were taken by both and 155 refused by both. Six more this door refuses and
   geth keeps for later: a number too high, a fee below the next block's.
-* There, in each of 24 tries, the geth that was kept silent told of the transaction: after some 20 ms in the median, 0.6 s at the most.
-  Each transaction was found in the block and at the place where geth says it is; 63 of 63 senders sent at once were answered
-  within 0.4 s, and were in the next block. The same after the chain left the block, and across the fork.
+* There, 1,600 transactions of 40 senders were sent in 46 seconds, 64 out at a time. The geth that was kept silent told of every one
+  of them, after 51 ms in the median (90%: 463; the last after 0.8 s). Every one was found in the block and at the place where geth
+  says it is. No session ended, and the 31 blocks meanwhile were followed no slower than those before.
+* There too: one that pays more in the place of another, a number used by a transaction sent elsewhere or by an authorization, a
+  block that the chain left and the one that had the transaction then, 25 blocks without it, and the fork with transactions out:
+  one whose gas is enough by the rules of today and not by the next is told so with the first block after it.
 * On mainnet and Hoodi 351 transactions that had long been in final blocks were put to the door: each was refused for the reason that
-  is true, nearly all with "nonce too low", which is said after all else but the price has been looked at. The numbers and balances
-  it proved of 80 of their senders were those of a public JSON-RPC at the same block.
+  is true. 331 with "nonce too low", which is said after the transaction itself has been looked at; ten for their blobs, ten because
+  they offer no tip. The numbers and balances it proved of 80 of their senders were those of a public JSON-RPC at the same block.
 * The look at a transaction took 18 ms in the median on mainnet for a sender nobody had asked for before (90%: 152), and 1 ms for
   one that was: ask for the sender's `pending` number first, as whoever signs has to.
 
