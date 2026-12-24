@@ -1791,7 +1791,7 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
             let read: Vec<(&Contract, [u8; 32])> = g.contracts.iter().zip(proved).map(|(w, acct)| (&w.c, acct.storage_root)).collect();
             heal::plan_with(
                 &mut |sets, hashes| match ahead.as_mut() {
-                    Some(x) => x.storage(sets, hashes, &mut |sets, want| guess::ask(crew, root, sets, want)),
+                    Some(x) => x.storage(sets, hashes, &read, &mut |sets, want| guess::ask(crew, root, sets, want)),
                     None => nodes(crew, root, sets, hashes),
                 },
                 &read,
