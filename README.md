@@ -270,6 +270,8 @@ hears already:
   a signature.
 * OP Stack chains (Base, Ink), Arbitrum, Robinhood: the sequencer's signature on each block, before anything is taken:
   `evm-shard part` -- and with `--attested` that the key is the chain's, proved from a block Ethereum's validators signed.
+  With `--ladder` it also tells which of the chain's blocks are asserted on Ethereum and which confirmed, and whether
+  they are in the chain that is signed.
 * Polygon: `run --network 137` (`docs/peers-only.md`). No block is followed that the producer whose turn it is did not
   sign; which blocks are final is proved from Heimdall, its second chain, and said at `shard_attested`.
 * BSC: `run --network 56` (the same document). No block is followed that none of the 21 validators sealed; which are final is

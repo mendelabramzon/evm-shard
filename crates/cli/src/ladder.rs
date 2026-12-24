@@ -301,9 +301,10 @@ struct Down {
     first: usize,
     /// How many blocks back the chain has their hashes.
     keeps: u64,
-    /// That signed block, and the hashes of others that are proved to come before it.
+    /// That signed block, and the hashes of others that come before it, each with what that is known by. (What is asserted today is
+    /// confirmed in some days: then it is known already.)
     at: Option<Head>,
-    known: BTreeMap<u64, Word>,
+    known: BTreeMap<u64, (Word, Link)>,
     headers: VecDeque<Head>,
     /// Why no step below the first was to be had in this look.
     vain: Option<String>,
@@ -379,14 +380,13 @@ impl Down {
         if number >= at {
             return Ok((number == at).then_some((hash, Link::History)));
         }
-        if let Some(h) = self.known.get(&number) {
-            return Ok(Some((*h, Link::History)));
+        if let Some(known) = self.known.get(&number) {
+            return Ok(Some(*known));
         }
         let far = (at - number).div_ceil(self.keeps);
-        if far > 1 {
-            if let Some(h) = heads.was(number) {
-                return Ok(Some((h, Link::Heard)));
-            }
+        if let Some(h) = heads.was(number).filter(|_| far > 1) {
+            self.know(number, h, Link::Heard);
+            return Ok(Some((h, Link::Heard)));
         }
         if far > steps {
             return Ok(None);
@@ -401,14 +401,18 @@ impl Down {
                     self.vain = Some(e.clone());
                 }
             })?;
-            self.known.insert(next, h);
-            while self.known.len() > KNOWN {
-                self.known.pop_first();
-            }
+            self.know(next, h, Link::History);
             if next == number {
                 return Ok(Some((h, Link::History)));
             }
             (at, hash, head) = (next, h, None);
+        }
+    }
+
+    fn know(&mut self, number: u64, hash: Word, by: Link) {
+        self.known.insert(number, (hash, by));
+        while self.known.len() > KNOWN {
+            self.known.pop_first();
         }
     }
 }
@@ -582,7 +586,15 @@ impl Climb {
             };
             got.unwrap_or_else(|e| self.lack(e));
         }
-        // what was made since stands on the newest, and in which block the rollup itself says
+        loop {
+            let new: Vec<Word> = self.way.iter().filter(|s| s.looked == 0).take(AT_ONCE).map(|s| s.it.hash).collect();
+            if new.is_empty() {
+                break;
+            }
+            self.see(rollup, eth, &new)?;
+            std::thread::sleep(PAUSE);
+        }
+        // what was made since, or left out by who told of the others, stands on the newest: in which block the rollup itself says
         for _ in 0..NEWS {
             let Some(Step { it, kept, .. }) = self.way.back().cloned() else { break };
             let on = |a: &Assertion| a.parent == it.hash;
@@ -594,14 +606,6 @@ impl Climb {
             let hash = it.hash;
             self.way.push_back(Step::new(made, it));
             self.see(rollup, eth, &[hash])?;
-        }
-        loop {
-            let new: Vec<Word> = self.way.iter().filter(|s| s.looked == 0).take(AT_ONCE).map(|s| s.it.hash).collect();
-            if new.is_empty() {
-                break;
-            }
-            self.see(rollup, eth, &new)?;
-            std::thread::sleep(PAUSE);
         }
         self.told_of(eth)
     }
@@ -676,20 +680,27 @@ impl Climb {
     /// one out is found out.
     fn fill(&mut self, rollup: Address, eth: &Head) -> Result<(), String> {
         let (last, lowest) = self.confirmed.as_ref().map_or(([0; 32], eth.block.number), |c| (c.it.hash, c.kept.made));
-        let mut to = eth.block.number;
+        let (mut to, mut dead) = (eth.block.number, BTreeSet::new());
         while !self.whole() {
             let on = self.way.front().map(|s| s.it.parent);
             if let Some(hash) = on {
                 to = self.see(rollup, eth, &[hash])?.1[0].made;
+                if to < lowest {
+                    // their branch was given up when the confirmed one was confirmed: another is looked for, from the newest on
+                    dead.extend(self.way.drain(..).map(|s| s.it.hash));
+                    to = eth.block.number;
+                    continue;
+                }
             }
             let from = (to + 1).saturating_sub(self.piece).max(lowest);
             let some = match on {
-                Some(hash) => self.ethereum.made(&rollup, (from.min(to), to), Some(&|a| a.hash == hash))?,
+                Some(hash) => self.ethereum.made(&rollup, (from, to), Some(&|a| a.hash == hash))?,
                 None => self.ethereum.made(&rollup, (from, to), None)?,
             };
             if on.is_none() {
-                let under: BTreeSet<Word> = some.iter().map(|a| a.1.parent).collect();
-                let end = self.choose(some.iter().filter(|a| !under.contains(&a.1.hash) && a.1.hash != last).cloned().collect());
+                let alive = || some.iter().filter(|a| a.1.hash != last && !dead.contains(&a.1.hash));
+                let under: BTreeSet<Word> = alive().map(|a| a.1.parent).collect();
+                let end = self.choose(alive().filter(|a| !under.contains(&a.1.hash)).cloned().collect());
                 if end.is_none() && from == lowest {
                     return Err("nobody tells of an assertion that stands on the confirmed one".into());
                 }
@@ -1101,11 +1112,25 @@ mod tests {
         assert!(!r.climb.look());
         assert_eq!(r.rungs(), (Some((None, None, Some(false))), Some((Some(101), None))));
         assert!(r.told().asserted.unwrap().hash == [7; 32] && r.lacks().contains("nobody who was asked has the block 0x0707"), "{}", r.lacks());
+        // the last two that were made stand on what was given up when another was confirmed: they are not followed down for ever, and
+        // the newest that stands on the confirmed one is found, even where nobody tells anything of the chain
+        let mut r = Rig::new(Contracts::Rollup(ROLLUP), &[]);
+        let all = r.asserted();
+        let beside = r.asserts(all[0], [7; 32], SENT);
+        r.asserts(beside, [8; 32], SENT);
+        r.confirms(all[1]);
+        r.chain.lock().unwrap().too_often = true;
+        assert!(!r.climb.look() && r.rungs() == (None, None) && r.lacks().contains("the header of block"), "{}", r.lacks());
+        assert_eq!(r.climb.way.iter().map(|s| s.it.hash).collect::<Vec<_>>(), all[2..]);
+        r.chain.lock().unwrap().too_often = false;
+        assert!(r.climb.look(), "{}", r.lacks());
+        assert_eq!(r.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(105), BY))));
     }
 
     #[test]
     fn events_are_taken_from_whoever_has_them_and_only_what_the_rollup_keeps_counts() {
-        // the first gives none of the older ones, the second says that there are none, the third leaves one out, the fourth has all
+        // the first gives none of the older ones, the second says that there are none, the third leaves out one between and the newest,
+        // the fourth has all
         let (empty, some, whole) = (Shared::default(), Shared::default(), Shared::default());
         let events = [&empty, &some, &whole].map(|c| serve(c.clone()));
         let mut r = Rig::new(Contracts::Rollup(ROLLUP), &events);
@@ -1113,7 +1138,7 @@ mod tests {
         let logs = r.ethereum.lock().unwrap().logs.clone();
         r.ethereum.lock().unwrap().since = 104;
         whole.lock().unwrap().logs = logs.clone();
-        some.lock().unwrap().logs = logs.iter().filter(|l| l.2[1] != all[1]).cloned().collect();
+        some.lock().unwrap().logs = logs.iter().filter(|l| ![all[1], all[3]].contains(&l.2[1])).cloned().collect();
         assert!(r.climb.look(), "{}", r.lacks());
         assert_eq!(r.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(101), BY))));
         assert_eq!(r.climb.way.iter().map(|s| s.it.hash).collect::<Vec<_>>(), all[1..]);
@@ -1229,8 +1254,21 @@ mod tests {
         // but its maker's signature on it was heard: that is told as what it is
         heads.remember(100);
         heads.say(said(111, r.block(111), Some(r.block(110))));
-        assert_eq!(r.climb.down.find(&heads, 110, 9), Ok(Some((r.block(110), Link::Heard))));
+        let heard = Ok(Some((r.block(110), Link::Heard)));
+        assert_eq!(r.climb.down.find(&heads, 110, 9), heard);
         assert!(r.climb.down.find(&heads, 109, 9).is_err());
+        // (and stays known, when that was long ago, for as long as the chain goes on from there)
+        heads.remember(1);
+        heads.say(said(112, r.block(112), None));
+        assert!(heads.was(110).is_none() && r.climb.down.find(&heads, 110, 0) == heard);
+        r.chain.lock().unwrap().newest_only = false;
+        grow(&r.chain, 1);
+        at(&mut r);
+        assert_eq!(r.climb.down.find(&heads, 110, 0), heard);
+        // more blocks than the chain remembers went by between two looks: nothing says that it is the same chain still
+        grow(&r.chain, KEEPS as usize + 1);
+        at(&mut r);
+        assert_eq!(r.climb.down.find(&heads, 110, 0), Ok(None));
     }
 
     /// The code of a game of this type for this claim: `more` is what it has beside it.
