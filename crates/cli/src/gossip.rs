@@ -133,7 +133,7 @@ const FEW: usize = 3;
 /// How soon the same address is dialled again while nobody brings blocks.
 const HURRY: Duration = Duration::from_secs(30);
 /// A session that lasted longer than this was one.
-const KEPT: Duration = Duration::from_secs(120);
+pub const KEPT: Duration = Duration::from_secs(120);
 
 pub fn chain_of(id_or_name: &str) -> Option<Chain> {
     CHAINS.iter().find(|c| c.name == id_or_name || c.id.to_string() == id_or_name).cloned()
@@ -789,11 +789,7 @@ fn be_called(net: &Arc<Net>, l: TcpListener, key: secp256k1::SecretKey, topics: 
         let me = Me { tick: TICK, ..Me::op(&key, "listener", &topics, MAX_CALLED, NO_NEWS) };
         let (t, mut ear) = (Instant::now(), Ear::new(&net, true));
         let end = peer::serve(s, &me, None, &mut ear, &mut |k| place.is(k));
-        place.call = match end {
-            _ if ear.brings && t.elapsed() > KEPT => Call::Held,
-            End::Idle if net.quiet() => Call::Blameless,
-            _ => Call::Nothing,
-        };
+        place.call = Call::of(&end, t.elapsed(), ear.brings, net.quiet());
         net.ended(format!("called: {end:?}"));
     })
 }

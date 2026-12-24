@@ -178,8 +178,10 @@ pub enum End {
 }
 
 fn io_end(e: io::Error) -> End {
-    // (what this side has to say of it, where it does; else the kind: there are few of both, and they are counted by name)
-    End::Io(e.get_ref().map_or_else(|| e.kind().to_string(), |own| own.to_string()))
+    // (what this side has to say of it, where it does; else the kind: there are few of both, and they are counted by name. That it
+    // "would block" is how a socket says that its time is up)
+    let kind = if e.kind() == io::ErrorKind::WouldBlock { io::ErrorKind::TimedOut } else { e.kind() };
+    End::Io(e.get_ref().map_or_else(|| kind.to_string(), |own| own.to_string()))
 }
 
 const ACCEPT: [&str; 5] = ["/meshsub/1.1.0", "/meshsub/1.0.0", "/meshsub/1.2.0", "/ipfs/id/1.0.0", "/ipfs/ping/1.0.0"];

@@ -16,6 +16,8 @@ pub const LAST: usize = 120;
 const PHASE: usize = 30;
 /// Where so little of the time between two blocks is left beside a round, no moment is better than another.
 const LITTLE: f64 = 0.1;
+/// So many ms after a block should have been heard nobody brings them, it seems.
+const SILENT: f64 = 1000.0;
 
 /// When the blocks come here.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +42,12 @@ impl Rhythm {
         let apart = middle(steps.map(|(b, a)| (b.1 as f64 - a.1 as f64) / (b.0 - a.0) as f64).collect()).filter(|x| *x > 0.0)?;
         let off = middle(last.iter().take(PHASE).map(|(n, t)| (*t as f64 - heard as f64) + number.saturating_sub(*n) as f64 * apart).collect())?;
         Some(Rhythm { number, at: heard as f64 + off, apart })
+    }
+
+    /// Whether the next block should have been heard long since. Then a newest block is not to be asked for: it is one of those
+    /// that nobody told of, and what is proved of it could be held to nothing.
+    pub fn silent(&self, now: u64) -> bool {
+        self.age(self.number + 1, now) > SILENT
     }
 
     /// How long before `now` this block came, in ms (less than 0: it comes after it).
@@ -177,6 +185,8 @@ mod tests {
         assert_eq!([31.0, 700.0, 1700.0, 1890.0].map(|age| wait(&b, age, 2000.0)), [0.0; 4]);
         assert!((1.0..100.0).contains(&wait(&b, 1990.0, 2000.0)));
         assert_eq!([0.0, 50.0, 99.0].map(|age| wait(&b, age, 105.0)), [0.0; 3], "too little is left of the time");
+        // and a block that does not come for a second is not waited for by asking for it, however far apart they are
+        assert_eq!([(1190.0, 200.0), (1210.0, 200.0), (2900.0, 2000.0), (3100.0, 2000.0)].map(|(age, apart)| of(apart).silent(at(age))), [false, true, false, true]);
     }
 
     /// One that was heard late, or not at all, changes nothing; and a few are enough to begin with.
