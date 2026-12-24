@@ -213,9 +213,9 @@ it is not known how soon one from here is in a block of mainnet, nor what the bu
   of today and by Amsterdam's -- of every kind, with one unit of gas less than needed and with just enough, one byte too long, one wei
   too poor -- were put to this door and to geth's: 115 were taken by both and 155 refused by both. Six more this door refuses and
   geth keeps for later: a number too high, a fee below the next block's.
-* There, 1,600 transactions of 40 senders were sent in 46 seconds, 64 out at a time. The geth that was kept silent told of every one
-  of them, after 51 ms in the median (90%: 463; the last after 0.8 s). Every one was found in the block and at the place where geth
-  says it is. No session ended, and the 31 blocks meanwhile were followed no slower than those before.
+* There, twice, 1,600 transactions of 40 senders were sent, in 32 and in 46 seconds, 64 out at a time. The geth that was kept silent
+  told of every one of them, after 23 and 51 ms in the median, the last after 0.8 s. Every one was found in the block and at the place
+  where geth says it is. No session ended, and the blocks meanwhile (26 and 31) were followed no slower than those before.
 * There too: one that pays more in the place of another, a number used by a transaction sent elsewhere or by an authorization, a
   block that the chain left and the one that had the transaction then, 25 blocks without it, and the fork with transactions out:
   one whose gas is enough by the rules of today and not by the next is told so with the first block after it.
