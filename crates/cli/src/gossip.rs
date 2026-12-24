@@ -372,8 +372,8 @@ pub struct Net {
     purse: Mutex<(f64, Instant)>,
     /// How sessions ended.
     ends: Mutex<BTreeMap<String, u32>>,
-    /// How many calls in a row nobody answered; and until when they were so many ([`NOBODY`]).
-    line: Mutex<(u32, Instant)>,
+    /// How many calls in a row nobody answered; and until when they were so many, if they ever were ([`NOBODY`]).
+    line: Mutex<(u32, Option<Instant>)>,
     told: Mutex<Told>,
 }
 
@@ -397,7 +397,7 @@ impl Net {
             astray: Default::default(),
             purse: Mutex::new((PURSE, now)),
             ends: Mutex::default(),
-            line: Mutex::new((0, now)),
+            line: Mutex::default(),
             told: Mutex::default(),
         })
     }
@@ -412,7 +412,7 @@ impl Net {
     fn quiet(&self) -> Option<Duration> {
         let last = self.seen.lock().unwrap().blocks.back().map(|b| b.1);
         let since = last.unwrap_or(self.began);
-        let still = since.max(self.line.lock().unwrap().1);
+        let still = self.line.lock().unwrap().1.map_or(since, |back| since.max(back));
         (last.is_none() || since.elapsed() > NO_NEWS).then(|| (still.elapsed() / 10).clamp(HURRY.0, HURRY.1))
     }
 
@@ -420,7 +420,9 @@ impl Net {
     fn called(&self, end: &End) {
         let mut g = self.line.lock().unwrap();
         g.0 = if matches!(end, End::Io(_) | End::Silent) { g.0.saturating_add(1) } else { 0 };
-        g.1 = if g.0 >= NOBODY { Instant::now() } else { g.1 };
+        if g.0 >= NOBODY {
+            g.1 = Some(Instant::now());
+        }
     }
 
     /// What the blocks weighed until now by which a session is measured.
@@ -1219,7 +1221,6 @@ mod tests {
         let net = Net::new(chain_of("base").unwrap(), 5, Arc::default());
         let ago = |s: u64| Instant::now() - Duration::from_secs(s);
         net.seen.lock().unwrap().blocks = [([1; 32], ago(3600))].into();
-        net.line.lock().unwrap().1 = ago(90_000);
         let quiet = || net.quiet().map(|q| q.as_secs());
         assert_eq!(quiet(), Some(360));
         for _ in 0..3 {
@@ -1230,7 +1231,7 @@ mod tests {
         (0..NOBODY).for_each(|_| net.called(&End::Silent));
         assert_eq!(quiet(), Some(30));
         net.called(&End::GoAway);
-        net.line.lock().unwrap().1 -= Duration::from_secs(1000);
+        net.line.lock().unwrap().1 = Some(ago(1000));
         assert_eq!(quiet(), Some(100), "from when it was back on it counts again");
         net.seen.lock().unwrap().blocks.push_back(([2; 32], Instant::now()));
         assert_eq!(quiet(), None);
