@@ -1,0 +1,11 @@
+[package]
+name = "shard-polygon"
+description = "evm-shard: which block is Polygon PoS's newest and which are final -- the producer's seal on a header, and whose turn it is and what two thirds of the stake signed, proved out of Heimdall's chain from one trusted header of it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shard-base.workspace = true
+secp256k1.workspace = true
+sha2 = "0.10"
