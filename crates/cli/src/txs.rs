@@ -52,6 +52,47 @@ pub fn nonce_of(raw: &[u8]) -> Option<u64> {
     rlp::take(&mut f)?.uint()
 }
 
+/// What a signed transaction offers and whom it names, read without a look at whose it is (that takes a signature's check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Light<'a> {
+    pub tip: u128,
+    pub max_fee: u128,
+    pub gas: u64,
+    /// Nobody (an empty one): it creates a contract.
+    pub to: &'a [u8],
+    pub data: &'a [u8],
+    /// It says beforehand what it will touch (an access list that is not empty).
+    pub names: bool,
+}
+
+impl Light<'_> {
+    /// What it pays for a unit of gas above a block's base fee: its place among others is by that.
+    pub fn bid(&self, base_fee: u128) -> u128 {
+        self.tip.min(self.max_fee.saturating_sub(base_fee))
+    }
+}
+
+/// Reads that of a transaction of type 0, 1, 2 or 4. None: it is none of these.
+pub fn light(raw: &[u8]) -> Option<Light<'_>> {
+    let kind = if *raw.first()? < 0x80 { raw[0] } else { 0 };
+    if !matches!(kind, 0..=2 | 4) || kind == 0 && raw[0] < 0xc0 {
+        return None;
+    }
+    let mut f = rlp::item(if kind > 0 { &raw[1..] } else { raw })?.0.body;
+    // (the chain, in all but the oldest kind; the number)
+    for _ in 0..1 + (kind > 0) as u32 {
+        rlp::take(&mut f)?;
+    }
+    let tip = rlp::take(&mut f)?.u128()?;
+    let max_fee = if kind >= 2 { rlp::take(&mut f)?.u128()? } else { tip };
+    let gas = rlp::take(&mut f)?.uint()?;
+    let to = rlp::take(&mut f)?.bytes()?;
+    rlp::take(&mut f)?; // what it sends
+    let data = rlp::take(&mut f)?.bytes()?;
+    let names = kind > 0 && !rlp::take(&mut f)?.body.is_empty();
+    Some(Light { tip, max_fee, gas, to, data, names })
+}
+
 /// Reads a transaction of type 0, 1, 2 or 4 signed for `chain`. None: it is not one (or is a legacy one signed for
 /// no chain: read too, those are of every chain).
 pub fn read(raw: &[u8], chain: u64) -> Option<Tx> {
@@ -166,6 +207,10 @@ mod tests {
             assert_eq!((t.from, t.to, t.nonce, t.gas, t.max_fee, t.data.len(), t.sets_code), (me, Some(to), 5, 90_000, 20_000_000, 70, kind == 4), "kind {kind}");
             assert_eq!((t.tip, t.value[23], t.hash), (if kind >= 2 { 3 } else { 20_000_000 }, 64, keccak256(&raw)));
             assert_eq!((chain_of(&raw), nonce_of(&raw), read(&raw, 1)), (Some(Some(4663)), Some(5), None), "of another chain");
+            // the same without its signature looked at: what it pays above a base fee, all of it if it is of the old kind
+            let l = light(&raw).unwrap();
+            assert_eq!((l.tip, l.max_fee, l.gas, l.to, l.data, l.names), (t.tip, t.max_fee, t.gas, &to[..], &data[..], false));
+            assert_eq!([0, 19_999_998, 20_000_001].map(|base| l.bid(base)), if kind >= 2 { [3, 2, 0] } else { [20_000_000, 2, 0] });
             // a byte more or less is no transaction; another signature is another sender
             assert!(read(&raw[..raw.len() - 1], 4663).is_none() && read(&[&raw[..], &[0]].concat(), 4663).is_none());
             let mut other = raw.clone();
@@ -173,5 +218,9 @@ mod tests {
             assert!(read(&other, 4663).is_none_or(|t| t.from != me));
         }
         assert_eq!((read(&[], 1), read(&[3, 0xc0], 1), chain_of(&[0xc0]), nonce_of(&[]), nonce_of(&[2, 0xc0])), (None, None, None, None, None));
+        // (one that is said beforehand what it touches; one that Ethereum sent to an OP Stack chain; the zero byte)
+        let listed = |l: Vec<u8>| [vec![1], list(&[vec![b(&[1]), b(&[]), b(&[9]), b(&[9]), b(&to), b(&[]), b(&[])], vec![l]].concat())].concat();
+        assert_eq!([listed(list(&[])), listed(list(&[list(&[b(&to), list(&[])])]))].map(|raw| light(&raw).map(|l| l.names)), [Some(false), Some(true)]);
+        assert_eq!([&[0x7e, 0xc0][..], &[3, 0xc0], &[0], &[], &[2, 0xc0]].map(light), [None; 5]);
     }
 }

@@ -62,12 +62,15 @@ JSON-RPC over HTTP, single or in batches of up to 100.
 |---|---|
 | `eth_chainId`, `net_version`, `eth_blockNumber` | the chain; the newest proved block |
 | `eth_getBlockByNumber`, `eth_getBlockByHash` | the header of a block that is kept; `transactions` are the hashes of those that were heard, and `transactionsWhole` says whether that is all (on Arbitrum and Robinhood never: the chain's own first one is not among them). Whole transactions are not told |
-| `eth_getStorageAt`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` | of any address: held, or fetched with its proof. The count at `pending` is the number the account's next transaction needs, by every transaction heard of it; its balance at `pending` knows those that were run here, without what gas they cost it |
+| `eth_getStorageAt`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` | of any address: held, or fetched with its proof. The count at `pending` is the number the account's next transaction needs, by every transaction heard of it and by those that went from here and are in no block yet ("Sending"); its balance at `pending` knows those that were run here, without what gas they cost it |
 | `eth_call` | run here on proved state; whatever it touches is fetched with proofs, and held as said above |
 | `eth_estimateGas` | the least gas limit the call does not fail at (to 1.5%), found by running it; on Arbitrum and Robinhood with what its bytes cost at the most. With a price and a sender: within what the sender can pay |
-| `eth_gasPrice`, `eth_maxPriorityFeePerGas` | on Arbitrum and Robinhood the NEXT block's base fee, a slot of ArbOS's state; elsewhere the last block's; the tip is 0: choosing one is the sender's |
-| `eth_sendRawTransaction` | the signed bytes to the sequencer (`--send-to` for another place): only a transaction signed for this chain |
-| `shard_tx` (hash, wait in ms) | where a transaction is by the signed feed: its block, its place among the signed transactions, how long after it was sent. It waits 30 seconds at the most. Twelve callers wait at once, for this or for a JSON-RPC; one more is told to ask again. **`"block": null` says only that it is none of those heard since the start**, of which the last 65,536 are remembered (on Robinhood some 19 minutes): before another is sent in its place ask `eth_getTransactionCount` |
+| `eth_gasPrice`, `eth_maxPriorityFeePerGas` | the NEXT block's base fee: on Arbitrum and Robinhood a slot of ArbOS's state, on the OP Stack by the rule that the last proved header says; elsewhere the last block's. The tip is 0: choosing one is the sender's (`shard_tips` says what others pay) |
+| `eth_sendRawTransaction` | the signed bytes to the sequencer (`--send-to` for another place, or for several at once): only a transaction signed for this chain, and none whose number is proved to be used. What the answers mean: "Sending" |
+| `shard_tx` (hash, wait in ms) | where a transaction is by the signed feed: its block, its place among the signed transactions, how long after it was sent; and whether it is `counted` at `pending` still. It waits 30 seconds at the most. Twelve callers wait at once, for this or for a JSON-RPC; one more is told to ask again. **`"block": null` says only that it is none of those heard since the start**, of which the last 65,536 are remembered (on Robinhood some 19 minutes): before another is sent in its place ask `eth_getTransactionCount` |
+| `shard_cost` (signed transaction, or call; block) | what it costs, whole: its gas, the next block's base fee, its tip, the part for its bytes, the operator's fee: "What a transaction costs" |
+| `shard_tips` (blocks, contract or pool) | what others paid for their place in the last 100 blocks (1,024 at the most): "Tips" |
+| `shard_sendIf` (signed transaction, conditions), `shard_ifPrice` (pool, lowest price, highest, blocks) | on Base alone: a transaction that is run only while the conditions hold; and the usual condition, written out: "Only while a price holds" |
 | `shard_status`, `shard_held`, `shard_slots` (address, block) | how it stands; what is held |
 | `shard_pools` (block) | every Uniswap v3 and v4 pool of the list: price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
 | anything else | refused; or, with `--pass URL`, asked of that JSON-RPC and handed on UNPROVED (receipts, logs) |
@@ -85,11 +88,11 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 | refused with | because |
 |---|---|
 | `3` | the call reverted: its data is there |
-| `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction, in its words |
+| `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction for certain, in its words, or its number is proved to be used: what is known here of its sender is told with it, in words and in `data` |
 | `-32001`, `-32004` | `shard_slots` of a contract that is not held; a code that is not held at this moment |
 | `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
-| `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it hands back more than 1 MB; or a block is asked for with its whole transactions |
-| `-32006`, `-32007` | nowhere to send it; sent, and nobody said whether it was taken: it may have been (`shard_tx` tells) |
+| `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
+| `-32006`, `-32007` | nowhere to send it; sent, and it is not known whether it was taken: it may have been (`shard_tx` tells) |
 | `-32010` | not to be had with a proof at this moment, or too many wait: **ask again**, some seconds later. (It is tried for up to 8 seconds, in smaller parts where a JSON-RPC says "less often", and for two or three where each says that it has not the block, its state or the contract; where all of them are left alone for longer than that -- a single one for 15 seconds, one of several for two minutes at the most -- it is refused at once.) The same where a call took 30 seconds or lacked something still after 24 runs, and for the rest of a batch that took 30 seconds or 16 MB: ask for that in another |
 | `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over); not a request |
 
@@ -180,6 +183,7 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
 | `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest`, `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
+| `--send-to URL` (several), `--warm N` (2) | where transactions go, instead of the chain's own sequencer; how many connections to each stand ready for them (0: none, one is made for each transaction; 8 at the most; only with `--rpc`): "Sending" |
 | `--feed URL`, `--want N` (8), `--lag MS` (500), `--ring-mb N` (16), `--seconds N` | another relay of the sequencer's feed; how many peers of a gossip to keep (1 to 32); how long after a block is heard a JSON-RPC is taken to have it before it was looked at; the ring's size; the time to run |
 
 A switch that is none of these ends the program, and so does `--attested` without `--ethereum`: what somebody counts on is
@@ -212,7 +216,9 @@ how often two of the JSON-RPCs named different blocks at one height, `feed.not_r
 what `--ethereum` last said of the key and how long ago; `far` each JSON-RPC (`names`: with `--chain-id`, the newest block
 it named; `late`: how often it did not have a block yet, `too_old`: how often no more its state, `slower` and `failed`: how
 often it said "less often" to the views, or nothing of use, `ahead_most`: how many calls a second the forecast may ask of it
-now: fewer than 64 where it was told "less often"), `aside` what was asked of them for the door and the forecast.
+now: fewer than 64 where it was told "less often"), `aside` what was asked of them for the door and the forecast. `send` says
+of each address that transactions go to how many connections stand `ready`, how many were `made`, found to be `over` and `used`,
+and how long one may stand (`lasts_s`).
 
 ## As a service
 
@@ -319,16 +325,118 @@ held of it was proved.
 ## Sending
 
 `eth_sendRawTransaction` gives the signed bytes to the sequencer, which is the only way in: these chains have no public
-mempool, so there is nobody to broadcast to. The answer says that it was taken; **that it is in a block is told by the
-signed feed** (`shard_tx`), because a sequencer may answer before it has run it. Nonces are counted by whoever signs: the
-state knows only what is in a block.
+mempool, so there is nobody to broadcast to.
 
-Order inside a block goes by tip on Arbitrum One (since 2026-09-23) and Robinhood (since 2026-12-17), and the tip is
-paid even when the transaction fails.
+**What is answered is true as far as it goes**, because whoever is told that a transaction was refused signs another in its
+place, and pays twice if the first was taken after all.
 
-**Tried on 2026-12-22 as far as is possible without money**: both sequencers were given a transaction signed by a random
-key that owns nothing. Both read it, recovered its sender and refused it for want of funds. No transaction that could
-enter a block has been sent: that needs its owner's word.
+| answer | says |
+|---|---|
+| its hash | a sequencer took it, or a block has it already. **That it is in a block is told by the signed feed** (`shard_tx`): a sequencer may answer before it has run it |
+| `-32000` | refused for certain, in the sequencer's words. After them, and as JSON in `data`: the number the account's next transaction needs, and its number, its balance and the base fee after it as they were proved last. A transaction whose number is proved to be used is refused here, at once and without a question to the sequencer; everything else is the sequencer's to judge. (One refusal is none: `already known` says that the sequencer has it from before. It goes on counting) |
+| `-32007` | it is not known: no answer, a failure of the sequencer's own or its time that was over, or a refusal of what went before and may have been taken then. `shard_tx` tells when a block has it. (One whose number is used, and which went from here before and is in no block that was heard, may be in one that was not: its receipt tells) |
+
+**Numbers are counted here.** Asked for `pending`, the sequencers count an account's transactions as for `latest`. So whoever
+sends the second before the first is in a block would have to count for himself; here `eth_getTransactionCount` at `pending`
+counts what was proved, then what was heard, then what went from here. What went counts until
+* a block has it, by the feed; or it was refused for certain;
+* its time is over: 14 seconds on Arbitrum's chains, whose sequencers let go of what they could not put into a block for 12; a
+  minute on the OP Stack. (There the pool keeps one for hours. But what no block has taken for a minute is stuck at its price,
+  and its number is the one its sender needs to put another in its place.) One with conditions: until its last block has been;
+* and only where the one before it is not missing. The missing number is the next to be signed, whatever went after it. Arbitrum's
+  sequencers hold a transaction whose predecessor is missing for one second.
+
+What the same account sends from elsewhere is known here once a block has it.
+
+**Connections stand ready.** The handshakes of a new connection are two or three ways there and back before the first byte of a
+transaction goes. So `--warm` (2) connections to each sequencer are kept, their handshakes done. Measured on 2026-12-24 from
+Europe with a transaction of no bytes (`"0x"`, which every sequencer refuses as too short, so that nothing is sent), in ms to the
+answer:
+
+| | over a new connection | over one that stood ready |
+|---|---|---|
+| Robinhood | 370 to 379 | 123 |
+| Unichain | 345 to 386 | 118 |
+| Arbitrum One | 155 to 165 | 138 |
+| Base | 126 to 461 | 103 to 132 |
+| Ink | 87 to 116 | 31 |
+| World Chain | 92 to 105 | 41 |
+| OP Mainnet | 85 to 92 | 28 |
+
+They are greeted with a `GET` when they are made (Arbitrum One's and Base's end one that never asked anything after 15 seconds),
+replaced before they are four minutes old, and sooner where they are found to end sooner. One is looked at before it is used. If
+it ends all the same after the transaction was written and before a word came back, nobody knows whether it was read: the same
+signed bytes go once more over a new connection. They are the same transaction however often they come. But what is then said
+against the second is not said of the first (Arbitrum's sequencers call it "nonce too low" once the first has been run): so a
+refusal is told as `-32007`, unless a block shows it within a second.
+
+## Tips
+
+Order inside a block goes by what a transaction pays above the base fee for each unit of its gas, and only then by when it came:
+on Arbitrum One since 2026-09-23 (in each of a block's two rounds of 125 ms), on Robinhood since 2026-12-17, on the OP Stack's
+chains among those that had come when the block was begun. That is min(`maxPriorityFeePerGas`, `maxFeePerGas` less the base
+fee), it is really paid, and it is paid when the transaction fails too.
+
+`shard_tips [100, "0x.. or a pool's name"]` tells what that came to in the last blocks: `txs` of all their transactions (how many
+paid any, and of these the median, 90%, 99% and the most), `first` of the first in each block (the least that was enough, the
+median, the most; on Arbitrum One that is the first of the block's first round), and `of` the same of those that have to do with the
+contract or the pool, each with its block, its place there and how it is known: its data names it (the address, a v4 pool's id, or
+its tokens and its fee as the exchanges' own contracts write them), or it changed it when it was run here. The numbers are wei a
+unit of gas.
+
+They are the sequencer's word and not proved, but for the base fees: those are of proved headers, and a block whose own was not
+proved is reckoned with the nearest that was (`own` says how many had theirs). One that reaches a pool through a contract that was
+not met before is missed.
+
+## What a transaction costs
+
+`shard_cost [RAW]` of a signed transaction, or `shard_cost [{call}]` as for `eth_estimateGas`:
+
+```json
+{"block":74576201,"ahead":null,"tx":"0x..","fails":null,"gas":{"used":112650,"needs":131800,"limit":180000},
+ "base_fee":5000000,"base_fee_by":"header","tip":1000000,"price":6000000,"execution":"675900000000",
+ "bytes":{"size":430,"pressed":347,"fee":"2470137512","exact":true},"operator_fee":"0","all":"678370137512"}
+```
+
+* `gas`: `used` by running it on the proved state of `block` (or at `pending`), `needs` the least limit it does not fail at, as
+  `eth_estimateGas` tells it, `limit` its own. If it `fails` it costs all the same. Whether its sender can pay is not looked at.
+* `base_fee`: the next block's, by what the state says (`state`: Arbitrum's kind) or by what follows from the header (`header`: the
+  OP Stack); `last block`: by what rule it moves there is not known here, and it is the last one's. `tip`: what it pays above that.
+* `bytes`: the part for keeping its bytes on Ethereum. **On the OP Stack exact**, by the prices that `block` has: Ethereum's base fee
+  and blobs' price and their weights are slots of the contract `L1Block`, proved like all others, and the bytes are pressed as the
+  chain's nodes press them (FastLZ's length, op-geth's way of counting it). The prices move when the chain takes over Ethereum's
+  next block, every 12 seconds or so: leave a margin. Held against receipts' `l1Fee`: 440 of 440 transactions of 14 blocks of
+  Base and all 26 that were longer than 8 KB came out to the wei, and 36 of 36 on OP Mainnet; 24 are kept as a test, with their
+  proofs. `operator_fee` is reckoned by the rule, and nobody asks for one: that was not held against a receipt.
+* **On Arbitrum's chains it is the most it can be** (`exact` is false): there the price of a unit is a slot, but the units go by what
+  Brotli at its level 1 makes of the bytes, and there is no Brotli here. What is told is what they would cost if Brotli saved
+  nothing. Of 50 real transactions none cost more; half were within 4% of it, and the one that was furthest off cost a fifth. But
+  bytes are little of the whole there: on 2026-12-24, at 2,009,544 wei a unit, the whole cost came out right to 0.4% for nine of ten
+  and to 1.4% for all. (At the price of two days before, fourteen times that, the same ones' would have to 5% and to 19%.) On
+  Robinhood the price of a unit is 0, and the answer is exact.
+* A call has no signature yet: it is reckoned with one that no compressor makes shorter, as everybody's is, and is right to some
+  bytes. On a chain of neither kind `bytes` is null: what it takes for them, if anything, is not known here, nor in `all`.
+
+## Only while a price holds
+
+Base's sequencer takes conditions with a transaction (`base_sendRawTransactionValidity`): it puts it into a block only while they
+hold of the state just before it. While they do not, it waits and pays nothing, until the last block that it names has been.
+Whoever trades with a pool can so say at which prices he meant to. `shard_ifPrice ["v3-WETH-USDC-500", 2990, 3010, 10]` writes that
+condition -- the pool's price between two, for the next 10 blocks: the slot, the mask of the price in it, both bounds -- with the
+prices as `shard_pools` tells them, or as the pool has them (`sqrtPriceX96`, `0x..`). `shard_sendIf [RAW, CONDITIONS]` reads
+conditions, Base's own words for them (`storage`, `balance`, `nonce`, `block_number`), and passes on only what is well formed: a
+field that is none of theirs, a sign that is none, a mask that says nothing, a value with bits outside its mask, more than 64, no
+last block or one that has been or is more than 60 seconds away are refused here (`-32602`), with the reason. What is passed on is
+written anew from what was read. The answer means what it does for any other: taken, not in a block.
+
+It was tried on Base's test network (`--chain-id 84532 --send-to https://sepolia-sequencer.base.org`) on 2026-12-24, as far as goes
+without money: a transaction of a random key that owns nothing, only while a pool there has its price to 1% and for 50 blocks. The
+sequencer read it with its conditions, recovered its sender and refused it: "insufficient funds for gas * price + value: have 0 want
+336000000000". That a condition is kept to has not been seen.
+
+**Tried as far as is possible without money.** On 2026-12-22 Arbitrum One's and Robinhood's sequencers were given a transaction
+signed by a random key that owns nothing. Both read it, recovered its sender and refused it for want of funds. No transaction that
+could enter a block has been sent: that needs its owner's word.
 
 ## Known limits
 
@@ -383,5 +491,7 @@ enter a block has been sent: that needs its owner's word.
   fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
   114 s; and in the first minutes the last session may be lost again (27 and 81 s without a block were seen). After ten
   minutes four or five were open, and none was lost. `--want` says how many sessions are sought.
+* **Tips and forecasts miss what does not show**: a transaction that names neither a pool nor its tokens, and goes through a contract
+  not met before, is counted among all and not among the pool's.
 * What was missed for longer than the archive keeps it (some minutes) stays missed: the views go on from the next block heard,
   but `shard_tx` does not know those transactions.

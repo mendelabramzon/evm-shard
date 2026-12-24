@@ -646,8 +646,9 @@ pub mod testing {
     #[derive(Default, Clone)]
     pub struct World {
         pub contracts: BTreeMap<[u8; 20], (Account, BTreeMap<[u8; 32], [u8; 32]>, Vec<u8>)>,
-        /// The excess of blobs its headers say, if they say one.
+        /// The excess of blobs its headers say, if they say one; and their extra data (hex).
         pub excess: Option<u64>,
+        pub extra: &'static str,
     }
 
     impl World {
@@ -674,8 +675,8 @@ pub mod testing {
             let z = |n: usize| format!("\"0x{}\"", "00".repeat(n));
             let later = self.excess.map_or("\"withdrawalsRoot\":null".to_string(), |x| format!("\"withdrawalsRoot\":{0},\"blobGasUsed\":\"0x0\",\"excessBlobGas\":\"0x{x:x}\",\"parentBeaconBlockRoot\":{0}", z(32)));
             let j = format!(
-                "{{\"number\":\"0x{number:x}\",\"parentHash\":{},\"sha3Uncles\":{},\"miner\":{},\"stateRoot\":{},\"transactionsRoot\":{},\"receiptsRoot\":{},\"logsBloom\":{},\"difficulty\":\"0x1\",\"gasLimit\":\"0x4000000000000\",\"gasUsed\":\"0x5208\",\"timestamp\":\"0x{:x}\",\"extraData\":\"0x\",\"mixHash\":{},\"nonce\":\"0x0000000000000001\",\"baseFeePerGas\":\"0x1312d00\",{later}",
-                word(&parent), z(32), z(20), word(&self.state().root()), z(32), z(32), z(256), 1_797_000_000 + number, z(32)
+                "{{\"number\":\"0x{number:x}\",\"parentHash\":{},\"sha3Uncles\":{},\"miner\":{},\"stateRoot\":{},\"transactionsRoot\":{},\"receiptsRoot\":{},\"logsBloom\":{},\"difficulty\":\"0x1\",\"gasLimit\":\"0x4000000000000\",\"gasUsed\":\"0x5208\",\"timestamp\":\"0x{:x}\",\"extraData\":\"0x{}\",\"mixHash\":{},\"nonce\":\"0x0000000000000001\",\"baseFeePerGas\":\"0x1312d00\",{later}",
+                word(&parent), z(32), z(20), word(&self.state().root()), z(32), z(32), z(256), 1_797_000_000 + number, self.extra, z(32)
             );
             let hash = keccak256(&header_rlp(&Val::parse(format!("{j}}}").as_bytes()).unwrap().0).unwrap());
             (format!("{j},\"hash\":{}}}", word(&hash)), hash)
