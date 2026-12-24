@@ -3,13 +3,15 @@
 //!
 //! * **First some keys all over the trie**, with their proofs (`eth_getProof`): they bring the account with its storage root, and say about
 //!   how many slots there are ([`Census`]). A contract that has more than are taken is left at that, for a few hundred kilobytes.
-//! * **Then pages** (`debug_storageRangeAt`), from whoever gives them: the slots in the order of their keys, some 220 bytes each. A page is of
-//!   the state BEFORE a transaction of a block; so what is after block N is asked for at the block that follows, before its first. Few
-//!   far sides know the method. One that does not is not asked for a page again for an hour, nor is one whose page is not what the root says.
+//! * **Then pages** (`debug_storageRangeAt`), from whoever gives them: the slots in the order of their keys, some 220 bytes each, 70 to 120 as
+//!   they travel. A page is of the state BEFORE a transaction of a block; so what is after block N is asked for at the block that follows,
+//!   before its first. Few far sides know the method. One that does not is not asked for a page again for an hour, nor is one whose page is
+//!   not what the root says.
 //! * **Proofs** for what nobody gives so, and for what changed meanwhile: a key that begins with an open place shows the node there, whether
-//!   there is such a slot or not. That is 3 to 4 kilobytes a slot; some hundred keys a question, one question at a time to each far side, all
-//!   of them beside each other. Keys for places of up to five nibbles are in a table (`ground.rs`). For deeper ones the numbers of slots that
-//!   are known go first: those that a pool's layout names, those that came with a page. Only for the rest of these a number is looked for.
+//!   there is such a slot or not. That is 3 to 4 kilobytes a slot, and as it travels 300 bytes from who compresses and 2 kilobytes from who does
+//!   not; some hundred keys a question, one question at a time to each far side, all of them beside each other. Keys for places of up to
+//!   five nibbles are in a table (`ground.rs`). For deeper ones the numbers of slots that are known go first: those that a pool's layout names, those that
+//!   came with a page. Only for the rest of these a number is looked for.
 //! * **The block** that is asked at stays the same for some seconds, so that what is open gets less with every answer. Then, or as soon as it is
 //!   too old for the one that is asked, the question is put at the newest, with what changes often among its keys: what was taken stays,
 //!   and what changed is open again. One that proves its newest block and no other is asked for that, whichever it is.
@@ -275,7 +277,8 @@ impl Taker {
     /// Takes what `held` lacks, until every slot is there: from nothing if nothing is held, what is open if something is. A copy that is whole
     /// is brought to the newest block. `pool`: which one the contract is, if it is a pool of the v3 kind (its layout names most of its
     /// slots). `patience`: how long is waited for keys of places too deep for the table when nothing else is open. `told` says how it
-    /// stands meanwhile. (The copy can be read all the time, and newer blocks be laid over it by others: this goes on at whichever it stands.)
+    /// stands meanwhile. (The copy can be read all the time, and newer blocks be laid over it by others: this goes on at whichever it stands.
+    /// So a copy that was whole when this ended need not be when that is read: [`Held::whole`] says it.)
     pub fn take(self: &Arc<Taker>, held: &Arc<Mutex<Held>>, pool: Option<Def>, patience: Duration, until: Instant, stop: &AtomicBool, told: &Mutex<Told>) -> End {
         let now = Instant::now();
         let (address, count, about, laid) = {
@@ -1209,7 +1212,7 @@ mod tests {
                 s.spawn(|| {
                     while !over.load(Relaxed) {
                         looks.fetch_or(known(&t, &held.lock().unwrap(), &A) < 1200, Relaxed);
-                        std::thread::sleep(ms(5));
+                        std::thread::sleep(ms(20));
                     }
                 });
                 assert_eq!(take(), End::Whole, "{kind}: {:?}", t.told());
@@ -1261,6 +1264,9 @@ mod tests {
             }
             assert_eq!(taken.join().unwrap(), End::Whole, "{:?}", t.told());
         });
+        // (one more may have been laid after that, with something forgotten: what is known is right then too, and the next take finds the rest)
+        known(&t, &held.lock().unwrap(), &A);
+        assert_eq!(t.taker.take(&held, None, LONG, Instant::now() + LONG, &AtomicBool::new(false), &t.told), End::Whole, "{:?}", t.told());
         right(&t, &mut held.lock().unwrap(), &A);
     }
 
