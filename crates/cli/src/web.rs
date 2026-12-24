@@ -215,6 +215,14 @@ pub fn get(addr: &str, path: &str, accept: &str, deadline: Duration, max: usize)
     answer.map_err(|e| format!("{}: {e}", shown(addr)))
 }
 
+/// [`post`], with more lines in the request's head: each ends as a line there does.
+pub fn post_with(addr: &str, body: &str, lines: &str, deadline: Duration, max: usize) -> Result<Answer, String> {
+    let url = parse(addr)?;
+    let answer = once(&url, &request(&url, body, &format!("{lines}connection: close\r\n")), deadline, max);
+    let read = answer.and_then(|r| Ok(Answer { status: r.status, body: String::from_utf8(r.body).map_err(|_| "an answer that is not text")? }));
+    read.map_err(|e| format!("{}: {e}", shown(addr)))
+}
+
 /// One request on a connection of its own.
 fn once(url: &Url, request: &str, deadline: Duration, max: usize) -> Result<Raw, String> {
     let until = Instant::now() + deadline;
