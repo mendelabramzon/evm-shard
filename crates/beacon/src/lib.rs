@@ -21,6 +21,7 @@ mod proof;
 mod proposers;
 pub mod ssz;
 mod votes;
+mod wide;
 
 pub use light::{Light, Stands, Wrong, ENOUGH};
 pub use proof::Plan;
@@ -107,8 +108,13 @@ impl Net {
 
     /// What is signed of a block's root: the root, mixed with who signs, the fork of the slot and the network.
     pub(crate) fn message(&self, by: u8, slot: u64, root: &Root) -> Root {
+        self.message_as(self.gloas_at(slot), by, root)
+    }
+
+    /// The same under the name of Gloas or of Fulu, whichever is the slot's.
+    pub(crate) fn message_as(&self, gloas: bool, by: u8, root: &Root) -> Root {
         let mut version = [0; 32];
-        version[..4].copy_from_slice(if self.gloas_at(slot) { &self.gloas } else { &self.fulu });
+        version[..4].copy_from_slice(if gloas { &self.gloas } else { &self.fulu });
         let mut domain = [0; 32];
         domain[0] = by;
         domain[4..].copy_from_slice(&pair(&version, &self.validators_root)[..28]);

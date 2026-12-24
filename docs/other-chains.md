@@ -72,24 +72,34 @@ Tycho indexes pools of both chains without proofs; Helios does neither: found), 
   forbid making the services available to others (5.2); the public feed is not named in them
   (https://docs.robinhood.com/chain/terms-of-service/, read 2026-12-23). To be settled with Robinhood before anything rests on it.
 
-### 2. Ethereum: the last three gaps closed, no JSON-RPC anywhere
+### 2. Ethereum: the last three gaps closed, no JSON-RPC anywhere: built
 
-The node that runs (`evm-shard run`: 372 contracts, every slot, proved each block) lacked a proven head, calls, and sending.
+The node that runs (`evm-shard run`: 372 contracts, every slot, proved each block) lacked a proven head, calls, and sending. It has
+them now, each behind a switch of its own (2026-12-24; `docs/interface.md`):
 
-* **The head proved by the validators: built** (`crates/beacon`, `evm-shard attest`, `run --attest`; `docs/attest.md`),
-  and tried on mainnet's live gossip (**run**). The proposer's signature is checked as a block arrives, against a key
-  proven from the state; two thirds of the sync committee are heard some 8 to 9 s into the slot -- not a slot later, as
-  this repo's README had it -- from a topic cochain's listener takes already. So a block says of itself: *proposed*,
-  *attested*, *final*. Left to do: switched on in the service, and the node passing over a block its proposer did not
-  sign.
-* **Calls** (`eth_call`, `eth_estimateGas`) at the node's door: `crates/evm` does it now. What a call touches and is not
-  held (a token's balance of the pool) is fetched by `snap` with its proof, as `part` fetches it by JSON-RPC.
-* **Sending**: the whole transaction to every session at once, and to three builders who made 62 of 70 blocks looked at
-  (Titan, BuilderNet, Quasar: found). `keep` sends through one relay today.
+* **The head proved by the validators** (`--attest`; `crates/beacon`, `docs/attest.md`; **run** on mainnet's live gossip). The proposer's
+  signature is checked as a block arrives, against a key proven from the state, and a gossiped block that is not its
+  proposer's is not followed. Two thirds of the sync committee are heard some 8 to 9 s into the slot -- not a slot later,
+  as this repo's README had it -- from a topic cochain's listener takes already. So a block says of itself: *proposed*,
+  *attested*, *final*. Beacon nodes are asked over HTTPS for the committee, the final blocks and the proofs of whose turn it is;
+  nothing of it is believed.
+* **Calls** (`--calls`: `eth_call`, `eth_estimateGas`, and state of any account; **run**). What a call touches and is not held (a token's
+  balance of the pool) is fetched from the peers by `snap` with its proof, as `part` fetches it by JSON-RPC: a quote of
+  Uniswap's costs 232 ms the first time and a millisecond at the next blocks. The 310 answers that were compared with a
+  public JSON-RPC's at the same block were all equal.
+* **Sending** (`--send`, `--send-to URL`): the whole transaction to the sessions at once, but for one or two that are kept silent and
+  tell when it has come round; and to the builders named. Three of them made 62 of 70 blocks looked at (Titan, BuilderNet, Quasar:
+  found). It is followed into its block, by that block's own transactions. **Run** on a private network of three geths, and on public ones
+  only with transactions too old to enter a block: none has been sent that could.
 
-Do it with the fork in mind: **Glamsterdam, 2027-01-26 14:40:23 UTC**. From then a light-client header names the PARENT
+Left to do: a first real transaction, small, to know how soon one from here is in a block, and what the builders say to it (that
+takes money: its owner decides); and a source of heads of the node's own, for a machine without cochain's listener. `keep`
+still sends through one relay.
+
+It was done with the fork in mind: **Glamsterdam, 2027-01-26 14:40:23 UTC**. From then a light-client header names the PARENT
 block's payload; gas is priced anew, so gas limits written into code break; the gas limit goes from 60M to 200M; and the
-fork id in the handshake must be the new one (found).
+fork id in the handshake must be the new one (found). What was tried of each part under its rules is in `docs/interface.md`,
+"At the fork".
 
 ### 3. Base
 

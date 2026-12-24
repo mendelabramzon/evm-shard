@@ -2,12 +2,13 @@
 
 A block hash is worth what its signatures are worth. `evm-shard run` takes the newest block from the consensus layer's
 gossip at the moment it arrives, and proves every slot against that block's state root; but that the block is the
-chain's was, until now, the gossip's word. `crates/beacon` and `evm-shard attest` check it, with one thing held on trust: the
-root of one final beacon block, no older than two weeks.
+chain's is, without this, the gossip's word. `crates/beacon` and `evm-shard attest` check it, with one thing held on trust: the
+root of one final beacon block, no older than two weeks. And with `--attest` the node passes over a gossiped block that the
+validator whose turn it was did not sign.
 
 ```sh
 evm-shard attest --heads /dev/shm/cochain/beacon.ring --trust-file trust     # a line a slot
-evm-shard run .. --attest --trust-file /var/lib/evm-shard/trust              # beside the node; `shard_attested` at its door
+evm-shard run .. --attest --trust-file /var/lib/evm-shard/trust              # in the node; `shard_attested` at its door
 evm-shard part --chain arbitrum .. --ethereum https://any-rpc --attested     # the sequencer's key, proved on Ethereum
 ```
 
@@ -31,6 +32,25 @@ evm-shard part --chain arbitrum .. --ethereum https://any-rpc --attested     # t
   vouches for the execution block BEFORE it. That is what `attested` then names, with the bid beside it. Tried on Hoodi,
   which has had that fork since 2026-12-15.
 
+## What the node does with it (`run --attest`)
+
+* **A gossiped block that is proved not to be by the validator whose turn it was is not followed.** Whose turn each slot is, and
+  that one's key, are known here minutes before the slot begins. So a block is held to them the moment it is heard, before any node is
+  asked about it: one that names another validator, or whose signature is not his, is as if it had not been heard. It is
+  no sign that the gossip speaks, and after the fork no builder's envelope is taken for its bid. The log says it once for a slot, and
+  `proposers` in the status counts: `signed`, `refused`, `not_known`, and in `check_ms` how long the check took of late.
+* **What it is worth.** Before, anybody who reached the listener could have the node ask after a block that nobody has, for up to eight
+  seconds, while the true one waited; and with a serving node of his own he could have it follow one. Now he needs the key of the one
+  validator whose turn it is, who loses his stake if he signs two blocks.
+* **It waits for nothing.** Where the turns or the key are not known (yet), the block is followed as without the switch, and counted
+  as `not_known`: that is so for the first moments after a start, and for as long as `--proofs` gives nothing. The rungs
+  above are not waited for either: the newest state is served at once, and `shard_attested` says how far the blocks have
+  come. Whoever trades on a block decides which rung they need.
+* **If the turns themselves were wrong**, as after a chain that turned back over the beginning of an epoch, the votes say so: once two
+  thirds of the committee sign a block of another validator than the one whose turn it should have been, the turns are forgotten and
+  asked again. And if of all that is heard nothing may be followed for 36 seconds, the serving nodes' headers are followed, as when
+  the gossip is silent.
+
 ## What is asked of whom
 
 Nothing here is believed; everything is checked against the root that is trusted.
@@ -52,8 +72,17 @@ Nothing here is believed; everything is checked against the root that is trusted
 
 ## What it is not
 
-* `run` does not wait for any of this, and does not refuse a block that lacks it: the newest state is served at once, as
-  before, and `shard_attested` says how far the blocks have come. Whoever trades on a block decides which rung they need.
+* **What is not gossip is not held to this.** While the listener is silent the serving nodes' headers are followed, and those are
+  their word alone. `shard_attested` then stands still, which is the sign of it; so does `heads` in the status.
+* A proposer can sign two blocks for one slot. Both are his, so either may be followed; the next block says which the chain kept, and the
+  log says that there were two. That he may lose his stake for it is what holds him back, nothing here.
+* After the fork, who sent an envelope is not looked at: it is taken only for the block that a rightly signed bid names, by its hash.
+  Whether that builder's own signature is on it is not checked.
+* **A fork that this program does not know** changes the name under which validators sign, and then no signature is right to it: every
+  block is refused until the turns it knows are over, 13 minutes at the most, and the nodes' headers are followed meanwhile. After
+  that the blocks are followed as without `--attest`. (Both names of Glamsterdam are tried for every block: should the fork come
+  sooner or later than the time written here, nothing is refused for it.)
+* Whose turns the slots are is not kept on disk: after a start it is asked again.
 * A light client believes two thirds of a committee, not that every rule was kept. `docs/research/2026-12-22/heads.md` says what
   that has been worth so far.
 
