@@ -651,7 +651,7 @@ pub mod testing {
     }
 
     impl World {
-        fn storage(&self, a: &[u8; 20]) -> Trie {
+        pub fn storage(&self, a: &[u8; 20]) -> Trie {
             let mut t = Trie::new();
             for (k, v) in self.contracts.get(a).map(|c| &c.1).into_iter().flatten().filter(|(_, v)| **v != [0; 32]) {
                 t.insert(&keccak256(k), &slot_rlp(&v[v.iter().take_while(|b| **b == 0).count()..]));
@@ -659,7 +659,7 @@ pub mod testing {
             t
         }
 
-        fn state(&self) -> Trie {
+        pub fn state(&self) -> Trie {
             let mut t = Trie::new();
             for (a, (acct, _, code)) in &self.contracts {
                 let mut acct = acct.clone();

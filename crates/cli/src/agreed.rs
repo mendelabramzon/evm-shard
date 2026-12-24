@@ -474,7 +474,7 @@ mod tests {
                 h[9] = own as u8;
                 h
             };
-            Block { number, hash: hash(number), parent: hash(number - 1), state_root: [0; 32], bal_hash: None, time: 1000 + number, gas_used: 0, base_fee: 0, fields: 15 }
+            Block { number, hash: hash(number), parent: hash(number - 1), state_root: [0; 32], bal_hash: None, time: 1000 + number, gas_used: 0, base_fee: 0, fields: 15, raw: Default::default() }
         }
 
         fn answer(&mut self, i: usize, ask: Ask, t: f64, wait: f64) -> (Result<Block, Miss>, f64) {
@@ -734,7 +734,7 @@ mod tests {
         // a block that is named only as another's parent is enough of it, and it is as old as the first that named it says
         let t = Instant::now();
         let at = |s: u64| t + secs(s);
-        let block = |number: u64, tag: u8, parent: u8| Block { number, hash: [tag; 32], parent: [parent; 32], state_root: [0; 32], bal_hash: None, time: number, gas_used: 0, base_fee: 0, fields: 15 };
+        let block = |number: u64, tag: u8, parent: u8| Block { number, hash: [tag; 32], parent: [parent; 32], state_root: [0; 32], bal_hash: None, time: number, gas_used: 0, base_fee: 0, fields: 15, raw: Default::default() };
         let mut a = Agreed::new(2, 1, secs(1), t);
         assert_eq!(a.said(0, Ask::Newest, Ok(block(10, 10, 9)), secs(0), at(1)), None);
         let got = a.said(1, Ask::Newest, Ok(block(11, 11, 10)), secs(0), at(2)).unwrap();

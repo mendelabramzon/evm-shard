@@ -52,6 +52,7 @@ a web page in a browser asks is answered 415.
 | `eth_getBlockByNumber` (`latest`) | the head: `number`, `hash`, `parentHash`, `stateRoot`, `timestamp` |
 | `eth_getStorageAt` (address, slot) | the slot's 32 bytes |
 | `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount` (address) | of a held contract's account |
+| `eth_call`, `eth_estimateGas` | with `--calls` only, and with it the three lines above for any address: see below |
 | `shard_status` | the status line below |
 | `shard_attested` | with `--attest`: the newest block signed by its proposer, the newest signed by two thirds of the sync committee, each with its slot, root, execution block and how long into the slot that was known; and the final one, its slot and root (`docs/attest.md`); without the switch `null` |
 | `shard_held` | every held contract: address, name, slots, storage root |
@@ -61,8 +62,8 @@ a web page in a browser asks is answered 415.
 What makes it a node of a PART:
 
 * **An address that is not held is refused** (`-32001`), never answered with zeros: the node does not know what the
-  rest of the state holds, and says so. A slot of a HELD contract that holds nothing is zero, and that is known:
-  the contract is held whole.
+  rest of the state holds, and says so. (With `--calls` it asks the network, with a proof.) A slot of a HELD contract
+  that holds nothing is zero, and that is known: the contract is held whole.
 * **The state is the head's.** A block tag may be left out, be `latest`, or be the head's own number; any other is
   refused (`-32003`). Nothing older is kept (the ring, kept by an archive, is the history).
 * **Each answer is all of one block** (the answers of one batch may be of two). While a block is being applied, state is
@@ -71,7 +72,48 @@ What makes it a node of a PART:
   otherwise refused until the first block.
 
 Not yet behind the door: `eth_getProof` (the storage half is ready, the account half needs the trie nodes on the
-watched accounts' ways kept), `eth_call`, logs, sending transactions.
+watched accounts' ways kept), logs, sending transactions.
+
+### Calls, and any account (`--calls`)
+
+With `--calls` (it needs `--rpc`) the door runs `eth_call` and `eth_estimateGas`, and answers `eth_getStorageAt`,
+`eth_getBalance`, `eth_getTransactionCount` and `eth_getCode` of addresses that are not held too. Without it, the door is what
+is said above.
+
+* **A call is run here** (revm: Osaka's rules, Amsterdam's from the first header that names an access list), in the head
+  block as its header says it. What is held answers at once. What the call touches beside it -- the token a pool pays out,
+  its code, its balance of the pool -- is asked of the sessions by `snap`: each account and slot with its proof against the
+  head's state root, each code by its hash. A run that lacked something is no answer: all it lacked is fetched, up to 128 things
+  together, and it is run again. So the first call of a kind costs a round trip for each step of its way (an account, its
+  code, the slots that code reads, the account that a slot names), not one for each slot.
+* **The next call of the kind asks nobody.** What the answers read is remembered for ten minutes after the last of them (200
+  accounts, 20,000 slots, 16 MB of code at the most) and proved again at every new block, before anybody asks: the
+  accounts, and of those whose storage moved the slots (the 512 used last; the others when a call reads them). A block that
+  comes with its access list says itself what it changed: then nothing is asked again.
+* **Each answer is of one block, the head**: `latest`, its number, or its hash (`{"blockHash": "0x.."}` too). While a block is
+  being applied a question waits for it. If the head moves while something is fetched, the question begins again on the new head
+  with all it read by then -- eight times at the most.
+* **The blocks come first.** What the door needs goes to one session at a time, behind what a block needs of it; of the two
+  nearest sessions, which a block's questions go to, one is always left free. With a single session (`--sessions 1`) a
+  block's question can wait behind one portion of a call's. Half the processors run calls at a time (one to four), and 16
+  such questions are at work at once: of the door's 32 connections some are left for what is held.
+* `eth_estimateGas` is the least limit the call does not fail at (to 1.5%), found by running it; with a price and a sender,
+  within what the sender can pay.
+* BLOCKHASH: of the blocks followed since the start, and of older ones as the chain's own contract keeps them (EIP-2935),
+  that slot with its proof. BLOBBASEFEE: 1 wei where the header says no excess of blobs, refused elsewhere: by what rule an
+  excess is priced changes with the forks, and no header says it.
+
+| refused with | because |
+|---|---|
+| `3` | the call reverted: its data is there |
+| `-32000` | the call ended without an answer (out of gas, a bad instruction) or could not begin; or its sender could not pay for it |
+| `-32002`, `-32003` | no block is held whole (a question waits up to four seconds for one); not the head |
+| `-32005` | **not answered here, whatever is asked again**: it reads more than 3,000 accounts and slots that are not held, hands back more than 1 MB, or asks what a blob costs or for the hash of a block that is known nowhere |
+| `-32010` | not to be had with a proof at this moment, or too many questions at once, or the time was over, or the head moved each time: **ask again** |
+| `-32602` | not such parameters (state and block overrides, access lists and authorizations are refused, not passed over) |
+
+A call that needs what is not to be had is refused even where the contract that asked would have gone on without it: its
+answer would be another than the chain's.
 
 ## The ring (`--ring PATH`)
 
@@ -179,7 +221,10 @@ again -- by a walk, or whole: should stay 0 but at a start from an old file); `l
 `by` (trie nodes, or access lists: the block's own); `heads` (gossip; node; or "node (the gossip silent)": no block
 gossiped for 36 s, the serving nodes' headers followed until it speaks again); `sessions` (each: `node`, `client`, `eth`, `snap`,
 `lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`, `sessions_let_go` (slow
-ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`.
+ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`. With `--calls`, at its end,
+`calls`: the door's questions of that kind `answered` (a revert is an answer) and `refused`, those `begun_again` because the
+head had moved; the accounts, slots and codes `asked` of the network, those proved again at each block among them, and the
+`asked_bytes` that came; the `accounts` and `slots` remembered when the last block came.
 
 ## Sessions
 

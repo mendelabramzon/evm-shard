@@ -17,8 +17,8 @@
 //! from this machine, and to a name of the page's own that leads here as well. (Who sends an `Origin` is answered only if
 //! it sends JSON, which a browser asks leave for, and to an address.)
 //!
-//! Who answers is whoever is asked ([`Answers`]): the node that holds whole contracts (above), or one that holds
-//! slots ([`crate::node`]).
+//! Who answers is whoever is asked ([`Answers`]): the node that holds whole contracts (above), the same with what it does not
+//! hold fetched and calls run (`--calls`: [`crate::calls`]), or one that holds slots ([`crate::node`]).
 
 use crate::hex::{hex, unhex};
 use crate::run::Held;
@@ -129,6 +129,13 @@ pub(crate) fn quantity(n: u64) -> String {
 
 pub(crate) fn data(b: &[u8]) -> String {
     format!("\"0x{}\"", hex(b))
+}
+
+/// An account's balance, as nodes write it.
+pub(crate) fn balance(b: &[u8]) -> String {
+    let h = hex(b);
+    let h = h.trim_start_matches('0');
+    format!("\"0x{}\"", if h.is_empty() { "0" } else { h })
 }
 
 /// A quantity or a word a caller wrote (`0x..`), as 32 bytes.
@@ -266,8 +273,7 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
         }
         "eth_getBalance" => {
             tagged(1)?;
-            let b = &contract(0)?.c.account.balance;
-            Ok(if b.is_empty() { "\"0x0\"".to_string() } else { format!("\"0x{}\"", hex(b).trim_start_matches('0')) })
+            Ok(balance(&contract(0)?.c.account.balance))
         }
         "eth_getTransactionCount" => {
             tagged(1)?;
@@ -553,7 +559,7 @@ mod tests {
         w.c.set_slot(&word(&[0]), &[0x01, 0x02]);
         w.c.account = Account { nonce: 1, balance: vec![0x0d, 0xe0], storage_root: w.c.root(), code_hash: [5; 32] };
         w.c.code = vec![0x60, 0x80];
-        let head = Block { number: 0x1968a33, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 0x6b22_0000, gas_used: 0, base_fee: 0, fields: 21 };
+        let head = Block { number: 0x1968a33, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 0x6b22_0000, gas_used: 0, base_fee: 0, fields: 21, raw: Default::default() };
         // a v3 pool: USDC/WETH at 0.05%, its tokens pushed by its code; price 2^96 (1.0 raw), liquidity 10^12 in range
         let mut p = Watched::new([0x77; 20], "v3-USDC-WETH-500");
         let mut slot0 = [0u8; 32];
