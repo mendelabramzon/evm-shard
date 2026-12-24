@@ -96,19 +96,19 @@ fork id in the handshake must be the new one (found).
 The most traded chain here after Ethereum ($916M a day; Arbitrum $124M, Robinhood $279M: checked, DefiLlama). `part
 --chain base` hears its gossip and proves slots: with one free JSON-RPC a view every 0.9 s, 0.4 to 0.5 s old, for 25
 minutes (run). What is not good there yet is the forecast (one change in twenty, or none) and the first minutes, while
-sessions are being won: only one call in 25 to 60 finds a peer with room (run).
+sessions are being won: only one call in 25 to 60 finds a peer with room (run). Where a port can be opened others call as well.
 
-* **Be called, too.** Peers that are full for a stranger still call others themselves: a machine with an open port and a
-  record in the discovery was called 47 times in 15 minutes, and two of the callers stayed (301 and 364 s: found). The
-  answering side of the protocol is written (`crates/opp2p`, `serve`) and not yet used by `part`. About 100 lines, and a
-  port that is open to the world.
+* **Be called, too: built** (2026-12-24, `--listen 0.0.0.0:PORT`; `docs/part.md`, "Called by others"). Peers that are full for a
+  stranger still call others themselves. In three times 15 minutes two, five and three callers brought blocks, once three of
+  them within 30 s; most who call are full themselves and hang up at once (run). It wants a port that is open to the world.
 * **Ask only when something moved.** Base's execution peers are open to strangers (209 of 789 answered) and hand out a
   block's receipts, which hash to the receipts root the sequencer signed (found). So which pools a block touched is known
   from peers, with proof; then one proof for those. About 600 lines on `crates/p2p`.
-* **Ask for the newest block as such.** A node of the common kind (reth, its proof window left at 0) proves only the block
-  that is its newest, and that lasts 200 ms: two of the four free JSON-RPCs answered "too old" to 17 of 22 questions (run),
-  so one is all there is to lean on. Asked for `latest`, with the header in the same batch, they would give a view of
-  whichever block it is -- held to the signed block of that hash. About 150 lines.
+* **Ask for the newest block as such: built** (the same day, there: "The newest block as such"). A node of the common kind
+  (reth, its proof window left at 0) proves only the block that is its newest, and that lasts 200 ms. Asked for `latest`, all
+  in one batch, it gives a view of whichever block it is, held to the root the sequencer signed. That gave less than was hoped:
+  PublicNode's, alone, 20 views for each hundred blocks instead of 13; beside two that prove older blocks as many as before, and
+  younger ones (run). What is wanted is still a JSON-RPC that proves older blocks, or a node of one's own.
 * **Send on condition: built** (2026-12-24; `shard_sendIf` and `shard_ifPrice`, `docs/part.md`). Base takes a transaction with
   "only if this slot still holds X" (`base_sendRawTransactionValidity`; found). A node that holds exactly those slots is made for
   it. Its test network's sequencer read one of a key that owns nothing, with its conditions, and refused it for want of funds
