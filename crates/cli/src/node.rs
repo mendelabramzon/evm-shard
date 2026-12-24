@@ -106,7 +106,7 @@ pub struct Node {
 }
 
 /// What a call returned; anything else it came to is a refusal.
-fn returned(out: Out) -> Result<Vec<u8>, Refusal> {
+pub(crate) fn returned(out: Out) -> Result<Vec<u8>, Refusal> {
     match out {
         Out::Returned(b) => Ok(b),
         Out::Reverted(b) => Err(Refusal { code: 3, why: "execution reverted".into(), data: Some(data(&b)) }),
@@ -114,7 +114,7 @@ fn returned(out: Out) -> Result<Vec<u8>, Refusal> {
     }
 }
 
-fn refuse<T>(code: i32, why: impl Into<String>) -> Result<T, Refusal> {
+pub(crate) fn refuse<T>(code: i32, why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal { code, why: why.into(), data: None })
 }
 
@@ -125,7 +125,7 @@ const SLOTS: usize = 50_000;
 /// So many slots are kept in all the views together, or some: of a part with many, fewer views are kept.
 const COPIES: usize = 1_000_000;
 /// Bytes a call may hand back.
-const RETURNED: usize = 1 << 20;
+pub(crate) const RETURNED: usize = 1 << 20;
 /// Blocks run ahead of the last proved one at the most.
 const AHEAD: u64 = 128;
 /// Accounts and slots fetched for one transaction at the most: one that lacks more is not looked into.
@@ -147,7 +147,7 @@ const HEAVY: usize = 60;
 /// time goes out together.
 const WAITED: (Duration, Duration) = (Duration::from_secs(5), Duration::from_millis(100));
 /// A call's runs at the most: each finds what the one before could not see for want of an answer.
-const PASSES: usize = 24;
+pub(crate) const PASSES: usize = 24;
 /// Transactions on a held contract that needed another's slot before that one is followed as well.
 const NEEDED: u32 = 3;
 /// How often a slot so followed is fetched again: at first, and once it was found right again and again.
@@ -155,7 +155,7 @@ const AGAIN: (Duration, Duration) = (Duration::from_secs(15), Duration::from_sec
 /// Such slots fetched at the most at a time.
 const AT_ONCE: usize = 150;
 /// Gas a question may use.
-const CALL_GAS: u64 = 100_000_000;
+pub(crate) const CALL_GAS: u64 = 100_000_000;
 const WAIT: Duration = Duration::from_secs(8);
 /// Between two tries of what was too much for a far side.
 const MOMENT: Duration = Duration::from_millis(300);
@@ -538,8 +538,8 @@ impl Node {
         Ok(v.head.block.base_fee as u128)
     }
 
-    /// A call as it is asked for, and what it is to be run on.
-    fn asked_call(&self, r: &Request) -> Result<(Call, Arc<View>, Option<Arc<Next>>), Refusal> {
+    /// A call as it is asked for.
+    pub(crate) fn call_of(r: &Request) -> Result<Call, Refusal> {
         let bad = |w: &str| Refusal::from((-32602, w.to_string()));
         let o = r.params.first().filter(|p| p.starts_with('{')).ok_or_else(|| bad("a call is asked for: {to, data, ..}"))?;
         // (what is not looked at would be an answer to another question)
@@ -568,7 +568,7 @@ impl Node {
         if tip.unwrap_or(0) > most.unwrap_or(0) {
             return refuse(-32000, "max priority fee per gas higher than max fee per gas");
         }
-        let call = Call {
+        Ok(Call {
             from: field("from").map_or(Some([0; 20]), unhex).ok_or_else(|| bad("from"))?,
             to: field("to").map(|t| unhex(t).ok_or_else(|| bad("to"))).transpose()?,
             data: field("input").or(field("data")).map_or(Some(Vec::new()), bytes).ok_or_else(|| bad("data"))?,
@@ -577,7 +577,12 @@ impl Node {
             gas_price: price.or(most).unwrap_or(0),
             tip: price.is_none().then(|| tip.unwrap_or(0)),
             unpaid: false,
-        };
+        })
+    }
+
+    /// A call as it is asked for, and what it is to be run on.
+    fn asked_call(&self, r: &Request) -> Result<(Call, Arc<View>, Option<Arc<Next>>), Refusal> {
+        let call = Self::call_of(r)?;
         if self.nitro && call.to.is_some_and(|a| nitro::NODE_INTERFACE.contains(&a)) {
             return refuse(-32005, "NodeInterface is no contract of the chain: only Arbitrum's own nodes answer for it");
         }
@@ -599,22 +604,40 @@ impl Node {
     fn estimate(&self, r: &Request, until: Instant) -> Result<u64, Refusal> {
         let (mut call, view, next) = self.asked_call(r)?;
         if call.gas_price > 0 {
-            // a limit that the sender could not pay for is none it can have
             self.state(&view, call.from, None, until)?;
             let has = next.as_ref().and_then(|n| n.over.sure_account(&call.from)).map(|x| x.1).or_else(|| view.account(&call.from).map(|x| word(&x.balance))).unwrap_or_default();
-            let small = |w: &Word| if w[..16] == [0; 16] { u128::from_be_bytes(w[16..].try_into().unwrap()) } else { u128::MAX };
-            let Some(left) = small(&has).checked_sub(small(&call.value)) else { return refuse(-32000, "insufficient funds for transfer: the sender has less than it sends") };
-            call.gas = call.gas.min((left / call.gas_price).min(u64::MAX as u128) as u64);
+            Self::afford(&mut call, &has)?;
         }
         let run = |gas: u64| self.call(&view, next.as_deref(), &Call { gas, ..call.clone() }, until).map(|x| x.0);
+        let high = Self::least_gas(&call, &run, &|to| !self.nitro && view.account(to).is_some_and(|x| !x.has_code()))?;
+        if !self.nitro {
+            return Ok(high);
+        }
+        let price = self.number_at(&view, nitro::ARBOS, nitro::arbos_slot(nitro::BYTES_PRICE), until)?;
+        // (its other fields and its signature: under 180 bytes)
+        let bytes = price * 16 * (call.data.len() as u128 + 180) / self.next_fee(&view, until)?.max(1);
+        Ok(high.saturating_add(bytes as u64))
+    }
+
+    /// A limit that the sender could not pay for is none it can have (`has`: its balance).
+    pub(crate) fn afford(call: &mut Call, has: &Word) -> Result<(), Refusal> {
+        let small = |w: &Word| if w[..16] == [0; 16] { u128::from_be_bytes(w[16..].try_into().unwrap()) } else { u128::MAX };
+        let Some(left) = small(has).checked_sub(small(&call.value)) else { return refuse(-32000, "insufficient funds for transfer: the sender has less than it sends") };
+        call.gas = call.gas.min((left / call.gas_price.max(1)).min(u64::MAX as u128) as u64);
+        Ok(())
+    }
+
+    /// The least limit a call does not fail at, to 1.5% (`run`: the call with such a limit; `codeless`: whether an account it
+    /// read has no code).
+    pub(crate) fn least_gas(call: &Call, run: &dyn Fn(u64) -> Result<shard_evm::Ran, Refusal>, codeless: &dyn Fn(&Address) -> bool) -> Result<u64, Refusal> {
         let ran = match run(call.gas) {
             Err(Refusal { code: -32000, why, .. }) if call.gas < CALL_GAS => return refuse(-32000, format!("{why} (with a limit of {} gas: what was asked for, or what the sender can pay for)", call.gas)),
             ran => ran?,
         };
         returned(ran.out)?;
         // (money sent to an account without code costs what it costs)
-        let plain = call.data.is_empty() && call.to.is_some_and(|to| view.account(&to).is_some_and(|x| !x.has_code()));
-        if plain && !self.nitro && run(ran.gas).is_ok_and(|x| matches!(x.out, Out::Returned(_))) {
+        let plain = call.data.is_empty() && call.to.as_ref().is_some_and(codeless);
+        if plain && run(ran.gas).is_ok_and(|x| matches!(x.out, Out::Returned(_))) {
             return Ok(ran.gas);
         }
         // (what it used may be less than it needs: some is given back at its end, and a call within is given 63/64)
@@ -630,13 +653,7 @@ impl Node {
             }
             mid = (low + (high - low) / 2).min(low.saturating_mul(2));
         }
-        if !self.nitro {
-            return Ok(high);
-        }
-        let price = self.number_at(&view, nitro::ARBOS, nitro::arbos_slot(nitro::BYTES_PRICE), until)?;
-        // (its other fields and its signature: under 180 bytes)
-        let bytes = price * 16 * (call.data.len() as u128 + 180) / self.next_fee(&view, until)?.max(1);
-        Ok(high.saturating_add(bytes as u64))
+        Ok(high)
     }
 
     /// A signed transaction handed to the sequencer (every `--send-to` at once: the first that takes it answers).

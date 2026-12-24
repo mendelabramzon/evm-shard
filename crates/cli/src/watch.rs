@@ -250,7 +250,7 @@ pub fn run(a: &Args) {
                 let Some(s) = heard.seen() else { continue };
                 // what the gossip says is not yet checked by a signature: a block is taken as the next only where
                 // it fits what is held, or where the node that serves the state knows it too
-                let b = Block { number: s.number, hash: s.hash, parent: s.parent, state_root: s.state_root, bal_hash: None, time: s.time, gas_used: 0, base_fee: 0, fields: 0 };
+                let b = Block { number: s.number, hash: s.hash, parent: s.parent, state_root: s.state_root, bal_hash: None, time: s.time, gas_used: 0, base_fee: 0, fields: 0, raw: Default::default() };
                 if s.parent == head.hash {
                     if s.number != head.number.saturating_add(1) {
                         println!("a gossiped block ({}) names block {} as its parent and itself number {}: passed over", short(&s.hash), head.number, s.number);

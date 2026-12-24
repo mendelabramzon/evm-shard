@@ -5,6 +5,9 @@
 //! node sends is dealt with as a peer that holds nothing deals with it: a ping gets its pong, a request an empty
 //! answer, gossip is dropped.
 //!
+//! What is not urgent need not be waited for: its requests are laid by ([`Peer::lay_by`]), their answers kept whenever they
+//! come, and looked for now and then ([`Peer::laid`]). Meanwhile the session is free for what is urgent.
+//!
 //! Message ids: the base protocol has 0x00..0x0f; the capabilities both sides have follow in the order of their
 //! names, each taking as many ids as its version has messages. `eth` comes first (`eth/68`: 17 ids, `eth/69` and
 //! `eth/70`: 18, `eth/71`: 20, `eth/72`: 22), `snap` after it.
@@ -67,8 +70,13 @@ const MAX_MESSAGE: usize = 16 << 20;
 const MAX_STATUS: usize = 2048;
 /// An answer may be this much larger than the bytes asked for (a proof's nodes, the one item past the limit).
 const SLACK: usize = 256 << 10;
-/// An account asked for alone: its proof (a dozen nodes) and the account.
+/// An account asked for alone: its proof (a dozen nodes) and the account. A slot asked for alone comes with the proofs of
+/// both ends of its run: no more either.
 const ACCOUNT_ANSWER: usize = 64 << 10;
+/// Codes asked for together, and the most that is taken for them.
+const CODES: (u64, usize) = (4 << 20, 8 << 20);
+/// What has come is read for no longer than this at a time ([`Peer::laid`]).
+const LOOK: Duration = Duration::from_millis(1);
 /// Answers waited for together are held up to this, all of them.
 const MAX_HELD: usize = 128 << 20;
 /// Transactions handed over in one answer: no more bytes than this (the nodes' own soft limit).
@@ -159,6 +167,15 @@ pub struct Pending {
     sent: Instant,
 }
 
+/// A request laid by, and its answer once it came.
+struct Laid {
+    answer: u64,
+    max: usize,
+    /// It is not kept past this.
+    until: Instant,
+    came: Option<Vec<u8>>,
+}
+
 /// The transactions this side passed on to a node, and what the node made of them. A node asks for a transaction
 /// it was told of only if nobody gave it first: what it asks for is what this side brought it before the rest of
 /// its peers did.
@@ -189,6 +206,10 @@ pub struct Peer {
     frame: Option<usize>,
     said_hello: bool,
     request: u64,
+    /// The requests whose answers are kept when they come, by their ids.
+    laid: HashMap<u64, Laid>,
+    /// What is there is read, and nothing waited for.
+    looks: bool,
     pub addr: SocketAddr,
     /// As the node names itself.
     pub client: String,
@@ -242,6 +263,8 @@ impl Peer {
             frame: None,
             said_hello: false,
             request: 0,
+            laid: HashMap::new(),
+            looks: false,
             addr,
             client: String::new(),
             eth: 0,
@@ -320,7 +343,8 @@ impl Peer {
         self.s.write_all(&out).map_err(io)
     }
 
-    /// Reads until `buf` holds `n` bytes. Ok(false): `until` came first (what came stays in `buf`).
+    /// Reads until `buf` holds `n` bytes. Ok(false): `until` came first (what came stays in `buf`) -- or, for one who only
+    /// looks, there is no more yet.
     fn fill(&mut self, n: usize, until: Instant) -> Result<bool, Fail> {
         let mut chunk = [0u8; 64 << 10];
         while self.buf.len() < n {
@@ -328,14 +352,24 @@ impl Peer {
             if left.is_zero() {
                 return Ok(false);
             }
-            let _ = self.s.set_read_timeout(Some(left.max(Duration::from_millis(1))));
             let want = (n - self.buf.len()).min(chunk.len());
-            match self.s.read(&mut chunk[..want]) {
+            let got = if self.looks {
+                // (for this one read alone: what is sent is waited for as ever)
+                self.s.set_nonblocking(true).map_err(io)?;
+                let got = self.s.read(&mut chunk[..want]);
+                self.s.set_nonblocking(false).map_err(io)?;
+                got
+            } else {
+                let _ = self.s.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                self.s.read(&mut chunk[..want])
+            };
+            match got {
                 Ok(0) => return Err(Fail::Io("closed".into())),
                 Ok(k) => {
                     self.received += k as u64;
                     self.buf.extend_from_slice(&chunk[..k]);
                 }
+                Err(e) if self.looks && e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
                 Err(e) => return Err(io(e)),
             }
@@ -379,6 +413,19 @@ impl Peer {
             }
         }
         parsed.map(Some).ok_or(Fail::Protocol("a message does not read"))
+    }
+
+    /// A message that is not waited for at this moment: the answer of a request laid by is kept, the rest dealt with.
+    fn beside(&mut self, id: u64, msg: Vec<u8>) -> Result<(), Fail> {
+        let laid = if self.laid.is_empty() { None } else { wire::request_id(&msg) };
+        if let Some(l) = laid.and_then(|r| self.laid.get_mut(&r)).filter(|l| l.answer == id && l.came.is_none()) {
+            if msg.len() > l.max {
+                return Err(Fail::Protocol("an answer larger than was asked for"));
+            }
+            l.came = Some(msg);
+            return Ok(());
+        }
+        self.other(id, &msg)
     }
 
     /// A message that answers nothing asked.
@@ -472,11 +519,42 @@ impl Peer {
                     left -= 1;
                     self.answered += 1;
                 }
-                _ => self.other(got, &m)?,
+                _ => self.beside(got, m)?,
             }
         }
         self.waited += first.elapsed();
         Ok(out.into_iter().map(|m| m.unwrap()).collect())
+    }
+
+    /// Requests already sent whose answers nobody waits for now: they are kept when they come, whatever is asked meanwhile,
+    /// until `until`.
+    pub fn lay_by(&mut self, pending: &[Pending], until: Instant) {
+        // (those of somebody who gave up are asked for by nobody)
+        let now = Instant::now();
+        self.laid.retain(|_, l| l.until > now);
+        self.laid.extend(pending.iter().map(|p| (p.request, Laid { answer: p.answer, max: p.max, until, came: None })));
+    }
+
+    /// The answers of requests laid by, each where its request stands in `pending`, once they are all there: what has come is
+    /// read, and nothing waited for. `None`: not all are. Past their time they are let go (`Fail::Timeout`; one that comes
+    /// later is nobody's).
+    pub fn laid(&mut self, pending: &[Pending]) -> Result<Option<Vec<Vec<u8>>>, Fail> {
+        self.looks = true;
+        let read = self.idle(LOOK);
+        self.looks = false;
+        read?;
+        if pending.iter().all(|p| self.laid.get(&p.request).is_some_and(|l| l.came.is_some())) {
+            self.answered += pending.len() as u64;
+            return Ok(Some(pending.iter().filter_map(|p| self.laid.remove(&p.request)?.came).collect()));
+        }
+        let now = Instant::now();
+        if pending.iter().all(|p| self.laid.get(&p.request).is_some_and(|l| l.until > now)) {
+            return Ok(None);
+        }
+        for p in pending {
+            self.laid.remove(&p.request);
+        }
+        Err(Fail::Timeout)
     }
 
     fn ask(&mut self, id: u64, rest: &[u8], answer: u64, max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
@@ -488,7 +566,7 @@ impl Peer {
     pub fn idle(&mut self, time: Duration) -> Result<(), Fail> {
         let until = Instant::now() + time;
         while let Some((id, msg)) = self.recv(until)? {
-            self.other(id, &msg)?;
+            self.beside(id, msg)?;
         }
         Ok(())
     }
@@ -540,6 +618,14 @@ impl Peer {
 
     /// Up to `amount` headers from `from` on, rising (or, `reverse`, falling), each as it came.
     pub fn headers(&mut self, from: Start, amount: u64, reverse: bool, wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        let p = self.begin_headers(from, amount, reverse)?;
+        let msg = self.finish(&[p], wait)?.pop().unwrap();
+        let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
+        Ok(items.into_iter().map(|h| h.to_vec()).collect())
+    }
+
+    /// [`Peer::headers`]'s request, sent and not waited for: its answer is read by [`shard_base::header::answer_items`].
+    pub fn begin_headers(&mut self, from: Start, amount: u64, reverse: bool) -> Result<Pending, Fail> {
         let (mut q, mut rest) = (Vec::new(), Vec::new());
         match from {
             Start::Hash(h) => rlp::put_bytes(&h, &mut q),
@@ -549,9 +635,7 @@ impl Peer {
         rlp::put_num(0, &mut q);
         rlp::put_num(reverse as u64, &mut q);
         rlp::put_list(&q, &mut rest);
-        let msg = self.ask(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, (amount as usize).saturating_mul(2048).saturating_add(SLACK), wait)?;
-        let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
-        Ok(items.into_iter().map(|h| h.to_vec()).collect())
+        self.begin(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, (amount as usize).saturating_mul(2048).saturating_add(SLACK))
     }
 
     fn snap_ask(&mut self, id: u64, rest: &[u8], max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
@@ -593,6 +677,26 @@ impl Peer {
         self.begin(base + snap::GET_ACCOUNT_RANGE, &snap::get_account_range(root, origin, limit, bytes), base + snap::ACCOUNT_RANGE, max)
     }
 
+    /// One account's slots (by its hash) in the state under `root` from `origin` to `limit` (one at the least, if any follows
+    /// `origin`), with the run's proof: sent and not waited for. Its answer is read by [`snap::read_storage_ranges`].
+    pub fn begin_storage_range(&mut self, root: &[u8; 32], account: &[u8; 32], origin: &[u8; 32], limit: &[u8; 32], bytes: u64) -> Result<Pending, Fail> {
+        if self.snap == 0 {
+            return Err(Fail::Protocol("the node does not speak snap"));
+        }
+        let base = self.snap_base();
+        let max = if origin == limit { ACCOUNT_ANSWER } else { (bytes as usize).saturating_mul(2).saturating_add(SLACK) };
+        self.begin(base + snap::GET_STORAGE_RANGES, &snap::get_storage_ranges(root, &[*account], origin, limit, bytes), base + snap::STORAGE_RANGES, max)
+    }
+
+    /// [`Peer::codes`]'s request, sent and not waited for: its answer is read by [`snap::read_strings`].
+    pub fn begin_codes(&mut self, hashes: &[[u8; 32]]) -> Result<Pending, Fail> {
+        if self.snap == 0 {
+            return Err(Fail::Protocol("the node does not speak snap"));
+        }
+        let base = self.snap_base();
+        self.begin(base + snap::GET_BYTE_CODES, &snap::get_byte_codes(hashes, CODES.0), base + snap::BYTE_CODES, CODES.1)
+    }
+
     /// [`Peer::access_lists`]'s request, sent and not waited for: its answer is read by [`snap::read_access_lists`].
     pub fn begin_access_lists(&mut self, blocks: &[[u8; 32]]) -> Result<Pending, Fail> {
         if self.eth >= 71 {
@@ -607,7 +711,8 @@ impl Peer {
 
     /// Contract codes by their hashes: those the node has, in the order asked.
     pub fn codes(&mut self, hashes: &[[u8; 32]], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
-        let msg = self.snap_ask(snap::GET_BYTE_CODES, &snap::get_byte_codes(hashes, 4 << 20), 8 << 20, wait)?;
+        let p = self.begin_codes(hashes)?;
+        let msg = self.finish(&[p], wait)?.pop().unwrap();
         snap::read_strings(&msg).ok_or(Fail::Protocol("codes do not read"))
     }
 
@@ -803,6 +908,81 @@ mod tests {
         assert_eq!(p.codes(&[root], Duration::from_millis(200)), Err(Fail::Timeout));
         assert_eq!(p.storage_range(&root, &account, &[0u8; 32], 1 << 20, wait).map(|_| ()), Err(Fail::Disconnected(4)));
         assert_eq!((p.answered, p.sent > 0, p.received > 0), (4, true, true));
+        t.join().unwrap();
+    }
+
+    /// Requests laid by: their answers are kept whenever they come -- while something else is waited for, or nothing is -- and
+    /// had once all of them are there. Past their time they are nobody's, and the session goes on.
+    #[test]
+    fn what_is_laid_by_comes_while_something_else_is_asked() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let node_key = new_key();
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let (go, on) = std::sync::mpsc::channel::<()>();
+        let answer = |q: &[u8], proof: u8| {
+            let mut a = Vec::new();
+            rlp::put_num(wire::request_id(q).unwrap(), &mut a);
+            a.extend_from_slice(&[0xc0, 0xc1, proof]);
+            list(&a)
+        };
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            let status = status69(1, 5, [7; 32]);
+            p.send(wire::STATUS, &status);
+            p.recv();
+            // two laid by, then headers asked for: the second of the two is answered, then the headers, then the first
+            let (one, two, q) = (p.recv().1, p.recv().1, p.recv().1);
+            p.send(0x22 + snap::ACCOUNT_RANGE, &answer(&two, 2));
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&q).unwrap(), &[vec![0xc1, 0x07]]));
+            on.recv().unwrap();
+            p.send(0x22 + snap::ACCOUNT_RANGE, &answer(&one, 1));
+            // the third comes too late, and once more what is asked after it is answered
+            let late = p.recv().1;
+            let q = p.recv().1;
+            p.send(0x22 + snap::ACCOUNT_RANGE, &answer(&late, 3));
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&q).unwrap(), &[]));
+            // an answer of a size that was not asked for ends the session, laid by or not
+            let big = p.recv().1;
+            let (mut a, mut proof) = (Vec::new(), Vec::new());
+            rlp::put_num(wire::request_id(&big).unwrap(), &mut a);
+            a.push(0xc0);
+            rlp::put_bytes(&vec![0x11; 80 << 10], &mut proof);
+            rlp::put_list(&proof, &mut a);
+            p.send(0x22 + snap::ACCOUNT_RANGE, &list(&a));
+        });
+        let mut p = Peer::dial(&node, &new_key(), "evm-shard/test", &[1], Some(1)).unwrap();
+        let (wait, later) = (Duration::from_secs(5), Instant::now() + Duration::from_secs(20));
+        let both = [2u8, 3].map(|k| p.begin_account_range(&[1; 32], &[k; 32], &[k; 32], 4096).unwrap());
+        p.lay_by(&both, later);
+        assert_eq!(p.laid(&both), Ok(None));
+        assert_eq!(p.headers(Start::Number(5), 1, false, wait), Ok(vec![vec![0xc1, 0x07]]));
+        assert_eq!(p.laid(&both), Ok(None), "one of the two");
+        go.send(()).unwrap();
+        let got = loop {
+            if let Some(got) = p.laid(&both).unwrap() {
+                break got;
+            }
+        };
+        let proofs: Vec<Vec<Vec<u8>>> = got.iter().map(|m| snap::read_account_range(m).unwrap().proof).collect();
+        assert_eq!(proofs, [[vec![0x01]], [vec![0x02]]], "each where its request stands");
+        let late = [p.begin_account_range(&[1; 32], &[4; 32], &[4; 32], 4096).unwrap()];
+        p.lay_by(&late, Instant::now() + Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(p.laid(&late), Err(Fail::Timeout));
+        assert_eq!(p.headers(Start::Number(6), 1, false, wait), Ok(vec![]));
+        let big = [p.begin_account_range(&[1; 32], &[5; 32], &[5; 32], 4096).unwrap()];
+        p.lay_by(&big, later);
+        assert_eq!(p.laid.len(), 1);
+        let end = loop {
+            if let Err(e) = p.laid(&big) {
+                break e;
+            }
+        };
+        assert_eq!(end, Fail::Protocol("an answer larger than was asked for"));
         t.join().unwrap();
     }
 

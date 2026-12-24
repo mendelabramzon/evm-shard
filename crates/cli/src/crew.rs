@@ -8,9 +8,14 @@
 //!
 //! A question is a closure run on a session's thread, owning what it needs; what it brings back is checked on the
 //! asker's thread.
+//!
+//! What is not a block's goes beside ([`Crew::aside`]): to one session at a time, behind whatever a race asks of it, and
+//! without being waited for on its thread -- a race's question that comes meanwhile is put at once. It is not counted in a
+//! session's times, by which the races choose, and one of the two nearest sessions is always left free of it.
 
 use crate::sync::Miss;
 use shard_net::{Fail, Peer};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -48,15 +53,27 @@ impl Session for Peer {
 
 /// A question for one session, run on its thread. Returns whether the session is still good after it.
 type Work<S> = Box<dyn FnOnce(&mut S) -> bool + Send>;
+/// A question that waits for nobody: run on a session's thread a little at a time. `None`: its answer is not there yet.
+pub type Slow<S, T> = Box<dyn FnMut(&mut S) -> Option<Result<T, Fail>> + Send>;
+
+/// What a session's thread is given.
+enum Task<S> {
+    Now(Work<S>),
+    /// Beside the others, one at a time, looked at while there is nothing else to do. Over: whether the session is still good.
+    Aside(Slow<S, bool>),
+}
 
 struct Member<S> {
     id: u64,
     tag: Tag,
-    tx: Sender<Work<S>>,
+    tx: Sender<Task<S>>,
     alive: Arc<AtomicBool>,
     retire: Arc<AtomicBool>,
     /// Questions given to it and not yet answered: one that has `BUSY` waiting is not given more.
     busy: Arc<AtomicU64>,
+    /// It has a question beside; and how often in a row it did not answer one.
+    aside: Arc<AtomicBool>,
+    dry: u32,
     /// Small answers' round trips, averaged (ms). None: none measured yet.
     rtt: Option<f64>,
     wins: u64,
@@ -102,23 +119,42 @@ const ANSWER_WAIT: Duration = Duration::from_secs(40);
 const SESSION_WAIT: Duration = Duration::from_secs(60);
 /// A session with this many questions waiting is not given more (a slow one cannot pile them up).
 const BUSY: u64 = 2;
+/// How often a session with a question beside looks whether its answer came: this long it can hold up a race's.
+const GLANCE: Duration = Duration::from_millis(1);
+/// One session is given so long for an answer beside; then another is asked.
+pub const ASIDE_WAIT: Duration = Duration::from_secs(3);
+/// Where every session was asked and none had it, all are asked again after this (a node may lag behind a fresh head).
+const ASIDE_AGAIN: Duration = Duration::from_millis(80);
 
-fn serve<S: Session>(mut s: S, rx: std::sync::mpsc::Receiver<Work<S>>, alive: Arc<AtomicBool>, retire: Arc<AtomicBool>, stop: &'static AtomicBool) {
+fn serve<S: Session>(mut s: S, rx: std::sync::mpsc::Receiver<Task<S>>, alive: Arc<AtomicBool>, retire: Arc<AtomicBool>, stop: &'static AtomicBool) {
+    // the question beside, while there is one, and how long is waited for another before it is looked at
+    let (mut aside, mut wait): (Option<Slow<S, bool>>, Duration) = (None, Duration::ZERO);
     loop {
         if stop.load(Relaxed) || retire.load(Relaxed) {
             alive.store(false, Relaxed);
             s.leave();
             return;
         }
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(work) => {
+        match rx.recv_timeout(if aside.is_some() { wait } else { Duration::from_millis(20) }) {
+            Ok(Task::Now(work)) => {
                 if !work(&mut s) {
                     alive.store(false, Relaxed);
                     return;
                 }
             }
+            Ok(Task::Aside(a)) => (aside, wait) = (Some(a), Duration::ZERO),
             Err(RecvTimeoutError::Timeout) => {
-                if s.idle(Duration::from_millis(1)).is_err() {
+                let good = match aside.as_mut() {
+                    None => s.idle(Duration::from_millis(1)).is_ok(),
+                    Some(a) => {
+                        wait = GLANCE;
+                        a(&mut s).is_none_or(|r| {
+                            aside = None;
+                            r == Ok(true)
+                        })
+                    }
+                };
+                if !good {
                     alive.store(false, Relaxed);
                     return;
                 }
@@ -134,7 +170,7 @@ fn serve<S: Session>(mut s: S, rx: std::sync::mpsc::Receiver<Work<S>>, alive: Ar
 
 impl<S: Session> Shared<S> {
     fn add(&self, s: S) {
-        let (tx, rx) = channel::<Work<S>>();
+        let (tx, rx) = channel::<Task<S>>();
         let (alive, retire, busy) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (id, tag) = (self.next_id.fetch_add(1, Relaxed), s.tag());
         let (a, r, stop) = (alive.clone(), retire.clone(), self.stop);
@@ -143,7 +179,7 @@ impl<S: Session> Shared<S> {
             return;
         }
         self.joined.fetch_add(1, Relaxed);
-        self.members.lock().unwrap().push(Member { id, tag, tx, alive, retire, busy, rtt: None, wins: 0, since: Instant::now() });
+        self.members.lock().unwrap().push(Member { id, tag, tx, alive, retire, busy, aside: Default::default(), dry: 0, rtt: None, wins: 0, since: Instant::now() });
     }
 
     /// An answer's time, noted on the session's thread: a small answer's is its round trip (and the node's own wait for
@@ -162,6 +198,50 @@ impl<S: Session> Shared<S> {
     fn live(&self) -> usize {
         self.members.lock().unwrap().iter().filter(|m| m.alive.load(Relaxed) && !m.retire.load(Relaxed)).count()
     }
+
+    /// The session to put a question beside to, taken for it (`Free`): of those that can answer and were not asked, the
+    /// nearest that is not at a race's question and answered the last one put so. Never the second of the two nearest: a race asks these,
+    /// and one of them is to be free for it.
+    fn free(&self, able: &dyn Fn(&Tag) -> bool, asked: &HashSet<u64>) -> Free<S> {
+        let m = self.members.lock().unwrap();
+        let mut live: Vec<&Member<S>> = m.iter().filter(|x| x.alive.load(Relaxed) && !x.retire.load(Relaxed)).collect();
+        live.sort_by(|a, b| a.rtt.unwrap_or(UNKNOWN_RTT).partial_cmp(&b.rtt.unwrap_or(UNKNOWN_RTT)).unwrap());
+        let spare = live.iter().take(2).any(|x| x.aside.load(Relaxed));
+        let mut can: Vec<(usize, &Member<S>)> = live.into_iter().enumerate().filter(|(_, x)| able(&x.tag)).collect();
+        if can.is_empty() {
+            return Free::Nobody;
+        }
+        can.retain(|(_, x)| !asked.contains(&x.id));
+        if can.is_empty() {
+            return Free::All;
+        }
+        can.retain(|(i, x)| !x.aside.load(Relaxed) && !(spare && *i < 2));
+        match can.into_iter().min_by_key(|(i, x)| (x.busy.load(Relaxed) > 0, x.dry, *i)) {
+            Some((_, x)) => {
+                x.aside.store(true, Relaxed);
+                Free::One(x.id, x.tx.clone(), x.aside.clone())
+            }
+            None => Free::Later,
+        }
+    }
+
+    /// Whether a session answered what was put beside.
+    fn answered(&self, id: u64, it: bool) {
+        if let Some(x) = self.members.lock().unwrap().iter_mut().find(|x| x.id == id) {
+            x.dry = if it { 0 } else { x.dry.saturating_add(1) };
+        }
+    }
+}
+
+/// What there is for a question beside.
+enum Free<S> {
+    One(u64, Sender<Task<S>>, Arc<AtomicBool>),
+    /// Those that were not asked yet have one: in a moment.
+    Later,
+    /// Every one was asked.
+    All,
+    /// No session can answer it.
+    Nobody,
 }
 
 impl<S: Session> Crew<S> {
@@ -210,7 +290,7 @@ impl<S: Session> Crew<S> {
 
     /// Up to `n` live sessions that are not busy, the nearest first (every `EXPLORE`th time all of them). Waits for
     /// one if there is none.
-    fn pick(&self, n: usize) -> Vec<(u64, Sender<Work<S>>, Arc<AtomicU64>)> {
+    fn pick(&self, n: usize) -> Vec<(u64, Sender<Task<S>>, Arc<AtomicU64>)> {
         let (until, explore) = (Instant::now() + SESSION_WAIT, self.shared.races.fetch_add(1, Relaxed) % EXPLORE == EXPLORE - 1);
         loop {
             {
@@ -264,7 +344,7 @@ impl<S: Session> Crew<S> {
                 let _ = rtx.send((id, r));
                 keep
             });
-            if tx.send(work).is_ok() {
+            if tx.send(Task::Now(work)).is_ok() {
                 sent += 1;
             } else {
                 busy.fetch_sub(1, Relaxed);
@@ -295,6 +375,75 @@ impl<S: Session> Crew<S> {
                 Err(RecvTimeoutError::Timeout) => return Err(Miss::Peer(Fail::Timeout)),
             }
         }
+    }
+
+    /// Something that is no block's, asked of one session after another until `accept` takes what one answers: behind what the
+    /// races ask of them, and of all of them again while none has it. `able`: which can answer it at all; `wanted`: whether
+    /// the answer is still waited for. `ask` makes the question (told how often every session was asked before): run on the session's
+    /// thread until it gives an answer, or fails. Err: why the last one did not answer (`until` came, or it is not wanted any more).
+    pub fn aside<T: Send + 'static, R>(&self, until: Instant, able: &dyn Fn(&Tag) -> bool, wanted: &dyn Fn() -> bool, ask: &dyn Fn(u32) -> Slow<S, T>, accept: &mut dyn FnMut(T) -> Result<R, Miss>) -> Result<R, Miss> {
+        let (mut asked, mut round, mut last) = (HashSet::new(), 0, Miss::Peer(Fail::Timeout));
+        while wanted() && Instant::now() < until && !self.shared.stop.load(Relaxed) {
+            let (id, tx, taken) = match self.shared.free(able, &asked) {
+                Free::One(id, tx, taken) => (id, tx, taken),
+                Free::Later => {
+                    std::thread::sleep(Duration::from_millis(3));
+                    continue;
+                }
+                Free::Nobody => {
+                    std::thread::sleep(ASIDE_AGAIN.min(until.saturating_duration_since(Instant::now())));
+                    last = Miss::Peer(Fail::Io("no session".into()));
+                    continue;
+                }
+                Free::All => {
+                    std::thread::sleep(ASIDE_AGAIN.min(until.saturating_duration_since(Instant::now())));
+                    asked.clear();
+                    round += 1;
+                    continue;
+                }
+            };
+            asked.insert(id);
+            // (left alone, it ends at its next step)
+            let (left, (rtx, rrx)) = (Arc::new(AtomicBool::new(false)), channel::<Result<T, Fail>>());
+            let (mut step, over, free) = (ask(round), left.clone(), taken.clone());
+            let task: Slow<S, bool> = Box::new(move |s: &mut S| {
+                let r = if over.load(Relaxed) { Err(Fail::Timeout) } else { step(s)? };
+                free.store(false, Relaxed);
+                let keep = matches!(r, Ok(_) | Err(Fail::Timeout));
+                let _ = rtx.send(r);
+                Some(Ok(keep))
+            });
+            if tx.send(Task::Aside(task)).is_err() {
+                continue; // (the session ended)
+            }
+            let patience = (Instant::now() + ASIDE_WAIT).min(until);
+            let got = loop {
+                match rrx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(r) => break r,
+                    Err(RecvTimeoutError::Disconnected) => break Err(Fail::Io("closed".into())),
+                    Err(RecvTimeoutError::Timeout) if Instant::now() < patience && wanted() => {}
+                    Err(RecvTimeoutError::Timeout) => {
+                        left.store(true, Relaxed);
+                        break Err(Fail::Timeout);
+                    }
+                }
+            };
+            match got.map_err(Miss::Peer).and_then(&mut *accept) {
+                Ok(x) => {
+                    self.shared.answered(id, true);
+                    return Ok(x);
+                }
+                Err(m) => {
+                    if matches!(m, Miss::Bad(_)) {
+                        self.judge(id, true, false);
+                    } else if wanted() {
+                        self.shared.answered(id, false);
+                    }
+                    last = m;
+                }
+            }
+        }
+        Err(last)
     }
 
     /// The sessions held, the nearest first.
@@ -405,6 +554,96 @@ mod tests {
             assert_eq!(crew.race(2, true, ask(), &mut |(_, who)| Ok(who)), Ok("free"));
         }
         assert!(t0.elapsed() < Duration::from_millis(300), "nothing waits behind the stuck one");
+        stop.store(true, Relaxed);
+    }
+
+    /// The stand-in's answer, `ms` after it was first looked for.
+    fn slow(ms: u64) -> Slow<Fake, (u32, &'static str)> {
+        let mut since = None;
+        Box::new(move |s: &mut Fake| (since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(ms)).then(|| s.answer.clone().map(|a| (a, s.name))))
+    }
+
+    /// The round trips of its sessions, said: the order they are chosen in.
+    fn near(crew: &Crew<Fake>, rtts: &[f64]) {
+        crew.shared.members.lock().unwrap().iter_mut().zip(rtts).for_each(|(m, r)| m.rtt = Some(*r));
+    }
+
+    #[test]
+    fn a_race_is_not_held_up_by_what_is_asked_beside_it() {
+        let (crew, stop) = crew_of(vec![fake("one", 5, Ok(1))]);
+        near(&crew, &[30.0]);
+        let (crew, t0) = (Arc::new(crew), Instant::now());
+        let c = crew.clone();
+        let beside = std::thread::spawn(move || c.aside(t0 + Duration::from_secs(5), &|_| true, &|| true, &|_| slow(1500), &mut |(_, who)| Ok(who)));
+        std::thread::sleep(Duration::from_millis(50));
+        // the only session has a question beside for 1.5 s: a race's is answered by it meanwhile, again and again
+        for _ in 0..5 {
+            let t = Instant::now();
+            assert_eq!(crew.race(2, true, ask(), &mut |(a, _)| Ok(a)), Ok(1));
+            assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
+        }
+        assert!(t0.elapsed() < Duration::from_millis(1500), "all of them before the answer beside");
+        assert_eq!(beside.join().unwrap(), Ok("one"));
+        let seen = crew.seen();
+        assert!(seen[0].rtt_ms.unwrap() < 30.0 && seen[0].wins == 5, "what is asked beside is no round trip and no race won: {seen:?}");
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
+    fn what_one_session_has_not_the_next_is_asked_and_a_liar_is_let_go() {
+        let (crew, stop) = crew_of(vec![fake("liar", 0, Ok(7)), fake("behind", 0, Ok(0)), fake("gone", 0, Err(Fail::Disconnected(4))), fake("has it", 0, Ok(1)), fake("unable", 0, Ok(1))]);
+        near(&crew, &[10.0, 20.0, 30.0, 40.0, 5.0]);
+        let mut order = Vec::new();
+        let mut accept = |(a, who): (u32, &'static str)| {
+            order.push(who);
+            match a {
+                7 => Err(Miss::Bad("a proof that does not hold")),
+                0 => Err(Miss::NoState),
+                _ => Ok(who),
+            }
+        };
+        let (able, later) = (|t: &Tag| t.addr != "unable", || Instant::now() + Duration::from_secs(5));
+        assert_eq!(crew.aside(later(), &able, &|| true, &|_| slow(0), &mut accept), Ok("has it"));
+        // the next time the one that had it is asked first: the others did not answer the last one put to them
+        assert_eq!(crew.aside(later(), &able, &|| true, &|_| slow(0), &mut accept), Ok("has it"));
+        assert_eq!(order, ["liar", "behind", "has it", "has it"]);
+        std::thread::sleep(Duration::from_millis(100));
+        let left: Vec<String> = crew.seen().into_iter().map(|s| s.tag.addr).collect();
+        assert_eq!(left, ["unable", "behind", "has it"], "the liar was let go, the one that failed ended");
+        // none has it: all are asked again and again until the time is over, and the last word is said
+        let (t, rounds) = (Instant::now(), std::cell::RefCell::new(Vec::new()));
+        let asks = |round: u32| {
+            rounds.borrow_mut().push(round);
+            slow(0)
+        };
+        assert_eq!(crew.aside(t + Duration::from_millis(300), &|t| t.addr == "behind", &|| true, &asks, &mut |_| Err::<(), _>(Miss::NoState)), Err(Miss::NoState));
+        assert!((Duration::from_millis(290)..Duration::from_millis(1500)).contains(&t.elapsed()));
+        assert!(rounds.borrow().len() >= 2 && rounds.borrow().iter().enumerate().all(|(i, r)| i == *r as usize), "each time told how often it was asked: {rounds:?}");
+        // nobody can answer; and what is not wanted any more is not waited for
+        assert_eq!(crew.aside(Instant::now() + Duration::from_millis(100), &|_| false, &|| true, &|_| slow(0), &mut |_| Ok(())), Err(Miss::Peer(Fail::Io("no session".into()))));
+        let t = Instant::now();
+        assert!(crew.aside(later(), &able, &|| t.elapsed() < Duration::from_millis(100), &|_| slow(2000), &mut |_| Ok(())).is_err() && t.elapsed() < Duration::from_millis(1500));
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
+    fn one_of_the_two_nearest_sessions_is_left_free_for_the_blocks() {
+        let (crew, stop) = crew_of(vec![fake("first", 0, Ok(1)), fake("second", 0, Ok(1)), fake("third", 0, Ok(1))]);
+        near(&crew, &[10.0, 20.0, 30.0]);
+        let (crew, t0) = (Arc::new(crew), Instant::now());
+        let asked: Vec<_> = (0..3)
+            .map(|i| {
+                std::thread::sleep(Duration::from_millis(100 * (i > 0) as u64));
+                let c = crew.clone();
+                std::thread::spawn(move || c.aside(t0 + Duration::from_secs(5), &|_| true, &|| true, &|_| slow(1000), &mut |(_, who)| Ok((who, t0.elapsed()))).unwrap())
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let taken: Vec<bool> = crew.shared.members.lock().unwrap().iter().map(|m| m.aside.load(Relaxed)).collect();
+        assert_eq!(taken, [true, false, true]);
+        let got: Vec<_> = asked.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!((got[0].0, got[1].0), ("first", "third"));
+        assert!(got[2].1 > Duration::from_millis(1900), "the last waited for one of them: {got:?}");
         stop.store(true, Relaxed);
     }
 

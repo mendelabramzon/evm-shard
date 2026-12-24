@@ -353,30 +353,35 @@ impl View {
 
     /// The header's own fields a call can ask for.
     pub fn env(&self, chain: u64, nitro: bool) -> Env {
-        let h = Header::read(&self.head.raw).expect("a header that was read");
-        let word = |i: usize| -> Word { h.fields[i].bytes().and_then(|b| b.try_into().ok()).unwrap_or([0; 32]) };
-        let mix = word(13);
-        Env {
-            chain,
-            // on a Nitro chain NUMBER is Ethereum's block, as the header carries it, and PREVRANDAO is 1
-            number: if nitro { crate::nitro::l1_block_of(&mix).0 } else { self.number() },
-            time: self.head.block.time,
-            base_fee: self.head.block.base_fee,
-            coinbase: h.fields[2].body.try_into().unwrap_or([0; 20]),
-            gas_limit: h.fields[9].uint().unwrap_or(u64::MAX),
-            prevrandao: if nitro { shard_state::bal::word(&[1]) } else { mix },
-            // (a header that names the block's access list is one of Amsterdam's; a Nitro chain has none)
-            amsterdam: !nitro && h.fields.len() > 21,
-            slot: h.fields.get(22).and_then(|f| f.uint()).unwrap_or(0),
-            floor: true,
-            tips: true,
-            // (by what rule an excess is priced changes with the chain's forks, and no header says it)
-            blob_fee: match h.fields.get(18).filter(|_| !nitro).map(|f| f.uint()) {
-                None => BlobFee::Not,
-                Some(Some(0)) => BlobFee::Least,
-                Some(_) => BlobFee::Unknown,
-            },
-        }
+        env_of(&self.head.raw, &self.head.block, chain, nitro)
+    }
+}
+
+/// What a call can ask for of the block it runs in, by its header (`raw`, that `block` was read from).
+pub(crate) fn env_of(raw: &[u8], block: &crate::chain::Block, chain: u64, nitro: bool) -> Env {
+    let h = Header::read(raw).expect("a header that was read");
+    let word = |i: usize| -> Word { h.fields[i].bytes().and_then(|b| b.try_into().ok()).unwrap_or([0; 32]) };
+    let mix = word(13);
+    Env {
+        chain,
+        // on a Nitro chain NUMBER is Ethereum's block, as the header carries it, and PREVRANDAO is 1
+        number: if nitro { crate::nitro::l1_block_of(&mix).0 } else { block.number },
+        time: block.time,
+        base_fee: block.base_fee,
+        coinbase: h.fields[2].body.try_into().unwrap_or([0; 20]),
+        gas_limit: h.fields[9].uint().unwrap_or(u64::MAX),
+        prevrandao: if nitro { shard_state::bal::word(&[1]) } else { mix },
+        // (a header that names the block's access list is one of Amsterdam's; a Nitro chain has none)
+        amsterdam: !nitro && h.fields.len() > 21,
+        slot: h.fields.get(22).and_then(|f| f.uint()).unwrap_or(0),
+        floor: true,
+        tips: true,
+        // (by what rule an excess is priced changes with the chain's forks, and no header says it)
+        blob_fee: match h.fields.get(18).filter(|_| !nitro).map(|f| f.uint()) {
+            None => BlobFee::Not,
+            Some(Some(0)) => BlobFee::Least,
+            Some(_) => BlobFee::Unknown,
+        },
     }
 }
 
