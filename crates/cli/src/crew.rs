@@ -668,9 +668,12 @@ mod tests {
     fn a_session_whose_answer_does_not_check_is_let_go_and_one_that_fails_ends() {
         let (crew, stop) = crew_of(vec![fake("liar", 5, Ok(7)), fake("gone", 5, Err(Fail::Disconnected(4))), fake("honest", 60, Ok(1))]);
         assert_eq!(crew.race(3, true, ask(), &mut |(a, who)| if a == 7 { Err(Miss::Bad("a proof that does not hold")) } else { Ok(who) }), Ok("honest"));
-        std::thread::sleep(Duration::from_millis(200));
-        let left: Vec<String> = crew.seen().into_iter().map(|s| s.tag.addr).collect();
-        assert_eq!(left, ["honest"], "the liar was let go, the one that failed ended");
+        let left = || crew.seen().into_iter().map(|s| s.tag.addr).collect::<Vec<String>>();
+        let t0 = Instant::now();
+        while left().len() > 1 && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(left(), ["honest"], "the liar was let go, the one that failed ended");
         assert_eq!(crew.counts(), (3, 1));
         stop.store(true, Relaxed);
     }

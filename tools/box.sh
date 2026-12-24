@@ -17,8 +17,9 @@
 #                                  # binary at their next restart)
 #   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
 #   tools/box.sh part-unit NAME .. # a rollup's node (deploy/evm-shard-part@.service, an instance a chain: arbitrum,
-#                                  # robinhood): its unit, flags, lists; enabled (not started)
-#   tools/box.sh peers-unit NAME .. # the same for a chain held by its peers alone (deploy/evm-shard-peers@.service: polygon)
+#                                  # robinhood, base): its unit, flags, lists; enabled (not started)
+#   tools/box.sh peers-unit NAME .. # the same for a chain held by its peers alone (deploy/evm-shard-peers@.service: polygon,
+#                                  # bsc)
 #   tools/box.sh keep-unit         # the keeper's unit (deploy/evm-shard-keep@.service) and its user put in place:
 #                                  # nothing enabled or started (real money: a person starts it, docs/keep.md)
 #   tools/box.sh seed              # the research node's state and the nodes that let it in -> the service's (stopped)
