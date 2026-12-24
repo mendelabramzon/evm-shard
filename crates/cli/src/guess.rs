@@ -1,0 +1,343 @@
+//! A block's walk in two or three round trips, where a level of the tries each would be a dozen: for chains whose blocks come
+//! faster than that.
+//!
+//! The walks ([`crate::accounts`], [`crate::heal`]) learn from each level which nodes of the next have moved, and ask for those.
+//! But most of the places can be told beforehand. The first levels of the state move with nearly every block, whoever is
+//! changed: they are asked for with the root. Where a node further down has moved it is, as good as always, because the watched
+//! account below it was changed: the rest of the way to it is asked for at once, and with it the places in its storage that
+//! move when it changes -- the ways to a Uniswap v3 pool's own words and to where its oracle writes next, and to the slots that
+//! change time and again.
+//!
+//! What comes is kept by its hash, and a level that is all there is not asked for. Nothing else is different: the walks take a
+//! node only by the hash that its parent has for it, so a wrong guess costs its bytes and nothing more.
+
+use crate::accounts::Ways;
+use crate::crew::Crew;
+use crate::sync::Miss;
+use crate::uni::Pools;
+use shard_base::keccak::keccak256;
+use shard_net::Peer;
+use shard_state::Contract;
+use shard_trie::nibbles::{compact, from_compact, span, starts_with};
+use shard_trie::Link;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The levels of the state that move with nearly every block (a few hundred accounts change in one: of the 256 nodes of the
+/// third level most, of the 4,096 of the next hardly any).
+const SHARED: usize = 3;
+/// Slots remembered of each contract, those that changed last; and guessed of them, those that did so more than once.
+const KEPT: usize = 32;
+const LIKELY: usize = 8;
+/// Places guessed in one request, at the most (a node looks up 1,024 for one).
+const MOST: usize = 600;
+/// No node of a contract's storage stands deeper than so many nibbles, as good as always.
+const DEEP: usize = 20;
+/// An answer is waited for no longer than this: there is a newer block by then, and other nodes to ask.
+const WAIT: Duration = Duration::from_secs(2);
+
+/// What is asked for: a set for each account's place, or for places in an account's storage (its hash before them).
+type Sets = Vec<Vec<Vec<u8>>>;
+type Nodes = (Vec<Vec<u8>>, u64);
+/// Asks for the places of `Sets`, and hands over what came if any node of the hashes is among it.
+pub type Ask<'a> = &'a mut dyn FnMut(Sets, Vec<[u8; 32]>) -> Result<Nodes, Miss>;
+
+/// The slots of each contract that changed last, by their keys, the newest first, with how often they did.
+pub struct Moves(Vec<VecDeque<([u8; 32], u32)>>);
+
+impl Moves {
+    pub fn new(contracts: usize) -> Moves {
+        Moves(vec![VecDeque::new(); contracts])
+    }
+
+    /// The slots that a block changed of the `i`th contract.
+    pub fn note(&mut self, i: usize, keys: impl Iterator<Item = [u8; 32]>) {
+        let r = &mut self.0[i];
+        for k in keys.take(KEPT) {
+            let times = r.iter().position(|(x, _)| *x == k).and_then(|at| r.remove(at)).map_or(0, |(_, n)| n);
+            r.push_front((k, times + 1));
+        }
+        r.truncate(KEPT);
+    }
+
+    /// The places in the `i`th contract's storage that move when it changes, as far as can be told: the ways, from the root
+    /// down, to its pool's words and next observation, and to the slots that change time and again.
+    pub fn places(&self, i: usize, c: &Contract, pools: &Pools) -> Vec<Vec<u8>> {
+        // (a v4 pool is one of thousands in its contract: which of them changes is what the slots that changed say)
+        let own = pools.defs.iter().filter(|d| d.holder == c.address && !d.v4).flat_map(|d| d.keys.into_iter().chain(d.next_observation(c)));
+        let mut all = BTreeSet::new();
+        for key in own.chain(self.0[i].iter().filter(|(_, n)| *n > 1).map(|(k, _)| *k).take(LIKELY)) {
+            all.extend((0..=DEEP).map(|d| span(&key, 0, d)).filter(|at| matches!(c.storage.link_at_ro(at), Link::Hash(_))));
+        }
+        all.into_iter().map(|at| compact(&at, false)).collect()
+    }
+}
+
+/// The questions of one block.
+pub struct Ahead<'a> {
+    keys: &'a [[u8; 32]],
+    /// The places on the way to each watched account, as they were a block ago.
+    ways: Vec<Vec<Vec<u8>>>,
+    got: HashMap<[u8; 32], Vec<u8>>,
+    /// The accounts' places guessed already, and the contracts whose storage's are.
+    guessed: HashSet<Vec<u8>>,
+    opened: HashSet<usize>,
+    /// Requests made.
+    pub trips: u32,
+}
+
+impl<'a> Ahead<'a> {
+    pub fn new(ways: &Ways, keys: &'a [[u8; 32]]) -> Ahead<'a> {
+        Ahead { keys, ways: keys.iter().map(|k| ways.way(k)).collect(), got: HashMap::new(), guessed: HashSet::new(), opened: HashSet::new(), trips: 0 }
+    }
+
+    /// The nodes of the account trie at `places` whose hashes are `hashes`, for the walk of the accounts. `slots` says which
+    /// places of a contract's storage move with it ([`Moves::places`]).
+    pub fn accounts(&mut self, places: &[Vec<u8>], hashes: &[[u8; 32]], slots: &dyn Fn(usize) -> Vec<Vec<u8>>, ask: Ask) -> Result<Nodes, Miss> {
+        let (mut sets, mut below, mut want, mut room) = (Sets::new(), Sets::new(), Vec::new(), MOST);
+        for (place, hash) in places.iter().zip(hashes).filter(|(_, h)| !self.got.contains_key(*h)) {
+            sets.push(vec![place.clone()]);
+            want.push(*hash);
+            let Some((at, _)) = from_compact(place) else { continue };
+            let whole = at.len() >= SHARED;
+            for (i, way) in self.ways.iter().enumerate().filter(|(i, _)| starts_with(&self.keys[*i], 0, &at)) {
+                for p in way.iter().filter(|p| p.len() > at.len() && (whole || p.len() < SHARED)) {
+                    if room > 0 && self.guessed.insert(p.clone()) {
+                        below.push(vec![compact(p, false)]);
+                        room -= 1;
+                    }
+                }
+                if whole && self.opened.insert(i) {
+                    let mut set = vec![self.keys[i].to_vec()];
+                    set.extend(slots(i).into_iter().take(room));
+                    room -= set.len() - 1;
+                    if set.len() > 1 {
+                        below.push(set);
+                    }
+                }
+            }
+        }
+        // (what is needed first: a node that stops short has given that)
+        sets.append(&mut below);
+        let bytes = self.fetch(sets, want, ask)?;
+        Ok((hashes.iter().filter_map(|h| self.got.get(h).cloned()).collect(), bytes))
+    }
+
+    /// The same for the walk of the contracts' storage: `sets` as it asks for them, `hashes` of all their places in order.
+    pub fn storage(&mut self, sets: Sets, hashes: Vec<[u8; 32]>, ask: Ask) -> Result<Nodes, Miss> {
+        let (mut left, mut want, mut n) = (Sets::new(), Vec::new(), 0);
+        for s in &sets {
+            let mut set = vec![s[0].clone()];
+            for place in &s[1..] {
+                if !self.got.contains_key(&hashes[n]) {
+                    set.push(place.clone());
+                    want.push(hashes[n]);
+                }
+                n += 1;
+            }
+            if set.len() > 1 {
+                left.push(set);
+            }
+        }
+        let bytes = self.fetch(left, want, ask)?;
+        Ok((hashes.iter().filter_map(|h| self.got.get(h).cloned()).collect(), bytes))
+    }
+
+    fn fetch(&mut self, sets: Sets, want: Vec<[u8; 32]>, ask: Ask) -> Result<u64, Miss> {
+        if want.is_empty() {
+            return Ok(0);
+        }
+        self.trips += 1;
+        let (nodes, bytes) = ask(sets, want).inspect_err(|_| {
+            // (nothing came of it: guessed again with the next)
+            self.guessed.clear();
+            self.opened.clear();
+        })?;
+        self.got.extend(nodes.into_iter().filter(|n| !n.is_empty()).map(|n| (keccak256(&n), n)));
+        Ok(bytes)
+    }
+}
+
+/// One request to the crew, raced: the first answer that has a node wanted. (Whatever else is in it is of no consequence: it is
+/// looked for by its hash, or never.)
+pub fn ask(crew: &Crew<Peer>, root: [u8; 32], sets: Sets, want: Vec<[u8; 32]>) -> Result<Nodes, Miss> {
+    crew.race(
+        2,
+        true,
+        Arc::new(move |p: &mut Peer| {
+            let before = p.received;
+            let got = p.trie_nodes(&root, &sets, WAIT)?;
+            Ok((got, p.received - before))
+        }),
+        &mut |(got, bytes): Nodes| if got.iter().any(|n| !n.is_empty() && want.contains(&keccak256(n))) { Ok((got, bytes)) } else { Err(Miss::NoState) },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts;
+    use crate::heal;
+    use shard_state::{Account, Contract};
+    use shard_trie::Trie;
+
+    fn key(n: u64) -> [u8; 32] {
+        keccak256(&n.to_be_bytes())
+    }
+
+    /// A state of many accounts, ten of them contracts with storage of their own.
+    struct State {
+        accounts: Trie,
+        contracts: Vec<Contract>,
+    }
+
+    impl State {
+        fn new() -> State {
+            let mut s = State { accounts: Trie::new(), contracts: Vec::new() };
+            for n in 0..20_000 {
+                s.accounts.insert(&key(n), &Account { nonce: n, balance: vec![1], storage_root: key(1), code_hash: key(2) }.rlp());
+            }
+            for i in 0..10u8 {
+                let mut c = Contract::new([i + 1; 20]);
+                for n in 0..3000 {
+                    c.storage.insert(&key(n), &[1 + i]);
+                }
+                s.contracts.push(c);
+                s.put(i as usize);
+            }
+            s
+        }
+
+        fn put(&mut self, i: usize) {
+            let root = self.contracts[i].storage.root();
+            self.accounts.insert(&self.contracts[i].key.clone(), &Account { nonce: 1, balance: vec![], storage_root: root, code_hash: key(2) }.rlp());
+        }
+
+        /// A block: accounts nobody watches changed, and these slots of these contracts.
+        fn block(&mut self, n: u64, slots: &[(usize, u64)]) {
+            for k in 0..300 {
+                self.accounts.insert(&key((n * 7919 + k * 61) % 20_000), &Account { nonce: n + k, balance: vec![2], storage_root: key(1), code_hash: key(2) }.rlp());
+            }
+            for (i, slot) in slots {
+                self.contracts[*i].storage.insert(&key(*slot), &[100 + n as u8]);
+                self.put(*i);
+            }
+        }
+
+        /// A node of the network: what stands at the places asked, an empty one where nothing does.
+        fn serve(&mut self, sets: &Sets) -> Vec<Vec<u8>> {
+            let place = |c: &[u8]| from_compact(c).unwrap().0;
+            let mut out = Vec::new();
+            for s in sets {
+                if s.len() == 1 {
+                    out.push(self.accounts.node_at(&place(&s[0])).unwrap_or_default());
+                } else {
+                    let c = self.contracts.iter_mut().find(|c| c.key[..] == s[0][..]).unwrap();
+                    out.extend(s[1..].iter().map(|p| c.storage.node_at(&place(p)).unwrap_or_default()));
+                }
+            }
+            out
+        }
+    }
+
+    /// The watched contracts brought to the state: how many requests it took, and how many bytes.
+    fn follow(s: &mut State, held: &mut [Contract], keys: &[[u8; 32]], ways: &mut Ways, moves: &mut Moves, lie: bool) -> (u32, u64) {
+        let (root, mut ahead, mut bytes) = (s.accounts.root(), Ahead::new(ways, keys), 0);
+        let mut ask = |sets: Sets, want: Vec<[u8; 32]>| {
+            let mut got = s.serve(&sets);
+            assert!(got.len() <= 1024);
+            if lie {
+                // everything but what is wanted is rubbish
+                got.iter_mut().filter(|n| !want.contains(&keccak256(n))).for_each(|n| *n = vec![0xc0; 40]);
+            }
+            let n = got.iter().map(|n| n.len() as u64).sum();
+            Ok((got, n))
+        };
+        let pools = Pools::default();
+        bytes += accounts::walk(&root, keys, ways, &mut |places, hashes| ahead.accounts(places, hashes, &|i| moves.places(i, &held[i], &pools), &mut ask)).unwrap().bytes;
+        let read: Vec<(&Contract, [u8; 32])> = held.iter().zip(&ways.accounts).map(|(c, a)| (c, a.as_ref().unwrap().storage_root)).collect();
+        let roots: Vec<[u8; 32]> = read.iter().map(|r| r.1).collect();
+        let plans = heal::plan_with(&mut |sets, hashes| ahead.storage(sets, hashes, &mut ask), &read).unwrap();
+        for (i, ((ops, mut h), want)) in plans.into_iter().zip(roots).enumerate() {
+            bytes += h.bytes;
+            let changed = heal::apply(&mut held[i], &ops, want, &mut h).unwrap();
+            moves.note(i, changed.into_iter().map(|c| c.0));
+        }
+        (ahead.trips, bytes)
+    }
+
+    #[test]
+    fn a_block_is_walked_in_a_few_round_trips_and_comes_out_as_it_does_level_by_level() {
+        let mut s = State::new();
+        let keys: Vec<[u8; 32]> = s.contracts.iter().map(|c| c.key).collect();
+        let mut held: Vec<Contract> = s.contracts.iter().map(|c| Contract::new(c.address)).collect();
+        let (mut ways, mut moves) = (Ways::default(), Moves::new(keys.len()));
+        let (first, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+        let same = |s: &mut State, held: &mut Vec<Contract>| (0..10).all(|i| s.contracts[i].storage.root() == held[i].storage.root());
+        assert!(same(&mut s, &mut held) && first > 6, "the first walk is told nothing beforehand: {first}");
+        // a block that changes no contract: what moved with it are the first levels, all asked for at once
+        s.block(1, &[]);
+        let (quiet, few) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+        assert!(quiet <= 2, "{quiet}");
+        // slots that changed once are found a level at a time; once they did it again they are asked for beforehand
+        // (all of them changed when the contracts were taken: once for each that is remembered)
+        let mut trips = Vec::new();
+        let mut bytes = 0;
+        for n in 2..5 {
+            s.block(n, &[(3, 17), (3, 18)]);
+            let (t, b) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+            trips.push(t);
+            bytes = b;
+        }
+        let (new, known) = (trips[0], trips[2]);
+        assert!(new > 2 && known == 2, "{trips:?}");
+        assert!(bytes < few + 40_000, "{few}, {bytes}");
+        assert!(same(&mut s, &mut held));
+        // a node that gives rubbish where nothing was needed: nothing comes of it but round trips
+        s.block(5, &[(3, 17), (5, 40)]);
+        let (lied_to, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, true);
+        assert!(same(&mut s, &mut held) && lied_to > known, "{lied_to}");
+    }
+
+    #[test]
+    fn the_slots_guessed_are_those_that_changed_last_and_more_than_once() {
+        let mut m = Moves::new(2);
+        m.note(1, (0..4).map(key));
+        m.note(1, (2..6).map(key));
+        let said = |m: &Moves| m.0[1].iter().map(|(k, n)| ((0..100).find(|x| key(*x) == *k).unwrap(), *n)).collect::<Vec<_>>();
+        assert_eq!((m.0[0].len(), said(&m)), (0, vec![(5, 1), (4, 1), (3, 2), (2, 2), (1, 1), (0, 1)]));
+        m.note(1, (50..50 + KEPT as u64 - 2).map(key));
+        assert_eq!((m.0[1].len(), &said(&m)[KEPT - 2..]), (KEPT, &[(5, 1), (4, 1)][..]));
+        // the ways to them are what is asked for: nothing of a slot that changed once
+        let (mut c, pools) = (Contract::new([1; 20]), Pools::default());
+        (0..500).for_each(|n| {
+            c.storage.insert(&key(n), &[1]);
+        });
+        c.storage.root();
+        assert!(m.places(1, &c, &pools).is_empty());
+        m.note(1, [key(5)].into_iter());
+        let places = m.places(1, &c, &pools);
+        assert!(places.len() >= 3 && places[0] == compact(&[], false), "{places:?}");
+        assert!(places.iter().all(|p| starts_with(&key(5), 0, &from_compact(p).unwrap().0)));
+    }
+
+    #[test]
+    fn a_question_that_failed_is_asked_again_with_all_that_went_with_it() {
+        let mut s = State::new();
+        let keys: Vec<[u8; 32]> = s.contracts.iter().map(|c| c.key).collect();
+        let mut ways = Ways::default();
+        let root = s.accounts.root();
+        accounts::walk(&root, &keys, &mut ways, &mut |places, _| Ok((s.serve(&places.iter().map(|p| vec![p.clone()]).collect()), 0))).unwrap();
+        let mut ahead = Ahead::new(&ways, &keys);
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let r = ahead.accounts(&[compact(&[], false)], &[[9; 32]], &|_| Vec::new(), &mut |sets, _| {
+                asked.push(sets.len());
+                Err(Miss::NoState)
+            });
+            assert!(matches!(r, Err(Miss::NoState)));
+        }
+        assert!(asked[0] > 10 && asked[0] == asked[1], "{asked:?}");
+    }
+}

@@ -1366,6 +1366,7 @@ dependencies = [
  "shard-net",
  "shard-opp2p",
  "shard-p2p",
+ "shard-polygon",
  "shard-state",
  "shard-trie",
  "snap",
@@ -3131,6 +3132,15 @@ dependencies = [
  "sha2 0.10.9",
  "shard-base",
  "snap",
+]
+
+[[package]]
+name = "shard-polygon"
+version = "0.0.1"
+dependencies = [
+ "secp256k1 0.29.1",
+ "sha2 0.10.9",
+ "shard-base",
 ]
 
 [[package]]

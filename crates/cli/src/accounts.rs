@@ -12,7 +12,7 @@
 use crate::sync::Miss;
 use shard_base::keccak::keccak256;
 use shard_state::Account;
-use shard_trie::nibbles::{at, compact, starts_with};
+use shard_trie::nibbles::{at, compact, span, starts_with};
 use shard_trie::node::{decode, Node};
 use shard_trie::Link;
 use std::collections::BTreeMap;
@@ -27,6 +27,13 @@ pub struct Ways {
     known: BTreeMap<Vec<u8>, [u8; 32]>,
     /// By the order of the keys walked: the account (`None`: the state has none there). Empty before the first walk.
     pub accounts: Vec<Option<Account>>,
+}
+
+impl Ways {
+    /// The places remembered on the way to a watched account, from the root down.
+    pub fn way(&self, key: &[u8; 32]) -> Vec<Vec<u8>> {
+        (0..=64).map(|d| span(key, 0, d)).filter(|at| self.known.contains_key(at)).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

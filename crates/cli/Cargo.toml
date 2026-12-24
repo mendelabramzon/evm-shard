@@ -18,6 +18,7 @@ shard-net.workspace = true
 shard-evm.workspace = true
 shard-opp2p.workspace = true
 shard-beacon.workspace = true
+shard-polygon.workspace = true
 secp256k1.workspace = true
 libc.workspace = true
 snap = "1"

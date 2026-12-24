@@ -12,10 +12,14 @@
 //! Nothing an answer says is taken on the peer's word: every piece is checked against a hash already held
 //! (`shard-trie`), by whoever asked. A peer can refuse, stall or lie; it cannot make a wrong value pass.
 //!
-//! Candidates come from the public DNS node lists or a file of `enode://` URLs ([`find`]).
+//! On a chain whose nodes still tell each other of blocks a session can have an [`Ear`] for them.
+//!
+//! Candidates come from the public DNS node lists or a file of `enode://` URLs ([`find`]), or from a walk of the discovery that
+//! asks everybody which chain it is on ([`roam`]).
 
 pub mod find;
 pub mod peer;
+pub mod roam;
 pub mod snap;
 
-pub use peer::{Fail, Peer};
+pub use peer::{Ear, Fail, Peer};
