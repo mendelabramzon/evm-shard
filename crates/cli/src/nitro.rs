@@ -267,12 +267,10 @@ pub fn read(fm: &Val<'_>, chain: &Chain, now: u64) -> Heard {
         let said = Said { number: seq + chain.genesis, hash: m.block_hash?, parent: None, state_root: None, time: 0, l1_block: 0, heard: now, txs: Vec::new() };
         Some(match m.own() {
             Some(txs) => Heard::Block(Said { time: m.timestamp, l1_block: m.l1_block, txs, ..said }),
-            // (its time is when it was sent: long ago. A signed transaction that took this way -- past a sequencer that would
-            // not have it -- runs as it is; what else came is made into transactions by the chain, and not told)
-            None if m.sent_through_ethereum() => {
-                let txs = if m.kind == 3 { own_txs(m.l2msg).unwrap_or_default() } else { Vec::new() };
-                Heard::Block(Said { l1_block: m.l1_block, txs, ..said })
-            }
+            // (its time is when it was sent: long ago. What is in the block is not told: anybody can send any bytes that way, and the
+            // chain makes the block without a transaction that does not run -- one that is in another block already, say. Which did
+            // is told by nobody's signature)
+            None if m.sent_through_ethereum() => Heard::Block(Said { l1_block: m.l1_block, ..said }),
             None => Heard::Odd(said),
         })
     })();
@@ -692,16 +690,14 @@ mod tests {
         // and with the true borders but the last: a byte of the message called the fee
         let c = FeedMessage { l1_base_fee: 3, l2msg: &l2[1..], ..m };
         assert_eq!(hear(&c, &sig), Heard::Odd(bare.clone()));
-        // one sent through Ethereum: a block, whose transactions and time are not told
+        // one sent through Ethereum: a block, whose transactions and time are not told. (Nor is a signed transaction that anybody sent
+        // that way: whether it ran is not signed by anybody, and it may be in a block already)
         let id = shard_state::bal::word(&899u64.to_be_bytes());
         let m = FeedMessage { kind: 9, poster: [7; 20], timestamp: now - 900, request_id: Some(id), l1_base_fee: 1 << 30, seq: 9, block_hash: Some([0xab; 32]), metadata: &[0, 0], delayed_read: 900, l1_block: 70, l2msg: &inner };
         assert_eq!(hear(&m, &sign(&m)), Heard::Block(Said { l1_block: 70, ..bare.clone() }));
-        // a signed transaction sent that way is told; one that is not signed (its kind: 1) is not
-        let (signed, not) = ([&[SIGNED][..], &own].concat(), [&[1][..], &own].concat());
-        for (l2msg, txs) in [(&signed, vec![own.clone()]), (&not, vec![])] {
-            let m = FeedMessage { kind: 3, l2msg, ..m };
-            assert_eq!(hear(&m, &sign(&m)), Heard::Block(Said { l1_block: 70, txs, ..bare.clone() }));
-        }
+        let l2msg = &[&[SIGNED][..], &own].concat();
+        let signed = FeedMessage { kind: 3, l2msg, ..m };
+        assert_eq!(hear(&signed, &sign(&signed)), Heard::Block(Said { l1_block: 70, ..bare.clone() }));
         let m = FeedMessage { delayed_read: 901, ..m };
         assert!(matches!(hear(&m, &sign(&m)), Heard::Odd(_)));
     }
