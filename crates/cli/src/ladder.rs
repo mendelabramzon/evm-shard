@@ -47,9 +47,11 @@ const STEPS: u64 = 12;
 const AGAIN: usize = 8;
 const AT_ONCE: usize = 40;
 /// So many of Ethereum's blocks are asked for their events at a time (those who give any older ones for nothing give 10,000), and
-/// so long after that came to nothing it is tried again.
+/// so long may that take, as nobody waits for it. Where not all are had they are asked for again at the next looks, so many in a
+/// row, and then so long after each time.
 const PIECE: u64 = 9_000;
-const REFILL: Duration = Duration::from_secs(600);
+const SEARCH: Duration = Duration::from_secs(30);
+const REFILL: (u32, Duration) = (3, Duration::from_secs(600));
 /// Who is asked for the events that `--ethereum` does not give, where nobody else is named: a week back most who are asked for
 /// nothing give none, these did on 2026-12-24.
 pub const EVENTS: [&str; 2] = ["https://eth.api.pocket.network", "https://rpc.mevblocker.io"];
@@ -262,21 +264,21 @@ impl Ethereum {
     /// believed; and who tells of none is not while another can be asked.
     fn made(&mut self, rollup: &Address, (from, to): (u64, u64), must: Option<&dyn Fn(&Assertion) -> bool>) -> Result<Vec<(u64, Assertion)>, String> {
         let ask = format!("{{\"address\":\"0x{}\",\"topics\":[{}],\"fromBlock\":\"0x{from:x}\",\"toBlock\":\"0x{to:x}\"}}", hex(rollup), data(&rungs::CREATED));
-        let (mut none, mut why) = (false, String::new());
+        let (mut none, mut why) = (false, Vec::new());
         for far in &mut self.events {
-            why = match far.one("eth_getLogs", ask.clone(), WAIT) {
+            why.push(match far.one("eth_getLogs", ask.clone(), SEARCH) {
                 Ok(told) => {
                     let all: Vec<_> = Val::parse(told.as_bytes()).iter().flat_map(|(v, _)| v.items()).filter_map(|l| event(&l)).filter(|a| (from..=to).contains(&a.0)).collect();
                     if all.iter().any(|a| must.is_none_or(|m| m(&a.1))) {
                         return Ok(all);
                     }
                     none = true;
-                    format!("{} does not tell of an assertion that was made in Ethereum's blocks {from} to {to}", shown(far.addr()))
+                    format!("{} does not tell of an assertion that was made there", shown(far.addr()))
                 }
-                Err(m) => format!("Ethereum's events of blocks {from} to {to}: {}", says(far, m)),
-            };
+                Err(m) => says(far, m),
+            });
         }
-        if none && must.is_none() { Ok(Vec::new()) } else { Err(why) }
+        if none && must.is_none() { Ok(Vec::new()) } else { Err(format!("Ethereum's events of blocks {from} to {to}: {}", why.join("; "))) }
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut Far> {
@@ -345,11 +347,18 @@ impl Down {
         Ok(head)
     }
 
-    /// The hash that the chain keeps of block `number`, by the state after the block `of`.
+    /// The hash that the chain keeps of block `number`, by the state after the block `of`: a signed one, or (`head`: None) one of some
+    /// time ago.
     fn kept(&mut self, of: &Word, head: Option<&Head>, number: u64) -> Result<Word, String> {
         let slot = word(&(number % self.keeps).to_be_bytes());
-        let ask = [Ask { address: rungs::HISTORY, slots: vec![slot] }];
-        let got = self.ask(|far| far.prove(of, head, &ask, &[], WAIT)?.1.into_iter().next().unwrap()?.words(&[slot]));
+        let ask = Ask { address: rungs::HISTORY, slots: vec![slot] };
+        let got = match head {
+            Some(h) => self.ask(|far| far.prove(of, Some(h), std::slice::from_ref(&ask), &[], WAIT)?.1.into_iter().next().unwrap()?.words(&[slot])),
+            None => match self.header(of)? {
+                Some(h) => self.ask(|far| far.long_ago(&h, &ask, WAIT)?.words(&[slot])),
+                None => Ok(None),
+            },
+        };
         let got = got.and_then(|w| w.ok_or(format!("nobody who was asked has the block 0x{}", short(of))));
         let hash = got.map_err(|e| format!("the hash of block {number}, which the chain keeps: {e}"))?[0];
         if hash == [0; 32] { Err(format!("the chain keeps no hash of block {number}")) } else { Ok(hash) }
@@ -452,10 +461,12 @@ pub struct Climb {
     last: u64,
     lacks: Option<String>,
     /// Of a rollup: the last confirmed assertion, and those that stand on it one after the other as far as they are known, the newest
-    /// last; when the rest of them was last asked for; and so many of Ethereum's blocks are asked for their events at a time.
+    /// last; when the rest of them was last asked for (None: that is to be done at this look), and how often in vain; and so many of
+    /// Ethereum's blocks are asked for their events at a time.
     confirmed: Option<Step>,
     way: VecDeque<Step>,
     asked: Option<Instant>,
+    vain: u32,
     piece: u64,
     /// Of games: how long the list was; the newest that claims what the chain has, and how many after it claim something else or do
     /// not count; the last that held, its block, when it was made.
@@ -469,7 +480,7 @@ impl Climb {
     pub fn new(ladder: Arc<Ladder>, of: Contracts, heads: Arc<Heads>, proved: Box<dyn Fn() -> Option<Head> + Send>, fars: &[String], ethereum: Ethereum) -> Result<Climb, String> {
         let fars = fars.iter().map(|f| Far::new(f)).collect::<Result<_, _>>()?;
         let down = Down { fars, first: 0, keeps: of.keeps(), at: None, known: BTreeMap::new(), headers: VecDeque::new(), vain: None };
-        Ok(Climb { ladder, of, heads, proved, ethereum, down, last: 0, lacks: None, confirmed: None, way: VecDeque::new(), asked: None, piece: PIECE, listed: 0, claim: None, others: 0, held: None })
+        Ok(Climb { ladder, of, heads, proved, ethereum, down, last: 0, lacks: None, confirmed: None, way: VecDeque::new(), asked: None, vain: 0, piece: PIECE, listed: 0, claim: None, others: 0, held: None })
     }
 
     /// Looks every few minutes, for as long as the process runs.
@@ -578,9 +589,13 @@ impl Climb {
             self.way.clear();
         }
         if !self.whole() {
-            let got = if self.asked.is_none_or(|t| t.elapsed() > REFILL) {
+            let got = if self.asked.is_none_or(|t| t.elapsed() > REFILL.1) {
                 self.asked = Some(Instant::now());
-                self.fill(rollup, eth)
+                let got = self.fill(rollup, eth);
+                // (who was too slow now may not be so at the next look, and what came is not asked for again)
+                self.vain = if got.is_ok() { 0 } else { self.vain + 1 };
+                self.asked = self.asked.filter(|_| got.is_ok() || self.vain >= REFILL.0);
+                got
             } else {
                 Err("not all assertions between the confirmed one and the newest are known".into())
             };
@@ -686,7 +701,10 @@ impl Climb {
             if let Some(hash) = on {
                 to = self.see(rollup, eth, &[hash])?.1[0].made;
                 if to < lowest {
-                    // their branch was given up when the confirmed one was confirmed: another is looked for, from the newest on
+                    // their branch was given up when the confirmed one was confirmed: another is looked for, from the newest on. (The
+                    // last of them has to be one that the rollup has: or somebody could make up such branches for ever)
+                    let end = self.way.back().map(|s| s.it.hash);
+                    self.see(rollup, eth, end.as_slice())?;
                     dead.extend(self.way.drain(..).map(|s| s.it.hash));
                     to = eth.block.number;
                     continue;
@@ -1150,8 +1168,12 @@ mod tests {
         assert!(!r.climb.look());
         assert_eq!(r.rungs(), (Some((Some(127), IN, None)), None));
         assert!(r.lacks().starts_with("Ethereum's events of blocks 100 to 100: "), "{}", r.lacks());
-        // (they are not asked for again at each look; and once they are there all is whole)
-        assert!(!r.climb.look() && r.rungs().1.is_none());
+        // (they are asked for again at the next two looks, beside that of the confirmed one, and then not at each; and once they are
+        // there all is whole)
+        let logs = |r: &Rig| r.asked().0.iter().filter(|a| a.starts_with("eth_getLogs")).count();
+        logs(&r);
+        let asked: Vec<usize> = (0..4).map(|_| (!r.climb.look()).then(|| logs(&r)).unwrap()).collect();
+        assert!(asked == [2, 2, 1, 1] && r.rungs().1.is_none(), "{asked:?}");
         r.ethereum.lock().unwrap().since = 0;
         assert!(!r.climb.look() && r.rungs().1 == Some((Some(101), None)));
         r.climb.asked = None;
@@ -1168,6 +1190,19 @@ mod tests {
         assert!(!r.climb.look() && r.told().asserted.is_none(), "{}", r.lacks());
         assert!(r.climb.look(), "{}", r.lacks());
         assert_eq!(r.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(101), BY))));
+        // nor are many followed that are made up on one which the rollup has, from before the confirmed one: the first is enough
+        let mut old = Rig::new(Contracts::Rollup(ROLLUP), &[serve(whole.clone())]);
+        let have = old.asserted();
+        old.confirms(have[1]);
+        whole.lock().unwrap().logs = old.ethereum.lock().unwrap().logs.clone();
+        old.ethereum.lock().unwrap().logs.extend((1..50).map(|n| {
+            let (_, topics, data) = assertion(have[0], [n; 32], SENT);
+            (104, ROLLUP, topics, data)
+        }));
+        assert!(!old.climb.look() && old.lacks().contains("the rollup has no assertion"), "{}", old.lacks());
+        assert!(old.asked().0.iter().filter(|a| a.starts_with("eth_getLogs")).count() < 4);
+        assert!(old.climb.look(), "{}", old.lacks());
+        assert_eq!(old.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(105), BY))));
         // Ethereum itself takes one back: the one before it is the newest again
         all.push(r.asserts(all[3], r.block(127), SENT));
         whole.lock().unwrap().logs = r.ethereum.lock().unwrap().logs.clone();
@@ -1228,7 +1263,9 @@ mod tests {
         assert_eq!(r.climb.down.find(&heads, 110, 2), Ok(None));
         assert!(r.asked().1.is_empty());
         assert_eq!(r.climb.down.find(&heads, 110, 3), Ok(Some((r.block(110), Link::History))));
-        assert_eq!(r.asked().1.iter().filter(|a| a.starts_with("eth_getProof")).count(), 3);
+        // (the signed one is named by its hash, and those of some time ago by their number)
+        let steps: Vec<String> = r.asked().1.into_iter().filter(|a| a.starts_with("eth_getProof")).collect();
+        assert!(steps.len() == 3 && steps[0].contains("blockHash") && steps[1].ends_with("],\"0x79\"]") && steps[2].ends_with("],\"0x71\"]"), "{steps:?}");
         // what was found on the way is known, and stays so while the chain goes on: for one slot
         assert_eq!(r.climb.down.find(&heads, 113, 0), Ok(Some((r.block(113), Link::History))));
         grow(&r.chain, 5);
