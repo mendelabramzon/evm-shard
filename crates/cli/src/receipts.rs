@@ -69,8 +69,9 @@ const PATIENCE: Duration = Duration::from_millis(2500);
 const OTHERS: Duration = Duration::from_millis(300);
 /// One question's time.
 const ANSWER: Duration = Duration::from_millis(1500);
-/// Blocks whose receipts are kept (some 13 KB each on Base).
-const KEPT: usize = 512;
+/// Blocks whose receipts are kept (some 20 KB each on Base), and for how long: no longer than the blocks themselves are remembered
+/// ([`crate::touched`]).
+const KEPT: (usize, Duration) = (256, Duration::from_secs(240));
 /// One that nobody gave in that time is asked for again when so much more has gone by: whoever makes the views does not need it any
 /// more, but somebody may ask what was logged in it.
 const MORE: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(20), Duration::from_secs(60)];
@@ -135,6 +136,8 @@ struct Block {
 
 struct Asked {
     of: Block,
+    /// When it was heard.
+    at: u64,
     is: Got,
     /// Who was asked, and how many of them are at it.
     who: HashSet<u64>,
@@ -204,8 +207,8 @@ impl Receipts {
             return;
         }
         g.told.asked += 1;
-        g.blocks.push_back(Asked { of: Block { hash, root, heard, again: 0 }, is: Got::Waits, who: HashSet::new(), open: 0 });
-        while g.blocks.len() > KEPT {
+        g.blocks.push_back(Asked { of: Block { hash, root, heard, again: 0 }, at: heard, is: Got::Waits, who: HashSet::new(), open: 0 });
+        while g.blocks.len() > KEPT.0 || g.blocks.front().is_some_and(|b| heard.saturating_sub(b.at) > KEPT.1.as_nanos() as u64) {
             g.blocks.pop_front();
         }
         drop(g);

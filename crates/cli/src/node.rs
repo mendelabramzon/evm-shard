@@ -2126,11 +2126,24 @@ fn watch_signer(mut now: impl FnMut() -> Result<(Word, String), String> + Send +
     });
 }
 
+/// Two stores for what all threads allocate, and not one for each. Some thirty threads talk to peers, any of them may bring blocks, and
+/// these are remembered for minutes: none of so many stores could ever give anything back, and each would grow to what all blocks
+/// need. (Where the C library is another one it has no such stores.)
+fn few_stores() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
 pub fn run(a: &Args) {
     let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--warm 2] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]] [--ladder [--events URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--no-receipts] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--listen 0.0.0.0:PORT [--at IP]] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
     flags_ok(a).unwrap_or_else(|e| crate::die(&format!("part: {e} (docs/part.md)")));
     crate::run::stop_on_signals();
     let (feed, op) = (a.get("--chain").and_then(nitro::chain_of), a.get("--chain").and_then(gossip::chain_of));
+    if op.is_some() {
+        few_stores();
+    }
     // the chain, its own JSON-RPC, its sequencer's door
     let known = feed.as_ref().map(|c| (c.id, c.rpc, c.send)).or(op.as_ref().map(|c| (c.id, c.rpc, c.send)));
     if let (Some(c), None) = (a.get("--chain"), &known) {
