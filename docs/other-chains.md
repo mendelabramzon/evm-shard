@@ -143,23 +143,36 @@ day, Polygon $97M.
 What it took was less than thought: the Ethereum node's code carried over, and what differs by chain is in one place
 (`crates/cli/src/chains.rs`).
 
-### 5. What a transaction's sender needs, on every chain
+### 5. What a transaction's sender needs, on every chain: built
 
-`part` sends and confirms (both sequencers read a transaction of a key that owns nothing, and refused it for want of
-funds; its way into a block was tried against a sequencer of the tests' own). To add: nonces counted here (a gap is held
-one second on Arbitrum's chains, then refused); the tip, which orders every block there now; the fee for the bytes on
-the OP Stack (the formula was right for 26 of 26 transactions: found). **A real transaction needs the owner's word.**
+`part` tells a sender what he has to know before he signs (2026-12-24; `docs/part.md`, "Sending", "Tips", "What a
+transaction costs"): the number of his next transaction, counted with those that went from here and are in no block
+yet; what the others pay for their place, which orders every block now; and what it costs whole, with the fee for its
+bytes. It sends over connections that stand ready, and tells from the signed feed which block has it. The sequencers
+of both of Arbitrum's chains, and that of Base's test network, read a transaction of a key that owns nothing and
+refused it for want of funds (run); its way into a block was tried against a sequencer of the tests' own. **A real
+transaction needs the owner's word.**
 
-### 6. A ladder of trust down from Ethereum
+### 6. A ladder of trust down from Ethereum: built
 
-A sequencer's word is one party's. Ethereum says more, and this repo's Ethereum node can prove it:
+A sequencer's word is one party's. Ethereum says more, and `part --ethereum URL --attested --ladder` proves it, from a
+block that two thirds of Ethereum's sync committee signed (2026-12-24; `docs/part.md`, "The ladder"):
 
-| rung | says | when | state |
-|---|---|---|---|
-| signed | the sequencer said so | at once | built |
-| the signer is the chain's | Ethereum's state names this key, in a block two thirds of its sync committee signed | every 5 minutes | built (`--ethereum URL --attested`) |
-| asserted | a staked validator put this block's hash on Ethereum (on Robinhood only two named ones may) | 30-60 min | the hash recomputed for both chains (found); about 150 lines |
-| confirmed | nobody disputed it | 6.4 days | the same |
+| rung | says | how old the block is then |
+|---|---|---|
+| signed | the sequencer said so | not at all |
+| the signer is the chain's | Ethereum's state names this key | (asked every 5 minutes) |
+| asserted | somebody put this block's hash on Ethereum, with money at stake (on Robinhood only two named validators may) | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.8 to 1.7 on Base, up to 1.5 on the others and 12 on Ink |
+| confirmed | nobody showed it to be wrong in time | 6.4 days on Arbitrum's two, 5 on Base, 7 on the others |
+
+* **That the rungs are of one ladder** is proved too: each of these chains keeps the hashes of its own last blocks in
+  a contract, so one slot says whether the asserted block is in the chain that is signed now. It was on all seven
+  (run). Walking there by the blocks' parents would have been 14,000 headers an hour on Arbitrum One.
+* It costs an Ethereum JSON-RPC two to four calls every five minutes, and one of the chain's a single one.
+* What was thought to be missing is not: the claims of OP Mainnet, Unichain and Ink, which are for several chains at
+  once, are read too (their code holds the list of the roots; run).
+* Not had: old states of Base from more than one free JSON-RPC. So on Base what links a claim to the chain is, after
+  an hour, that its block's signature was heard, and before that hour that one.
 
 ### 7. Contracts held whole on a rollup
 

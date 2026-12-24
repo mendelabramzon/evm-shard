@@ -73,6 +73,7 @@ JSON-RPC over HTTP, single or in batches of up to 100.
 | `shard_tips` (blocks, contract or pool) | what others paid for their place in the last 100 blocks (1,024 at the most): "Tips" |
 | `shard_sendIf` (signed transaction, conditions), `shard_ifPrice` (pool, lowest price, highest, blocks) | on Base alone: a transaction that is run only while the conditions hold; and the usual condition, written out: "Only while a price holds" |
 | `shard_status`, `shard_held`, `shard_slots` (address, block) | how it stands; what is held |
+| `shard_ladder` | with `--ladder`: what Ethereum says of the chain's blocks: the newest that is asserted there, the last that is confirmed, and whether they are in the chain that is signed: "The ladder" |
 | `shard_pools` (block) | every Uniswap v3 and v4 pool of the list: price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
 | anything else | refused; or, with `--pass URL`, asked of that JSON-RPC and handed on UNPROVED (receipts, logs) |
 
@@ -206,6 +207,8 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--idle MS` (0) | wait this long for the next proof while no transaction heard may have reached what is held: far fewer questions for a quiet list. Only where transactions are heard and run: not with `--chain-id` or `--no-ahead` |
 | `--ethereum URL` | an Ethereum JSON-RPC: asked at the start and every five minutes whether the signing key is still the chain's. If not, nothing more is taken; no answer at the start ends the program (exit 2), later it changes nothing and is asked for again in a minute. Its word is taken: name one that proves what it says (`evm-shard run`, holding the contract named below) -- or add `--attested` |
 | `--attested` | with `--ethereum`: that JSON-RPC, any at all, is asked for a PROOF, which is held to a block that two thirds of Ethereum's sync committee signed. What is trusted is then one root: `--trust 0xROOT`, `--trust-file FILE` (kept fresh by the program, and taken before `--trust` unless it is older than two weeks), or what four of five public servers call final (`docs/attest.md`; `--beacon URL` for other beacon nodes) |
+| `--ladder` | with `--chain` and `--ethereum`: every five minutes that JSON-RPC is asked which of the chain's blocks is asserted on Ethereum, and which confirmed; with `--attested` too nobody's word is taken for it: "The ladder" |
+| `--events URL` (several) | with `--ladder`, on Arbitrum One and Robinhood: who is asked for the events of Ethereum's that the `--ethereum` one does not give (not named: two public JSON-RPCs that gave them on 2026-12-24) |
 | `--ring PATH`, `--status FILE` | every change on a ring, and how the node stands as a line of JSON: below |
 | `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
@@ -214,8 +217,8 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--feed URL`, `--want N` (8), `--lag MS` (500), `--ring-mb N` (16), `--seconds N` | another relay of the sequencer's feed; how many peers of a gossip to keep (1 to 32); how long after a block is heard a JSON-RPC is taken to have it before it was looked at; the ring's size; the time to run |
 | `--listen 0.0.0.0:PORT`, `--at IP` | the OP Stack's chains alone: others may call this node at that port (UDP and TCP), and the address they reach it at, if it is not to be found out: the next section |
 
-A switch that is none of these ends the program, and so does `--attested` without `--ethereum`: what somebody counts on is
-not passed over in silence.
+A switch that is none of these ends the program, and so does `--attested` or `--ladder` without `--ethereum`: what somebody
+counts on is not passed over in silence.
 
 ## Called by others (`--listen 0.0.0.0:PORT`)
 
@@ -280,7 +283,9 @@ how long one may stand (`lasts_s`), and for how long yet they are kept if nobody
 `gossip`, on the OP Stack: the `sessions` whose peers bring blocks and how many of these are `callers`; where others reach this
 node (`at`; null: not known, or no `--listen`); how many calls were let in (`called`), how many `turned_away`, and how many of
 the callers `stayed` to bring a block; the bytes `received`; the ids `announced` by peers, how many of them were `known` already
-and how many `asked` for; and the blocks `given` to peers with their bytes (`given_bytes`).
+and how many `asked` for; and the blocks `given` to peers with their bytes (`given_bytes`). `ladder`, only with `--ladder`: number
+and age of the newest asserted block and of the last confirmed one, whether the first is in the chain that is signed, whether
+anybody disputes it, and how long ago the last look was over that found out all of this.
 
 ## As a service
 
@@ -314,12 +319,10 @@ tools/box.sh status                           # what each says of itself
 **Proved**: every account, slot and code answered at `latest`, against the state root of a block whose hash the
 sequencer signed. The tests change one byte of a node, of a header, of a value, and nothing passes.
 
-**Taken on trust**: that the sequencer ran the block honestly, and says one thing to everybody. Ethereum settles that
-later: an assertion with the block's hash is posted about hourly on Arbitrum One and every 30-42 minutes on Robinhood,
-and stands undisputed after 6.4 days. (On Arbitrum One anybody may post and dispute one; on Robinhood two named
-validators.) Two blocks signed for one number are both well signed: the one signed later is followed (by their own times where
-a feed says them; the one heard later in a gossip, until a block names its parent), the earlier's transactions are no more,
-and the status counts it (`feed.turned`).
+**Taken on trust**: that the sequencer ran the block honestly, and says one thing to everybody. Ethereum settles that later;
+how far it has come `--ladder` tells (the next section). Two blocks signed for one number are both well signed: the one signed
+later is followed (by their own times where a feed says them; the one heard later in a gossip, until a block names its parent), the
+earlier's transactions are no more, and the status counts it (`feed.turned`).
 
 **Whose signature counts** is written in the code, and Ethereum's state says the same. Arbitrum and Robinhood: the key
 is a batch poster of the chain's `SequencerInbox` (slot `keccak(key, 3)` holds 1). OP Stack: the key is a word of the
@@ -334,6 +337,86 @@ chain's `SystemConfig` (slot `0x65a7ed54..81c08`). All seven were read on Ethere
 | OP Mainnet | `0xaaaa45d9549eda09e70937013520214382ffc4a2` | `0x229047fed2591dbec1ef1118d64f7af3db9eb290` |
 
 `pending` is a forecast. It is right or wrong as the status says (`ahead`), and nothing proved rests on it.
+
+## The ladder
+
+What a sequencer signed is one party's word. With `--ladder` the node looks every five minutes at what Ethereum says of
+the chain's blocks, and `shard_ladder` tells it as three rungs:
+
+| rung | who says that the block is the chain's | how old the newest such block is |
+|---|---|---|
+| `signed` | the sequencer | no older than a block takes |
+| `asserted` | somebody who loses money on Ethereum if it is shown to be wrong | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.8 to 1.7 on Base, 0.3 to 1.5 on OP Mainnet, Unichain and World Chain, up to 12 on Ink |
+| `confirmed` | nobody showed it to be wrong in the time there is for that | 6.4 days on Arbitrum One and Robinhood, 5 on Base, 7 or somewhat more on the others |
+
+So whoever takes a payment can choose how much of Ethereum he wants behind the block that it is in: that block is as sure
+as the highest rung that is not below it and is in the chain.
+
+**What is told of a rung**: `number`, `hash`, `time`, `age_s`; since when it is known here (`since`); `by` what:
+`signature`; `proof`, from a block of Ethereum's that two thirds of its sync committee signed; or, without `--attested`,
+`word`: that the block was Ethereum's newest was the JSON-RPC's word, and the rest is proved from it. And which
+`assertion` or `game` it is that names the block, when that was `posted` (of an assertion: at the latest), and in which of
+Ethereum's blocks. Beside the rungs: Ethereum's block that was looked at last; `looked`, when the last look was over that
+lacked nothing; and what the last one `lacks`, in words. What a look does not find out stays as it was told before.
+
+**`in_chain`: whether the block is in the chain that is signed now.** One could be signed and another asserted, and then
+this is `false`, and the log says it in capital letters. `null`: it is not known. `linked_at` is the signed block as of
+which it is, and `link` says by what:
+
+* `history`: the chain itself keeps the hashes of its last blocks in a contract (EIP-2935): of 393,168 on Arbitrum One and
+  Robinhood (a day and more; 11 hours), of 8,191 on the OP Stack (27 minutes on Base, 2.3 hours on Unichain and Ink, 4.5
+  on OP Mainnet and World Chain). So one slot, proved at the newest view, says which block stands at a number. What is
+  further back is reached in steps of that length, each at the block that the one before gave: for that somebody must
+  still have that block's state.
+* `heard`: the sequencer's signature on it was heard here when it was made, and nothing that was heard since took it back.
+  For this the OP Stack's last 65,536 hashes are remembered (3.6 hours of Base's).
+* `assertions`, of a confirmed block: the asserted one stands on it, by the hashes of all that lie between them.
+
+**`disputed`: whether anybody contradicts it.** On Arbitrum One and Robinhood that is another assertion on the same one
+before it, or on any one between it and the confirmed one: `rivals` counts where that is so, `pending` how many wait for
+their time to be over. The newest two and eight more are looked at each time, so an old one is found to be disputed after
+1.6 hours at the latest on Arbitrum One and 2.9 on Robinhood; `rivals_at_block` is Ethereum's block up to which none is
+missed. On the OP Stack it is whether anybody has moved against the claim. `null`: not all that it takes is known.
+
+**What is read.** *Arbitrum One, Robinhood*: the rollup's contract keeps a few words under each assertion's hash, and what
+it says is told once, in an event. Whoever gives events is asked for it, and need not be believed: one that says anything
+else hashes to something else, one that the rollup does not have is thrown away, and one that is left out is missed,
+because each names the one before it. *The OP Stack*: a claim is a contract of its own (a "game"), and is written in its
+code, whose hash is in Ethereum's state: a hash over a state's root, the withdrawals' and the block's hash, which is held
+to the chain's header. Anybody can make one. So the last eight of the factory's list are read, the newest first, until one
+claims what the chain has; `others` counts those that are newer and do not. (OP Mainnet's, Unichain's and Ink's claim for
+a time, and for several chains at once: the block is the last one up to that time.) The confirmed one is the one that the
+chains' own registry names as the last that held.
+
+**What it costs**, measured on 2026-12-24 as it travels (compressed):
+
+| | of Ethereum's side: the first look, each one after | of the chain's |
+|---|---|---|
+| Arbitrum One | 22 calls with 571 KB, 2 with 32 KB | 3 with 8 KB, 1 with 6 KB |
+| Robinhood | 28 with 942 KB, 2 with 28 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
+| Base | 8 with 54 KB, 4 with 20 KB | 9 with 34 KB (three steps), 1 with 6 KB |
+| World Chain, Unichain | 8 with 44 to 46 KB | 3 with 8 to 17 KB |
+| Ink | 8 with 49 KB | 11 with 82 KB (five steps) |
+
+With `--attested` each look asks a beacon node as well for the newest block that is signed: an answer of 2 to 5 KB. A look
+that lacked something is made again after a minute, five times at the most, and then every five minutes.
+
+**What it does not say, and what it needs**
+
+* The contracts' addresses are in the code, as they were on 2026-12-24. A chain that moves to others is asserted there:
+  here the rungs then only get older. The same where the OP Stack's chains go over to a type of game that is not known
+  here; `lacks` says that.
+* On Robinhood two named validators may assert and dispute, and nobody else. That nobody disputes says less there.
+* **Old events**: the last confirmed assertion is a week old, and most who are asked for nothing give no events of that
+  time. Where none of those that are asked does, the newest is told all the same; `disputed` and what links the confirmed
+  one stay `null`.
+* **On Base** a claim's block is 50 to 100 minutes old and the chain remembers 27. After a start its link so takes a
+  JSON-RPC that has older states (`--far https://base.drpc.org` did on 2026-12-24), or an hour or two of hearing; then it
+  is `heard`. (That way was tried in the tests alone, not yet on the live chain.)
+* **On the OP Stack** the link of the confirmed one is `null` until the node has run for as long as a claim takes to be
+  confirmed: it knows what it linked itself while it was the newest. And one of the `--far` has to prove a block that is
+  some seconds old: each chain's own does, PublicNode's do not.
+* Nothing is kept on disk: a start begins anew.
 
 ## Measured
 
