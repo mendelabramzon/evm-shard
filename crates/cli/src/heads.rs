@@ -90,6 +90,9 @@ struct Inner {
     missing: BTreeSet<u64>,
     /// Which of those remembered were said by a message that did not read as they are written: their transactions are not known.
     bare: BTreeSet<u64>,
+    /// Of many more blocks the number and the hash alone, in order: so many at the most (0: of none).
+    long: VecDeque<(u64, [u8; 32])>,
+    longest: usize,
 }
 
 impl Inner {
@@ -104,6 +107,7 @@ impl Inner {
         let i = self.at(number);
         let came = (self.recent.len() - i) as u64;
         self.leave(i);
+        self.long.truncate(self.long.partition_point(|x| x.0 < number));
         let high = number.saturating_sub(1);
         if high < self.high {
             self.tally.gaps = self.tally.gaps.saturating_sub((self.high - high).saturating_sub(came));
@@ -166,9 +170,29 @@ impl Inner {
         let above = self.recent.split_off(self.at(number + 1));
         self.leave(0);
         self.recent = above;
+        self.long.drain(..self.long.partition_point(|x| x.0 <= number));
         self.doubt = self.doubt.max(number);
         // (nor is it known of which branch one of these is that comes now)
         self.missing = self.missing.split_off(&(number + 1));
+    }
+
+    /// Its hash is remembered for long, and that of the block it follows: whoever signs a block signs which one that is, so one
+    /// that did not come is known by the next.
+    fn hold(&mut self, b: &Said) {
+        if self.longest == 0 {
+            return;
+        }
+        let before = b.parent.and_then(|p| Some((b.number.checked_sub(1)?, p)));
+        for (number, hash) in before.into_iter().chain([(b.number, b.hash)]) {
+            let i = self.long.partition_point(|x| x.0 < number);
+            match self.long.get_mut(i).filter(|x| x.0 == number) {
+                Some(x) => x.1 = hash,
+                None => self.long.insert(i, (number, hash)),
+            }
+        }
+        while self.long.len() > self.longest {
+            self.long.pop_front();
+        }
     }
 
     /// Whether its time is the present's. One that says none has that of the block before it: it is only where blocks near it
@@ -223,6 +247,7 @@ impl Inner {
         if b.state_root.is_some() {
             self.count(b.number);
         }
+        self.hold(&b);
         self.place(&b);
         self.recent.insert(i, b);
         if self.recent.len() > BLOCKS {
@@ -400,6 +425,18 @@ impl Heads {
             (n, hash) = (n - 1, of.parent?);
         }
         (n == number).then_some(hash)
+    }
+
+    /// Of so many blocks the hashes are remembered from now on.
+    pub fn remember(&self, most: usize) {
+        self.inner.lock().unwrap().longest = most;
+    }
+
+    /// The hash of block `number` as its maker signed it, or signed that the next one follows it: heard at that time, and nothing
+    /// was since that takes it back.
+    pub fn was(&self, number: u64) -> Option<[u8; 32]> {
+        let g = self.inner.lock().unwrap();
+        g.long.get(g.long.partition_point(|x| x.0 < number)).filter(|x| x.0 == number).map(|x| x.1)
     }
 
     pub fn hash_of(&self, number: u64) -> Option<[u8; 32]> {
@@ -597,6 +634,35 @@ mod tests {
         let t = Instant::now();
         assert_eq!([upto(&[7], 99, Some(101), 5000), upto(&[7], 99, Some(102), 5000), upto(&[7, 102], 102, Some(102), 5000)], [(None, true); 3]);
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Of many more blocks than are kept whole the hash is remembered, where that is asked for.
+    #[test]
+    fn what_was_signed_long_ago_is_remembered_by_its_hash_until_the_chain_turns() {
+        let h = Heads::default();
+        let on = |number: u64, tag: u8, parent: u8| Said { parent: Some([parent; 32]), ..said(number, tag, 0) };
+        let was = |h: &Heads, some: &[u64]| some.iter().map(|n| h.was(*n).map_or(0, |x| x[0])).collect::<Vec<u8>>();
+        h.say(on(100, 100, 99));
+        assert_eq!(was(&h, &[99, 100, 101]), [0, 0, 0], "nobody asked for it");
+        h.remember(5);
+        // (102 did not come: the one after it says which it was)
+        (h.say(on(101, 101, 100)), h.say(on(103, 103, 102)));
+        assert_eq!(was(&h, &[99, 100, 101, 102, 103, 104]), [0, 100, 101, 102, 103, 0]);
+        // so many and no more: the oldest go
+        (h.say(on(104, 104, 103)), h.say(on(105, 105, 104)));
+        assert_eq!(was(&h, &[100, 101, 102, 103, 104, 105]), [0, 101, 102, 103, 104, 105]);
+        // another block at 104: what came from there on is nothing any more, and what was before stays
+        h.say(on(104, 204, 103));
+        assert_eq!(was(&h, &[102, 103, 104, 105]), [102, 103, 204, 0]);
+        // the next one stands on another 104 than was heard: that is the chain's now
+        h.say(on(105, 205, 44));
+        assert_eq!(was(&h, &[104, 105]), [44, 205]);
+        // it is many more than are kept whole
+        let h = Heads::default();
+        h.remember(BLOCKS * 3);
+        (0..BLOCKS as u64 * 4).for_each(|i| h.say(said(i + 1, i as u8, 0)));
+        assert!(h.of(BLOCKS as u64 * 2).is_none() && h.was(BLOCKS as u64) .is_none());
+        assert_eq!(h.was(BLOCKS as u64 * 2), Some([(BLOCKS as u64 * 2 - 1) as u8; 32]));
     }
 
     /// What a peer or a relay passes on again, or late, is no turn of the chain.

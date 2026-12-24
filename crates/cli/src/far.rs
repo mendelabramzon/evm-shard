@@ -19,6 +19,7 @@ use shard_base::keccak::keccak256;
 use shard_base::rlp;
 use shard_state::Account;
 use shard_trie::part::Nodes;
+use shard_trie::Part;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
@@ -83,6 +84,15 @@ pub struct Head {
 pub struct Proved {
     pub account: Account,
     pub nodes: Nodes,
+}
+
+impl Proved {
+    /// What the contract has in these slots (0: nothing), each led to by the nodes that came.
+    pub fn words(&self, slots: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, Miss> {
+        let (mut p, keys) = (Part::default(), slots.iter().map(|s| keccak256(s)).collect::<Vec<_>>());
+        p.follow(self.account.storage_root, &keys, &self.nodes).map_err(|_| Miss::False("a slot's proof that does not lead to it"))?;
+        Ok(keys.iter().map(|k| crate::part::value(p.get(k).unwrap_or(&[]))).collect())
+    }
 }
 
 /// What is asked of a contract at a block.
@@ -863,6 +873,11 @@ pub mod testing {
         pub times: u32,
         /// One contract whose state it lost.
         pub lost: Option<[u8; 20]>,
+        /// Events: the block, whose, what they are found by, what they say. Of so many blocks it tells them in one question (0: of
+        /// any number), and of none before this one.
+        pub logs: Vec<(u64, [u8; 20], Vec<[u8; 32]>, Vec<u8>)>,
+        pub span: u64,
+        pub since: u64,
     }
 
     impl Chain {
@@ -912,6 +927,20 @@ pub mod testing {
                         format!("\"result\":{{\"accountProof\":[{}],\"storageProof\":[{}]}}", lines(b.2.state().prove(&keccak256(&a))), slots.join(","))
                     }
                 },
+                "eth_getLogs" if list[0].contains("fromBlock") => {
+                    let of = |k: &str| crate::rpc::member(list[0], k).unwrap();
+                    let n = |k: &str| u64::from_str_radix(of(k).trim_matches('"').strip_prefix("0x").unwrap(), 16).unwrap();
+                    let (from, to, whose, by) = (n("fromBlock"), n("toBlock"), addr(of("address")), crate::rpc::elements(of("topics")));
+                    if self.span > 0 && to - from >= self.span {
+                        return "\"error\":{\"code\":-32602,\"message\":\"range exceeds the limit\"}".into();
+                    }
+                    if from < self.since {
+                        return "\"error\":{\"code\":-32602,\"message\":\"Archive requests require a personal token\"}".into();
+                    }
+                    let found = |l: &&(u64, [u8; 20], Vec<[u8; 32]>, Vec<u8>)| (from..=to).contains(&l.0) && l.1 == whose && by.iter().zip(&l.2).all(|(t, is)| *t == "null" || *t == word(is));
+                    let one = |l: &(u64, [u8; 20], Vec<[u8; 32]>, Vec<u8>)| format!("{{\"address\":\"0x{}\",\"blockNumber\":\"0x{:x}\",\"topics\":[{}],\"data\":\"0x{}\"}}", hex(&l.1), l.0, l.2.iter().map(word).collect::<Vec<_>>().join(","), hex(&l.3));
+                    format!("\"result\":[{}]", self.logs.iter().filter(found).map(one).collect::<Vec<_>>().join(","))
+                }
                 m => format!("\"error\":{{\"code\":-32601,\"message\":\"the method {m} does not exist\"}}"),
             }
         }
@@ -1006,7 +1035,6 @@ mod tests {
     use super::testing::*;
     use super::*;
     use shard_state::bal::word as w32;
-    use shard_trie::Part;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
@@ -1108,6 +1136,8 @@ mod tests {
         let keys: Vec<[u8; 32]> = asks[0].slots.iter().map(|s| keccak256(s)).collect();
         p.follow(got[0].account.storage_root, &keys, &got[0].nodes).unwrap();
         assert_eq!((p.get(&keys[0]), p.get(&keys[1]), p.get(&keys[2])), (Some(&slot(&[6, 1])[..]), Some(&slot(&[6, 4])[..]), Some(&[][..])));
+        assert_eq!(got[0].words(&asks[0].slots), Ok(vec![w32(&[6, 1]), w32(&[6, 4]), [0; 32]]));
+        assert_eq!(got[0].words(&[w32(&[1])]), Err(Miss::False("a slot's proof that does not lead to it")), "a slot that was not asked for");
         assert_eq!(keccak256(&codes[0]), got[0].account.code_hash);
         // more slots than one call takes: two calls, one answer
         let many = Ask { address: [6; 20], slots: (0..SLOTS as u64 + 5).map(|i| w32(&i.to_be_bytes())).collect() };

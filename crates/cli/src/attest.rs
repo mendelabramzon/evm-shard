@@ -15,13 +15,11 @@ use crate::hex::{hex, short, unhex};
 use crate::part::Word;
 use crate::run::STOP;
 use shard_base::json::Val;
-use shard_base::keccak::keccak256;
 use shard_base::rec;
 use shard_base::ring::{Poll, Reader};
 use shard_beacon::block::{self, Block, Exec};
 use shard_beacon::ssz::Root;
 use shard_beacon::{period, Contribution, Light, Net, Proposers, Votes, EPOCH, ENOUGH};
-use shard_trie::part::Part;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
@@ -250,8 +248,8 @@ impl Asked {
         Ok(Asked { light: begin(a, net, &nodes, net.slot_at(shard_base::now_ns()))?, nodes, far: Far::new(far)?, keep: a.get("--trust-file").map(str::to_string), last: 0 })
     }
 
-    /// A contract's slot as it is after the newest block two thirds of the sync committee signed; that block's number.
-    pub fn slot(&mut self, contract: [u8; 20], slot: Word, now: u64) -> Result<(Word, u64), String> {
+    /// The newest block that two thirds of the sync committee signed: its hash.
+    pub fn newest(&mut self, now: u64) -> Result<Word, String> {
         let light = &mut self.light;
         // (each time's committee is signed for by the one before it: from the newest known on, however long nobody asked)
         while let Some(p) = light.periods().max().filter(|p| *p <= period(now)) {
@@ -280,12 +278,14 @@ impl Asked {
             Ok(s) if s.header.slot + 100 < now => Err(format!("its newest block is of slot {}, and it is {now}", s.header.slot)),
             s => s.map_err(|e| e.to_string()),
         })?;
-        let ask = crate::far::Ask { address: contract, slots: vec![slot] };
-        let got = self.far.prove(&s.hash, None, &[ask], &[], WAIT).and_then(|(head, got, _)| Ok((head, got.into_iter().next().unwrap()?)));
-        let (head, got) = got.map_err(|m| format!("{}: {m}", crate::web::shown(self.far.addr())))?;
-        let (mut p, key) = (Part::default(), keccak256(&slot));
-        p.follow(got.account.storage_root, &[key], &got.nodes).map_err(|e| format!("{e:?}"))?;
-        Ok((crate::part::value(p.get(&key).unwrap_or(&[])), head.block.number))
+        Ok(s.hash)
+    }
+
+    /// A contract's slot as it is after that block; that block's number.
+    pub fn slot(&mut self, contract: [u8; 20], slot: Word, now: u64) -> Result<(Word, u64), String> {
+        let (hash, ask) = (self.newest(now)?, [crate::far::Ask { address: contract, slots: vec![slot] }]);
+        let got = self.far.prove(&hash, None, &ask, &[], WAIT).and_then(|(head, got, _)| Ok((got.into_iter().next().unwrap()?.words(&[slot])?[0], head.block.number)));
+        got.map_err(|m| format!("{}: {m}", crate::web::shown(self.far.addr())))
     }
 }
 
