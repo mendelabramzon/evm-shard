@@ -40,7 +40,8 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
 3. **Proves** the block's state as soon as some JSON-RPC has it: the header (its hash must be the signed one), each held
    contract's account, and the slots that changed. Once a contract's forecasts have mostly come true, its storage root
    alone is asked for: if it is the foretold one it proves every slot at once. That state is `latest`, and it is kept
-   for `--keep` (64) views (for fewer where more than 15,000 slots are held).
+   for `--keep` (64; on Base 256) views (for fewer where more than 15,000 slots are held). On Base it is known of most blocks
+   without a question that they touched nothing of what is held: "Asked only where something moved".
 4. **Answers** at the door from memory. What is asked for and not held is fetched with its proof, answered, and held
    from one of the next views on, until nobody has asked for it for `--forget` (600) seconds: a slot alone, or the
    contract. If nobody proves it at that moment it is taken into one of the next views all the same, and a question at
@@ -75,6 +76,7 @@ JSON-RPC over HTTP, single or in batches of up to 100.
 | `shard_status`, `shard_held`, `shard_slots` (address, block) | how it stands; what is held |
 | `shard_ladder` | with `--ladder`: what Ethereum says of the chain's blocks: the newest that is asserted there, the last that is confirmed, and whether they are in the chain that is signed: "The ladder" |
 | `shard_pools` (block) | every Uniswap v3 and v4 pool of the list: price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
+| `eth_getLogs` | on Base, of the list's pools in the last blocks: by receipts held to what the sequencer signed ("Asked only where something moved"). Of all else like anything else: |
 | anything else | refused; or, with `--pass URL`, asked of that JSON-RPC and handed on UNPROVED (receipts, logs) |
 
 Block tags: `latest`, `pending`, a kept block's number or hash. At `pending` a slot that is not held is told as the last
@@ -210,6 +212,7 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--ladder` | with `--chain` and `--ethereum`: every five minutes that JSON-RPC is asked which of the chain's blocks is asserted on Ethereum, and which confirmed; with `--attested` too nobody's word is taken for it: "The ladder" |
 | `--events URL` (several) | with `--ladder`, on Arbitrum One and Robinhood: who is asked for the events of Ethereum's that the `--ethereum` one does not give (not named: two public JSON-RPCs that gave them on 2026-12-24) |
 | `--ring PATH`, `--status FILE` | every change on a ring, and how the node stands as a line of JSON: below |
+| `--no-receipts` | on Base alone: all that is held is asked for with each view, and not only what a block is known to have touched, by its header and its receipts: "Asked only where something moved" |
 | `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
 | `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest`, `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
@@ -219,6 +222,61 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 
 A switch that is none of these ends the program, and so does `--attested` or `--ladder` without `--ethereum`: what somebody
 counts on is not passed over in silence.
+
+## Asked only where something moved (Base)
+
+On Base five blocks come in a second, and most of them (81 to 98 in a hundred, on 2026-12-24) touch no pool of a list like
+`data/pools-base.txt`. To prove each of them is to ask for the same words again and again. But it can be known what a block
+touched before anybody is asked for a proof, and then that alone is asked for. (`--no-receipts` turns this off: all that is held
+is asked for with each view, as on the other chains.)
+
+1. **The block itself says most of it.** The sequencer signs the whole block, so its header can be made again here (it has to
+   hash to the block's hash). The header has the bloom of all that was logged in the block. Whatever is done to a v3 pool is
+   logged under the pool's address, and to a v4 pool under its id. If the bloom lacks these, the pool is as it was, and nobody
+   had to be asked.
+2. **The receipts say the rest.** A bloom may have a pool by chance, and it does not say what was done. So of a block whose
+   bloom has a pool of the list the receipts are fetched from Base's own nodes, which give them to strangers: five sessions with
+   nodes of its execution network, found by that network's discovery. The two that are the soonest are asked, and what they give
+   has to hash to the root of the receipts in the header. A swap's log says the price, the tick and the liquidity after it, and
+   so which words it wrote.
+3. **The view of a block that touched nothing** is the one before it under the next header. It is made at once, and nobody is
+   asked. For any other block the question is for what was touched alone: the words of one pool that a swap wrote, and not every
+   word of every pool. A block whose receipts are on their way is waited for as long as they usually take (300 ms after it was
+   heard at the most).
+4. **Nothing is taken for granted for long.** What is known to be as it was is proved again all the same: each contract within a
+   minute or two, each slot in v4's manager within five to ten, a few of them with each question. If a word is found to have
+   changed though no log said so, the program's log names the pool, the status counts it (`unsaid`), and that pool is asked for
+   with every view from then on.
+
+So most views need nobody, and the few questions there are come in twos and threes: one swap follows another. A JSON-RPC that was
+asked for little of late is asked for a few of them 100 ms apart. All together none is asked more often than `--every` says.
+
+What this rests on, beside the signature, is that a pool logs whatever it writes. That is a matter of its code, which nobody can
+change and which is proved like all else. So a pool is known by its logs only if its code is, byte for byte, Uniswap's v3 pool,
+PancakeSwap's, or Uniswap's v4 manager (but for what was put into it when it was made: its tokens, its fee, its own address).
+The log of the program says how many contracts of the list have another code. They are asked for with every view, and so is
+everything of which nothing is known by logs: a contract of the list that is no pool (a token, say), and whatever the door asked
+for, as long as it is held (`--forget`, 600 seconds). **One of these is enough for every view to cost a question**, if a smaller
+one than without all this. (A contract that has no way to write to its storage -- one that quotes, say -- costs none.) Of a v4
+pool whose hooks set its fee the first word can change without a log: that one is asked for each time.
+
+**At the door:**
+
+* `shard_pools` and `shard_held` say `proved`: the block at which a pool, or a contract, was proved the last time. Since then it is
+  known to be as it was. (A contract's `storageRoot` is the one it had when somebody was last asked for it.)
+* `shard_pools` at `pending`, where nothing is run ahead, says what the last swap in each pool left as soon as its block's
+  receipts are here, long before a proof is: `swapped` is that swap's block, `logs.block` the last block of which all is known.
+  That is what the pool logged in a block that the sequencer signed, and no proof of its state; and it is only the price, the
+  tick and the liquidity: the counters of fees are the last view's.
+* `eth_getLogs` is answered from the same receipts where they say all that is asked for: what the list's pools logged, one block
+  or many, of the last 1,024 at the most. None can be missing, for the root in the header is that of all receipts. If one of the
+  blocks lacks its receipts (nobody gave them; it was heard before there was a session), the question goes on to `--pass`. Such a
+  block's are asked for again after 5 seconds, after 20 more, and after another 60.
+* `eth_getBalance` of a contract that nobody was asked for in the newest view is fetched each time: money can be sent to a contract
+  without a word.
+
+**Blocks that the gossip did not bring** are asked for from the same nodes, by the hash that the block after them names. What such a
+block did is not known without it: so it is waited for for 200 ms, and only then all that is held is asked for.
 
 ## Called by others (`--listen 0.0.0.0:PORT`)
 
@@ -260,6 +318,8 @@ The ring's records are those of `run` (`docs/interface.md`), read by the same ru
   of every pool (POOL, bit 8) comes once, with the first block that finds the words of all of them held, some views later;
   a pool whose contract one JSON-RPC refused three times is not waited for (it is told when it comes).
 * No CODE records; the door has neither `shard_pool` nor `shard_attested`.
+* On Base nearly every block has its BLOCK record, most of them with `changed` 0 and no other record before it: the block
+  touched nothing that is held.
 
 The status (`--status FILE`, `shard_status`) beside what its names say: `old_s` is how old the newest proved block is by its
 own time, in seconds (the one number that tells whether `latest` is the present: `behind`, the blocks heard and not proved
@@ -285,7 +345,13 @@ node (`at`; null: not known, or no `--listen`); how many calls were let in (`cal
 the callers `stayed` to bring a block; the bytes `received`; the ids `announced` by peers, how many of them were `known` already
 and how many `asked` for; and the blocks `given` to peers with their bytes (`given_bytes`). `ladder`, only with `--ladder`: number
 and age of the newest asserted block and of the last confirmed one, whether the first is in the chain that is signed, whether
-anybody disputes it, and how long ago the last look was over that found out all of this.
+anybody disputes it, and how long ago the last look was over that found out all of this. `receipts`, on Base: of so many
+`blocks` heard so many were `clear` (by the bloom alone no pool of the list was touched), in so many the bloom had one
+`by_chance`, and so many `touched` one; `carried`: views made without a question (they are among `views` and in `age_ms`;
+`rounds`, `slots_first` and `slots_further` are of the others); `checked`: contracts proved again though they were known to be
+as they were, `unsaid`: how many pools were not. Its `peers`: the `sessions`, the nodes `known`, how many blocks were `asked`
+for and how many `came`, how many nobody gave within 2.5 seconds (`none`), answers that were not the block's (`false`), the
+megabytes that came, how long after a block its receipts were here (`after_ms`), and each node with how soon it has them.
 
 ## As a service
 
@@ -318,7 +384,10 @@ tools/box.sh status                                # what each says of itself
 ## What is proved, and what is taken on trust
 
 **Proved**: every account, slot and code answered at `latest`, against the state root of a block whose hash the
-sequencer signed. The tests change one byte of a node, of a header, of a value, and nothing passes.
+sequencer signed. The tests change one byte of a node, of a header, of a value, and nothing passes. On Base most of it was so
+proved at an earlier block (`proved` says which), and that no block since wrote to it follows from the headers and receipts that
+the sequencer signed, and from the pool's code: "Asked only where something moved". Whoever wants each view proved against its
+own block's root takes `--no-receipts`.
 
 **Taken on trust**: that the sequencer ran the block honestly, and says one thing to everybody. Ethereum settles that later;
 how far it has come `--ladder` tells (the next section). Two blocks signed for one number are both well signed: the one signed
@@ -694,6 +763,9 @@ could enter a block has been sent: that needs its owner's word.
   In the first minutes after a start it knows few of the contracts around the pools, and is right less often.
 * **Whole contracts** are not taken this way: about 2 KB a slot on the wire. Fine for a pool's window, wrong for all of
   the PoolManager.
+* **On Base a call sees a pool's own ETH as it was proved the last time**, a minute or two ago at the most: that somebody sent
+  it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
+  logs, a token that a call read, say, makes every view cost a question for as long as it is held.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
   fewer than three sessions are open. Of 63 starts 41 took up to 12 s to the first view, 17 up to 27 s, five 34 to
