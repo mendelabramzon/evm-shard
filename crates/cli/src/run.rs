@@ -20,7 +20,7 @@
 
 use crate::accounts::{self, Ways};
 use crate::args::Args;
-use crate::beacon::{Heads, Heard};
+use crate::beacon::{Heads, Heard, Seen};
 use crate::board::Board;
 use crate::chain::{self, Block};
 use crate::chains::{self, Heads as KnownBy};
@@ -463,6 +463,41 @@ fn next_blocks(heads: &mut Option<Heads>, quiet: &mut bool, crew: &Crew<Peer>, h
     }
 }
 
+/// The newest block that the consensus layer gossiped and a node has: where to begin with `--heads`. The head that a node names when
+/// it lets this side in is the word of one: a number that the chain never comes to, and nothing would be followed again. `None`: the
+/// gossip is silent, and the nodes' word is all there is.
+fn gossiped(heads: &mut Heads, crew: &Crew<Peer>) -> Option<Block> {
+    let mut last = VecDeque::new();
+    while !STOP.load(Relaxed) {
+        while let Some(h) = heads.next() {
+            last.push_back(h);
+            if last.len() > 3 {
+                last.pop_front();
+            }
+        }
+        // (the newest first; one that no node comes to have is passed over, and by then there may be a newer one)
+        let h = last.pop_back()?;
+        let (Heard::Block(Seen { heard_ns: at, .. }) | Heard::Bid(_, at) | Heard::Payload(_, at)) = &h;
+        if shard_base::now_ns().saturating_sub(*at) >= QUIET.as_nanos() as u64 {
+            return None;
+        }
+        if let Some(f) = from_gossip(h, heads.payloads_come(), crew, &Block::default()) {
+            return Some(f.b);
+        }
+    }
+    None
+}
+
+/// A snapshot older than so many blocks is not gone on from where blocks come fast: the way from it to the chain's head is longer
+/// than its nodes have a state, and its contracts are had whole sooner.
+const OLD: u32 = 50_000;
+
+/// How long ago a state was the chain's: by its block's time; where that is not known, by when its file was written.
+fn age(path: &str, block: Option<&Block>) -> Duration {
+    let written = || std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+    block.filter(|b| b.time > 0).map_or_else(written, |b| Duration::from_nanos(shard_base::now_ns()).saturating_sub(Duration::from_secs(b.time)))
+}
+
 pub fn run(a: &Args) {
     stop_on_signals();
     let mut pool = Pool::new(a);
@@ -482,7 +517,7 @@ pub fn run(a: &Args) {
         KnownBy::Ring => None,
     };
     if let Some(b) = board.clone() {
-        pool.greet_by(Arc::new(move |p| b.greet(p)));
+        pool.greet_by(Arc::new(move |p, n| b.greet(p, n)));
     }
     // the first session looked for while the state is read from disk (and the list walked meanwhile): the sooner the
     // nodes are knocked at, the likelier the room this node's last run left is still free
@@ -601,13 +636,18 @@ pub fn run(a: &Args) {
                         }
                     }
                 }
+                let old = board.is_some() && age(path, loaded_block.as_ref()) > of.block * OLD;
+                if old {
+                    println!("{path}: its state is {} hours old: everything is taken from the network", age(path, loaded_block.as_ref()).as_secs() / 3600);
+                    contracts.clear();
+                }
                 for (_, c) in contracts {
                     if let Some(w) = watched.iter_mut().find(|w| w.c.address == c.address) {
                         have.insert(c.address);
                         w.c = c;
                     }
                 }
-                loaded = Some((number, hash));
+                loaded = (!old).then_some((number, hash));
                 println!("held from the file: {} of the {} watched contracts", have.len(), watched.len());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -642,7 +682,11 @@ pub fn run(a: &Args) {
     // what keeps the copy true: a block's access list wherever its header commits to one (from the fork on), else a
     // walk of the trie nodes that moved (--heal: the walk always). The sessions wanted change with it, at the fork
     let heal = a.has("--heal");
-    let lists_on = Arc::new(AtomicBool::new(head.bal_hash.is_some() && !heal));
+    let lists_on = Arc::new(AtomicBool::new(head.bal_hash.is_some() && !heal && board.is_none()));
+    // (where the chain's nodes tell each other of blocks, what several say and its rule lets stand: that is waited for below)
+    if board.is_some() {
+        head = Block::default();
+    }
     // the state the file and the ring brought may be newer than the first node's head (a node behind): followed on
     // from it, ring or no ring (a gossiped block below it is not taken; a list applied over a newer state would leave
     // it a mix of two blocks)
@@ -701,10 +745,14 @@ pub fn run(a: &Args) {
         &STOP,
     );
     let mut heads = a.get("--heads").map(|path| Heads::open(path, Some(chain)).unwrap_or_else(|e| crate::die(&format!("{path}: {e}"))));
+    // where the consensus layer is heard it says where to begin (or the file does, if that is newer)
+    if let Some(b) = heads.as_mut().and_then(|h| gossiped(h, &crew)) {
+        lists_on.store(b.bal_hash.is_some() && !heal, Relaxed);
+        head = loaded_head.clone().filter(|lb| !have.is_empty() && lb.number > b.number).unwrap_or(b);
+    }
     println!(
-        "chain {chain}: head {} ({}); {} contracts watched; kept true by {}; blocks from {}",
-        head.number,
-        short(&head.hash),
+        "chain {chain}: {}; {} contracts watched; kept true by {}; blocks from {}",
+        if head.number == 0 { "no block yet".to_string() } else { format!("head {} ({})", head.number, short(&head.hash)) },
         watched.len(),
         if lists_on.load(Relaxed) { "the blocks' access lists" } else { "trie nodes (the blocks' access lists from the first block that has one)" },
         if board.is_some() { "the nodes' own gossip, held to the chain's signatures" } else if heads.is_some() { "the consensus layer's gossip" } else { "the serving node" }
@@ -722,8 +770,14 @@ pub fn run(a: &Args) {
         }
         // (three quarters of the time that its nodes have a state: then the take goes on at a newer one)
         let newer = board.as_ref().map(|b| -> Box<dyn Fn(u64) -> Option<Block>> { Box::new(|above| b.newest(above)) });
-        if let Some(b) = newer.as_ref().and_then(|n| n(head.number)) {
-            head = b;
+        match newer.as_ref().map(|n| n(head.number)) {
+            Some(Some(b)) => head = b,
+            // (none stands yet, or none that is newer than the file's)
+            Some(None) if downloaded == 0 => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            _ => {}
         }
         match whole(&crew, &head, &mut watched[i], chunk, newer.as_deref().map(|n| (n, of.window() * 3 / 4))) {
             Ok(()) => {
@@ -733,7 +787,11 @@ pub fn run(a: &Args) {
                 again += 1;
                 eprintln!("run: {}: {m}: again at a newer block", watched[i].name);
                 std::thread::sleep(Duration::from_secs((again as u64).min(30)));
-                if let Some(newer) = board.as_ref().and_then(|b| b.newest(head.number)).or_else(|| newest(&crew, &head).or_else(|_| head_now(&crew)).ok()) {
+                let newer = match &board {
+                    Some(b) => b.newest(head.number),
+                    None => heads.as_mut().and_then(|h| gossiped(h, &crew)).or_else(|| newest(&crew, &head).or_else(|_| head_now(&crew)).ok()),
+                };
+                if let Some(newer) = newer {
                     // (a node behind does not take the head back below what is held)
                     if newer.number > head.number {
                         head = newer;
@@ -895,6 +953,18 @@ pub fn run(a: &Args) {
                         continue 'blocks;
                     }
                 }
+            } else if board.is_some() && blocks_failed >= 3 {
+                // three in a row that could not be walked to while their nodes had the state: what is held is too far away from it (the
+                // file's, or this side was cut off for a day), and what changed since is taken whole
+                println!("#{} ({}): the way to it is too long: the contracts that changed are taken whole", b.number, short(&b.hash));
+                match prove_all(&held, &crew, &mut recent, &mut all_due, &b, heard.is_some(), chunk, &mut last_bytes, &mut wrong) {
+                    Listed::Applied { changed, .. } => changed,
+                    _ => {
+                        held.write().unwrap().head = if first { start_head.clone() } else { Some(head.clone()) };
+                        eprintln!("run: block {}: not had whole; the state stays block {}'s", b.number, head.number);
+                        continue 'blocks;
+                    }
+                }
             } else {
                 // a block without a list (before the fork): the watched accounts by a walk of the account trie, their
                 // storage by a walk of the trie nodes that moved
@@ -1033,6 +1103,9 @@ pub fn run(a: &Args) {
             changed
             };
             blocks_failed = 0;
+            if let Some(x) = &board {
+                x.held(&b);
+            }
             if from_payload {
                 from_payloads += 1;
             }
@@ -1138,10 +1211,12 @@ pub fn run(a: &Args) {
             }
             let lag = heard.unwrap_or(now) as f64 / 1e9 - b.time as f64;
             println!(
-                "#{} ({}) {} {lag:.2} s after its time{}: {} contracts changed, {slots_changed} slots; {} in {}{}",
+                "#{} ({}) {} {:.2} s after its time{}: {} contracts changed, {slots_changed} slots; {} in {}{}",
                 b.number,
                 short(&b.hash),
                 if from_payload { "its payload gossiped" } else if heard.is_some() { "gossiped" } else { "seen" },
+                // (a header's own time is whole seconds; some chains say it finer elsewhere)
+                lag - board.as_ref().map_or(0.0, |x| x.time(&b) - b.time as f64),
                 if turned && followed > 1 { " -- not the child of the block before" } else { "" },
                 changed.len(),
                 size(last_bytes),

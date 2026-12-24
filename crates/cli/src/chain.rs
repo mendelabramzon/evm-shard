@@ -2,7 +2,7 @@
 
 use shard_base::header::Header;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Block {
     pub number: u64,
     pub hash: [u8; 32],
