@@ -274,10 +274,10 @@ impl Node {
             let call = Call { from: t.from, to: t.to, data: t.data.clone(), value: t.value, gas: t.gas.min(CALL_GAS), gas_price: t.max_fee, tip: Some(t.tip), unpaid: true };
             (Some(s), call, view, next)
         };
-        let (base_fee, by) = self.next_fee_by(&view, until)?;
         let ahead = next.as_ref().map(|n| n.block);
-        let after = self.after(&view, next, base_fee);
-        let (run_in, next) = ((after.block, after.time), Some(Arc::new(after)));
+        let mut after = self.after(&view, next);
+        let (base_fee, by) = self.next_fee_by(&view, until)?;
+        after.base_fee = u64::try_from(base_fee).ok();
         // (nobody said a price: what the block asks for, and no more)
         let (most, tip) = if call.gas_price > 0 { (call.gas_price, call.tip.unwrap_or(call.gas_price)) } else { (2 * base_fee, 0) };
         let tip = if self.nitro && !self.tips.load(Relaxed) { 0 } else { tip.min(most.saturating_sub(base_fee)) };
@@ -288,14 +288,14 @@ impl Node {
         if call.gas_price > 0 {
             call.gas_price = call.gas_price.max(base_fee);
         }
-        let ran = self.call(&view, next.as_deref(), &call, until)?.0;
+        let ran = self.call(&view, Some(&after), &call, until)?.0;
         let fails = match &ran.out {
             _ if most < base_fee => Some(format!("max fee per gas less than block base fee: {most} and {base_fee}")),
             Out::Returned(_) => None,
             Out::Reverted(b) => Some(format!("execution reverted: 0x{}", hex(&b[..b.len().min(100)]))),
             Out::Halted(why) => Some(why.clone()),
         };
-        let least = if matches!(ran.out, Out::Returned(_)) { Some(self.least_gas(&view, next.as_deref(), &call, ran.gas, until)?) } else { None };
+        let least = if matches!(ran.out, Out::Returned(_)) { Some(self.least_gas(&view, Some(&after), &call, ran.gas, until)?) } else { None };
         let raw = match &signed {
             Some(s) => s.raw.clone(),
             None => {
@@ -331,16 +331,15 @@ impl Node {
             or_null(limit),
             or_null(operator.map(|x| format!("\"{x}\""))),
             execution.saturating_add(fee).saturating_add(operator.unwrap_or(0)),
-            run_in.0,
-            run_in.1
+            after.block,
+            after.time
         ))
     }
 
     /// The block that comes after what is asked of, as far as it is known: with nothing in it yet. What is still to be sent is in
     /// that one at the earliest, and it has a number of its own and often another second. Contracts look at both: a pool of Uniswap
     /// v3 writes its price down once a second, and on Base there are some that refuse in one block what they do in the next.
-    /// (`base_fee`: what a unit of gas costs in it.)
-    fn after(&self, view: &Arc<View>, next: Option<Arc<Next>>, base_fee: u128) -> Next {
+    fn after(&self, view: &Arc<View>, next: Option<Arc<Next>>) -> Next {
         let mut n = next.map_or_else(
             || {
                 let env = view.env(self.chain, self.nitro);
@@ -356,7 +355,6 @@ impl Node {
             self.heads.first_above(n.block).unwrap_or(due.max(shard_base::now_ns())) / 1_000_000_000
         }));
         n.l1_block = n.l1_block.max(after.map_or(0, |b| b.l1_block));
-        n.base_fee = u64::try_from(base_fee).ok();
         n.block += 1;
         n
     }
