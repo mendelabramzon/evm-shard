@@ -356,8 +356,8 @@ head had moved; the accounts, slots and codes `asked` of the network, those prov
 `asked_bytes` that came; the `accounts` and `slots` remembered when the last block came. With `--send`, after that, `sending`:
 the transactions that are `out` now, and since the start those `taken` by somebody, `refused` (at the door, or by everybody), found
 `in_blocks`, and `passed_by` something else that used their number. With `--attest`, at its very end, `proposers`: the gossiped blocks
-that were `signed` by the validator whose turn it was; those `refused` because they were not, and so not followed; those of which it was
-`not_known`; and of the last 300 signed ones how long the check took (`check_ms`: `p50`, half of them no longer; `p90`, nine in ten) and
+that were `signed` by the validator whose turn it was; those `refused` because they were not, or were of another time than the one they
+came at, and so not followed; those of which it was `not_known`; and of the last 300 signed ones how long the check took (`check_ms`: `p50`, half of them no longer; `p90`, nine in ten) and
 how long they waited for it (`waited_ms`: next to nothing, for it is done while the nodes are asked for the block).
 
 ## Sessions

@@ -96,9 +96,9 @@ impl Rungs {
 /// The rungs as JSON, whenever it is asked for.
 pub type Say = Box<dyn Fn() -> String + Send + Sync>;
 
-/// Whether a signed beacon block, as its bytes were gossiped, is by the validator whose turn its slot was: told at once, by what is
-/// proved so far. `None`: whose turn it was is not known, or that one's key.
-pub type Judge = Box<dyn Fn(&[u8]) -> Option<bool> + Send + Sync>;
+/// Whether a signed beacon block, as its bytes were gossiped, is by the validator whose turn its slot was, and of the time it was heard at
+/// (ns): told at once, by what is proved so far. `None`: whose turn it was is not known, or that one's key.
+pub type Judge = Box<dyn Fn(&[u8], u64) -> Option<bool> + Send + Sync>;
 
 /// How long the last of something took.
 #[derive(Clone, Debug, Default)]
@@ -502,8 +502,8 @@ impl Watch {
     pub fn heard(&mut self, topic: u16, ssz: &[u8], at: u64) {
         match topic {
             1 => {
-                // (a signed block's slot comes first in its message)
-                let Some(slot) = ssz.get(100..108).map(|s| u64::from_le_bytes(s.try_into().unwrap())) else { return };
+                // (a signed block's slot comes first in its message: one of another time is not worth being hashed)
+                let Some(slot) = ssz.get(100..108).map(|s| u64::from_le_bytes(s.try_into().unwrap())).filter(|s| self.net.in_time(*s, at, SLOTS)) else { return };
                 let t = Instant::now();
                 if let Some(b) = block::read(ssz, self.net.gloas_at(slot)) {
                     self.hashed = t.elapsed();
@@ -511,9 +511,7 @@ impl Watch {
                 }
             }
             7 => {
-                // (nobody votes before a slot begins; clocks differ by half a second)
-                let now = self.net.slot_at(at + 500_000_000);
-                let Some(c) = Contribution::read(ssz).filter(|c| c.slot <= now && c.slot + 2 >= now) else { return };
+                let Some(c) = Contribution::read(ssz).filter(|c| self.net.in_time(c.slot, at, 2)) else { return };
                 let heard = self.seen.range((c.slot.saturating_sub(8), [0; 32])..).any(|(k, _)| k.1 == c.root);
                 let purse = &mut self.purse;
                 if let Some(n) = self.votes.take(&self.light, &c, || purse.may(if heard { KNOWN } else { OTHERS })).filter(|n| *n >= ENOUGH) {
@@ -526,9 +524,8 @@ impl Watch {
 
     fn block(&mut self, b: Block, at: u64) {
         let (slot, root) = (b.header.slot, b.root);
-        // (nobody makes one before its slot begins; clocks differ by half a second. One of another time is not followed)
-        let now = self.net.slot_at(at + 500_000_000);
-        if slot > now || slot + SLOTS < now {
+        // (one of another time is not followed)
+        if !self.net.in_time(slot, at, SLOTS) {
             return;
         }
         // (its root says nothing of its signature: a copy with another one, heard first, does not stand for it)
@@ -812,9 +809,9 @@ pub fn follow(a: &Args, chain: u64, ring: &str) -> (Say, Judge) {
 
 /// (The lock is held for as long as it takes to copy a pointer, not while a signature is checked.)
 fn judge(by: Arc<RwLock<Arc<Proposers>>>) -> Judge {
-    Box::new(move |ssz| {
+    Box::new(move |ssz, heard| {
         let now = by.read().unwrap().clone();
-        now.made_of(ssz)
+        now.made_of(ssz, heard)
     })
 }
 
@@ -1015,7 +1012,8 @@ mod tests {
         let (net, root) = (Net::of(1).unwrap(), unhex(START).unwrap());
         let n = nodes();
         let mut w = Watch::new(n.begin(net, &root, NOW).unwrap(), n, None, false);
-        let judge = judge(w.told.clone());
+        let by = judge(w.told.clone());
+        let judge = |ssz: &[u8]| by(ssz, net.begins(u64::from_le_bytes(ssz[100..108].try_into().unwrap())) + 2_000_000_000);
         let d = data!("mainnet-proposer.raw");
         let number = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
         let (state, slot, who): (Root, u64, u64) = (d[..32].try_into().unwrap(), number(32), number(40));
@@ -1038,6 +1036,9 @@ mod tests {
         let mut broken = signed.to_vec();
         broken[50] ^= 1;
         assert_eq!(judge(&broken), Some(false));
+        // (and a copy that names a slot whose turn nobody knows is not let by for that)
+        let far = [&signed[..100], &(slot + 100).to_le_bytes(), &signed[108..]].concat();
+        assert_eq!((by(&far, ns), judge(&far)), (Some(false), None));
         let block = block::read(signed, false).unwrap();
         let (s, at) = (block.header.slot, net.begins(block.header.slot) + 2_000_000_000);
         w.heard(1, &broken, at);

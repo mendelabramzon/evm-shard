@@ -106,6 +106,13 @@ impl Net {
         self.genesis * 1_000_000_000 + slot * SLOT_NS
     }
 
+    /// Whether what was heard at this time (ns) can be of this slot: nobody makes a block or a vote before its slot begins (clocks
+    /// differ by half a second: the network's own rule), and what is of more than `late` slots ago is not looked for any more.
+    pub fn in_time(&self, slot: u64, heard: u64, late: u64) -> bool {
+        let now = self.slot_at(heard.saturating_add(500_000_000));
+        slot <= now && now - slot <= late
+    }
+
     /// What is signed of a block's root: the root, mixed with who signs, the fork of the slot and the network.
     pub(crate) fn message(&self, by: u8, slot: u64, root: &Root) -> Root {
         self.message_as(self.gloas_at(slot), by, root)

@@ -5,8 +5,8 @@
 //! against a root it did not choose: to pass a wrong value it would have to break a hash, and to pass a wrong root
 //! it is not asked. What is read is what the consensus network's peers pass around, heard from two dozen of them.
 //!
-//! Whether the block is signed by the validator whose turn it was is asked where somebody can tell ([`Heads::judge`]:
-//! `run --attest`): one that is not is as if it had not been heard. That takes some milliseconds of work, and the block's way is not
+//! Whether the block is signed by the validator whose turn it was, and of the time it was heard at, is asked where somebody can tell
+//! ([`Heads::judge`]: `run --attest`): one that is not is as if it had not been heard. That takes some milliseconds of work, and the block's way is not
 //! made longer by them: it is found out while the nodes are asked for the block ([`Heads::beside`]), which have to run it
 //! first. Only where false blocks were heard of late is it looked at first, and nobody asked after one that is false. (The sync
 //! committee's votes, which come some seconds later, are not waited for: [`crate::attest`] counts them.)
@@ -23,7 +23,6 @@ use crate::attest::{Judge, Took};
 use crate::hex::short;
 use shard_base::rec;
 use shard_base::ring::{Poll, Reader};
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -156,12 +155,18 @@ pub struct Judged {
     /// How long it took to know it of those that are signed; and how long they had to wait for it.
     took: Took,
     waited: Took,
-    /// When the last one was refused; the slots of which that was said: one line for each, however many there are.
+    /// When the last one was refused; and the time (in slots' lengths) of the last one that was said.
     lied: Option<Instant>,
-    said: BTreeSet<u64>,
+    said: u64,
 }
 
 impl Judged {
+    /// Whether to say that a block heard at this time (ns) was refused: once in a slot's length, however many there are, and whatever
+    /// slots they name.
+    fn news(&mut self, at: u64) -> bool {
+        std::mem::replace(&mut self.said, at / shard_beacon::SLOT_NS) != at / shard_beacon::SLOT_NS
+    }
+
     /// As the status has it.
     pub fn say(&self) -> String {
         format!("{{\"signed\":{},\"refused\":{},\"not_known\":{},\"check_ms\":{},\"waited_ms\":{}}}", self.signed, self.refused, self.unknown, self.took.say(), self.waited.say())
@@ -180,8 +185,6 @@ const PATIENCE: Duration = Duration::from_millis(250);
 /// (ns) that the gossip may count as silent: a block that ends the silence has to be a true one.
 const WARY: Duration = Duration::from_secs(3600);
 const SILENT_NS: u64 = 30_000_000_000;
-/// Slots remembered as said.
-const SAID: usize = 256;
 
 impl Heads {
     /// The ring at `path`, from the oldest record it still holds. `net`: only that network's blocks.
@@ -196,7 +199,7 @@ impl Heads {
     /// anything waits for that meanwhile.
     fn stands(&mut self, b: &Gossiped, waits: bool) -> bool {
         let t = Instant::now();
-        let is = self.judge.as_ref().map(|judge| judge(&b.ssz));
+        let is = self.judge.as_ref().map(|judge| judge(&b.ssz, b.at));
         let took = t.elapsed();
         self.settle(b, is, took, if waits { took } else { Duration::ZERO })
     }
@@ -218,11 +221,8 @@ impl Heads {
             Some(Some(false)) => {
                 j.refused += 1;
                 j.lied = Some(Instant::now());
-                if j.said.insert(b.slot) {
-                    println!("slot {}: a gossiped block ({}) is not signed by the validator whose turn it was: not followed", b.slot, short(&b.hash));
-                }
-                if j.said.len() > SAID {
-                    j.said.pop_first();
+                if j.news(b.at) {
+                    println!("slot {}: a gossiped block ({}) is not signed by the validator whose turn it was, or not of the time it came at: not followed", b.slot, short(&b.hash));
                 }
                 return false;
             }
@@ -241,7 +241,7 @@ impl Heads {
         let (done, (is, took), waited) = std::thread::scope(|s| {
             let look = std::thread::Builder::new().name("whose".into()).spawn_scoped(s, || {
                 let t = Instant::now();
-                let is = judge(&b.ssz);
+                let is = judge(&b.ssz, b.at);
                 not.store(is == Some(false), Relaxed);
                 (is, t.elapsed())
             });
@@ -412,7 +412,7 @@ mod tests {
         let mut put = move |topic: u16, ssz: &[u8], at: u64| w.publish(rec::GOSSIP, 0, at, &[&rec::gossip_head(1, topic, rec::ENC_PLAIN, 0), ssz]).map(|_| ()).unwrap();
         before.iter().for_each(|(topic, ssz, at)| put(*topic, ssz, *at));
         let mut h = Heads::open(&file.to_string_lossy(), Some(1)).unwrap();
-        h.judge = Some(Box::new(|ssz| Some(ssz[4]).filter(|b| matches!(b, 1 | 2)).map(|b| b == 1)));
+        h.judge = Some(Box::new(|ssz, at| Some(ssz[4]).filter(|b| at > 0 && matches!(b, 1 | 2)).map(|b| b == 1)));
         std::fs::remove_file(&file).unwrap();
         (put, h)
     }
@@ -438,10 +438,13 @@ mod tests {
         };
         let mut told = false;
         assert!(h.beside(|not| told = ended(not)).is_none() && told && h.last == last && h.judged.refused == 1);
-        // from then on none is given that is false; one line is said for their slot
+        // from then on none is given that is false
         put(1, &block_of(&Seen { hash: [0xee; 32], ..says(1) }, 2), now + 5_000_000_000);
         assert!(h.next().is_none() && h.last == last);
-        assert_eq!((h.judged.refused, h.judged.said.len()), (2, 1));
+        assert_eq!(h.judged.refused, 2);
+        // (one line is said for them in a slot's length; they may name another slot each)
+        let at = now / shard_beacon::SLOT_NS * shard_beacon::SLOT_NS + 24_000_000_000;
+        assert_eq!([at, at + 1, at + 11_999_999_999, at + 12_000_000_000, at + 12_000_000_001].map(|t| h.judged.news(t)), [true, false, false, true, false]);
         // the proposer's own, right behind two more of them; and one of which it is not known, as if nobody had asked
         put(1, &block_of(&says(1), 2), now + 5_000_000_000);
         put(1, &block_of(&says(1), 1), now + 6_000_000_000);

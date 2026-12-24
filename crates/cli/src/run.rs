@@ -2236,7 +2236,7 @@ mod tests {
         let mut heads = Some(Heads::open(&file.to_string_lossy(), Some(1)).unwrap());
         std::fs::remove_file(&file).unwrap();
         // (whose a block is says its signature's first byte, here)
-        heads.as_mut().unwrap().judge = Some(Box::new(|ssz| Some(ssz[4] == 1)));
+        heads.as_mut().unwrap().judge = Some(Box::new(|ssz, _| Some(ssz[4] == 1)));
         let mut say = |b: &Block, signature: u8| {
             let s = Seen { slot: b.number, number: b.number, hash: b.hash, parent: b.parent, state_root: b.state_root, time: b.time, heard_ns: 0 };
             ring.publish(GOSSIP, 0, shard_base::now_ns(), &[&gossip_head(1, 1, ENC_PLAIN, 0), &block_of(&s, signature)]).unwrap();
