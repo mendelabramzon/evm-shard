@@ -8,6 +8,9 @@
 //!
 //! A block climbs, then: *heard*, *proposed* (signed by the validator whose turn it was: at once), *attested* (two thirds
 //! of the committee: 8.1 s into the slot), *final* (a quarter of an hour). [`Rungs`] has the newest of each.
+//!
+//! The first of these steps needs nobody's answer: whose turns the slots are is known minutes ahead. So `run --attest` asks
+//! it of every block before it follows one ([`Judge`]), and does not wait for the others.
 
 use crate::args::Args;
 use crate::far::Far;
@@ -24,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -92,6 +95,31 @@ impl Rungs {
 
 /// The rungs as JSON, whenever it is asked for.
 pub type Say = Box<dyn Fn() -> String + Send + Sync>;
+
+/// Whether a signed beacon block, as its bytes were gossiped, is by the validator whose turn its slot was: told at once, by what is
+/// proved so far. `None`: whose turn it was is not known, or that one's key.
+pub type Judge = Box<dyn Fn(&[u8]) -> Option<bool> + Send + Sync>;
+
+/// How long the last of something took.
+#[derive(Clone, Debug, Default)]
+pub struct Took(VecDeque<f64>);
+
+impl Took {
+    pub fn note(&mut self, d: Duration) {
+        self.0.push_back(d.as_secs_f64() * 1e3);
+        if self.0.len() > 300 {
+            self.0.pop_front();
+        }
+    }
+
+    /// Half of them took no longer than the first, nine in ten no longer than the second (ms).
+    pub fn say(&self) -> String {
+        let mut all: Vec<f64> = self.0.iter().copied().collect();
+        all.sort_by(f64::total_cmp);
+        let p = |x: f64| all.get((all.len() as f64 * x) as usize).copied().unwrap_or(0.0);
+        format!("{{\"p50\":{:.2},\"p90\":{:.2}}}", p(0.5), p(0.9))
+    }
+}
 
 /// Where to ask for what the gossip does not carry.
 #[derive(Clone)]
@@ -388,6 +416,9 @@ pub struct Watch {
     light: Light,
     votes: Votes,
     proposers: Proposers,
+    /// A copy of these for whoever has to know at once whose a block is ([`Judge`]), changed whole: nobody waits there while proofs and
+    /// keys are checked here.
+    told: Arc<RwLock<Arc<Proposers>>>,
     /// The blocks heard, by slot; the roots two thirds voted for: how many, when that was known.
     seen: BTreeMap<(u64, Root), Seen>,
     voted: HashMap<Root, (u64, u32, u64)>,
@@ -404,6 +435,9 @@ pub struct Watch {
     say: bool,
     /// Whether there is a node to ask whose turns the slots are.
     turns: bool,
+    /// How long the newest block took to be read and hashed; and that, with the check of the signature, of those rightly signed.
+    hashed: Duration,
+    pub took: Took,
 }
 
 /// Slots whose blocks are remembered; blocks of one slot, at the most, that are known to be not its proposer's, and that
@@ -455,8 +489,13 @@ impl Watch {
                 std::thread::sleep(PAUSE);
             }
         });
-        let net = light.net();
-        Watch { net, light, votes: Votes::default(), proposers: Proposers::new(net), seen: BTreeMap::new(), voted: HashMap::new(), rungs: Arc::default(), count: Count::default(), ask, brought, after: [None; 4], first: [0; 2], purse: Purse::new(), keep, say, turns }
+        let (net, told) = (light.net(), nobodys(light.net()));
+        Watch { net, light, votes: Votes::default(), proposers: Proposers::new(net), told, seen: BTreeMap::new(), voted: HashMap::new(), rungs: Arc::default(), count: Count::default(), ask, brought, after: [None; 4], first: [0; 2], purse: Purse::new(), keep, say, turns, hashed: Duration::ZERO, took: Took::default() }
+    }
+
+    /// What is known of the proposers now, told to whoever judges by it.
+    fn tell(&self) {
+        *self.told.write().unwrap() = Arc::new(self.proposers.clone());
     }
 
     /// Something the network gossiped: a block, or votes. (Its topic by the ring's number of it.)
@@ -465,7 +504,9 @@ impl Watch {
             1 => {
                 // (a signed block's slot comes first in its message)
                 let Some(slot) = ssz.get(100..108).map(|s| u64::from_le_bytes(s.try_into().unwrap())) else { return };
+                let t = Instant::now();
                 if let Some(b) = block::read(ssz, self.net.gloas_at(slot)) {
+                    self.hashed = t.elapsed();
                     self.block(b, at);
                 }
             }
@@ -487,7 +528,12 @@ impl Watch {
         let (slot, root) = (b.header.slot, b.root);
         // (nobody makes one before its slot begins; clocks differ by half a second. One of another time is not followed)
         let now = self.net.slot_at(at + 500_000_000);
-        if slot > now || slot + SLOTS < now || self.seen.contains_key(&(slot, root)) {
+        if slot > now || slot + SLOTS < now {
+            return;
+        }
+        // (its root says nothing of its signature: a copy with another one, heard first, does not stand for it)
+        let before = self.seen.get(&(slot, root)).map(|s| (s.made, s.block.signature));
+        if before.is_some_and(|(made, signature)| made == Some(true) || signature == b.signature) {
             return;
         }
         if slot > 0 && !self.voted.contains_key(&b.header.parent) && b.sync.count() >= ENOUGH && self.purse.may(BLOCKS) {
@@ -495,7 +541,20 @@ impl Watch {
                 self.voted(b.header.parent, slot - 1, n, at, false);
             }
         }
+        let t = Instant::now();
         let made = self.proposers.made(&b, || self.purse.may(BLOCKS));
+        if made == Some(true) {
+            self.took.note(self.hashed + t.elapsed());
+        }
+        let place = |made: Option<bool>| made.map_or(2, |m| !m as usize);
+        if let Some((was, _)) = before {
+            if made != Some(true) {
+                return;
+            }
+            self.seen.remove(&(slot, root));
+            self.count.blocks -= 1;
+            self.count.made[place(was)] -= 1;
+        }
         // (a slot has one block, seldom two: a flood of others is somebody's noise)
         let of_slot = || self.seen.range((slot, [0; 32])..=(slot, [0xff; 32])).map(|(_, s)| s);
         let most = if made.is_some() { UNSIGNED } else { UNKNOWN };
@@ -507,11 +566,7 @@ impl Watch {
             println!("slot {slot}: its proposer signed two blocks, {} is the second", short(&root));
         }
         self.count.blocks += 1;
-        self.count.made[match made {
-            Some(true) => 0,
-            Some(false) => 1,
-            None => 2,
-        }] += 1;
+        self.count.made[place(made)] += 1;
         if made == Some(true) {
             self.rungs.lock().unwrap().made(&b, at);
         }
@@ -560,6 +615,14 @@ impl Watch {
                 self.rungs.lock().unwrap().made(&s.block, s.heard);
             }
         }
+        let (made, heard, by) = (s.made, s.heard, s.block.header.proposer);
+        // two thirds voted for a block of another validator than the one whose turn it was: what was proved of the turns is of a state
+        // that the chain left before this epoch began. Held on to, it would have the chain's own blocks refused for the rest of it
+        if self.proposers.whose(slot).is_some_and(|w| w != by) {
+            println!("slot {slot}: {} is voted for, and by what is known here another validator's turn it was: whose turns the slots are is asked again", short(&root));
+            self.proposers.forget(slot / EPOCH);
+            self.tell();
+        }
         let after = |t: u64| t.saturating_sub(self.net.begins(slot)) as f64 / 1e9;
         let mut g = self.rungs.lock().unwrap();
         g.after.push_back(after(at) * 1e3);
@@ -574,12 +637,12 @@ impl Watch {
                 Exec::Carries { number, hash, .. } => format!("block {number} {}", short(&hash)),
                 Exec::Bids { hash, on } => format!("block {} (bids {})", short(&on), short(&hash)),
             };
-            let made = match s.made {
+            let made = match made {
                 Some(true) => "signed by its proposer",
                 Some(false) => "NOT its proposer's",
                 None => "whose turn it was is not known",
             };
-            println!("slot {slot} {}: {what}: heard at {:.2} s, {made}; voted for by {votes} of 512 at {:.2} s", short(&root), after(s.heard), after(at));
+            println!("slot {slot} {}: {what}: heard at {:.2} s, {made}; voted for by {votes} of 512 at {:.2} s", short(&root), after(heard), after(at));
         }
     }
 
@@ -627,12 +690,14 @@ impl Watch {
                         wrong(&"a proof of the proposers that does not lead to the state");
                     }
                     self.after[3] = None;
+                    self.tell();
                 }
                 Brought::Keys { slot, state, who, keys, given } => {
                     if !self.proposers.keys(slot, &state, &who, &keys, &given) {
                         wrong(&"proposers' keys that are not the state's");
                     } else {
                         self.after[3] = None;
+                        self.tell();
                     }
                 }
                 Brought::Nothing(e) => println!("a beacon node: {e}"),
@@ -658,7 +723,7 @@ impl Watch {
             return;
         }
         let Some(state) = self.rungs.lock().unwrap().attested.as_ref().and_then(|a| Some((a.slot, self.seen.get(&(a.slot, a.root))?.block.header.state_root))) else { return };
-        if !self.proposers.knows(epoch + 1) && state.0 / EPOCH == epoch {
+        if !(self.proposers.knows(epoch) && self.proposers.knows(epoch + 1)) && state.0 / EPOCH == epoch {
             let format = self.proposers.plan_turns(state.0).format();
             want(2, AGAIN, Want::Turns { slot: state.0, state: state.1, format });
         }
@@ -695,6 +760,11 @@ impl Watch {
     }
 }
 
+/// Nobody's turns, to begin with.
+fn nobodys(net: &'static Net) -> Arc<RwLock<Arc<Proposers>>> {
+    Arc::new(RwLock::new(Arc::new(Proposers::new(net))))
+}
+
 /// From the root that is trusted on. (Where a program did not run for weeks what its file holds is too old for that: a root given
 /// beside it may be fresh.)
 fn begin(a: &Args, net: &'static Net, nodes: &Nodes, now: u64) -> Result<Light, String> {
@@ -719,12 +789,12 @@ fn open(a: &Args, chain: u64, ring: &str) -> (&'static Net, Nodes, Reader) {
     (net, Nodes::of(a, net), r)
 }
 
-/// The ring followed in a thread of its own; what it proves, whenever that is asked for. No beacon node to be had is no
-/// end: they are asked again every minute.
-pub fn follow(a: &Args, chain: u64, ring: &str) -> Say {
+/// The ring followed in a thread of its own; what it proves, whenever that is asked for, and of any block whose it is. No beacon
+/// node to be had is no end: they are asked again every minute.
+pub fn follow(a: &Args, chain: u64, ring: &str) -> (Say, Judge) {
     let (net, nodes, mut r) = open(a, chain, ring);
-    let (a, rungs) = (a.clone(), Arc::<Mutex<Rungs>>::default());
-    let told = rungs.clone();
+    let (a, rungs, proposers) = (a.clone(), Arc::<Mutex<Rungs>>::default(), nobodys(net));
+    let (told, by) = (rungs.clone(), proposers.clone());
     std::thread::spawn(move || {
         let light = loop {
             match begin(&a, net, &nodes, net.slot_at(shard_base::now_ns())) {
@@ -734,10 +804,18 @@ pub fn follow(a: &Args, chain: u64, ring: &str) -> Say {
             std::thread::sleep(Duration::from_secs(60));
         };
         let mut w = Watch::new(light, nodes, a.get("--trust-file").map(str::to_string), false);
-        w.rungs = rungs;
+        (w.rungs, w.told) = (rungs, proposers);
         w.run(&mut r, None, |_| {});
     });
-    Box::new(move || told.lock().unwrap().say(net))
+    (Box::new(move || told.lock().unwrap().say(net)), judge(by))
+}
+
+/// (The lock is held for as long as it takes to copy a pointer, not while a signature is checked.)
+fn judge(by: Arc<RwLock<Arc<Proposers>>>) -> Judge {
+    Box::new(move |ssz| {
+        let now = by.read().unwrap().clone();
+        now.made_of(ssz)
+    })
 }
 
 /// The flags of `attest`: each takes a value.
@@ -760,7 +838,7 @@ pub fn run(a: &Args) {
         }
     });
     let c = &w.count;
-    println!("{} blocks: {} signed by their proposers ({} slots twice), {} not, {} of proposers not known; attested by {} slots' own votes, {} by the next block", c.blocks, c.made[0], c.twice, c.made[1], c.made[2], c.votes, c.next);
+    println!("{} blocks: {} signed by their proposers ({} slots twice), {} not, {} of proposers not known; attested by {} slots' own votes, {} by the next block; to hash a block and check its signature took {} ms", c.blocks, c.made[0], c.twice, c.made[1], c.made[2], c.votes, c.next, w.took.say());
     println!("{}", w.rungs.lock().unwrap().say(w.net));
 }
 
@@ -928,6 +1006,61 @@ mod tests {
         assert_eq!(w.count.made, [1, UNSIGNED as u64, 0]);
         let g = w.rungs.lock().unwrap();
         assert_eq!((g.proposed.as_ref().map(|p| (p.root, p.at)), g.attested.as_ref().map(|p| (p.root, p.votes))), (Some((block.root, at)), Some((block.root, 400))));
+    }
+
+    /// What is proved of the turns is at once with whoever judges a gossiped block by it. A copy of a block with another signature has the
+    /// block's own root: it neither stands for it nor, voted for, speaks against the turns. A block of another validator, voted for, does.
+    #[test]
+    fn a_block_is_judged_by_what_is_proved_so_far_and_votes_overrule_the_turns() {
+        let (net, root) = (Net::of(1).unwrap(), unhex(START).unwrap());
+        let n = nodes();
+        let mut w = Watch::new(n.begin(net, &root, NOW).unwrap(), n, None, false);
+        let judge = judge(w.told.clone());
+        let d = data!("mainnet-proposer.raw");
+        let number = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+        let (state, slot, who): (Root, u64, u64) = (d[..32].try_into().unwrap(), number(32), number(40));
+        let len = |at: usize| u16::from_le_bytes([d[at], d[at + 1]]) as usize * 32;
+        let roots = |b: &[u8]| b.chunks(32).map(|c| c.try_into().unwrap()).collect::<Vec<Root>>();
+        let (a, rest) = d[100..].split_at(len(96));
+        let (b, signed) = rest.split_at(len(98));
+        assert_eq!(judge(signed), None);
+        // (what a beacon node brings, taken as `tend` takes it; and what it is asked)
+        let ((tx, brought), (ask, wants)) = (std::sync::mpsc::channel(), std::sync::mpsc::sync_channel(8));
+        (w.brought, w.ask) = (brought, ask);
+        tx.send(Brought::Turns { slot, state, given: roots(a) }).unwrap();
+        let ns = net.begins(slot + 1);
+        w.tend(ns);
+        assert_eq!(judge(signed), None, "the key is missing");
+        tx.send(Brought::Keys { slot, state, who: vec![who], keys: vec![d[48..96].try_into().unwrap()], given: roots(b) }).unwrap();
+        w.tend(ns);
+        assert_eq!(judge(signed), Some(true));
+        // a copy with a broken signature, heard first: the block is its proposer's when that one's own signature is heard
+        let mut broken = signed.to_vec();
+        broken[50] ^= 1;
+        assert_eq!(judge(&broken), Some(false));
+        let block = block::read(signed, false).unwrap();
+        let (s, at) = (block.header.slot, net.begins(block.header.slot) + 2_000_000_000);
+        w.heard(1, &broken, at);
+        assert_eq!((w.count.blocks, w.count.made, w.rungs.lock().unwrap().proposed.is_none()), (1, [0, 1, 0], true));
+        w.heard(1, signed, at + 5);
+        w.heard(1, &broken, at + 6);
+        assert_eq!((w.count.blocks, w.count.made, w.count.twice), (1, [1, 0, 0], 0));
+        assert_eq!(w.rungs.lock().unwrap().proposed.as_ref().map(|p| (p.root, p.at)), Some((block.root, at + 5)));
+        // only the copy heard, and the block voted for: the turns are as they were
+        w.seen.clear();
+        w.heard(1, &broken, at);
+        w.voted(block.root, s, 400, at + 6_000_000_000, true);
+        assert_eq!((w.seen[&(s, block.root)].made, judge(signed)), (Some(false), Some(true)));
+        // a block of another validator, voted for: the chain left the state that the turns are of, and they are asked again
+        let mut other = block.clone();
+        (other.root, other.header.proposer) = ([7; 32], who + 1);
+        w.block(other, at);
+        assert_eq!(judge(signed), Some(true), "a block alone says nothing");
+        w.voted([7; 32], s, 400, at + 6_000_000_000, true);
+        assert_eq!((judge(signed), judge(&broken), w.proposers.knows(s / EPOCH)), (None, None, false));
+        w.turns = true;
+        w.tend(net.begins(s) + 11_000_000_000);
+        assert!(wants.try_iter().any(|x| matches!(x, Want::Turns { slot, .. } if slot == s)), "asked again");
     }
 
     /// What a node answers is told by the node's host alone: what follows may be a key, and some say the path back.

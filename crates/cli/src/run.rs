@@ -8,6 +8,8 @@
 //!   it is applied, and held to the chain's roots, in one short step.
 //! * **On which chain**: Ethereum, or one whose nodes tell each other of blocks themselves (Polygon: `--network 137`): then
 //!   the blocks are heard from the peers, and held to that chain's own signatures ([`crate::chains`], [`crate::board`]).
+//!   On Ethereum `--attest` does that with the gossip's: one that is not by the validator whose turn it was is not followed
+//!   ([`crate::attest`]).
 //! * **Whom it asks**: `--sessions N` (3) nodes at once, each on a thread of its own; every question of a block is
 //!   raced to the two nearest and the first answer that checks is taken ([`crate::crew`]).
 //! * **What it gives**: every change on a ring (`--ring PATH`: `shard_base::rec::shard` says the records), a door
@@ -858,9 +860,17 @@ pub fn run(a: &Args) {
             crate::die("the ring took no record: what it says would not be whole");
         }
     };
-    // who of its validators signed the newest blocks: followed beside, on the same ring, and waited for by nothing here
+    // who of its validators signed the newest blocks: followed beside, on the same ring, and waited for by nothing here. What it knows
+    // by then of whose turn a slot is holds for the blocks that are followed: one that is proved to be another's is not
     let rungs = board.clone().map(|b| -> crate::attest::Say { Box::new(move || b.say()) });
-    let attested = rungs.or_else(|| a.has("--attest").then(|| crate::attest::follow(a, chain, a.get("--heads").unwrap_or_else(|| crate::die("--attest: with --heads RING: the votes are read there")))));
+    let attested = rungs.or_else(|| {
+        let ring = a.has("--attest").then(|| a.get("--heads").unwrap_or_else(|| crate::die("--attest: with --heads RING: the votes are read there")))?;
+        let (say, judge) = crate::attest::follow(a, chain, ring);
+        if let Some(h) = heads.as_mut() {
+            h.judge = Some(judge);
+        }
+        Some(say)
+    });
     // every contract the file's, brought by the ring to one block: the door answers for that block from now
     let start_head = loaded_block.filter(|_| have.len() == watched.len());
     let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new(), pools, tokens, attested }));
@@ -1231,7 +1241,7 @@ pub fn run(a: &Args) {
                     .collect();
                 let (joined, culled) = crew.counts();
                 g.status = format!(
-                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"blocks_followed\":{followed},\"blocks_between\":{between},\"blocks_filled\":{filled},\"blocks_taken_back\":{taken_back},\"from_payloads\":{from_payloads},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}{}{}{}}}",
+                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"blocks_followed\":{followed},\"blocks_between\":{between},\"blocks_filled\":{filled},\"blocks_taken_back\":{taken_back},\"from_payloads\":{from_payloads},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}{}{}{}{}}}",
                     b.number,
                     hex(&b.hash),
                     hex(&b.state_root),
@@ -1249,7 +1259,8 @@ pub fn run(a: &Args) {
                     now / 1_000_000_000,
                     calls.as_ref().filter(|_| a.has("--calls")).map_or(String::new(), |c| format!(",\"calls\":{}", c.say())),
                     board.as_ref().map_or(String::new(), |b| format!(",\"attested\":{}", b.say())),
-                    sending.as_ref().map_or(String::new(), |s| format!(",\"sending\":{}", s.say()))
+                    sending.as_ref().map_or(String::new(), |s| format!(",\"sending\":{}", s.say())),
+                    heads.as_ref().filter(|h| h.judge.is_some()).map_or(String::new(), |h| format!(",\"proposers\":{}", h.judged.say()))
                 );
                 if let Some(path) = &status_file {
                     let tmp = format!("{path}.tmp");
@@ -1298,6 +1309,9 @@ pub fn run(a: &Args) {
         save(path, &held, &head);
     }
     println!("stopped at block {} ({}): {followed} blocks followed, {between} passed between ({filled} of them filled in by their lists), {taken_back} taken back, {passed} gossiped and never held, {wrong} walked again; {}", head.number, short(&head.hash), said.lock().unwrap());
+    if let Some(h) = heads.as_ref().filter(|h| h.judge.is_some()) {
+        println!("of the gossiped blocks {} were signed by the validators whose turns they were, {} were not and were not followed; of {} it was not known", h.judged.signed, h.judged.refused, h.judged.unknown);
+    }
 }
 
 /// What a block changed of the held contracts besides their storage (which each trie remembers itself), to put back
@@ -2133,6 +2147,45 @@ mod tests {
         assert_eq!(follow(&next[0], &next[2], None), (1, 0, Some(vec![list(7), list(8)])));
         // two blocks taken back and the first of them applied again
         assert_eq!(follow(&next[2], &next[1], None), (0, 2, None));
+        stop.store(true, Relaxed);
+    }
+
+    /// No node is asked for a false one, which would take the time that nodes are given to come to have it: the true one, heard after
+    /// it, is followed at once.
+    #[test]
+    fn a_gossiped_block_that_is_not_its_proposers_is_asked_of_no_node() {
+        use crate::beacon::testing::block_of;
+        use crate::far::testing::World;
+        use crate::madeup::{crew_of, Asked, Chain, Node};
+        use shard_base::rec::{gossip_head, ENC_PLAIN, GOSSIP};
+        let world = |n: u64| World { contracts: [([0x10; 20], (Account { nonce: n, ..Account::default() }, Default::default(), vec![0x60]))].into(), ..World::default() };
+        let mut chain = Chain::default();
+        let (head, next) = (chain.add(&world(1), None), chain.add(&world(2), None));
+        let node = Node::new(&Arc::new(Mutex::new(chain)));
+        let (crew, stop) = crew_of(&[node.clone()]);
+        let file = std::env::temp_dir().join(format!("evm-shard-false-{}", std::process::id()));
+        let mut ring = Writer::create(&file, 1 << 20).unwrap();
+        let mut heads = Some(Heads::open(&file.to_string_lossy(), Some(1)).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        // (whose a block is says its signature's first byte, here)
+        heads.as_mut().unwrap().judge = Some(Box::new(|ssz| Some(ssz[4] == 1)));
+        let mut say = |b: &Block, signature: u8| {
+            let s = Seen { slot: b.number, number: b.number, hash: b.hash, parent: b.parent, state_root: b.state_root, time: b.time, heard_ns: 0 };
+            ring.publish(GOSSIP, 0, shard_base::now_ns(), &[&gossip_head(1, 1, ENC_PLAIN, 0), &block_of(&s, signature)]).unwrap();
+        };
+        let mut quiet = false;
+        node.told();
+        // one that nobody has, and the chain's own with somebody else's signature
+        say(&Block { hash: [7; 32], state_root: [8; 32], ..next.clone() }, 0);
+        say(&next, 0);
+        assert!(next_blocks(&mut heads, &mut quiet, &crew, &head).unwrap().is_empty() && node.told().is_empty());
+        say(&Block { hash: [6; 32], ..next.clone() }, 0);
+        say(&next, 1);
+        let t = Instant::now();
+        let got = next_blocks(&mut heads, &mut quiet, &crew, &head).unwrap();
+        assert!(got.len() == 1 && got[0].b.hash == next.hash && got[0].heard.is_some() && t.elapsed() < KNOWN_WAIT / 2, "{:?}", t.elapsed());
+        assert_eq!(node.told(), [Asked::Header]);
+        assert_eq!(heads.unwrap().judged.refused, 3);
         stop.store(true, Relaxed);
     }
 
