@@ -148,13 +148,13 @@ pub struct Board {
 }
 
 impl Board {
-    /// `--named N` (2): so many sessions name a block before it is followed. `--remember FILE`.
+    /// `--named N` (else what the chain's entry says): so many sessions name a block before it is followed. `--remember FILE`.
     pub fn new(a: &Args, chain: &'static Chain, rule: Box<dyn Rule>) -> Arc<Board> {
         Arc::new(Board {
             chain,
             forks: chain.fork_ids(a),
             rule,
-            enough: a.num("--named", 2).max(1) as usize,
+            enough: a.num("--named", chain.named).max(1) as usize,
             remember: a.get("--remember").map(str::to_string),
             inner: Mutex::default(),
             news: Condvar::new(),

@@ -1,0 +1,14 @@
+# BNB Smart Chain: the v3 pools of PancakeSwap (pancake3-) and of Uniswap (v3-) most traded on 2026-12-24 (the day's volume, as a public
+# index of exchanges had it), the most traded first. Some 860,000 slots; v3-USDT-WBNB-100 (0x47a90a2d92a8367a91efa1906bfc8c1e05bf10c4,
+# 110,000 slots), which comes next, is left out to keep the sum under a million. PancakeSwap's Infinity, a contract of all its newer
+# pools as Uniswap's v4 is, is not read yet.
+0x172fcd41e0913e95784454622d1c3724f546f849=pancake3-USDT-WBNB-100
+0xad49a27684df5a1dcc13ac30fc8081a1b5f3fc09=v3-ETH-BTCB-500
+0x62edaf2a56c9fb55be5f9b1399ac067f6a37013b=pancake3-BTCB-WBNB-100
+0x46cf1cf8c69595804ba91dfdd8d6b960c9b0a7c4=pancake3-USDT-BTCB-500
+0x6bbc40579ad1bbd243895ca0acb086bb6300d636=pancake3-BTCB-WBNB-500
+0x6fe9e9de56356f7edbfcbb29fab7cd69471a4869=v3-USDT-WBNB-500
+0x36696169c63e42cd08ce11f5deebbcebae652050=pancake3-USDT-WBNB-500
+0x9f599f3d64a9d99ea21e68127bb6ce99f893da61=pancake3-ETH-USDT-100
+0xd0e226f674bbf064f54ab47f42473ff80db98cba=pancake3-ETH-WBNB-500
+0x92b7807bf19b7dddf89b706143896d05228f3121=pancake3-USDT-USDC-100

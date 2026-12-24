@@ -44,10 +44,19 @@ impl Session for Peer {
         Tag { addr: self.addr.to_string(), client: self.client.clone(), eth: self.eth, snap: self.snap, lists: self.has_access_lists() }
     }
     fn idle(&mut self, time: Duration) -> Result<(), Fail> {
-        Peer::idle(self, time)
+        Peer::idle(self, time).inspect_err(|e| ended(&self.addr, e))
     }
     fn leave(self) {
         Peer::leave(self)
+    }
+}
+
+/// Set (`--verbose`): why a session ended is said.
+pub static SAY: AtomicBool = AtomicBool::new(false);
+
+fn ended(who: &dyn std::fmt::Display, why: &Fail) {
+    if SAY.load(Relaxed) {
+        eprintln!("crew: {who}: ended: {why}");
     }
 }
 
@@ -410,6 +419,9 @@ impl<S: Session> Crew<S> {
                 shared.timed(id, t0.elapsed(), small, &r);
                 // a session that only took too long goes on (a late answer is read as nobody's); any other failure ends it
                 let keep = matches!(r, Ok(_) | Err(Fail::Timeout));
+                if let (false, Err(e)) = (keep, &r) {
+                    ended(&s.tag().addr, e);
+                }
                 let _ = rtx.send((id, r));
                 keep
             });
