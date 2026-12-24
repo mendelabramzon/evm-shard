@@ -116,7 +116,8 @@ A block comes every 1.5 seconds, and Polygon's nodes keep the state of the last 
   with the first question: the levels that move with every block, the ways to the watched accounts, and in a changed
   contract the slots that are likely to have moved (`crates/cli/src/guess.rs`). A wrong guess costs its bytes and
   nothing else, since a node counts only by the hash that its parent has for it. A block that changes nothing here is
-  one round trip, at times two; one that changes a pool is two if all was guessed (half of them), else five to ten.
+  one round trip, at times two; one that changes a pool is two if all was guessed (half of them). What was not guessed
+  is looked for two levels at a time, each node that is needed with those held below it: four round trips, seldom more.
 
 ## At the door and in the status
 
@@ -157,49 +158,56 @@ have come:
 ## Measured
 
 Live on 2026-12-24, on a machine with two small processors, the nodes that let it in 25 to 40 ms away. A block's time is
-the one in its header, which has whole seconds only: half of the blocks are half a second younger than it says.
+the one in its header, which has whole seconds only: half of the blocks are half a second younger than it says. The
+first column is of two runs: one that began with nothing held, as far as "all held"; and a later one by the program as
+it is now, begun from a snapshot.
 
-| | `data/pools-polygon.txt`: eight v3 pools and all of v4 | twelve v3 pools |
+| | `data/pools-polygon.txt`: eight v3 pools and all of v4 | twelve v3 pools (an earlier build) |
 |---|---|---|
 | slots | 857,000 | 1,081,000 |
 | known at the start | the nodes that had let it in before | nothing |
 | first session, after the first knock | 0.9 s | 1.8 s |
 | all held, after the first question | 5.9 s | 22 s |
-| blocks followed | 397 of 397, in ten minutes | 263 of 263, in seven |
-| a block's state held, after its time: median, nine in ten, the slowest | 0.35, 0.65, 0.90 s | 0.45, 0.58, 1.03 s |
-| a block costs | 23 KB, 90 at the most | 20 KB |
-| in all | 59 KB/s in, 1.1 KB/s out | 37 KB/s in, 0.7 KB/s out |
-| memory, at its highest | 231 MB | 291 MB |
-| processor | 2.6% of one | 2.4% of one |
-| compared with two public JSON-RPCs at the same blocks | 9 blocks: 270 words of the pools, 720 slots at random (334 not zero): no difference | 6 blocks: 144 words, 480 slots (395 not zero): no difference |
+| then followed: blocks | 400 of 400, in ten minutes | 263 of 263, in seven |
+| a block's state held, after its time: median, nine in ten, the slowest | 0.49, 0.60, 0.74 s | 0.45, 0.58, 1.03 s |
+| a block costs | 40 KB, 201 at the most | 20 KB |
+| in all | 85 KB/s in, 1.3 KB/s out | 37 KB/s in, 0.7 KB/s out |
+| memory, at its highest | 230 MB | 290 MB |
+| processor | 2.9% of one | 2.4% of one |
+| compared with two public JSON-RPCs at the same blocks | 9 blocks: 270 words of the pools, 720 slots at random (375 not zero): no difference | 6 blocks: 144 words, 480 slots (395 not zero): no difference |
 
-* Of 396 blocks 235 changed nothing here: 24 ms, one round trip (192) or two (43). 161 changed something: 137 ms
-  (median; nine in ten within 209), two round trips (75) or five to ten (86).
-* A block was known to be final 5.8 s after its time (nine in ten within 7.8, the slowest 9.8): five blocks behind the
+* Of 399 blocks 212 changed nothing here: 24 ms, one round trip (154) or two (58). 187 changed something: 89 ms (median;
+  nine in ten within 119, the slowest 165), two round trips (90), four (77), or three to seven (20).
+* A block was known to be final 6.3 s after its time (nine in ten within 7.3, the slowest 8.3): five blocks behind the
   newest that was held. What was held was built on the final block at every look, once a second.
-* Started again thirteen minutes after it was stopped: the snapshot read in 3.4 s, a session 3.4 s after the first
-  knock, and what 521 blocks had changed (364 slots of 9 contracts, 506 KB) had in 475 ms. Of the 200 seconds after that
-  every block was followed (132), and 120 words and 320 slots compared as above: no difference.
+* Started again seven minutes after it was stopped: the snapshot read in 1.9 s, a session 2.0 s after the first knock,
+  and what 284 blocks had changed (372 slots of 8 contracts, 720 KB) had in 324 ms.
+* **From afar**, the nodes 200 ms away, a hundred minutes of an earlier build that looked for what it had not foreseen a
+  level at a time (seven to nine round trips): 4,111 of 4,117 blocks followed. Three times it was more than two blocks
+  behind and went on to the newest. A block's state was held 0.85 s after its time (median; nine in ten within 2.1 s,
+  the slowest 3.0). A change of turn went by in it, and the first block of the new producer was followed like any other.
+  (With four round trips such a block should take half a second less there: not measured.)
 * A take that outlives its state, forced by a build made for it: v4's 439,000 slots from the states of eight blocks; ten
   slots set and six cleared at the end, and the root was the account's.
-* The snapshot (46 MB) is written in 0.4 s; once it took 16, when the machine had swapped the process out.
-* Not seen live: a change of turn while it ran (the two blocks on both sides of one are a test), a turn of the chain, a
-  producer that fails, a run of hours.
+* The snapshot (46 MB) is written in 0.3 s; once it took 16, when the machine had swapped the process out.
+* Not seen live: a turn of the chain, a producer that fails, a run of days.
 
 ## Limits
 
-* **Not every block on earth.** `eth_call`, logs and sending are not behind this door (`docs/interface.md`).
+* **Only what is held.** The door answers for the contracts held, as on Ethereum (`docs/interface.md`). How Polygon runs
+  a transaction (its own forks and contracts) was not looked at: a call run here would be run by Ethereum's rules.
 * **Two sessions may be one party.** Nodes cost nothing. That matters little: what they name must be sealed by the
   producer. What they could do together is to show a block that the producer sealed and the network did not take, or to
   keep a new one back. The first ends with the next milestone, the second as soon as one honest session speaks. `--named
   3 --sessions 8` makes both harder.
 * **A sealed block is not run here.** Whether its transactions were run rightly is the producer's word until two thirds
   of the stake have voted for it.
-* **Getting in.** The first session came 1 to 9 seconds after the first knock in eight starts, but that is luck: nine in
+* **Getting in.** The first session came 1 to 9 seconds after the first knock in ten starts, but that is luck: nine in
   ten nodes are full for a stranger, or do not answer.
-* **Pools that change in new places** (a tick crossed for the first time, one of v4's thousands of pools) cost seven to
-  nine round trips. With nodes 25 ms away that is a fifth of a second; with nodes 150 ms away it would be more than one.
-  Asking for small subtrees whole would save about half of them (not built).
+* **Pools that change in new places** (a tick crossed for the first time, one of v4's thousands of pools) cost four
+  round trips, at times up to seven. With nodes 25 ms away that is a tenth of a second; with nodes 200 ms away the
+  better part of one. What would save one more: contracts that change in most blocks asked for with the first question,
+  for some 30 KB more a block (not built).
 * **The next fork.** Without `--fork-id` a node that does not know it finds nobody after it.
 * **Heimdall is asked over HTTPS**, not by its own peers. For whom that is one house too many: `--heimdall` with a node
   of one's own.

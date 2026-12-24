@@ -122,8 +122,8 @@ This is the closest thing to the idea as asked: every value comes from peers. `e
 contracts from them and proves every slot (**run**, 2026-12-24):
 
 * 857,000 slots -- eight v3 pools and all of Uniswap v4 -- held whole 5.9 s after the first question;
-* 397 of 397 blocks followed in ten minutes, each block's state held 0.35 s after the time in its header (median; the
-  slowest 0.9 s);
+* 400 of 400 blocks followed in ten minutes, each block's state held half a second after the time in its header (median
+  0.49 s, the slowest 0.74 s) with nodes 25 ms away; 0.85 s, and three at the most, with nodes 200 ms away;
 * the same as two public JSON-RPCs at the same blocks, in 270 words of the pools and 720 slots at random.
 
 A block is followed if two nodes named it and the producer whose turn it is sealed it. Whose turn it is, and which
@@ -189,7 +189,7 @@ matter (`shard_pool`'s depth), not for the PoolManager (19 million slots on Robi
 |---|---|---|---|
 | `part`, 4 to 6 pools of one rollup | 30-105 MB after five minutes, 80-140 MB after half an hour | 125-505 KB/s of proofs, a third to a half of it for the forecast; the feed beside | none |
 | `run`, Ethereum, 372 contracts whole | 0.6 GB | 260 KB a block | a snapshot file |
-| `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 23 KB a block; 59 KB/s with the gossip | a snapshot file |
+| `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 40 KB a block; 85 KB/s with the gossip | a snapshot file |
 | a full node: Ethereum | 16-32 GB | | about 1 TB |
 | a full node: Arbitrum / Robinhood / Base | 64 GB | | 2.9 / 1.3 / 1.5 TB |
 

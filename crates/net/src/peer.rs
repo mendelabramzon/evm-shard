@@ -83,6 +83,9 @@ const MAX_HELD: usize = 128 << 20;
 const MAX_SERVED: usize = 2 << 20;
 /// Transactions kept to hand over if asked: no more bytes than this.
 const MAX_KEPT: usize = 64 << 20;
+/// A node that said nothing for so long is asked whether it is there (they ping each other every 15 s); one that says nothing for as
+/// long after that is not.
+const SILENCE: Duration = Duration::from_secs(25);
 
 /// The versions of `eth` offered, and how many message ids each takes.
 pub const ETH_VERSIONS: [u64; 5] = [68, 69, 70, 71, 72];
@@ -160,6 +163,11 @@ pub trait Ear: Send {
     fn named(&mut self, blocks: &[([u8; 32], u64)]) -> Vec<[u8; 32]>;
     /// A block's header, as it came. `sent`: with a whole block that nobody asked for.
     fn header(&mut self, raw: &[u8], sent: bool);
+    /// Asked again and again while nothing else is asked of the node: the headers it is to be asked for now, each by where a run
+    /// of them begins and how many there are ([`Ear::header`] gets them).
+    fn wants(&mut self) -> Vec<(Start, u64)> {
+        Vec::new()
+    }
     /// Whether the node has nothing more to say that is new: the session ends.
     fn tired(&self) -> bool {
         false
@@ -245,8 +253,12 @@ pub struct Peer {
     pub waited: Duration,
     pub relay: Relay,
     ear: Option<Box<dyn Ear>>,
-    /// The requests made for it.
+    /// The requests made for it; and those it wanted, with how many headers each was for.
     ear_asked: VecDeque<u64>,
+    ear_wanted: VecDeque<(u64, u64)>,
+    /// How many bytes had come when that was last looked at, since when it is no more, and when the node was asked whether it is there.
+    quiet: (u64, Instant, Option<Instant>),
+    silence: Duration,
     /// Gone when the session is: whoever holds a `Weak` of it knows whether there still is one with this node.
     pub live: std::sync::Arc<()>,
 }
@@ -320,6 +332,9 @@ impl Peer {
             relay: Relay::default(),
             ear: None,
             ear_asked: VecDeque::new(),
+            ear_wanted: VecDeque::new(),
+            quiet: (0, Instant::now(), None),
+            silence: SILENCE,
             live: Default::default(),
         };
         p.greet(key, client, eths, snaps, network)?;
@@ -559,6 +574,12 @@ impl Peer {
                 ear.header(header.ok_or(Fail::Protocol("a block does not read"))?.0.raw, true);
             }
             wire::BLOCK_HEADERS => {
+                if let Some(i) = self.ear_wanted.iter().position(|(r, _)| Some(*r) == wire::request_id(msg)) {
+                    let (_, amount) = self.ear_wanted.remove(i).unwrap();
+                    let headers = shard_base::header::answer_items(msg).ok_or(Fail::Protocol("headers do not read"))?;
+                    headers.into_iter().take(amount as usize).for_each(|h| ear.header(h, false));
+                    return Ok(());
+                }
                 // (an answer that came too late for whoever asked is nobody's)
                 let Some(i) = self.ear_asked.iter().position(|r| Some(*r) == wire::request_id(msg)) else { return Ok(()) };
                 self.ear_asked.remove(i);
@@ -662,7 +683,30 @@ impl Peer {
             let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x08), true);
             return Err(Fail::Protocol("it tells of no new block"));
         }
-        Ok(())
+        for (from, amount) in self.ear.as_mut().map_or(Vec::new(), |e| e.wants()) {
+            let asked = self.begin(wire::GET_BLOCK_HEADERS, &get_headers(from, amount, false), wire::BLOCK_HEADERS, headers_size(amount))?;
+            self.ear_wanted.push_back((asked.request, amount));
+            if self.ear_wanted.len() > EAR_ASKED {
+                self.ear_wanted.pop_front();
+            }
+        }
+        self.there()
+    }
+
+    /// Whether the node is still there. A link that broke somewhere on the way says nothing of it, and as long as this side sends
+    /// nothing neither does the kernel: a session with nobody would be kept for ever.
+    fn there(&mut self) -> Result<(), Fail> {
+        if self.received != self.quiet.0 {
+            self.quiet = (self.received, Instant::now(), None);
+        }
+        match self.quiet {
+            (.., Some(asked)) if asked.elapsed() >= self.silence => Err(Fail::Io("not a word from it".into())),
+            (_, since, None) if since.elapsed() >= self.silence => {
+                self.quiet.2 = Some(Instant::now());
+                self.send(wire::PING, &[0xc0], true)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Tells the node of transactions (each as it travels: a typed one its type byte and RLP, a legacy one its
@@ -998,7 +1042,7 @@ mod tests {
 
     /// What an ear heard, for whoever looks after it.
     #[derive(Clone, Default)]
-    struct Heard(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, bool)>>>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+    struct Heard(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, bool)>>>, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Vec<(Start, u64)>>>);
 
     impl Ear for Heard {
         fn named(&mut self, blocks: &[([u8; 32], u64)]) -> Vec<[u8; 32]> {
@@ -1007,6 +1051,9 @@ mod tests {
         }
         fn header(&mut self, raw: &[u8], sent: bool) {
             self.0.lock().unwrap().push((raw.to_vec(), sent));
+        }
+        fn wants(&mut self) -> Vec<(Start, u64)> {
+            std::mem::take(&mut *self.2.lock().unwrap())
         }
         fn tired(&self) -> bool {
             self.1.load(std::sync::atomic::Ordering::Relaxed)
@@ -1050,6 +1097,10 @@ mod tests {
             p.send(wire::BLOCK_HEADERS, &wire::reply_items(777, &[vec![0xc1, 0x0f]]));
             p.send(wire::PING, &[0xc0]);
             assert_eq!(p.recv().0, wire::PONG);
+            // a run of two that the ear wants: no more of the answer is taken than was asked for
+            let (id, asked) = p.recv();
+            assert_eq!((id, wire::read_get_headers(&asked).unwrap().1), (wire::GET_BLOCK_HEADERS, wire::Origin::Number(20)));
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&asked).unwrap(), &[vec![0xc1, 0x14], vec![0xc1, 0x15], vec![0xc1, 0x16]]));
             assert_eq!(p.recv().0, wire::DISCONNECT);
         });
         let mut p = Peer::dial(&node, &my_key, "x", &[1], Some(137)).unwrap();
@@ -1058,6 +1109,10 @@ mod tests {
         assert_eq!(p.headers(Start::Number(10), 1, false, Duration::from_secs(5)), Ok(vec![vec![0xc1, 0x0a]]));
         p.idle(Duration::from_millis(200)).unwrap();
         assert_eq!(*heard.0.lock().unwrap(), [(vec![0xc1, 0x0d], true), (vec![0xc1, 0x0c], false)]);
+        heard.0.lock().unwrap().clear();
+        heard.2.lock().unwrap().push((Start::Number(20), 2));
+        (0..2).for_each(|_| p.idle(Duration::from_millis(100)).unwrap());
+        assert_eq!(*heard.0.lock().unwrap(), [(vec![0xc1, 0x14], false), (vec![0xc1, 0x15], false)]);
         // an ear that has heard nothing new for long ends the session
         heard.1.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(p.idle(Duration::from_millis(1)), Err(Fail::Protocol("it tells of no new block")));
@@ -1136,6 +1191,37 @@ mod tests {
             }
         };
         assert_eq!(end, Fail::Protocol("an answer larger than was asked for"));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_node_that_says_nothing_is_asked_whether_it_is_there_and_let_go_if_it_does_not_answer_that() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let (node_key, my_key) = (new_key(), new_key());
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            p.send(wire::STATUS, &status69(137, 9, [7; 32]));
+            p.recv();
+            // the first time it answers; then it is there no more, though the connection is
+            assert_eq!(p.recv(), (wire::PING, vec![0xc0]));
+            p.send(wire::PONG, &[0xc0]);
+            assert_eq!(p.recv(), (wire::PING, vec![0xc0]));
+            p
+        });
+        let mut p = Peer::dial(&node, &my_key, "x", &[1], Some(137)).unwrap();
+        p.silence = Duration::from_millis(200);
+        let (t0, mut last) = (Instant::now(), Ok(()));
+        while last.is_ok() && t0.elapsed() < Duration::from_secs(5) {
+            last = p.idle(Duration::from_millis(1));
+        }
+        assert_eq!(last, Err(Fail::Io("not a word from it".into())));
+        // two silences and their questions, and the last one was given its time
+        assert!(t0.elapsed() >= Duration::from_millis(600), "{:?}", t0.elapsed());
         t.join().unwrap();
     }
 
