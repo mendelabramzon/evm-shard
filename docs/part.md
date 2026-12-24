@@ -346,17 +346,19 @@ What the same account sends from elsewhere is known here once a block has it.
 **Connections stand ready.** The handshakes of a new connection are two or three ways there and back before the first byte of a
 transaction goes. So `--warm` (2) connections to each sequencer are kept, their handshakes done. Measured on 2026-12-24 from
 Europe with a transaction of no bytes (`"0x"`, which every sequencer refuses as too short, so that nothing is sent), in ms to the
-answer:
+answer, the middle one of seven and the least and the most:
 
 | | over a new connection | over one that stood ready |
 |---|---|---|
-| Robinhood | 370 to 379 | 123 |
-| Unichain | 345 to 386 | 118 |
-| Arbitrum One | 155 to 165 | 138 |
-| Base | 126 to 461 | 103 to 132 |
-| Ink | 87 to 116 | 31 |
-| World Chain | 92 to 105 | 41 |
-| OP Mainnet | 85 to 92 | 28 |
+| Robinhood | 375 (369 to 535) | 125 (125 to 125) |
+| Unichain | 351 (343 to 491) | 118 (118 to 119) |
+| Arbitrum One | 152 (147 to 175) | 139 (136 to 139) |
+| World Chain | 131 (96 to 160) | 42 (40 to 42) |
+| Base | 126 (115 to 452) | 114 (111 to 124) |
+| Ink | 88 (86 to 126) | 29 (29 to 29) |
+| OP Mainnet | 86 (83 to 115) | 31 (31 to 272) |
+
+(Arbitrum One's and Base's stand behind a network that ends the connection nearby, whose handshakes are short.)
 
 They are greeted with a `GET` when they are made (Arbitrum One's and Base's end one that never asked anything after 15 seconds),
 replaced before they are four minutes old, and sooner where they are found to end sooner. One is looked at before it is used. If
@@ -407,8 +409,8 @@ not met before is missed.
   Brotli at its level 1 makes of the bytes, and there is no Brotli here. What is told is what they would cost if Brotli saved
   nothing. Of 50 real transactions none cost more; half were within 4% of it, and the one that was furthest off cost a fifth. But
   bytes are little of the whole there: on 2026-12-24, at 2,009,544 wei a unit, the whole cost came out right to 0.4% for nine of ten
-  and to 1.4% for all. (At the price of two days before, fourteen times that, the same ones' would have to 5% and to 19%.) On
-  Robinhood the price of a unit is 0, and the answer is exact.
+  and to 1.4% for all. (At the price of two days before, fourteen times that, the same ones' would have to 5% and to 19%.) The price
+  moves: on Robinhood it was 0 up to 2026-12-22 -- then the answer is exact -- and between 0.6 and 3.8 million wei in the two days after.
 * A call has no signature yet: it is reckoned with one that no compressor makes shorter, as everybody's is, and is right to some
   bytes. On a chain of neither kind `bytes` is null: what it takes for them, if anything, is not known here, nor in `all`.
 

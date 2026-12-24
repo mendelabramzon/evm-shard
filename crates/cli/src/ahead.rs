@@ -189,6 +189,10 @@ impl State for Guess<'_> {
     fn block_hash(&self, n: u64) -> Option<Word> {
         self.base.block_hash(n)
     }
+
+    fn own(&self) -> &[Address] {
+        self.base.own()
+    }
 }
 
 /// Something as it was after the block `at`; last fetched, written or read in the block `used`.

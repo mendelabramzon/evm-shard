@@ -11,7 +11,7 @@
 
 use revm::bytecode::opcode::BLOBBASEFEE;
 use revm::context::result::{ExecutionResult, Output};
-use revm::context::{BlockEnv, CfgEnv, Context, ContextTr, TxEnv};
+use revm::context::{BlockEnv, CfgEnv, Context, ContextTr, JournalTr, TxEnv};
 use revm::database_interface::Database;
 use revm::interpreter::{Host, Instruction, InstructionContext, InstructionResult, InterpreterTypes};
 use revm::primitives::hardfork::SpecId;
@@ -44,6 +44,11 @@ pub trait State {
     fn account(&self, address: &[u8; 20]) -> Option<Acct>;
     fn slot(&self, address: &[u8; 20], slot: &[u8; 32]) -> Option<[u8; 32]>;
     fn block_hash(&self, number: u64) -> Option<[u8; 32]>;
+    /// Contracts that the chain's nodes answer themselves, beside those that Ethereum's do: the first look at one costs no more
+    /// than the next.
+    fn own(&self) -> &[[u8; 20]] {
+        &[]
+    }
 }
 
 /// The block a run is in.
@@ -320,6 +325,11 @@ pub fn run<S: State + ?Sized>(state: &S, env: &Env, call: &Call) -> Result<Ran, 
         BlobFee::Not => evm.instruction.insert_instruction(BLOBBASEFEE, Instruction::unknown(), 0),
         BlobFee::Unknown => evm.instruction.insert_instruction(BLOBBASEFEE, Instruction::new(unpriced), 0),
     }
+    if !state.own().is_empty() {
+        let mut own = evm.precompiles.warm_addresses().clone();
+        own.extend(state.own().iter().map(|a| Address::from(*a)));
+        evm.ctx.journaled_state.warm_precompiles(&own);
+    }
     let done = evm.transact(tx);
     let db = &evm.ctx.journaled_state.database;
     let (read, missing, unpriced) = (db.read.take(), db.missing.take(), db.unpriced);
@@ -357,6 +367,7 @@ mod tests {
     struct Mem {
         accounts: HashMap<[u8; 20], Acct>,
         slots: HashMap<([u8; 20], [u8; 32]), [u8; 32]>,
+        own: Vec<[u8; 20]>,
     }
 
     impl State for Mem {
@@ -368,6 +379,9 @@ mod tests {
         }
         fn block_hash(&self, n: u64) -> Option<[u8; 32]> {
             (n == 7).then_some([7; 32])
+        }
+        fn own(&self) -> &[[u8; 20]] {
+            &self.own
         }
     }
 
@@ -455,6 +469,22 @@ mod tests {
         let ask = Call { from: me, to: Some(c), gas: 100_000, ..Default::default() };
         assert_eq!(run(&m, &Env { amsterdam: true, slot: 5, ..env.clone() }, &ask).unwrap().out, Out::Returned(w(5).to_vec()));
         assert!(matches!(run(&m, &env, &ask).unwrap().out, Out::Halted(_)));
+    }
+
+    /// A first look at another contract costs 2,600; at one that the nodes answer themselves 100, whichever chain's own it is.
+    #[test]
+    fn a_first_look_at_what_the_nodes_answer_themselves_costs_no_more_than_the_next() {
+        let (me, c) = ([9; 20], [0xaa; 20]);
+        let at = |n: u8| core::array::from_fn(|i| if i == 19 { n } else { 0 });
+        let env = Env { chain: 1, number: 8, gas_limit: 1 << 50, ..Default::default() };
+        let gas = |own: Vec<[u8; 20]>, n: u8| {
+            let mut m = Mem { own, ..Mem::default() };
+            m.accounts.extend([me, [0; 20], at(1), at(0x64), at(0x65)].map(|a| (a, NOBODY)));
+            m.accounts.insert(c, code(&[0x60, n, 0x3b, 0x60, n, 0x3b, 0x00])); // how long is its code? and again
+            run(&m, &env, &Call { from: me, to: Some(c), gas: 100_000, ..Default::default() }).unwrap().gas - 21_000 - 2 * 3
+        };
+        assert_eq!([1, 0x64, 0x65].map(|n| gas(vec![], n)), [200, 2700, 2700]);
+        assert_eq!([1, 0x64, 0x65].map(|n| gas(vec![at(0x64)], n)), [200, 200, 2700]);
     }
 
     #[test]
