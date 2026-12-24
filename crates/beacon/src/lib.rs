@@ -27,7 +27,8 @@ pub use proof::Plan;
 pub use proposers::Proposers;
 pub use votes::{Contribution, Votes};
 
-use blst::min_pk::{PublicKey, Signature};
+pub use blst::min_pk::PublicKey;
+use blst::min_pk::Signature;
 use blst::BLST_ERROR;
 use ssz::{pair, Root};
 
@@ -121,12 +122,12 @@ pub fn period(slot: u64) -> u64 {
 }
 
 /// A validator's public key, read and checked.
-pub(crate) fn key(b: &[u8]) -> Option<PublicKey> {
+pub fn key(b: &[u8]) -> Option<PublicKey> {
     PublicKey::key_validate(b).ok()
 }
 
-/// Whether all of `keys` signed `message`, their signatures added to one.
-pub(crate) fn signed(keys: &[&PublicKey], message: &Root, signature: &[u8; 96]) -> bool {
+/// Whether all of `keys` signed `message`, their signatures added to one. (BSC's validators vote with the same kind: `shard-bsc`.)
+pub fn signed(keys: &[&PublicKey], message: &Root, signature: &[u8; 96]) -> bool {
     const SUITE: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
     !keys.is_empty() && Signature::from_bytes(signature).is_ok_and(|s| s.fast_aggregate_verify(true, message, SUITE, keys) == BLST_ERROR::BLST_SUCCESS)
 }

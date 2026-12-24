@@ -24,6 +24,8 @@ use secp256k1::{PublicKey, SecretKey};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Why a session did not begin, or ended.
@@ -83,6 +85,9 @@ const MAX_HELD: usize = 128 << 20;
 const MAX_SERVED: usize = 2 << 20;
 /// Transactions kept to hand over if asked: no more bytes than this.
 const MAX_KEPT: usize = 64 << 20;
+/// A node that said nothing for so long is asked whether it is there (they ping each other every 15 s); one that says nothing for as
+/// long after that is not.
+const SILENCE: Duration = Duration::from_secs(25);
 
 /// The versions of `eth` offered, and how many message ids each takes.
 pub const ETH_VERSIONS: [u64; 5] = [68, 69, 70, 71, 72];
@@ -160,6 +165,11 @@ pub trait Ear: Send {
     fn named(&mut self, blocks: &[([u8; 32], u64)]) -> Vec<[u8; 32]>;
     /// A block's header, as it came. `sent`: with a whole block that nobody asked for.
     fn header(&mut self, raw: &[u8], sent: bool);
+    /// Asked again and again while nothing else is asked of the node: the headers it is to be asked for now, each by where a run
+    /// of them begins and how many there are ([`Ear::header`] gets them).
+    fn wants(&mut self) -> Vec<(Start, u64)> {
+        Vec::new()
+    }
     /// Whether the node has nothing more to say that is new: the session ends.
     fn tired(&self) -> bool {
         false
@@ -217,6 +227,54 @@ pub struct Relay {
 /// Announced transactions are kept, to be handed over when asked for, up to this many.
 const RELAY_HELD: usize = 32_768;
 
+/// Transactions that somebody looks out for, in all his sessions at once ([`Peer::look_out`]): a node that tells of one of them
+/// -- names it, or sends it whole unasked -- is written down here, with the time. A node does not tell whoever gave it one, so
+/// one that was not given a transaction and tells of it has it from the network.
+#[derive(Default)]
+pub struct Lookout {
+    /// How many are looked for. (None: what the nodes send is not even read for it.)
+    some: AtomicUsize,
+    told: Mutex<HashMap<[u8; 32], Vec<(SocketAddr, Instant)>>>,
+}
+
+impl Lookout {
+    pub fn look(&self, hash: [u8; 32]) {
+        let mut g = self.told.lock().unwrap();
+        g.entry(hash).or_default();
+        self.some.store(g.len(), Relaxed);
+    }
+
+    /// It is looked for no longer, and what was heard of it is forgotten.
+    pub fn leave(&self, hash: &[u8; 32]) {
+        let mut g = self.told.lock().unwrap();
+        g.remove(hash);
+        self.some.store(g.len(), Relaxed);
+    }
+
+    /// Who told of it, each with the first time it did, in that order.
+    pub fn told(&self, hash: &[u8; 32]) -> Vec<(SocketAddr, Instant)> {
+        self.told.lock().unwrap().get(hash).cloned().unwrap_or_default()
+    }
+
+    fn heard(&self, by: SocketAddr, hashes: impl Iterator<Item = [u8; 32]>) {
+        let (mut g, now) = (self.told.lock().unwrap(), Instant::now());
+        for h in hashes {
+            if let Some(who) = g.get_mut(&h).filter(|who| who.iter().all(|w| w.0 != by)) {
+                who.push((by, now));
+            }
+        }
+    }
+}
+
+/// A transaction as it stands in a list of them: a typed one as a string, a legacy one as the list it is.
+fn put_tx(raw: &[u8], out: &mut Vec<u8>) {
+    if raw.first().is_some_and(|b| *b < 0x80) {
+        rlp::put_bytes(raw, out);
+    } else {
+        out.extend_from_slice(raw);
+    }
+}
+
 pub struct Peer {
     s: TcpStream,
     frames: Frames,
@@ -245,21 +303,31 @@ pub struct Peer {
     pub waited: Duration,
     pub relay: Relay,
     ear: Option<Box<dyn Ear>>,
-    /// The requests made for it.
+    /// The requests made for it; and those it wanted, with how many headers each was for.
     ear_asked: VecDeque<u64>,
+    ear_wanted: VecDeque<(u64, u64)>,
+    /// How many bytes had come when that was last looked at, since when it is no more, and when the node was asked whether it is there.
+    quiet: (u64, Instant, Option<Instant>),
+    silence: Duration,
     /// Gone when the session is: whoever holds a `Weak` of it knows whether there still is one with this node.
     pub live: std::sync::Arc<()>,
+    lookout: Option<Arc<Lookout>>,
 }
 
 /// A request for `amount` headers from `from` on, but for its number.
 fn get_headers(from: Start, amount: u64, reverse: bool) -> Vec<u8> {
+    get_headers_apart(from, amount, 0, reverse)
+}
+
+/// The same, so many blocks left out between one and the next.
+fn get_headers_apart(from: Start, amount: u64, skip: u64, reverse: bool) -> Vec<u8> {
     let (mut q, mut rest) = (Vec::new(), Vec::new());
     match from {
         Start::Hash(h) => rlp::put_bytes(&h, &mut q),
         Start::Number(n) => rlp::put_num(n, &mut q),
     }
     rlp::put_num(amount, &mut q);
-    rlp::put_num(0, &mut q);
+    rlp::put_num(skip, &mut q);
     rlp::put_num(reverse as u64, &mut q);
     rlp::put_list(&q, &mut rest);
     rest
@@ -320,7 +388,11 @@ impl Peer {
             relay: Relay::default(),
             ear: None,
             ear_asked: VecDeque::new(),
+            ear_wanted: VecDeque::new(),
+            quiet: (0, Instant::now(), None),
+            silence: SILENCE,
             live: Default::default(),
+            lookout: None,
         };
         p.greet(key, client, eths, snaps, network)?;
         Ok(p)
@@ -505,11 +577,7 @@ impl Peer {
                     }
                     if let Some(raw) = self.relay.held.get(h).filter(|raw| txs.len() + raw.len() + 9 <= MAX_SERVED) {
                         self.relay.served += 1;
-                        if raw.first().is_some_and(|b| *b < 0x80) {
-                            rlp::put_bytes(raw, &mut txs);
-                        } else {
-                            txs.extend_from_slice(raw);
-                        }
+                        put_tx(raw, &mut txs);
                     }
                 }
                 rlp::put_num(r, &mut items);
@@ -523,6 +591,18 @@ impl Peer {
                 if wire::read_announce(msg, &mut told) {
                     self.relay.theirs += told.len() as u64;
                     self.relay.theirs_known += told.iter().filter(|a| self.relay.held.contains_key(&a.hash)).count() as u64;
+                    if let Some(l) = self.lookout.as_ref().filter(|l| l.some.load(Relaxed) > 0) {
+                        l.heard(self.addr, told.iter().map(|a| a.hash));
+                    }
+                }
+                Ok(())
+            }
+            // what it sends whole, unasked: read only for what somebody looks out for
+            wire::TRANSACTIONS => {
+                if let Some(l) = self.lookout.as_ref().filter(|l| l.some.load(Relaxed) > 0) {
+                    let mut hashes = Vec::new();
+                    wire::read_txs(msg, false, |raw| hashes.push(keccak256(raw)));
+                    l.heard(self.addr, hashes.into_iter());
                 }
                 Ok(())
             }
@@ -559,6 +639,12 @@ impl Peer {
                 ear.header(header.ok_or(Fail::Protocol("a block does not read"))?.0.raw, true);
             }
             wire::BLOCK_HEADERS => {
+                if let Some(i) = self.ear_wanted.iter().position(|(r, _)| Some(*r) == wire::request_id(msg)) {
+                    let (_, amount) = self.ear_wanted.remove(i).unwrap();
+                    let headers = shard_base::header::answer_items(msg).ok_or(Fail::Protocol("headers do not read"))?;
+                    headers.into_iter().take(amount as usize).for_each(|h| ear.header(h, false));
+                    return Ok(());
+                }
                 // (an answer that came too late for whoever asked is nobody's)
                 let Some(i) = self.ear_asked.iter().position(|r| Some(*r) == wire::request_id(msg)) else { return Ok(()) };
                 self.ear_asked.remove(i);
@@ -662,7 +748,39 @@ impl Peer {
             let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x08), true);
             return Err(Fail::Protocol("it tells of no new block"));
         }
-        Ok(())
+        for (from, amount) in self.ear.as_mut().map_or(Vec::new(), |e| e.wants()) {
+            let asked = self.begin(wire::GET_BLOCK_HEADERS, &get_headers(from, amount, false), wire::BLOCK_HEADERS, headers_size(amount))?;
+            self.ear_wanted.push_back((asked.request, amount));
+            if self.ear_wanted.len() > EAR_ASKED {
+                self.ear_wanted.pop_front();
+            }
+        }
+        self.there()
+    }
+
+    /// The header of block `first` and of every `step`th after it, `amount` of them at the most, each as it came (it is `first`'s,
+    /// if it is any).
+    pub fn headers_apart(&mut self, first: u64, step: u64, amount: u64, wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        // (one that names a chain's validators is longer than others)
+        let msg = self.ask(wire::GET_BLOCK_HEADERS, &get_headers_apart(Start::Number(first), amount, step.saturating_sub(1), false), wire::BLOCK_HEADERS, 4 * headers_size(amount), wait)?;
+        let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
+        Ok(items.into_iter().map(|h| h.to_vec()).collect())
+    }
+
+    /// Whether the node is still there. A link that broke somewhere on the way says nothing of it, and as long as this side sends
+    /// nothing neither does the kernel: a session with nobody would be kept for ever.
+    fn there(&mut self) -> Result<(), Fail> {
+        if self.received != self.quiet.0 {
+            self.quiet = (self.received, Instant::now(), None);
+        }
+        match self.quiet {
+            (.., Some(asked)) if asked.elapsed() >= self.silence => Err(Fail::Io("not a word from it".into())),
+            (_, since, None) if since.elapsed() >= self.silence => {
+                self.quiet.2 = Some(Instant::now());
+                self.send(wire::PING, &[0xc0], true)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Tells the node of transactions (each as it travels: a typed one its type byte and RLP, a legacy one its
@@ -705,6 +823,21 @@ impl Peer {
         Ok(types.len())
     }
 
+    /// Gives the node these transactions whole, unasked, each as [`Peer::announce`] takes it. (The same message in every version of
+    /// `eth` offered here.) They have to be right, and none in it twice: a node ends the session with whoever gives it one that is
+    /// not valid.
+    pub fn push(&mut self, txs: &[&[u8]]) -> Result<(), Fail> {
+        let (mut items, mut msg) = (Vec::new(), Vec::new());
+        txs.iter().for_each(|raw| put_tx(raw, &mut items));
+        rlp::put_list(&items, &mut msg);
+        self.send(wire::TRANSACTIONS, &msg, true)
+    }
+
+    /// From now on what the node tells of the transactions looked for there is written down there.
+    pub fn look_out(&mut self, l: Arc<Lookout>) {
+        self.lookout = Some(l);
+    }
+
     /// Says goodbye.
     pub fn leave(mut self) {
         let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x08), true);
@@ -721,6 +854,12 @@ impl Peer {
     /// [`Peer::headers`]'s request, sent and not waited for: its answer is read by [`shard_base::header::answer_items`].
     pub fn begin_headers(&mut self, from: Start, amount: u64, reverse: bool) -> Result<Pending, Fail> {
         self.begin(wire::GET_BLOCK_HEADERS, &get_headers(from, amount, reverse), wire::BLOCK_HEADERS, headers_size(amount))
+    }
+
+    /// The bodies of blocks by their hashes, asked for and not waited for: read by [`shard_base::header::answer_items`], those the
+    /// node has, in the order asked: `[transactions, uncles, withdrawals]` each.
+    pub fn begin_bodies(&mut self, blocks: &[[u8; 32]]) -> Result<Pending, Fail> {
+        self.begin(wire::GET_BLOCK_BODIES, &snap::eth_get_access_lists(blocks), wire::BLOCK_BODIES, MAX_MESSAGE)
     }
 
     fn snap_ask(&mut self, id: u64, rest: &[u8], max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
@@ -998,7 +1137,7 @@ mod tests {
 
     /// What an ear heard, for whoever looks after it.
     #[derive(Clone, Default)]
-    struct Heard(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, bool)>>>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+    struct Heard(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, bool)>>>, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Vec<(Start, u64)>>>);
 
     impl Ear for Heard {
         fn named(&mut self, blocks: &[([u8; 32], u64)]) -> Vec<[u8; 32]> {
@@ -1007,6 +1146,9 @@ mod tests {
         }
         fn header(&mut self, raw: &[u8], sent: bool) {
             self.0.lock().unwrap().push((raw.to_vec(), sent));
+        }
+        fn wants(&mut self) -> Vec<(Start, u64)> {
+            std::mem::take(&mut *self.2.lock().unwrap())
         }
         fn tired(&self) -> bool {
             self.1.load(std::sync::atomic::Ordering::Relaxed)
@@ -1050,6 +1192,10 @@ mod tests {
             p.send(wire::BLOCK_HEADERS, &wire::reply_items(777, &[vec![0xc1, 0x0f]]));
             p.send(wire::PING, &[0xc0]);
             assert_eq!(p.recv().0, wire::PONG);
+            // a run of two that the ear wants: no more of the answer is taken than was asked for
+            let (id, asked) = p.recv();
+            assert_eq!((id, wire::read_get_headers(&asked).unwrap().1), (wire::GET_BLOCK_HEADERS, wire::Origin::Number(20)));
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&asked).unwrap(), &[vec![0xc1, 0x14], vec![0xc1, 0x15], vec![0xc1, 0x16]]));
             assert_eq!(p.recv().0, wire::DISCONNECT);
         });
         let mut p = Peer::dial(&node, &my_key, "x", &[1], Some(137)).unwrap();
@@ -1058,6 +1204,10 @@ mod tests {
         assert_eq!(p.headers(Start::Number(10), 1, false, Duration::from_secs(5)), Ok(vec![vec![0xc1, 0x0a]]));
         p.idle(Duration::from_millis(200)).unwrap();
         assert_eq!(*heard.0.lock().unwrap(), [(vec![0xc1, 0x0d], true), (vec![0xc1, 0x0c], false)]);
+        heard.0.lock().unwrap().clear();
+        heard.2.lock().unwrap().push((Start::Number(20), 2));
+        (0..2).for_each(|_| p.idle(Duration::from_millis(100)).unwrap());
+        assert_eq!(*heard.0.lock().unwrap(), [(vec![0xc1, 0x14], false), (vec![0xc1, 0x15], false)]);
         // an ear that has heard nothing new for long ends the session
         heard.1.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(p.idle(Duration::from_millis(1)), Err(Fail::Protocol("it tells of no new block")));
@@ -1139,6 +1289,37 @@ mod tests {
         t.join().unwrap();
     }
 
+    #[test]
+    fn a_node_that_says_nothing_is_asked_whether_it_is_there_and_let_go_if_it_does_not_answer_that() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let (node_key, my_key) = (new_key(), new_key());
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            p.send(wire::STATUS, &status69(137, 9, [7; 32]));
+            p.recv();
+            // the first time it answers; then it is there no more, though the connection is
+            assert_eq!(p.recv(), (wire::PING, vec![0xc0]));
+            p.send(wire::PONG, &[0xc0]);
+            assert_eq!(p.recv(), (wire::PING, vec![0xc0]));
+            p
+        });
+        let mut p = Peer::dial(&node, &my_key, "x", &[1], Some(137)).unwrap();
+        p.silence = Duration::from_millis(200);
+        let (t0, mut last) = (Instant::now(), Ok(()));
+        while last.is_ok() && t0.elapsed() < Duration::from_secs(5) {
+            last = p.idle(Duration::from_millis(1));
+        }
+        assert_eq!(last, Err(Fail::Io("not a word from it".into())));
+        // two silences and their questions, and the last one was given its time
+        assert!(t0.elapsed() >= Duration::from_millis(600), "{:?}", t0.elapsed());
+        t.join().unwrap();
+    }
+
     /// Transactions passed on: told of by type, size and hash; handed over when asked for; and what the node tells
     /// this side is counted against what this side told it.
     #[test]
@@ -1190,6 +1371,69 @@ mod tests {
         assert_eq!(p.idle(Duration::from_secs(5)), Err(Fail::Disconnected(8)));
         assert_eq!((p.relay.announced, p.relay.asked, p.relay.served, p.relay.theirs, p.relay.theirs_known), (2, 3, 2, 2, 1));
         t.join().unwrap();
+    }
+
+    /// Transactions given whole; and one that is looked for, told of by nodes in either way: written down once a node.
+    #[test]
+    fn a_transaction_is_given_whole_and_heard_of_when_a_node_tells_of_it() {
+        let (typed, legacy) = (vec![0x02u8, 0xc3, 0x01, 0x02, 0x03], vec![0xc4u8, 0x01, 0x02, 0x03, 0x04]);
+        let (ours, other) = (keccak256(&typed), [0x99; 32]);
+        for eth in ETH_VERSIONS {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+            let node_key = new_key();
+            let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+            let (t2, l2) = (typed.clone(), legacy.clone());
+            let t = std::thread::spawn(move || {
+                let mut p = Node_::accept(l, node_key);
+                p.recv();
+                p.send(wire::HELLO, &caps_hello(&[("eth", eth), ("snap", 1)]));
+                p.hello = true;
+                p.send(wire::STATUS, &status69(1, 9, [7; 32]));
+                p.recv();
+                let (id, given) = p.recv();
+                assert_eq!(id, wire::TRANSACTIONS);
+                let mut txs = Vec::new();
+                assert_eq!(wire::read_txs(&given, false, |raw| txs.push(raw.to_vec())), Some((0, 2)));
+                assert_eq!(txs, [t2.clone(), l2.clone()]);
+                // the bodies of two blocks are asked for: it has the second
+                let (id, q) = p.recv();
+                assert_eq!((id, &q), (wire::GET_BLOCK_BODIES, &wire::get_bodies(wire::request_id(&q).unwrap(), &[[1; 32], [2; 32]])));
+                // it names two that are looked for or not, and sends one of them whole after that; then the body
+                let (mut sizes, mut hs, mut items) = (Vec::new(), Vec::new(), Vec::new());
+                for h in [keccak256(&l2), [0x99; 32]] {
+                    rlp::put_num(100, &mut sizes);
+                    rlp::put_bytes(&h, &mut hs);
+                }
+                rlp::put_bytes(&[0, 2], &mut items);
+                rlp::put_list(&sizes, &mut items);
+                rlp::put_list(&hs, &mut items);
+                if eth == 72 {
+                    items.push(0x80); // (and the cells it has of blobs: none)
+                }
+                p.send(wire::NEW_POOLED, &list(&items));
+                let mut whole = Vec::new();
+                rlp::put_bytes(&t2, &mut whole);
+                p.send(wire::TRANSACTIONS, &list(&[&whole[..], &l2].concat()));
+                p.send(wire::BLOCK_BODIES, &wire::reply_items(wire::request_id(&q).unwrap(), &[vec![0xc3, 0xc0, 0xc0, 0xc0]]));
+            });
+            let (mut p, looked) = (Peer::dial(&node, &new_key(), "evm-shard/test", &[1], Some(1)).unwrap(), Arc::new(Lookout::default()));
+            assert_eq!(p.eth, eth);
+            p.look_out(looked.clone());
+            [ours, keccak256(&legacy)].into_iter().for_each(|h| looked.look(h));
+            p.push(&[&typed, &legacy]).unwrap();
+            let asked = p.begin_bodies(&[[1; 32], [2; 32]]).unwrap();
+            let got = p.finish(&[asked], Duration::from_secs(5)).unwrap().pop().unwrap();
+            assert_eq!(shard_base::header::answer_items(&got).unwrap(), [&[0xc3, 0xc0, 0xc0, 0xc0]]);
+            // each once, by the first way it was told; and what nobody looks for is not kept
+            for h in [ours, keccak256(&legacy)] {
+                assert_eq!(looked.told(&h).iter().map(|x| x.0).collect::<Vec<_>>(), [SocketAddr::V4(addr)], "eth/{eth}");
+            }
+            assert!(looked.told(&keccak256(&legacy))[0].1 <= looked.told(&ours)[0].1 && looked.told(&other).is_empty());
+            looked.leave(&ours);
+            assert!(looked.told(&ours).is_empty() && looked.some.load(Relaxed) == 1);
+            t.join().unwrap();
+        }
     }
 
     #[test]

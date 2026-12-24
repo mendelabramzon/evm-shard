@@ -24,7 +24,7 @@ const KNOWN: usize = 3000;
 type Dialled = (Node, Result<Peer, Fail>, Instant, Instant);
 
 /// `enode` put first in `file`, which keeps the newest `REMEMBERED` (written whole, then moved into place).
-fn remember(file: &str, enode: &str) {
+pub fn remember(file: &str, enode: &str) {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let mut lines = vec![enode.to_string()];
     lines.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && *l != enode).take(REMEMBERED - 1).map(str::to_string));
@@ -39,6 +39,11 @@ const FAVOURED_EVERY: Duration = Duration::from_secs(15);
 /// A walk that asks everybody named which chain it is on begins from so many nodes at the most, and again no sooner than this.
 const ROAM_FROM: usize = 400;
 const ROAM_AGAIN: Duration = Duration::from_secs(120);
+/// While a session is looked for, the discovery is walked again after so long, and every node is a candidate again that was let be
+/// for one bad word (it did not answer, it was behind): the full ones, which are knocked at all the while, are not the whole network.
+const ANEW: Duration = Duration::from_secs(30 * 60);
+/// Nodes met in the discovery that are remembered, the newest: anybody can name more, without end.
+const MET: usize = 10_000;
 /// How long a node that has let this side in is listened to before it is taken for a session.
 const SETTLE: Duration = Duration::from_millis(700);
 /// A node that let this side in, or said that it has no room, this soon is a near one: that is two or three ways there and back. As
@@ -54,7 +59,7 @@ const WANTED: Duration = Duration::from_millis(250);
 
 /// What is asked of a node that let this side in before it is taken for a session, on the thread that dialled it: why it is
 /// not wanted, or nothing.
-pub type Greet = std::sync::Arc<dyn Fn(&mut Peer) -> Result<(), &'static str> + Send + Sync>;
+pub type Greet = std::sync::Arc<dyn Fn(&mut Peer, &Node) -> Result<(), &'static str> + Send + Sync>;
 
 pub struct Pool {
     key: SecretKey,
@@ -72,10 +77,12 @@ pub struct Pool {
     roam_for: Duration,
     roam: Option<std::sync::mpsc::Receiver<Node>>,
     roamed: Option<Instant>,
-    /// The nodes it met. They come after all others, and are not written to `--known`: most of those that answer the discovery
-    /// on Polygon are not to be reached, or never say their Status (of 220, 193 and 21; of the list's 304 every twelfth lets a
-    /// stranger in: 2026-12-24).
+    /// The nodes it met. They come after all others, and are not written to `--known` if there is a list: most of those that answer
+    /// the discovery on Polygon are not to be reached, or never say their Status (of 220, 193 and 21; of the list's 304 every
+    /// twelfth lets a stranger in: 2026-12-24).
     met: Vec<Node>,
+    /// Those that were not to be reached when they were last knocked at.
+    gone: HashSet<[u8; 33]>,
     /// Nodes that had no room, and since when: there (where the list is as short as that) they are knocked at again after the
     /// chain's `rest`, by turns with those not tried yet.
     full: VecDeque<(Instant, Node)>,
@@ -107,11 +114,14 @@ pub struct Pool {
     /// Walks in a row that named no node not seen before.
     dry: u32,
     /// `--remember FILE`: the nodes that let this side in are written there, to be knocked at first another time
-    /// (`--peers FILE`).
+    /// (`--peers FILE`). (Where they are asked something first, `greet`, that is for whoever asks: to let this side in proves nothing.)
     remember: Option<String>,
-    /// `--known FILE`: the nodes the lists named, written after each walk and read at the start -- knocked at after
-    /// the favourites, while the list is walked again (a walk takes seconds).
+    /// `--known FILE`: the nodes the lists named, written after each walk (where there is no list, those met in the discovery that can
+    /// be reached: written when a session was found, or is no more looked for) and read at the start -- knocked at after the
+    /// favourites, while the list is walked again (a walk takes seconds).
     known: Option<String>,
+    /// How many nodes met were known when those were last written.
+    written: usize,
     last_dial: Instant,
     max_dials: u32,
     pub dials: u32,
@@ -151,10 +161,11 @@ impl Pool {
             network: Some(a.num("--network", 1)),
             chain,
             seeds: chain.seeds.iter().filter_map(|s| shard_p2p::nodes::from_enode(s)).collect(),
-            roam_for: Duration::from_secs(a.num("--walk", 60)),
+            roam_for: Duration::from_secs(a.num("--walk", chain.walk.as_secs())),
             roam: None,
             roamed: None,
             met: Vec::new(),
+            gone: HashSet::new(),
             full: VecDeque::new(),
             full_next: false,
             with: Vec::new(),
@@ -173,6 +184,7 @@ impl Pool {
             dry: 0,
             remember: a.get("--remember").map(str::to_string),
             known: a.get("--known").map(str::to_string),
+            written: 0,
             last_dial: Instant::now() - DIAL_EVERY,
             max_dials: a.num("--dials", 400) as u32,
             dials: 0,
@@ -195,7 +207,7 @@ impl Pool {
             match std::fs::read_to_string(file) {
                 Ok(text) => {
                     let n = p.add(find::from_text(&text));
-                    eprintln!("pool: {file}: {n} nodes the lists named before");
+                    eprintln!("pool: {file}: {n} nodes that were named before");
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => eprintln!("pool: {file}: {e}"),
@@ -250,7 +262,7 @@ impl Pool {
         if self.all.len() > 20_000 {
             let cut = self.all.len() - 10_000;
             self.all.drain(..cut);
-            self.seen = self.all.iter().map(|n| (n.key.serialize(), n.addr)).collect();
+            self.seen = self.all.iter().chain(&self.met).map(|n| (n.key.serialize(), n.addr)).collect();
         }
         self.candidates.len() - before
     }
@@ -294,6 +306,11 @@ impl Pool {
     fn take_met(&mut self, wait: Duration) -> bool {
         use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
         let Some(rx) = self.roam.take() else { return false };
+        if self.met.len() > 2 * MET {
+            for n in self.met.drain(..self.met.len() - MET) {
+                self.seen.remove(&n.key.serialize());
+            }
+        }
         let mut got = rx.recv_timeout(wait).map_err(|e| if e == RecvTimeoutError::Timeout { TryRecvError::Empty } else { TryRecvError::Disconnected });
         loop {
             match got {
@@ -433,6 +450,15 @@ impl Pool {
         (self.walks, self.dry) = (0, 0);
     }
 
+    /// Whether it is time for the discovery again ([`ANEW`]): then everybody known is a candidate again too.
+    fn anew(&mut self) -> bool {
+        let due = !self.forks.is_empty() && self.roam.is_none() && self.ahead.is_none() && self.roamed.is_some_and(|t| t.elapsed() >= ANEW);
+        if due {
+            self.again();
+        }
+        due
+    }
+
     /// Whether a node may be knocked at: not for a while, and there is no session with it.
     fn rested(&self, n: &Node) -> bool {
         let key = n.key.serialize();
@@ -458,8 +484,9 @@ impl Pool {
     /// The newest `KNOWN` nodes named, written to `--known` whole (then moved into place).
     fn write_known(&self) {
         let Some(file) = &self.known else { return };
-        let from = self.all.len().saturating_sub(KNOWN);
-        let text: String = self.all[from..].iter().map(|n| n.enode() + "\n").collect();
+        let met = if self.tree.is_none() { &self.met[..] } else { &[] };
+        let all: Vec<&Node> = self.all.iter().chain(met).filter(|n| self.tree.is_some() || !self.gone.contains(&n.key.serialize())).collect();
+        let text: String = all[all.len().saturating_sub(KNOWN)..].iter().map(|n| n.enode() + "\n").collect();
         let new = format!("{file}.new");
         if std::fs::write(&new, text).is_ok() {
             let _ = std::fs::rename(&new, file);
@@ -487,6 +514,17 @@ impl Pool {
     /// `AT_ONCE` nodes are knocked at together; one that lets this side in while another session was already given is
     /// kept for the next call.
     pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        let got = self.seek(good);
+        // (nobody looks at what the walk brings until another is wanted, which may be never)
+        self.take_met(Duration::ZERO);
+        if self.tree.is_none() && self.met.len() != self.written {
+            self.written = self.met.len();
+            self.write_known();
+        }
+        got
+    }
+
+    fn seek(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
         let mut said = Instant::now();
         loop {
             *self.wanted.lock().unwrap() = Instant::now();
@@ -496,6 +534,9 @@ impl Pool {
             }
             self.take_ahead(false);
             self.take_met(Duration::ZERO);
+            if self.anew() {
+                self.walk_ahead();
+            }
             while let Ok(d) = self.rx.try_recv() {
                 self.in_flight -= 1;
                 if let Some(p) = self.judge(d, good) {
@@ -582,7 +623,7 @@ impl Pool {
             let began = Instant::now();
             let settled = |mut p: Peer| {
                 p.idle(SETTLE)?;
-                if let Err(why) = greet.as_ref().map_or(Ok(()), |g| g(&mut p)) {
+                if let Err(why) = greet.as_ref().map_or(Ok(()), |g| g(&mut p, &n)) {
                     p.leave();
                     return Err(Fail::Protocol(why));
                 }
@@ -626,6 +667,10 @@ impl Pool {
             Err(Fail::Disconnected(5)) => {}
             Err(_) => self.took(&node, None),
         }
+        if self.tree.is_none() {
+            let key = node.key.serialize();
+            if matches!(r, Err(Fail::Io(_) | Fail::Timeout)) { self.gone.insert(key) } else { self.gone.remove(&key) };
+        }
         match r {
             Ok(mut p) if good(&p) => {
                 // one that waited its turn: still there?
@@ -639,7 +684,7 @@ impl Pool {
                 if self.verbose {
                     eprintln!("pool: {} {} eth/{} snap/{}", p.addr, p.client, p.eth, p.snap);
                 }
-                if let Some(file) = &self.remember {
+                if let Some(file) = self.remember.as_ref().filter(|_| self.greet.is_none()) {
                     remember(file, &node.enode());
                 }
                 Some(p)
@@ -794,5 +839,83 @@ mod tests {
         (p.favoured, p.others) = (Instant::now().checked_sub(FAVOURED_EVERY).unwrap(), 8);
         p.favour();
         assert_eq!(p.candidates.iter().map(|n| n.addr.ip().octets()[3]).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn where_there_is_no_list_the_nodes_met_that_can_be_reached_are_written_down_for_another_time() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let file = std::env::temp_dir().join(format!("evm-shard-known-{}", std::process::id())).to_string_lossy().into_owned();
+        let ends = |p: &mut Pool, n: u8, f: Fail| {
+            let now = Instant::now();
+            assert!(p.judge((node(n), Err(f), now, now), &|_| true).is_none());
+        };
+        let mut p = pool(&format!("--network 56 --known {file}"));
+        assert!(p.tree.is_none() && p.seeds.len() == 6 && p.roam_for == Duration::from_secs(180));
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.roam = Some(rx);
+        (1..=4).for_each(|n| tx.send(node(n)).unwrap());
+        assert!(p.take_met(Duration::ZERO) && !std::path::Path::new(&file).exists());
+        // one is full, one does not answer; one did not and does now; the last was not knocked at yet
+        ends(&mut p, 1, Fail::Disconnected(4));
+        ends(&mut p, 2, Fail::Timeout);
+        ends(&mut p, 3, Fail::Io("refused".into()));
+        ends(&mut p, 3, Fail::Disconnected(4));
+        // no session is looked for any more (the program ends), while the discovery is still walked
+        p.stop_on(&STOP);
+        assert!(p.session(&|_| true).is_none() && p.roam.is_some());
+        let kept = find::from_text(&std::fs::read_to_string(&file).unwrap());
+        // they are what the next run begins with
+        let again = pool(&format!("--network 56 --known {file}"));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((kept, again.candidates.into_iter().collect::<Vec<_>>()), (vec![node(1), node(3), node(4)], vec![node(1), node(3), node(4)]));
+    }
+
+    #[test]
+    fn the_discovery_is_walked_again_however_many_are_full_and_who_did_not_answer_once_is_asked_again() {
+        let ago = |t: Duration| Instant::now().checked_sub(t).unwrap();
+        let mut p = pool("--network 137");
+        p.add(vec![node(1), node(2)]);
+        p.met.push(node(5));
+        p.candidates.clear();
+        // (they had their turns long ago, all but one)
+        for (n, t) in [(1, ANEW), (2, Duration::from_secs(1)), (5, ANEW), (8, ANEW)] {
+            p.knocked.insert(node(n).key.serialize(), ago(t));
+        }
+        p.full.push_back((ago(ANEW), node(8)));
+        p.roamed = Some(ago(ANEW / 2));
+        assert!(!p.anew() && p.candidates.is_empty());
+        p.roamed = Some(ago(ANEW));
+        assert!(p.anew());
+        assert_eq!(p.candidates.iter().map(|n| n.addr.ip().octets()[3]).collect::<Vec<_>>(), [1, 5]);
+        // not while one is under way, nor where nobody is known by a fork id
+        let (_tx, rx) = std::sync::mpsc::channel();
+        p.roam = Some(rx);
+        assert!(!p.anew());
+        let mut p = pool("--tree one.example");
+        p.roamed = Some(ago(ANEW));
+        assert!(!p.anew());
+    }
+
+    #[test]
+    fn of_the_nodes_the_discovery_names_the_newest_are_remembered_and_no_more() {
+        let mut p = pool("--network 137");
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.roam = Some(rx);
+        p.add(vec![node(1)]);
+        // (a point of the curve takes a while: the same nodes named under other keys as this side counts them)
+        let some: Vec<Node> = (2..=250).map(node).collect();
+        p.met = (0..2 * MET + 1).map(|i| some[i % some.len()].clone()).collect();
+        let (first, last) = (node(251), node(252));
+        p.met[0] = first.clone();
+        p.met[2 * MET] = last.clone();
+        p.seen.extend([&first, &last].map(|n| (n.key.serialize(), n.addr)));
+        assert!(p.take_met(Duration::ZERO));
+        assert_eq!((p.met.len(), p.met.last()), (MET, Some(&last)));
+        let known = |p: &Pool, n: &Node| p.seen.contains_key(&n.key.serialize());
+        assert!(!known(&p, &first) && known(&p, &last) && known(&p, &node(1)));
+        // it is new when it is named again
+        tx.send(first.clone()).unwrap();
+        p.take_met(Duration::ZERO);
+        assert_eq!((p.met.len(), p.candidates.back()), (MET + 1, Some(&first)));
     }
 }

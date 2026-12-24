@@ -44,10 +44,19 @@ impl Session for Peer {
         Tag { addr: self.addr.to_string(), client: self.client.clone(), eth: self.eth, snap: self.snap, lists: self.has_access_lists() }
     }
     fn idle(&mut self, time: Duration) -> Result<(), Fail> {
-        Peer::idle(self, time)
+        Peer::idle(self, time).inspect_err(|e| ended(&self.addr, e))
     }
     fn leave(self) {
         Peer::leave(self)
+    }
+}
+
+/// Set (`--verbose`): why a session ended is said.
+pub static SAY: AtomicBool = AtomicBool::new(false);
+
+fn ended(who: &dyn std::fmt::Display, why: &Fail) {
+    if SAY.load(Relaxed) {
+        eprintln!("crew: {who}: ended: {why}");
     }
 }
 
@@ -83,6 +92,8 @@ struct Member<S> {
 /// What is said of a member.
 #[derive(Clone, Debug)]
 pub struct Seen {
+    /// Its number in this crew ([`Crew::hand`]).
+    pub id: u64,
     pub tag: Tag,
     pub rtt_ms: Option<f64>,
     pub wins: u64,
@@ -290,7 +301,7 @@ impl<S: Session> Shared<S> {
         }
     }
 
-    /// Whether a session answered what was put beside.
+    /// Whether a session answered what was put beside, all of it.
     fn answered(&self, id: u64, it: bool) {
         if let Some(x) = self.members.lock().unwrap().iter_mut().find(|x| x.id == id) {
             x.dry = if it { 0 } else { x.dry.saturating_add(1) };
@@ -408,6 +419,9 @@ impl<S: Session> Crew<S> {
                 shared.timed(id, t0.elapsed(), small, &r);
                 // a session that only took too long goes on (a late answer is read as nobody's); any other failure ends it
                 let keep = matches!(r, Ok(_) | Err(Fail::Timeout));
+                if let (false, Err(e)) = (keep, &r) {
+                    ended(&s.tag().addr, e);
+                }
                 let _ = rtx.send((id, r));
                 keep
             });
@@ -449,6 +463,12 @@ impl<S: Session> Crew<S> {
     /// the answer is still waited for. `ask` makes the question (told how often every session was asked before): run on the session's
     /// thread until it gives an answer, or fails. Err: why the last one did not answer (`until` came, or it is not wanted any more).
     pub fn aside<T: Send + 'static, R>(&self, until: Instant, able: &dyn Fn(&Tag) -> bool, wanted: &dyn Fn() -> bool, ask: &dyn Fn(u32) -> Slow<S, T>, accept: &mut dyn FnMut(T) -> Result<R, Miss>) -> Result<R, Miss> {
+        self.aside_in_part(until, able, wanted, ask, accept, &|_| true)
+    }
+
+    /// [`Crew::aside`] where a part of what was asked for is taken too: `whole` says whether it was all of it. A session that gave
+    /// a part is good, but it is not the first to be asked for the rest: it may give as little again.
+    pub fn aside_in_part<T: Send + 'static, R>(&self, until: Instant, able: &dyn Fn(&Tag) -> bool, wanted: &dyn Fn() -> bool, ask: &dyn Fn(u32) -> Slow<S, T>, accept: &mut dyn FnMut(T) -> Result<R, Miss>, whole: &dyn Fn(&R) -> bool) -> Result<R, Miss> {
         let (mut asked, mut round, mut last) = (HashSet::new(), 0, Miss::Peer(Fail::Timeout));
         while wanted() && Instant::now() < until && !self.shared.stop.load(Relaxed) {
             let (id, tx, taken) = match self.shared.free(able, &asked) {
@@ -497,7 +517,7 @@ impl<S: Session> Crew<S> {
             };
             match got.map_err(Miss::Peer).and_then(&mut *accept) {
                 Ok(x) => {
-                    self.shared.answered(id, true);
+                    self.shared.answered(id, whole(&x));
                     return Ok(x);
                 }
                 Err(m) => {
@@ -513,10 +533,19 @@ impl<S: Session> Crew<S> {
         Err(last)
     }
 
+    /// Something for one session, by its number ([`Seen::id`]): done on its thread at once, or behind what a race has asked of it at
+    /// this moment. Nobody waits for it, and `f` says whether the session is still good after it. False: there is no such session
+    /// any more. (One that ends before it comes to it drops `f` undone.)
+    pub fn hand(&self, id: u64, f: impl FnOnce(&mut S) -> bool + Send + 'static) -> bool {
+        // (`f` may be dropped here: not while the sessions are locked)
+        let to = self.shared.members.lock().unwrap().iter().find(|x| x.id == id && x.alive.load(Relaxed) && !x.retire.load(Relaxed)).map(|x| x.tx.clone());
+        to.is_some_and(|tx| tx.send(Task::Now(Box::new(f))).is_ok())
+    }
+
     /// The sessions held, the nearest first.
     pub fn seen(&self) -> Vec<Seen> {
         let m = self.shared.members.lock().unwrap();
-        let mut v: Vec<Seen> = m.iter().filter(|x| x.alive.load(Relaxed)).map(|x| Seen { tag: x.tag.clone(), rtt_ms: x.rtt, wins: x.wins, secs: x.since.elapsed().as_secs() }).collect();
+        let mut v: Vec<Seen> = m.iter().filter(|x| x.alive.load(Relaxed)).map(|x| Seen { id: x.id, tag: x.tag.clone(), rtt_ms: x.rtt, wins: x.wins, secs: x.since.elapsed().as_secs() }).collect();
         v.sort_by(|a, b| a.rtt_ms.unwrap_or(UNKNOWN_RTT).partial_cmp(&b.rtt_ms.unwrap_or(UNKNOWN_RTT)).unwrap());
         v
     }
@@ -639,9 +668,12 @@ mod tests {
     fn a_session_whose_answer_does_not_check_is_let_go_and_one_that_fails_ends() {
         let (crew, stop) = crew_of(vec![fake("liar", 5, Ok(7)), fake("gone", 5, Err(Fail::Disconnected(4))), fake("honest", 60, Ok(1))]);
         assert_eq!(crew.race(3, true, ask(), &mut |(a, who)| if a == 7 { Err(Miss::Bad("a proof that does not hold")) } else { Ok(who) }), Ok("honest"));
-        std::thread::sleep(Duration::from_millis(200));
-        let left: Vec<String> = crew.seen().into_iter().map(|s| s.tag.addr).collect();
-        assert_eq!(left, ["honest"], "the liar was let go, the one that failed ended");
+        let left = || crew.seen().into_iter().map(|s| s.tag.addr).collect::<Vec<String>>();
+        let t0 = Instant::now();
+        while left().len() > 1 && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(left(), ["honest"], "the liar was let go, the one that failed ended");
         assert_eq!(crew.counts(), (3, 1));
         stop.store(true, Relaxed);
     }
@@ -711,6 +743,9 @@ mod tests {
         // the next time the one that had it is asked first: the others did not answer the last one put to them
         assert_eq!(crew.aside(later(), &able, &|| true, &|_| slow(0), &mut accept), Ok("has it"));
         assert_eq!(order, ["liar", "behind", "has it", "has it"]);
+        // one that gave a part of what it was asked for is asked for the rest after one that did not
+        let part = |whole: bool| crew.aside_in_part(later(), &|t| t.addr != "behind", &|| true, &|_| slow(0), &mut |(_, who)| Ok(who), &|_| whole);
+        assert_eq!([part(false), part(true), part(true)], [Ok("unable"), Ok("has it"), Ok("has it")]);
         std::thread::sleep(Duration::from_millis(100));
         let left: Vec<String> = crew.seen().into_iter().map(|s| s.tag.addr).collect();
         assert_eq!(left, ["unable", "behind", "has it"], "the liar was let go, the one that failed ended");
@@ -748,6 +783,32 @@ mod tests {
         let got: Vec<_> = asked.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!((got[0].0, got[1].0), ("first", "third"));
         assert!(got[2].1 > Duration::from_millis(1900), "the last waited for one of them: {got:?}");
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
+    fn something_is_handed_to_the_session_it_is_meant_for() {
+        let (crew, stop) = crew_of(vec![fake("near", 0, Ok(1)), fake("far", 0, Ok(1))]);
+        near(&crew, &[10.0, 20.0]);
+        let (seen, (tx, rx)) = (crew.seen(), channel());
+        for s in seen.iter().rev() {
+            let tx = tx.clone();
+            assert!(crew.hand(s.id, move |f| tx.send(f.name).is_ok()));
+        }
+        assert_eq!([rx.recv().unwrap(), rx.recv().unwrap()].into_iter().collect::<HashSet<_>>(), ["near", "far"].into());
+        // it is no question: it is in nobody's way, and no session is taken for nearer or farther by it
+        assert_eq!(crew.seen().iter().map(|s| (s.id, s.rtt_ms, s.wins)).collect::<Vec<_>>(), [(seen[0].id, Some(10.0), 0), (seen[1].id, Some(20.0), 0)]);
+        // one that says that the session is not good any more ends it, and then there is nobody to hand anything to; and what
+        // was behind it is dropped
+        let (left, last) = channel::<()>();
+        assert!(crew.hand(seen[0].id, |_| {
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        }));
+        assert!(crew.hand(seen[0].id, move |_| left.send(()).is_ok()));
+        assert_eq!(last.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+        assert!(!crew.hand(seen[0].id, |_| true) && !crew.hand(77, |_| true));
+        assert_eq!(crew.seen().len(), 1);
         stop.store(true, Relaxed);
     }
 

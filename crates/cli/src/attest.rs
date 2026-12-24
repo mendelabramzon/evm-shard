@@ -221,13 +221,9 @@ pub fn agreed(said: &[(&str, Option<Root>)], enough: usize) -> Option<Root> {
     said.iter().filter_map(|s| s.1).find(|r| said.iter().filter(|s| s.1 == Some(*r)).count() >= enough)
 }
 
-/// The final block's root, kept to begin from the next time: written beside the file and moved, so that it is whole or as
-/// it was.
+/// The final block's root, kept to begin from the next time.
 fn keep(file: &str, root: &Root) {
-    let new = format!("{file}.new");
-    if let Err(e) = std::fs::write(&new, format!("0x{}\n", hex(root))).and_then(|_| std::fs::rename(&new, file)) {
-        println!("{file}: {e}");
-    }
+    crate::trust::keep(file, &format!("0x{}\n", hex(root)));
 }
 
 /// Ethereum's state, proved from what its validators signed, where nothing of its gossip is heard: the signatures are asked

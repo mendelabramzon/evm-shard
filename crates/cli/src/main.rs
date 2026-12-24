@@ -2,13 +2,17 @@
 //!
 //! ```text
 //! evm-shard run --tree .. --network 1 --snap 1 --contracts FILE --heads RING --snapshot FILE --ring PATH
-//!               --status FILE --rpc 127.0.0.1:8547 [--calls]
+//!               --status FILE --rpc 127.0.0.1:8547 [--calls] [--send [--send-to URL ..]]
 //!     the node: the contracts held and kept true for as long as it runs; every change on a ring, a door that
 //!     answers as a node does for what is held, its state in a file and read back at the next start (--calls: eth_call,
-//!     eth_estimateGas and any other account at the door too, what is not held fetched from the peers with its proof)
+//!     eth_estimateGas and any other account at the door too, what is not held fetched from the peers with its proof;
+//!     --send: signed transactions passed on to the peers, and to the builders named, and followed into their block)
 //! evm-shard run --network 137 --contracts FILE [--trust HEIGHT:0xHASH] [--trust-file FILE] [--heimdall URL ..] [--named 2] ..
 //!     the same for Polygon PoS, by its own nodes and no ring: its blocks as they tell each other of them, each held to the
 //!     seal of the producer whose turn it is, and to what Heimdall's validators signed as final
+//! evm-shard run --network 56 --contracts FILE [--trust 0xHASH] [--trust-file FILE] [--trust-by URL ..] [--named 1] ..
+//!     the same for BNB Smart Chain: each block held to the seal of a validator who may make it, and to what two thirds of
+//!     them voted for, which stands in the headers after it
 //! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH] [--listen 0.0.0.0:PORT]
 //!     a node for chosen slots where no peer hands out state: the sequencer's signed blocks (feed or gossip), any JSON-RPC's proofs held
 //!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on
@@ -73,6 +77,7 @@ mod bals;
 mod beacon;
 mod beat;
 mod board;
+mod bsc;
 mod callers;
 mod calls;
 mod chain;
@@ -97,6 +102,7 @@ mod lp;
 mod madeup;
 mod nitro;
 mod node;
+mod offer;
 mod part;
 mod peers;
 mod polygon;
@@ -107,6 +113,7 @@ mod replay;
 mod rpc;
 mod run;
 mod rungs;
+mod send;
 mod sent;
 mod sizes;
 mod store;
@@ -116,6 +123,7 @@ mod tail;
 mod tips;
 mod turns;
 mod txs;
+mod trust;
 mod uni;
 mod v3math;
 mod validity;

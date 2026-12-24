@@ -1,0 +1,18 @@
+# the flags of `evm-shard run` for some of Polygon PoS's pools, by its peers alone: the instance `polygon` of the unit
+# evm-shard-peers@ (installed as /etc/evm-shard/peers-polygon.args: a change takes effect at the next restart, with no change to
+# the unit). docs/peers-only.md says what is proved, and what is taken on trust.
+# To expect with these pools: 230 MB of memory, 3% of one processor, some 7 GB a day from the nodes, a snapshot of 46 MB.
+--network 137                                             # its nodes are found by its own list and the discovery: no --tree to give
+--sessions 5
+--peers /var/lib/evm-shard-peers/polygon/peers.txt        # the nodes whose blocks were followed before: knocked at first
+--remember /var/lib/evm-shard-peers/polygon/peers.txt
+--known /var/lib/evm-shard-peers/polygon/known.txt        # the nodes the chain's list named: knocked at next, no walk waited for
+--trust-file /var/lib/evm-shard-peers/polygon/heimdall.txt # Heimdall's last header that was proved: the next start goes on from it
+--contracts /etc/evm-shard/pools-polygon.txt              # data/pools-polygon.txt
+--tokens /etc/evm-shard/tokens-polygon.txt                # data/tokens-polygon.txt
+--ring /dev/shm/evm-shard-peers/polygon.ring
+--ring-mb 32
+--status /dev/shm/evm-shard-peers/polygon.status
+--snapshot /var/lib/evm-shard-peers/polygon/polygon.snap
+--snapshot-every 600
+--rpc 127.0.0.1:8561

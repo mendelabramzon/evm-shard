@@ -1,0 +1,20 @@
+# the flags of `evm-shard run` for some of BNB Smart Chain's pools, by its peers alone: the instance `bsc` of the unit
+# evm-shard-peers@ (installed as /etc/evm-shard/peers-bsc.args: a change takes effect at the next restart, with no change to the
+# unit). docs/peers-only.md says what is proved, and what is taken on trust.
+# To expect with these pools: 240 MB of memory, 6% of one processor, some 24 GB a day from the nodes (less with fewer
+# sessions or fewer pools), a snapshot of 47 MB.
+--network 56                                              # its nodes are found by the discovery, from its own bootnodes on: nothing to give
+--sessions 6
+--peers /var/lib/evm-shard-peers/bsc/peers.txt            # the nodes whose blocks were followed before: knocked at first
+--remember /var/lib/evm-shard-peers/bsc/peers.txt
+--known /var/lib/evm-shard-peers/bsc/known.txt            # the nodes met in the discovery: knocked at next, no walk waited for
+--trust-file /var/lib/evm-shard-peers/bsc/parlia.txt      # the last epoch's first block that was proved: the next start goes on from it,
+                                                          # within a day; after that --trust 0xHASH, or what the public servers say
+--contracts /etc/evm-shard/pools-bsc.txt                  # data/pools-bsc.txt
+--tokens /etc/evm-shard/tokens-bsc.txt                    # data/tokens-bsc.txt
+--ring /dev/shm/evm-shard-peers/bsc.ring
+--ring-mb 32
+--status /dev/shm/evm-shard-peers/bsc.status
+--snapshot /var/lib/evm-shard-peers/bsc/bsc.snap
+--snapshot-every 600
+--rpc 127.0.0.1:8562

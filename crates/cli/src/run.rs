@@ -12,7 +12,9 @@
 //!   raced to the two nearest and the first answer that checks is taken ([`crate::crew`]).
 //! * **What it gives**: every change on a ring (`--ring PATH`: `shard_base::rec::shard` says the records), a door
 //!   that answers as a node does for what is held (`--rpc ADDR`) and, with `--calls`, runs calls and answers for any
-//!   account, what is not held fetched with its proof ([`crate::calls`]), its state in a line of JSON (`--status FILE`),
+//!   account, what is not held fetched with its proof ([`crate::calls`]), and with `--send` takes signed transactions, gives
+//!   them to the nodes and to whoever `--send-to` names, and follows them ([`crate::send`]); its state in a line of JSON
+//!   (`--status FILE`),
 //!   and the snapshot, written every `--snapshot-every` seconds (600), and when it is told to stop if it keeps no ring
 //!   (`--save-at-stop`: even then; a ring holds every block since the snapshot, brought onto it at the next start).
 //!
@@ -21,7 +23,7 @@
 
 use crate::accounts::{self, Ways};
 use crate::args::Args;
-use crate::beacon::{Heads, Heard};
+use crate::beacon::{Heads, Heard, Seen};
 use crate::board::Board;
 use crate::calls::Calls;
 use crate::chain::{self, Block};
@@ -32,13 +34,14 @@ use crate::heal;
 use crate::hex::{hex, ms, short, size, unhex};
 use crate::peers::head_of;
 use crate::pool::Pool;
+use crate::send::Sending;
 use crate::store;
 use crate::sync::{self, Miss, WAIT};
 use crate::watch::Watched;
 use shard_base::keccak::keccak256;
 use shard_base::rec::shard as rec;
 use shard_base::ring::Writer;
-use shard_net::peer::Start;
+use shard_net::peer::{Lookout, Start};
 use shard_net::{snap, Fail, Peer};
 use shard_state::bal::word;
 use shard_state::contract::slot_word;
@@ -465,8 +468,44 @@ fn next_blocks(heads: &mut Option<Heads>, quiet: &mut bool, crew: &Crew<Peer>, h
     }
 }
 
+/// The newest block that the consensus layer gossiped and a node has: where to begin with `--heads`. The head that a node names when
+/// it lets this side in is the word of one: a number that the chain never comes to, and nothing would be followed again. `None`: the
+/// gossip is silent, and the nodes' word is all there is.
+fn gossiped(heads: &mut Heads, crew: &Crew<Peer>) -> Option<Block> {
+    let mut last = VecDeque::new();
+    while !STOP.load(Relaxed) {
+        while let Some(h) = heads.next() {
+            last.push_back(h);
+            if last.len() > 3 {
+                last.pop_front();
+            }
+        }
+        // (the newest first; one that no node comes to have is passed over, and by then there may be a newer one)
+        let h = last.pop_back()?;
+        let (Heard::Block(Seen { heard_ns: at, .. }) | Heard::Bid(_, at) | Heard::Payload(_, at)) = &h;
+        if shard_base::now_ns().saturating_sub(*at) >= QUIET.as_nanos() as u64 {
+            return None;
+        }
+        if let Some(f) = from_gossip(h, heads.payloads_come(), crew, &Block::default()) {
+            return Some(f.b);
+        }
+    }
+    None
+}
+
+/// A snapshot older than so many blocks is not gone on from where blocks come fast: the way from it to the chain's head is longer
+/// than its nodes have a state, and its contracts are had whole sooner.
+const OLD: u32 = 50_000;
+
+/// How long ago a state was the chain's: by its block's time; where that is not known, by when its file was written.
+fn age(path: &str, block: Option<&Block>) -> Duration {
+    let written = || std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+    block.filter(|b| b.time > 0).map_or_else(written, |b| Duration::from_nanos(shard_base::now_ns()).saturating_sub(Duration::from_secs(b.time)))
+}
+
 pub fn run(a: &Args) {
     stop_on_signals();
+    crate::crew::SAY.store(a.has("--verbose"), Relaxed);
     let mut pool = Pool::new(a);
     pool.unbounded();
     pool.stop_on(&STOP);
@@ -484,7 +523,7 @@ pub fn run(a: &Args) {
         KnownBy::Ring => None,
     };
     if let Some(b) = board.clone() {
-        pool.greet_by(Arc::new(move |p| b.greet(p)));
+        pool.greet_by(Arc::new(move |p, n| b.greet(p, n)));
     }
     // the first session looked for while the state is read from disk (and the list walked meanwhile): the sooner the
     // nodes are knocked at, the likelier the room this node's last run left is still free
@@ -531,6 +570,23 @@ pub fn run(a: &Args) {
     }
     if a.has("--calls") && a.get("--rpc").is_none() {
         crate::die("--calls: with --rpc ADDR: they are asked at the door");
+    }
+    if a.has("--send") && a.get("--rpc").is_none() {
+        crate::die("--send: with --rpc ADDR: transactions are taken at the door");
+    }
+    // (a transaction is held to what the next block's gas costs, reckoned as Ethereum does: these reckon otherwise)
+    if a.has("--send") && matches!(chain, 56 | 137) {
+        crate::die("--send: not on this chain: what the next block's gas costs is not reckoned as on Ethereum");
+    }
+    if a.valued("--send") {
+        crate::die("--send takes no value: a builder or a relay is named with --send-to URL");
+    }
+    let send_to: Vec<String> = a.all("--send-to").iter().map(|s| s.to_string()).collect();
+    if !send_to.is_empty() && !a.has("--send") {
+        crate::die("--send-to: with --send: the transactions taken at the door go there too");
+    }
+    for url in &send_to {
+        crate::web::parse(url).unwrap_or_else(|e| crate::die(&format!("--send-to {e}")));
     }
 
     // the ring, taken for writing first (one writer: no other process can add to it while its history is read) -- one
@@ -606,13 +662,18 @@ pub fn run(a: &Args) {
                         }
                     }
                 }
+                let old = board.is_some() && age(path, loaded_block.as_ref()) > of.block * OLD;
+                if old {
+                    println!("{path}: its state is {} hours old: everything is taken from the network", age(path, loaded_block.as_ref()).as_secs() / 3600);
+                    contracts.clear();
+                }
                 for (_, c) in contracts {
                     if let Some(w) = watched.iter_mut().find(|w| w.c.address == c.address) {
                         have.insert(c.address);
                         w.c = c;
                     }
                 }
-                loaded = Some((number, hash));
+                loaded = (!old).then_some((number, hash));
                 println!("held from the file: {} of the {} watched contracts", have.len(), watched.len());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -647,7 +708,11 @@ pub fn run(a: &Args) {
     // what keeps the copy true: a block's access list wherever its header commits to one (from the fork on), else a
     // walk of the trie nodes that moved (--heal: the walk always). The sessions wanted change with it, at the fork
     let heal = a.has("--heal");
-    let lists_on = Arc::new(AtomicBool::new(head.bal_hash.is_some() && !heal));
+    let lists_on = Arc::new(AtomicBool::new(head.bal_hash.is_some() && !heal && board.is_none()));
+    // (where the chain's nodes tell each other of blocks, what several say and its rule lets stand: that is waited for below)
+    if board.is_some() {
+        head = Block::default();
+    }
     // the state the file and the ring brought may be newer than the first node's head (a node behind): followed on
     // from it, ring or no ring (a gossiped block below it is not taken; a list applied over a newer state would leave
     // it a mix of two blocks)
@@ -664,7 +729,12 @@ pub fn run(a: &Args) {
         let on = lists_on.clone();
         Arc::new(move |p: &Peer| if on.load(Relaxed) { p.snap >= 1 && p.has_access_lists() } else { p.snap == 1 })
     };
+    // (the transactions sent from here: what the nodes tell of them is written down there)
+    let looked = a.has("--send").then(|| Arc::new(Lookout::default()));
     let first = if good(&first) {
+        if let Some(l) = &looked {
+            first.look_out(l.clone());
+        }
         Some(first)
     } else {
         first.leave();
@@ -672,7 +742,7 @@ pub fn run(a: &Args) {
     };
     // the crew: the nodes asked, kept by a thread of its own that dials as the pool lets it
     let said = Arc::new(Mutex::new(String::new()));
-    let (said_, good_, on_) = (said.clone(), good.clone(), lists_on.clone());
+    let (said_, good_, on_, looked_) = (said.clone(), good.clone(), lists_on.clone(), looked.clone());
     let mut offered = lists_on.load(Relaxed);
     let crew: Arc<Crew<Peer>> = Arc::new(Crew::new(
         a.num("--sessions", of.sessions) as usize,
@@ -691,8 +761,11 @@ pub fn run(a: &Args) {
             }
             let got = pool.session(&*good_);
             *said_.lock().unwrap() = pool.said();
-            if got.is_some() {
-                return got;
+            if let Some(mut p) = got {
+                if let Some(l) = &looked_ {
+                    p.look_out(l.clone());
+                }
+                return Some(p);
             }
             eprintln!("run: no node lets this side in ({}): the same nodes again in 30 s", pool.said());
             for _ in 0..30 {
@@ -706,10 +779,14 @@ pub fn run(a: &Args) {
         &STOP,
     ));
     let mut heads = a.get("--heads").map(|path| Heads::open(path, Some(chain)).unwrap_or_else(|e| crate::die(&format!("{path}: {e}"))));
+    // where the consensus layer is heard it says where to begin (or the file does, if that is newer)
+    if let Some(b) = heads.as_mut().and_then(|h| gossiped(h, &crew)) {
+        lists_on.store(b.bal_hash.is_some() && !heal, Relaxed);
+        head = loaded_head.clone().filter(|lb| !have.is_empty() && lb.number > b.number).unwrap_or(b);
+    }
     println!(
-        "chain {chain}: head {} ({}); {} contracts watched; kept true by {}; blocks from {}",
-        head.number,
-        short(&head.hash),
+        "chain {chain}: {}; {} contracts watched; kept true by {}; blocks from {}",
+        if head.number == 0 { "no block yet".to_string() } else { format!("head {} ({})", head.number, short(&head.hash)) },
         watched.len(),
         if lists_on.load(Relaxed) { "the blocks' access lists" } else { "trie nodes (the blocks' access lists from the first block that has one)" },
         if board.is_some() { "the nodes' own gossip, held to the chain's signatures" } else if heads.is_some() { "the consensus layer's gossip" } else { "the serving node" }
@@ -727,8 +804,14 @@ pub fn run(a: &Args) {
         }
         // (three quarters of the time that its nodes have a state: then the take goes on at a newer one)
         let newer = board.as_ref().map(|b| -> Box<dyn Fn(u64) -> Option<Block>> { Box::new(|above| b.newest(above)) });
-        if let Some(b) = newer.as_ref().and_then(|n| n(head.number)) {
-            head = b;
+        match newer.as_ref().map(|n| n(head.number)) {
+            Some(Some(b)) => head = b,
+            // (none stands yet, or none that is newer than the file's)
+            Some(None) if downloaded == 0 => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            _ => {}
         }
         match whole(&crew, &head, &mut watched[i], chunk, newer.as_deref().map(|n| (n, of.window() * 3 / 4))) {
             Ok(()) => {
@@ -738,7 +821,11 @@ pub fn run(a: &Args) {
                 again += 1;
                 eprintln!("run: {}: {m}: again at a newer block", watched[i].name);
                 std::thread::sleep(Duration::from_secs((again as u64).min(30)));
-                if let Some(newer) = board.as_ref().and_then(|b| b.newest(head.number)).or_else(|| newest(&crew, &head).or_else(|_| head_now(&crew)).ok()) {
+                let newer = match &board {
+                    Some(b) => b.newest(head.number),
+                    None => heads.as_mut().and_then(|h| gossiped(h, &crew)).or_else(|| newest(&crew, &head).or_else(|_| head_now(&crew)).ok()),
+                };
+                if let Some(newer) = newer {
                     // (a node behind does not take the head back below what is held)
                     if newer.number > head.number {
                         head = newer;
@@ -778,11 +865,16 @@ pub fn run(a: &Args) {
     // every contract the file's, brought by the ring to one block: the door answers for that block from now
     let start_head = loaded_block.filter(|_| have.len() == watched.len());
     let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new(), pools, tokens, attested }));
-    // the door; and what is not held, for whoever asks there (what a block needs of the sessions goes before it)
-    let calls = a.has("--calls").then(|| Calls::new(held.clone(), crew.clone()));
-    match (a.get("--rpc"), &calls) {
-        (Some(addr), Some(c)) => crate::rpc::serve(addr, c.clone()),
-        (Some(addr), None) => crate::rpc::serve(addr, held.clone()),
+    // the door; and what is not held, for whoever asks there and for whoever sends (what a block needs of the sessions goes before it)
+    let calls = (a.has("--calls") || looked.is_some()).then(|| Calls::new(held.clone(), crew.clone()));
+    let answers: Arc<dyn crate::rpc::Answers> = match &calls {
+        Some(c) if a.has("--calls") => c.clone(),
+        _ => held.clone(),
+    };
+    let sending = looked.zip(calls.as_ref()).map(|(l, c)| Sending::new(chain, c.clone(), crew.clone(), answers.clone(), send_to, l));
+    match (a.get("--rpc"), &sending) {
+        (Some(addr), Some(s)) => crate::rpc::serve(addr, s.clone()),
+        (Some(addr), None) => crate::rpc::serve(addr, answers),
         (None, _) => {}
     }
 
@@ -822,7 +914,14 @@ pub fn run(a: &Args) {
     let mut tail_at_save: Option<u64> = None;
     // a contract said HELD since then: the ring does not carry it, and the state is written at stop
     let mut held_since_save = false;
+    // the state on its way to the disk
+    let mut saving: Option<Saving> = None;
     'blocks: while !STOP.load(Relaxed) {
+        if let Some(s) = saving.take_if(|s| s.job.is_finished()) {
+            if s.job.join().unwrap_or(false) {
+                (saved_at, tail_at_save, held_since_save) = (s.block, s.tail, s.held);
+            }
+        }
         let found: Vec<Found> = match jump.take() {
             Some(j) => vec![Found { b: j, heard: None, jumped: true, list: None }],
             None if board.is_some() => board.as_ref().and_then(|b| b.next(&head, Duration::from_millis(200))).into_iter().collect(),
@@ -904,6 +1003,18 @@ pub fn run(a: &Args) {
                         continue 'blocks;
                     }
                 }
+            } else if board.is_some() && blocks_failed >= 3 {
+                // three in a row that could not be walked to while their nodes had the state: what is held is too far away from it (the
+                // file's, or this side was cut off for a day), and what changed since is taken whole
+                println!("#{} ({}): the way to it is too long: the contracts that changed are taken whole", b.number, short(&b.hash));
+                match prove_all(&held, &crew, &mut recent, &mut all_due, &b, heard.is_some(), chunk, &mut last_bytes, &mut wrong) {
+                    Listed::Applied { changed, .. } => changed,
+                    _ => {
+                        held.write().unwrap().head = if first { start_head.clone() } else { Some(head.clone()) };
+                        eprintln!("run: block {}: not had whole; the state stays block {}'s", b.number, head.number);
+                        continue 'blocks;
+                    }
+                }
             } else {
                 // a block without a list (before the fork): the watched accounts by a walk of the account trie, their
                 // storage by a walk of the trie nodes that moved
@@ -913,7 +1024,10 @@ pub fn run(a: &Args) {
                 let patient = |asked: i32| if board.is_some() { t_block.elapsed() < 2 * of.block } else { asked < if heard.is_some() { 140 } else { 20 } };
                 let got = loop {
                     let walked = accounts::walk(&root, &keys, &mut ways, &mut |places, hashes| match ahead.as_mut() {
-                        Some(x) => x.accounts(places, hashes, &|i| slots_ahead(&held, &moves, i), &mut |sets, want| guess::ask(&crew, root, sets, want)),
+                        Some(x) => {
+                            let had = x.had.clone();
+                            x.accounts(places, hashes, &|i| slots_ahead(&held, &moves, i), &mut |sets, want| guess::ask(&crew, root, sets, want, &had))
+                        }
                         None => nodes(&crew, root, places.iter().map(|c| vec![c.clone()]).collect(), hashes.to_vec()),
                     });
                     let had = walked.map(|w| {
@@ -1039,6 +1153,9 @@ pub fn run(a: &Args) {
             changed
             };
             blocks_failed = 0;
+            if let Some(x) = &board {
+                x.held(&b);
+            }
             if from_payload {
                 from_payloads += 1;
             }
@@ -1086,6 +1203,9 @@ pub fn run(a: &Args) {
                     for w in g.contracts.iter().filter(|w| held_now.contains(&w.c.address)) {
                         publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
                         held_since_save = true;
+                        if let Some(s) = &mut saving {
+                            s.held = true;
+                        }
                     }
                     changed.retain(|c| !held_now.contains(&c.address));
                     for c in &changed {
@@ -1122,7 +1242,7 @@ pub fn run(a: &Args) {
                     .collect();
                 let (joined, culled) = crew.counts();
                 g.status = format!(
-                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"blocks_followed\":{followed},\"blocks_between\":{between},\"blocks_filled\":{filled},\"blocks_taken_back\":{taken_back},\"from_payloads\":{from_payloads},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}{}{}}}",
+                    "{{\"chain\":{chain},\"head\":{},\"hash\":\"0x{}\",\"state_root\":\"0x{}\",\"head_time\":{},\"contracts\":{},\"slots\":{slots},\"blocks_followed\":{followed},\"blocks_between\":{between},\"blocks_filled\":{filled},\"blocks_taken_back\":{taken_back},\"from_payloads\":{from_payloads},\"gossiped_never_held\":{passed},\"walked_again\":{wrong},\"last_block_ms\":{last_ms},\"last_block_bytes\":{last_bytes},\"by\":\"{}\",\"heads\":\"{}\",\"sessions\":[{}],\"sessions_taken\":{joined},\"sessions_let_go\":{culled},\"snapshot_block\":{saved_at},\"build\":\"{}\",\"started\":{started},\"at\":{}{}{}{}}}",
                     b.number,
                     hex(&b.hash),
                     hex(&b.state_root),
@@ -1138,8 +1258,9 @@ pub fn run(a: &Args) {
                     sessions.join(","),
                     crate::BUILD,
                     now / 1_000_000_000,
-                    calls.as_ref().map_or(String::new(), |c| format!(",\"calls\":{}", c.say())),
-                    board.as_ref().map_or(String::new(), |b| format!(",\"attested\":{}", b.say()))
+                    calls.as_ref().filter(|_| a.has("--calls")).map_or(String::new(), |c| format!(",\"calls\":{}", c.say())),
+                    board.as_ref().map_or(String::new(), |b| format!(",\"attested\":{}", b.say())),
+                    sending.as_ref().map_or(String::new(), |s| format!(",\"sending\":{}", s.say()))
                 );
                 if let Some(path) = &status_file {
                     let tmp = format!("{path}.tmp");
@@ -1149,12 +1270,17 @@ pub fn run(a: &Args) {
             if let Some(c) = &calls {
                 c.wake();
             }
+            if let Some(s) = &sending {
+                s.wake();
+            }
             let lag = heard.unwrap_or(now) as f64 / 1e9 - b.time as f64;
             println!(
-                "#{} ({}) {} {lag:.2} s after its time{}: {} contracts changed, {slots_changed} slots; {} in {}{}",
+                "#{} ({}) {} {:.2} s after its time{}: {} contracts changed, {slots_changed} slots; {} in {}{}",
                 b.number,
                 short(&b.hash),
                 if from_payload { "its payload gossiped" } else if heard.is_some() { "gossiped" } else { "seen" },
+                // (a header's own time is whole seconds; some chains say it finer elsewhere)
+                lag - board.as_ref().map_or(0.0, |x| x.time(&b) - b.time as f64),
                 if turned && followed > 1 { " -- not the child of the block before" } else { "" },
                 changed.len(),
                 size(last_bytes),
@@ -1164,23 +1290,26 @@ pub fn run(a: &Args) {
             head = b;
 
             // the state on disk, now and then
-            if let (Some(path), true) = (&snapshot, written.elapsed() >= every) {
+            if let (Some(path), true, true) = (&snapshot, saving.is_none(), written.elapsed() >= every) {
                 written = Instant::now();
-                if let Some(n) = save(path, &held, &head) {
-                    (saved_at, tail_at_save, held_since_save) = (n, ring.as_ref().map(|r| r.tail()), false);
-                }
+                saving = save(path, &held, &head).map(|job| Saving { block: head.number, tail: ring.as_ref().map(|r| r.tail()), held: false, job });
             }
         }
     }
     // told to stop: the state (the last block applied whole) is written -- unless a ring holds every block since this
     // run last wrote it (less than half the ring written since): the next run brings the file onto them, so the
     // sessions are let go at once, and the room they leave is still free when the next run knocks
+    if let Some(s) = saving {
+        if s.job.join().unwrap_or(false) {
+            (tail_at_save, held_since_save) = (s.tail, s.held);
+        }
+    }
     let covered = match (ring.as_ref(), tail_at_save) {
         (Some(r), Some(t)) => r.tail().saturating_sub(t) <= r.capacity() / 2 && !held_since_save,
         _ => false,
     };
     if let (Some(path), false, false) = (&snapshot, first, covered && !a.has("--save-at-stop")) {
-        save(path, &held, &head);
+        let _ = save(path, &held, &head).map(|job| job.join());
     }
     println!("stopped at block {} ({}): {followed} blocks followed, {between} passed between ({filled} of them filled in by their lists), {taken_back} taken back, {passed} gossiped and never held, {wrong} walked again; {}", head.number, short(&head.hash), said.lock().unwrap());
 }
@@ -1810,7 +1939,10 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
             let read: Vec<(&Contract, [u8; 32])> = g.contracts.iter().zip(proved).map(|(w, acct)| (&w.c, acct.storage_root)).collect();
             heal::plan_with(
                 &mut |sets, hashes| match ahead.as_mut() {
-                    Some(x) => x.storage(sets, hashes, &read, &mut |sets, want| guess::ask(crew, root, sets, want)),
+                    Some(x) => {
+                        let had = x.had.clone();
+                        x.storage(sets, hashes, &read, &mut |sets, want| guess::ask(crew, root, sets, want, &had))
+                    }
                     None => nodes(crew, root, sets, hashes),
                 },
                 &read,
@@ -1860,23 +1992,38 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
     false
 }
 
-/// The state written to its file; the block it is of. Only a whole block's state is written.
-fn save(path: &str, held: &Arc<RwLock<Held>>, head: &Block) -> Option<u64> {
+/// A state on its way to its file ([`save`]).
+struct Saving {
+    block: u64,
+    /// Where the ring's tail was when it was copied; whether a contract was said HELD on the ring since.
+    tail: Option<u64>,
+    held: bool,
+    /// Whether it was written.
+    job: std::thread::JoinHandle<bool>,
+}
+
+/// The state copied out, and written to its file by a thread: where blocks come every second, some would be over while the disk is
+/// waited for. Only a whole block's state is written.
+fn save(path: &str, held: &Arc<RwLock<Held>>, head: &Block) -> Option<std::thread::JoinHandle<bool>> {
     let (t, g) = (Instant::now(), held.read().unwrap());
     if g.head.as_ref().map(|h| h.hash) != Some(head.hash) {
         eprintln!("run: {path}: not written: no block is held whole at this moment");
         return None;
     }
-    match store::save(path, g.chain, head, g.contracts.iter().map(|w| &w.c), g.contracts.len()) {
-        Ok(slots) => {
-            println!("{path}: the state of block {} written: {} contracts, {slots} slots [{}]", head.number, g.contracts.len(), ms(t.elapsed()));
-            Some(head.number)
+    let (state, slots) = store::copy(g.chain, head, g.contracts.iter().map(|w| &w.c), g.contracts.len());
+    let (path, number, count, copied) = (path.to_string(), head.number, g.contracts.len(), t.elapsed());
+    drop(g);
+    let job = std::thread::Builder::new().name("state".into()).spawn(move || match store::write(&path, &state) {
+        Ok(()) => {
+            println!("{path}: the state of block {number} written: {count} contracts, {slots} slots [{}, {} of them to copy it]", ms(t.elapsed()), ms(copied));
+            true
         }
         Err(e) => {
             eprintln!("run: {path}: {e}");
-            None
+            false
         }
-    }
+    });
+    job.map_err(|e| eprintln!("run: no thread to write the state: {e}")).ok()
 }
 
 #[cfg(test)]
@@ -1888,6 +2035,31 @@ mod tests {
         let contracts: Vec<Watched> = (0..n).map(|i| Watched::new([0x10 + i; 20], &format!("c{i}"))).collect();
         let by_address = contracts.iter().enumerate().map(|(i, w)| (w.c.address, i)).collect();
         Held { chain: 1, head: None, contracts, by_address, status: String::new(), pools: Default::default(), tokens: Default::default(), attested: None }
+    }
+
+    #[test]
+    fn the_file_has_the_state_as_it_was_copied_whatever_is_applied_while_it_is_written() {
+        let path = std::env::temp_dir().join(format!("evm-shard-saving-test-{}", std::process::id())).to_string_lossy().into_owned();
+        let b = |n: u8| Block { number: n as u64, hash: [n; 32], ..Block::default() };
+        let mut h = held(2);
+        h.contracts[1].c.set_slot(&[1; 32], &[7]);
+        h.contracts[1].c.account.storage_root = h.contracts[1].c.root();
+        h.head = Some(b(5));
+        let held = Arc::new(RwLock::new(h));
+        let job = save(&path, &held, &b(5)).unwrap();
+        // the next block, half applied
+        let mut g = held.write().unwrap();
+        g.contracts[1].c.set_slot(&[1; 32], &[8]);
+        g.head = None;
+        drop(g);
+        assert!(save(&path, &held, &b(5)).is_none() && save(&path, &held, &b(6)).is_none());
+        assert!(job.join().unwrap());
+        let got = store::load(&path, 1).unwrap();
+        assert_eq!((got.number, got.hash, got.contracts.len(), got.broken, got.contracts[1].slot(&[1; 32])), (5, [5; 32], 2, 0, word(&[7])));
+        // a place that is not there: said, and not taken for written
+        held.write().unwrap().head = Some(b(6));
+        assert!(!save(&format!("{path}/no/such"), &held, &b(6)).unwrap().join().unwrap());
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn w(n: u8) -> [u8; 32] {

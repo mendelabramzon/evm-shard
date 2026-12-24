@@ -177,9 +177,9 @@ there is one; and one that has the blocks only every other time is asked for the
 
 **What a JSON-RPC does not give.** An answer is taken contract by contract. One that is refused, or of which something is
 said that is not so, is asked for twice more, if there is time; then the view is made without it. (So it is with one of
-which alone it says three times in a row that it has no such block or its state no more, "missing trie node": a damaged
-database.) The same JSON-RPC is asked for it again after five seconds, each time twice as long, to two minutes, and the log
-names it; another, if there is one, is asked for it at once.
+which alone it says three times in a row, or six where it is asked for its newest block, that it has no such block or its
+state no more, "missing trie node": a damaged database.) The same JSON-RPC is asked for it again after five seconds, each
+time twice as long, to two minutes, and the log names it; another, if there is one, is asked for it at once.
 
 What is new does not cost the list two views in a row of one JSON-RPC. After a view that failed for anything but its block
 the next one of that JSON-RPC is asked for with nothing new in it: no contract that the door wants, no slot that a price's
@@ -290,18 +290,19 @@ anybody disputes it, and how long ago the last look was over that found out all 
 ## As a service
 
 `deploy/evm-shard-part@.service` is one unit for all rollups, an instance a chain: `evm-shard-part@arbitrum`,
-`evm-shard-part@robinhood`.
+`evm-shard-part@robinhood`, `evm-shard-part@base`.
 
 ```sh
-tools/box.sh part-unit arbitrum robinhood     # the unit, deploy/part-NAME.args, the lists of data/; enabled, not started
-tools/box.sh svc start arbitrum               # (or stop, restart)
-tools/box.sh status                           # what each says of itself
+tools/box.sh part-unit arbitrum robinhood base     # the unit, deploy/part-NAME.args, the lists of data/; enabled, not started
+tools/box.sh svc start arbitrum                    # (or stop, restart)
+tools/box.sh status                                # what each says of itself
 ```
 
 | instance | door | ring and status, in `/dev/shm/evm-shard-part/` |
 |---|---|---|
 | `arbitrum` | 127.0.0.1:8557 | `arbitrum.ring`, `arbitrum.status` |
 | `robinhood` | 127.0.0.1:8558 | `robinhood.ring`, `robinhood.status` |
+| `base` | 127.0.0.1:8559 | `base.ring`, `base.status` |
 
 * **An address with a key in it** (a paid JSON-RPC) does not go into `deploy/`: it goes into
   `/etc/evm-shard/private/part-NAME.args` on the machine, as `--far https://...`, beside the free ones. Only root and the
@@ -469,6 +470,34 @@ held of it was proved.
   21 of 410 changes came true, in the last run 8 of 147. That JSON-RPC answers no `eth_getLogs`, which tells whose
   transactions move a pool, and refuses more than 25 calls at once, which these often need (`--no-ahead` spares it the
   forecast's calls, one in six).
+* **Base, asked for the newest block as such** (the same day, `--every 500 --no-ahead`, runs of 100 to 200 s). Of seven free
+  JSON-RPCs that give proofs at all five prove no block but their newest, or hardly ever. What was tried gave so many views for
+  each hundred blocks that were heard here (there are five a second; with one JSON-RPC 40 is the most):
+
+  | JSON-RPC | asked by a block's hash | asked for its newest |
+  |---|---|---|
+  | PublicNode's alone | 13 (seven runs: 5 to 20) | 20 (fifteen runs, the last by this build: 13 to 25) |
+  | ZAN's alone: it says "less often" after some 200 calls | 2 | 3 and 2 |
+  | bloXroute's alone: its answer to six calls takes 0.6 to 0.8 s | none | 2 and 1, four to seven seconds old |
+  | the chain's own, PublicNode's and Blast's together | 46, in the median 290 to 400 ms old (three runs) | 49, 220 to 320 ms (five runs; only PublicNode's is asked so) |
+
+  So it helps where the answer takes less than a block's life. What decides is the second round, which most views need: a round
+  takes PublicNode some 100 ms, and one question in three still comes to nothing, because the next block came there later than
+  usual or one of the rounds took longer. The chain's own JSON-RPC and Blast's prove older blocks, and are asked by the hash as
+  before (24 to 26 views, alone).
+* **Base, called by others** (`--listen`, the same day, from a machine whose port can be reached, three times 15 minutes). 425
+  calls were let in. 210 of them spoke something else: execution peers, who look for whoever had that port before. 200 hung up
+  at once (where that was timed, all but one within 0.3 s): those are full themselves. (Base's client calls whomever the
+  discovery finds it, and counts its sessions only when one more stands.) Ten brought blocks, two, five and three in the three
+  runs, and two, three and one of these were there at the end. In all three the first sessions were callers': after 30 s there
+  were one, three and one, and none yet that was won by calling others. After five minutes three to six sessions were open all
+  the time, and from the first block that was heard on none of 13,413 was missing. 879 blocks (7 MB) were given to peers, and
+  380 MB came.
+* **Strangers of the bad kind** (a program of our own, beside such a node): 22,700 calls in two minutes, silent, slow (a byte each
+  half second), with random bytes, with half a handshake and random bytes after it, with another protocol, or gone at once. In
+  that run of five and a half minutes 406 calls were let in, real peers' among them: that is what the limits leave. The node took
+  5 to 8% of one processor (3 to 4% otherwise), 30 threads and 54 MB at the most, kept its sessions, and missed none of 1,628
+  blocks. But while that goes on hardly any other caller finds a place.
 
 ## Sending
 
@@ -670,7 +699,7 @@ could enter a block has been sent: that needs its owner's word.
   the PoolManager.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
-  fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
+  fewer than three sessions are open. Of 63 starts 41 took up to 12 s to the first view, 17 up to 27 s, five 34 to
   114 s; and in the first minutes the last session may be lost again (27 to 81 s without a block were seen). After ten
   minutes four or five were open, and none was lost. `--want` says how many sessions are sought, and `--listen` lets others
   call beside that: above it is told what came of it.

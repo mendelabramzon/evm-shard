@@ -18,7 +18,7 @@ A node of a part needs five things. No chain gives all five the same way.
 
 | | what it is | Ethereum | Arbitrum, Robinhood | Base, OP, Unichain, Ink | BSC, Polygon, Gnosis |
 |---|---|---|---|---|---|
-| HEAD | the newest block, and proof that it is the chain's | beacon gossip; validators' signatures | the sequencer's feed: every block's hash, signed | gossip: every block, signed | block gossip; validators' votes (Polygon: its producer's seal, then the stake's milestones) |
+| HEAD | the newest block, and proof that it is the chain's | beacon gossip; validators' signatures | the sequencer's feed: every block's hash, signed | gossip: every block, signed | block gossip; a validator's seal, then the votes of two thirds (BSC: in the next headers; Polygon: the stake's milestones) |
 | TAKE | the slots, with proof | peers (`snap`) | **no peers**: `eth_getProof` of any JSON-RPC | **no peers**: the same | peers (`snap`) |
 | FOLLOW | what each block changed | peers' trie nodes; from 2027-01-26 each block's access list | run the transactions, and prove what came of it | the same | peers' trie nodes |
 | RUN | `eth_call`, gas | an EVM here | an EVM here | an EVM here | an EVM here |
@@ -96,48 +96,52 @@ fork id in the handshake must be the new one (found).
 The most traded chain here after Ethereum ($916M a day; Arbitrum $124M, Robinhood $279M: checked, DefiLlama). `part
 --chain base` hears its gossip and proves slots: with one free JSON-RPC a view every 0.9 s, 0.4 to 0.5 s old, for 25
 minutes (run). What is not good there yet is the forecast (one change in twenty, or none) and the first minutes, while
-sessions are being won: only one call in 25 to 60 finds a peer with room (run).
+sessions are being won: only one call in 25 to 60 finds a peer with room (run). Where a port can be opened others call as well.
 
-* **Be called, too.** Peers that are full for a stranger still call others themselves: a machine with an open port and a
-  record in the discovery was called 47 times in 15 minutes, and two of the callers stayed (301 and 364 s: found). The
-  answering side of the protocol is written (`crates/opp2p`, `serve`) and not yet used by `part`. About 100 lines, and a
-  port that is open to the world.
+* **Be called, too: built** (2026-12-24, `--listen 0.0.0.0:PORT`; `docs/part.md`, "Called by others"). Peers that are full for a
+  stranger still call others themselves. In three times 15 minutes two, five and three callers brought blocks, once three of
+  them within 30 s; most who call are full themselves and hang up at once (run). It wants a port that is open to the world.
 * **Ask only when something moved.** Base's execution peers are open to strangers (209 of 789 answered) and hand out a
   block's receipts, which hash to the receipts root the sequencer signed (found). So which pools a block touched is known
   from peers, with proof; then one proof for those. About 600 lines on `crates/p2p`.
-* **Ask for the newest block as such.** A node of the common kind (reth, its proof window left at 0) proves only the block
-  that is its newest, and that lasts 200 ms: two of the four free JSON-RPCs answered "too old" to 17 of 22 questions (run),
-  so one is all there is to lean on. Asked for `latest`, with the header in the same batch, they would give a view of
-  whichever block it is -- held to the signed block of that hash. About 150 lines.
+* **Ask for the newest block as such: built** (the same day, there: "The newest block as such"). A node of the common kind
+  (reth, its proof window left at 0) proves only the block that is its newest, and that lasts 200 ms. Asked for `latest`, all
+  in one batch, it gives a view of whichever block it is, held to the root the sequencer signed. That gave less than was hoped:
+  PublicNode's, alone, 20 views for each hundred blocks instead of 13; beside two that prove older blocks as many as before, and
+  younger ones (run). What is wanted is still a JSON-RPC that proves older blocks, or a node of one's own.
 * **Send on condition: built** (2026-12-24; `shard_sendIf` and `shard_ifPrice`, `docs/part.md`). Base takes a transaction with
   "only if this slot still holds X" (`base_sendRawTransactionValidity`; found). A node that holds exactly those slots is made for
   it. Its test network's sequencer read one of a key that owns nothing, with its conditions, and refused it for want of funds
   (run). None has been in a block yet: that takes money, if only a test network's.
 * Its access lists will not come: the change that would bring them was closed unmerged (found). Not worth waiting for.
 
-### 4. Polygon by its peers alone: built. BSC the same way: next
+### 4. Polygon and BSC by their peers alone: built
 
-This is the closest thing to the idea as asked: every value comes from peers. `evm-shard run --network 137`
-(`docs/peers-only.md`) is one process that joins Polygon's network, hears its blocks from its nodes, takes whole
+This is the closest thing to the idea as asked: every value comes from peers. `evm-shard run --network 137` and `--network
+56` (`docs/peers-only.md`) is one process that joins the chain's network, hears its blocks from its nodes, takes whole
 contracts from them and proves every slot (**run**, 2026-12-24):
 
-* 857,000 slots -- eight v3 pools and all of Uniswap v4 -- held whole 5.9 s after the first question;
-* 397 of 397 blocks followed in ten minutes, each block's state held 0.35 s after the time in its header (median; the
-  slowest 0.9 s);
-* the same as two public JSON-RPCs at the same blocks, in 270 words of the pools and 720 slots at random.
+| | Polygon | BSC |
+|---|---|---|
+| held | 857,000 slots: eight v3 pools and all of Uniswap v4 | 860,000 slots: ten v3 pools, eight of them PancakeSwap's |
+| whole after the first question | 5.9 s | 27 s, by a node 134 ms away |
+| followed in ten minutes | 400 of 400 blocks | 1,238 of 1,241 blocks |
+| a block's state held, after its time | 0.49 s (median), the slowest 0.74 | 0.18 s, the slowest 0.65 |
+| with nodes far away | 200 ms: 0.85 s, and three at the most | 163 ms: 0.57 s, and one at the most |
+| against public JSON-RPCs at the same blocks | 270 words of the pools, 720 slots at random: the same | 480 words, 880 slots: the same |
 
-A block is followed if two nodes named it and the producer whose turn it is sealed it. Whose turn it is, and which
-blocks are final, the chain's own state does not say (any more). Polygon's second chain, Heimdall, does; it is asked
-over HTTPS and proved from one trusted header of it on, by the signatures of two thirds of the stake.
+**Polygon**: a block is followed if two nodes named it and the producer whose turn it is sealed it. Whose turn it is, and
+which blocks are final, the chain's own state does not say (any more). Polygon's second chain, Heimdall, does; it is asked
+over HTTPS and proved from one trusted header of it on, by the signatures of two thirds of the stake. The milestones' 99
+votes need not be fetched and counted: Heimdall's state says the same with one proof.
 
-What it took was less than thought: the Ethereum node's code carried over, and what differs by chain is now in one place
-(`crates/cli/src/chains.rs`). The milestones' 99 votes need not be fetched and counted: Heimdall's state says the same
-with one proof.
+**BSC**: a block is followed if one of the validators sealed it. The votes of two thirds of them for the block before stand
+in each header (BLS), so a block is known to be final two blocks later, 0.9 s, by nothing but the headers that go round.
+Who the validators are is proved from one trusted header on, an epoch of a thousand blocks at a time. BSC trades $702M a
+day, Polygon $97M.
 
-**BSC** lets strangers in too, and gave a large v3 pool whole: 189,394 slots (10.2 MB) in 4.3 s (found, and measured
-again by a checker). To do: its rule for the head -- the validators' BLS votes in each header, which make a block final
-two blocks later, 0.9 s -- and the pace: a block every 450 ms, and a state is served for 128 of them, 58 s. BSC trades
-$702M a day, Polygon $97M.
+What it took was less than thought: the Ethereum node's code carried over, and what differs by chain is in one place
+(`crates/cli/src/chains.rs`).
 
 ### 5. What a transaction's sender needs, on every chain: built
 
@@ -203,7 +207,8 @@ matter (`shard_pool`'s depth), not for the PoolManager (19 million slots on Robi
 |---|---|---|---|
 | `part`, 4 to 6 pools of one rollup | 30-105 MB after five minutes, 80-140 MB after half an hour | 125-505 KB/s of proofs, a third to a half of it for the forecast; the feed beside | none |
 | `run`, Ethereum, 372 contracts whole | 0.6 GB | 260 KB a block | a snapshot file |
-| `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 23 KB a block; 59 KB/s with the gossip | a snapshot file |
+| `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 40 KB a block; 85 KB/s with the gossip | a snapshot file |
+| `run`, BSC, ten v3 pools whole | 0.24 GB | 50 KB a block; 280 KB/s with the gossip | a snapshot file |
 | a full node: Ethereum | 16-32 GB | | about 1 TB |
 | a full node: Arbitrum / Robinhood / Base | 64 GB | | 2.9 / 1.3 / 1.5 TB |
 

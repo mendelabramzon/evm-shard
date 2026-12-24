@@ -865,9 +865,11 @@ pub mod testing {
         /// How long it says nothing before it says that; and for how long it stops in the middle of an answer.
         pub holds: Duration,
         pub halts: Duration,
-        /// Calls a second it bears (0: any number), what is left of them, and when that was counted.
+        /// Calls a second it bears (0: any number), what is left of them, and when that was counted. Where time is `still` none
+        /// come back: so many calls and no more, however slow the machine is that the test runs on.
         pub bears: f64,
         pub left: Option<(f64, Instant)>,
+        pub still: bool,
         /// Slots it proves in one call at the most (0: any number).
         pub slots: usize,
         /// Which of the next calls (0: the first) are answered by a machine that has not the newest block yet.
@@ -1016,7 +1018,8 @@ pub mod testing {
                         let calls = if body.starts_with('[') { crate::rpc::elements(&body).len() } else { 1 };
                         let many = c.busy > 0 && calls > c.busy;
                         let (now, bears) = (Instant::now(), c.bears);
-                        let left = c.left.map_or(bears, |(n, at)| (n + (now - at).as_secs_f64() * bears).min(bears)) - calls as f64;
+                        let came = |at: Instant| if c.still { 0.0 } else { (now - at).as_secs_f64() * bears };
+                        let left = c.left.map_or(bears, |(n, at)| (n + came(at)).min(bears)) - calls as f64;
                         c.left = Some((if left < 0.0 { left + calls as f64 } else { left }, now));
                         let status = if let Some(no) = c.no.filter(|n| body.contains(n.0)) { no.1 } else if c.too_often || many || bears > 0.0 && left < 0.0 { "429 Too Many Requests" } else { "200 OK" };
                         let out = if status.starts_with('5') { "<html>no answer from behind</html>".into() } else { out };
