@@ -1,7 +1,9 @@
 // From cochain at 815eec8 (crates/opp2p/src/discv5.rs): evm-shard's own copy, so that it builds alone. Kept in step by hand.
 // Not in cochain's yet (2026-12-24): the signature of every record a node names is checked, of one answer sixteen are taken
 // at the most, a crawl brings two records of one address at the most, and packets are counted, by their address and all (a
-// node whose record names a port is written to by anybody).
+// node whose record names a port is written to by anybody). And: whom something was asked is read whatever others send, what is
+// told in a second is bounded, one address is known for two nodes at the most, a crawl is no stack that an answer decides (`walk`)
+// and ends after half a minute, and it finds only what may be dialled.
 //! Node discovery v5 (discv5.1): a node of the DHT on one UDP socket. It asks -- the records a node knows (FINDNODE),
 //! at the distances where most of them are, and the nodes it names in turn -- and it answers, so that it can be found:
 //! a packet from a node with no session gets a challenge (WHOAREYOU), a handshake opens a session, and then PING is
@@ -51,6 +53,24 @@ const MAX_HELD: usize = 4096;
 /// records needs a few; a session costs a stranger one handshake, and in it he could ask for as long as his line lasts.)
 const OF_ONE: u32 = 50;
 const OF_ALL: u32 = 2000;
+/// The same of an address that something was asked of just now, beside the others: or whoever sends enough, under whatever address,
+/// would see to it that no answer is ever read.
+const OF_ASKED: u32 = 2000;
+/// Challenges sent to one address in a second; bytes of other nodes' records told in a second, to one address and to all (a question
+/// of a hundred bytes may be answered with five thousand).
+const CHALLENGES: u32 = 10;
+const TOLD: (usize, usize) = (8 << 10, 64 << 10);
+/// Handshakes that are wrong, in a second: after so many no more are read in it. (To check one is to check two signatures, and to send
+/// one is nothing: two thousand a second would keep a quarter of a processor busy.)
+const WRONG: u32 = 200;
+/// Nodes known of one address, and sessions with one: keys cost nothing.
+const KNOWN_OF_ONE: usize = 2;
+const SESSIONS_OF_ONE: usize = 8;
+/// Of one answer a crawl takes so many records, of the network's nodes and of others each; of one address so many in all; and so long
+/// it goes on.
+const OF_ANSWER: usize = 4;
+const OF_ADDRESS: usize = 2;
+const CRAWL: Duration = Duration::from_secs(30);
 
 /// A node's id: keccak256 of its public key (uncompressed, without the prefix byte).
 pub fn node_id(pk: &PublicKey) -> [u8; 32] {
@@ -453,7 +473,7 @@ fn log_distance(a: &[u8; 32], b: &[u8; 32]) -> u16 {
 pub fn public(a: &SocketAddrV4) -> bool {
     let ip = a.ip();
     let o = ip.octets();
-    let shared = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64/10
+    let shared = o[0] == 100 && (o[1] & 0xc0) == 64 || o[..3] == [192, 0, 0]; // 100.64/10, 192.0.0/24
     let bench = o[0] == 198 && (o[1] & 0xfe) == 18; // 198.18/15
     a.port() >= 1024 && !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_multicast() || ip.is_unspecified() || ip.is_broadcast() || ip.is_documentation() || o[0] == 0 || shared || bench || o[0] >= 240)
 }
@@ -510,31 +530,68 @@ struct St {
     /// WHOAREYOU sent: (to where, the challenge's data, when), by the node it challenges.
     challenges: HashMap<[u8; 32], (SocketAddrV4, Vec<u8>, Instant)>,
     sent: HashMap<[u8; 12], Sent>,
-    /// Our requests awaiting answers, by request id.
-    pending: HashMap<[u8; 8], mpsc::Sender<Vec<u8>>>,
+    /// Our requests awaiting answers, by request id: whom each was put to.
+    pending: HashMap<[u8; 8], (SocketAddrV4, mpsc::SyncSender<Vec<u8>>)>,
     known: HashMap<[u8; 32], Known>,
     stats: Stats,
-    /// Challenges sent in the current second (no more than 200: whoever asks, a node answers at its own pace).
-    budget: (Instant, u32),
-    /// The current second, how many packets were read in it, and how many of each address.
+    /// Bytes of others' records told in the current second.
+    budget: (Instant, usize),
+    /// The current second, how many packets were read in it, and what there was of each address.
     second: (Instant, u32),
-    came: HashMap<Ipv4Addr, u32>,
+    came: HashMap<Ipv4Addr, OfOne>,
+}
+
+/// What one address had in the current second: packets read, and those beside them because it was asked; challenges; bytes of
+/// others' records. And, under no address, how many handshakes of all were wrong.
+#[derive(Default)]
+struct OfOne {
+    read: u32,
+    answers: u32,
+    challenges: u32,
+    told: usize,
+    wrong: u32,
 }
 
 impl St {
     /// Whether another packet of this address is read in this second.
-    fn reads(&mut self, from: &Ipv4Addr, now: Instant) -> bool {
+    fn reads(&mut self, from: &SocketAddrV4, now: Instant) -> bool {
         if now.duration_since(self.second.0) >= Duration::from_secs(1) {
-            self.second = (now, 0);
+            (self.second, self.budget) = ((now, 0), (now, 0));
             self.came.clear();
+        }
+        if self.pending.values().any(|p| p.0 == *from) {
+            let n = &mut self.came.entry(*from.ip()).or_default().answers;
+            *n += 1;
+            return *n <= OF_ASKED;
         }
         if self.second.1 >= OF_ALL {
             return false;
         }
-        let n = self.came.entry(*from).or_default();
+        let n = &mut self.came.entry(*from.ip()).or_default().read;
         let room = *n < OF_ONE;
         (*n, self.second.1) = (*n + room as u32, self.second.1 + room as u32);
         room
+    }
+
+    /// How many handshakes were wrong in this second.
+    fn wrong(&mut self) -> &mut u32 {
+        &mut self.came.entry(Ipv4Addr::UNSPECIFIED).or_default().wrong
+    }
+
+    /// Whether so many bytes of others' records may be told to this address in this second. (Then they are counted.)
+    fn tells(&mut self, to: &Ipv4Addr, bytes: usize) -> bool {
+        let one = &mut self.came.entry(*to).or_default().told;
+        let may = *one + bytes <= TOLD.0 && self.budget.1 + bytes <= TOLD.1;
+        (*one, self.budget.1) = (*one + if may { bytes } else { 0 }, self.budget.1 + if may { bytes } else { 0 });
+        may
+    }
+}
+
+/// The oldest of those that are of one address (`of` says which are), once there are `most` of them.
+fn drop_oldest_of<K: Copy + Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>, most: usize, of: impl Fn(&K, &V) -> bool, at: impl Fn(&V) -> Instant) {
+    while m.iter().filter(|(k, v)| of(k, v)).count() >= most {
+        let Some(k) = m.iter().filter(|(k, v)| of(k, v)).min_by_key(|(_, v)| at(v)).map(|(k, _)| *k) else { return };
+        m.remove(&k);
     }
 }
 
@@ -611,11 +668,11 @@ impl Node {
         while got < total && out.len() < MAX_ANSWER {
             let left = until.saturating_duration_since(Instant::now());
             let Ok(pt) = rx.recv_timeout(left) else { break };
-            if let Some((_, t, recs)) = read_nodes(&pt) {
-                total = t.clamp(1, 16);
-                got += 1;
-                out.extend(recs);
-            }
+            // (one that does not read is the last: whoever sends such could send them for as long as he is waited for)
+            let Some((_, t, recs)) = read_nodes(&pt) else { break };
+            total = t.clamp(1, 16);
+            got += 1;
+            out.extend(recs);
         }
         self.st.lock().unwrap().pending.remove(&req);
         // (one node's word for any number of them would end a crawl)
@@ -648,9 +705,10 @@ impl Node {
     /// handshake carries the request. Its answers come on the receiver.
     fn request(&self, to: SocketAddrV4, pk: PublicKey, msg: Vec<u8>, req: [u8; 8]) -> mpsc::Receiver<Vec<u8>> {
         let dest = node_id(&pk);
-        let (tx, rx) = mpsc::channel();
+        // (as many answers as a question can have: what comes beyond is dropped)
+        let (tx, rx) = mpsc::sync_channel(MAX_ANSWER);
         let mut st = self.st.lock().unwrap();
-        st.pending.insert(req, tx);
+        st.pending.insert(req, (to, tx));
         let (iv, nonce) = (random::<16>(), random::<12>());
         let mut header = static_header(FLAG_MSG, &nonce, 32);
         header.extend_from_slice(&self.id);
@@ -670,7 +728,7 @@ impl Node {
     fn on_packet(&self, pkt: &[u8], from: SocketAddrV4) {
         let mut st = self.st.lock().unwrap();
         st.stats.packets += 1;
-        if !st.reads(from.ip(), Instant::now()) {
+        if !st.reads(&from, Instant::now()) {
             st.stats.dropped += 1;
             return;
         }
@@ -746,13 +804,12 @@ impl Node {
     }
 
     fn challenge(&self, st: &mut St, src: [u8; 32], from: SocketAddrV4, nonce: &[u8; 12]) {
-        if st.budget.0.elapsed() >= Duration::from_secs(1) {
-            st.budget = (Instant::now(), 0);
-        }
-        if st.budget.1 >= 200 {
+        // (by address, and not in all: or one who sends many would have all the challenges, and nobody else a session)
+        let n = &mut st.came.entry(*from.ip()).or_default().challenges;
+        *n += 1;
+        if *n > CHALLENGES {
             return;
         }
-        st.budget.1 += 1;
         // the number of its record we hold (0: none), so that it sends its record when ours is older
         let seq = st.known.get(&src).map_or(0, |k| k.rec.seq);
         let mut auth = random::<16>().to_vec();
@@ -783,9 +840,10 @@ impl Node {
         }
         let (sig, eph, rec_raw) = (&a[34..34 + ss], &a[34 + ss..34 + ss + es], &a[34 + ss + es..]);
         let Some((caddr, cdata, _)) = st.challenges.get(&src).cloned() else { return };
-        if caddr != from {
+        if caddr != from || *st.wrong() >= WRONG {
             return;
         }
+        *st.wrong() += 1; // (until it is known to be right)
         let rec = if rec_raw.is_empty() { None } else { verify_record(rec_raw) };
         let Some(pk) = rec.as_ref().map(|r| r.key).or_else(|| st.known.get(&src).map(|k| k.rec.key)) else { return };
         if node_id(&pk) != src {
@@ -806,13 +864,16 @@ impl Node {
         let mut ad = p.iv.to_vec();
         ad.extend_from_slice(&p.header);
         let Some(pt) = gcm_open(&ik, &p.nonce, p.message, &ad) else { return };
+        *st.wrong() -= 1;
         st.challenges.remove(&src);
+        drop_oldest_of(&mut st.sessions, SESSIONS_OF_ONE, |id, x| *id != src && x.addr.ip() == from.ip(), |x| x.at);
         drop_oldest(&mut st.sessions, |x| x.at);
         st.sessions.insert(src, Sess { addr: from, out: rk, inn: ik, at: Instant::now() });
         st.stats.handshakes_in += 1;
         // a record that says where it is, and is there: kept, to be named to others
         if let Some(r) = rec {
             if r.ip == Some(*from.ip()) && r.udp == Some(from.port()) {
+                drop_oldest_of(&mut st.known, KNOWN_OF_ONE, |id, k| *id != src && k.rec.ip == r.ip, |k| k.seen);
                 drop_oldest(&mut st.known, |k| k.seen);
                 st.known.insert(src, Known { rec: r, raw: rec_raw.to_vec(), seen: Instant::now() });
             }
@@ -866,6 +927,9 @@ impl Node {
                     }
                 }
                 recs.truncate(MAX_ANSWER);
+                if !st.tells(from.ip(), recs.iter().map(|r| r.len()).sum()) {
+                    recs.retain(|r| *r == st.record);
+                }
                 // as many messages as it takes, each of them a packet's size
                 let mut groups: Vec<Vec<u8>> = vec![Vec::new()];
                 for r in &recs {
@@ -895,8 +959,8 @@ impl Node {
                 self.reply(st, src, from, &m);
             }
             PONG | NODES | TALKRESP => {
-                if let Some(tx) = <[u8; 8]>::try_from(rid).ok().and_then(|r| st.pending.get(&r)) {
-                    let _ = tx.send(pt.to_vec());
+                if let Some((_, tx)) = <[u8; 8]>::try_from(rid).ok().and_then(|r| st.pending.get(&r)).filter(|p| p.0 == from) {
+                    let _ = tx.try_send(pt.to_vec());
                 }
             }
             _ => {}
@@ -945,41 +1009,54 @@ fn serve(w: Weak<Node>) {
 
 /// The records of one network the DHT knows (`keep` says which), found from `boot`: each node asked once for the
 /// records at the three largest distances, the nodes it names asked in turn (those of the network first), until
-/// `want` of them with a TCP port (two of one address at the most: keys cost nothing), or `queries` questions. Every node
-/// asked learns our record in the handshake.
+/// `want` of them with a TCP port that may be dialled (two of one address at the most: keys cost nothing), `queries` questions, or
+/// half a minute. Every node asked learns our record in the handshake.
 pub fn crawl(node: &Node, boot: &[(SocketAddrV4, PublicKey)], want: usize, queries: usize, keep: &dyn Fn(&Record) -> bool) -> Vec<Record> {
-    let mut todo: Vec<(SocketAddrV4, PublicKey)> = boot.to_vec();
-    let mut asked = HashSet::new();
-    let (mut found, mut n) = (Vec::<Record>::new(), 0usize);
-    while let Some((addr, pk)) = todo.pop() {
-        if found.len() >= want || n >= queries {
-            break;
-        }
-        if !asked.insert(addr) {
-            continue;
-        }
-        n += 1;
-        for r in node.find(addr, &pk, &[256, 255, 254], Duration::from_millis(1500)) {
+    let mut all = Vec::new();
+    crawl_to(node, boot, want, queries, keep, &mut |r| all.push(r));
+    all
+}
+
+/// The same, each record given to `found` as soon as it is.
+pub fn crawl_to(node: &Node, boot: &[(SocketAddrV4, PublicKey)], want: usize, queries: usize, keep: &dyn Fn(&Record) -> bool, found: &mut dyn FnMut(Record)) {
+    let (until, own) = (Instant::now() + CRAWL, node.entries().ip);
+    let mut ask = |to: SocketAddrV4, pk: &PublicKey| {
+        let left = until.saturating_duration_since(Instant::now());
+        let mut all = if left.is_zero() { return None } else { node.find(to, pk, &[256, 255, 254], left.min(Duration::from_millis(1500))) };
+        // (this node itself is named to it like any)
+        all.retain(|r| node_id(&r.key) != node.id && (own.is_none() || r.ip != own));
+        Some(all)
+    };
+    walk(boot, want, queries, keep, &mut ask, &mut |n| u64::from_le_bytes(random::<8>()) as usize % n, found);
+}
+
+/// Whom a crawl asks, and what it finds. What a node answers is its own word, and one that lies names nodes of its own that name more
+/// of them. So of one answer few records are taken, and of one address; and who of all that were named is asked next is drawn by `lot`
+/// (a number below the one it is given), those of the network before others: their neighbours are more likely to be of it too.
+/// `ask` says nothing when the time is over.
+fn walk(boot: &[(SocketAddrV4, PublicKey)], want: usize, queries: usize, keep: &dyn Fn(&Record) -> bool, ask: &mut dyn FnMut(SocketAddrV4, &PublicKey) -> Option<Vec<Record>>, lot: &mut dyn FnMut(usize) -> usize, found: &mut dyn FnMut(Record)) {
+    let (mut first, mut todo) = (boot.iter().copied(), [Vec::new(), Vec::new()]);
+    let mut named: HashSet<SocketAddrV4> = boot.iter().map(|b| b.0).collect();
+    let (mut of_address, mut n) = (HashMap::<Ipv4Addr, usize>::new(), 0);
+    for _ in 0..queries {
+        let next = first.next().or_else(|| todo.iter_mut().find(|q| !q.is_empty()).map(|q| q.swap_remove(lot(q.len()))));
+        let Some(all) = next.filter(|_| n < want).and_then(|(to, pk)| ask(to, &pk)) else { return };
+        let mut taken = [0; 2];
+        for r in all {
             let (Some(ip), Some(udp)) = (r.ip, r.udp) else { continue };
-            let a = SocketAddrV4::new(ip, udp);
-            if node_id(&r.key) == node.id || !public(&a) {
+            let (at, kind) = (SocketAddrV4::new(ip, udp), !keep(&r) as usize);
+            let of_it = of_address.entry(ip).or_default();
+            if taken[kind] >= OF_ANSWER || *of_it >= OF_ADDRESS || !public(&at) || !named.insert(at) {
                 continue;
             }
-            let ours = keep(&r);
-            if ours && r.tcp.is_some() && !found.iter().any(|f| f.key == r.key) && found.iter().filter(|f| f.ip == r.ip).count() < 2 {
-                found.push(r.clone());
-            }
-            if !asked.contains(&a) && todo.len() < 4096 {
-                // nodes of the network first: their neighbours are more likely to be too
-                if ours {
-                    todo.push((a, r.key));
-                } else {
-                    todo.insert(0, (a, r.key));
-                }
+            (taken[kind], *of_it) = (taken[kind] + 1, *of_it + 1);
+            todo[kind].push((at, r.key));
+            if kind == 0 && r.tcp.is_some_and(|tcp| public(&SocketAddrV4::new(ip, tcp))) {
+                n += 1;
+                found(r);
             }
         }
     }
-    found
 }
 
 #[cfg(test)]
@@ -1069,7 +1146,7 @@ mod tests {
         assert_eq!(log_distance(&a, &b), 256);
         b[0] = 0x01;
         assert_eq!(log_distance(&a, &b), 249);
-        for (addr, ok) in [("1.1.1.1:9222", true), ("3.231.138.188:30303", true), ("10.0.0.1:30303", false), ("127.0.0.1:30303", false), ("169.254.169.254:30303", false), ("100.64.1.1:30303", false), ("1.1.1.1:22", false), ("0.1.2.3:30303", false), ("255.255.255.255:30303", false)] {
+        for (addr, ok) in [("1.1.1.1:9222", true), ("3.231.138.188:30303", true), ("10.0.0.1:30303", false), ("127.0.0.1:30303", false), ("169.254.169.254:30303", false), ("100.64.1.1:30303", false), ("1.1.1.1:22", false), ("0.1.2.3:30303", false), ("255.255.255.255:30303", false), ("192.0.0.8:30303", false), ("192.0.3.8:30303", true)] {
             assert_eq!(public(&addr.parse().unwrap()), ok, "{addr}");
         }
     }
@@ -1144,6 +1221,136 @@ mod tests {
         s.send_to(&[0u8; 80], to_b).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(b.stats().not_ours, 1);
+    }
+
+    /// A crawl in a made-up network: of whom each node is, and what it names.
+    fn crawled(boot: u32, want: usize, queries: usize, seed: u64, names: &mut dyn FnMut(u32) -> Vec<u32>, of: &dyn Fn(u32) -> (Ipv4Addr, Option<u16>, bool)) -> (Vec<u32>, Vec<u32>) {
+        let key = |i: u32| PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[&[1u8; 28][..], &(i + 1).to_be_bytes()].concat()).unwrap());
+        let at = |i: u32| SocketAddrV4::new(of(i).0, 9000 + (i % 1000) as u16);
+        let record = |i: u32| Record { key: key(i), ip: Some(of(i).0), tcp: of(i).1, udp: Some(at(i).port()), opstack: of(i).2.then_some((8453, 0)), ..read_record(&own_record(&SecretKey::from_slice(&[1; 32]).unwrap(), u64::from(i), &Entries::default())).unwrap() };
+        let (mut asked, mut found, mut state, mut who) = (Vec::new(), Vec::new(), seed, HashMap::new());
+        let boot: Vec<_> = (0..boot).map(|i| (at(i), key(i))).collect();
+        who.extend(boot.iter().zip(0u32..).map(|(b, i)| (b.1, i)));
+        let mut ask = |_: SocketAddrV4, pk: &PublicKey| {
+            asked.push(who[pk]);
+            Some(names(who[pk]).into_iter().map(record).inspect(|r| who.extend([(r.key, r.seq as u32)])).collect())
+        };
+        let mut lot = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        walk(&boot, want, queries, &|r| r.opstack.is_some(), &mut ask, &mut lot, &mut |r| found.push(r.seq as u32));
+        (asked, found)
+    }
+
+    /// One node of a network lies: whoever asks it is told of nodes at a thousand addresses, all its own, and each of these names more
+    /// of them. The honest ones are found all the same, and nobody has to be asked four hundred times for that.
+    #[test]
+    fn a_node_that_names_only_its_own_does_not_decide_what_a_crawl_finds() {
+        // (0..4 are the bootstrap nodes, 4..300 honest, one in three of them of the network; from 1000 on they are the liar's, who is 6)
+        let of = |i: u32| (Ipv4Addr::from(if i < 1000 { 0x0b00_0000 } else { 0x1700_0000 } + i * 300), Some(9222), i >= 1000 || i % 3 == 0);
+        let (mut honest, mut asked) = (Vec::new(), Vec::new());
+        for seed in 0..40 {
+            let (mut k, mut liars) = (seed * 77, 1000);
+            let mut names = |i: u32| {
+                if i == 6 || i >= 1000 {
+                    liars += 16;
+                    return (liars - 16..liars).collect();
+                }
+                // (each honest one knows some at random, and every tenth of them the liar)
+                let mut some: Vec<u32> = (0..16).map(|_| { k = k * 1103 % 1_000_003 + 7; (4 + k % 296) as u32 }).collect();
+                some[0] = if k % 10 == 0 { 6 } else { some[0] };
+                some
+            };
+            let (a, found) = crawled(4, 48, 400, seed, &mut names, &of);
+            honest.push(found.iter().filter(|i| **i < 1000).count());
+            asked.push(a.len());
+        }
+        honest.sort();
+        asked.sort();
+        println!("honest ones found: {honest:?}; asked: {asked:?}");
+        assert!(honest[4] >= 12 && asked[36] < 100, "{honest:?} {asked:?}");
+    }
+
+    /// Whoever names a thousand nodes at one address, or a port that no node of the network has, sends nobody there.
+    #[test]
+    fn a_crawl_finds_few_of_one_address_and_nothing_that_is_not_to_be_dialled() {
+        let at = |ip: [u8; 4], tcp: u16| (Ipv4Addr::from(ip), Some(tcp), true);
+        let of = |i: u32| match i {
+            0 => at([9, 9, 9, 9], 9222),
+            1..=9 => at([8, 8, 8, i as u8], 22),
+            10..=19 => at([10, 0, 0, i as u8], 9222),
+            20..=29 => at([8, 8, 9, i as u8], 9222),
+            _ => at([7, 7, 7, 7], 9222),
+        };
+        let mut n = 0;
+        let mut names = |i: u32| {
+            n += 1;
+            match i {
+                0 if n == 1 => vec![10, 11, 1, 12, 2, 13, 3, 14, 4, 5],
+                1..=9 => (20..24).chain(30..42).collect(),
+                _ => (30 * n..30 * n + 16).collect(),
+            }
+        };
+        let (asked, found) = crawled(1, 1000, 400, 5, &mut names, &of);
+        assert!(asked.len() <= 12 && found.iter().filter(|i| **i >= 30).count() == OF_ADDRESS, "{asked:?} {found:?}");
+        assert!(found.iter().all(|i| *i >= 20), "{found:?}");
+        // and it ends when enough are found, or enough were asked
+        let of = |i: u32| (Ipv4Addr::from(0x0b00_0000 + i * 300), Some(9222), true);
+        let many = |want, queries| {
+            let mut k = 0;
+            let (asked, found) = crawled(1, want, queries, 1, &mut |_| { k += 16; (k..k + 16).collect() }, &of);
+            (asked.len(), found.len())
+        };
+        assert_eq!((many(48, 400), many(1000, 30)), ((12, 48), (30, 120)));
+    }
+
+    /// Somebody sends as many packets as he can, under whatever addresses: what was asked is answered all the same, and who comes with
+    /// a question of his own finds his challenge.
+    #[test]
+    fn a_flood_keeps_no_answer_from_whoever_asked() {
+        let mut st = St { sk: SecretKey::from_slice(&[1; 32]).unwrap(), entries: Entries::default(), seq: 1, record: Vec::new(), sessions: HashMap::new(), challenges: HashMap::new(), sent: HashMap::new(), pending: HashMap::new(), known: HashMap::new(), stats: Stats::default(), budget: (Instant::now(), 0), second: (Instant::now(), 0), came: HashMap::new() };
+        let (now, asked) = (st.second.0, SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 9222));
+        // (his own address among them)
+        assert_eq!((0..100).filter(|_| st.reads(&asked, now)).count(), OF_ONE as usize);
+        let read = (0..5000u32).filter(|i| st.reads(&SocketAddrV4::new(Ipv4Addr::from(0x0b00_0000 + i % 300), 9222), now)).count();
+        assert_eq!((read, st.came.len()), ((OF_ALL - OF_ONE) as usize, 301));
+        assert!(!st.reads(&asked, now));
+        let (tx, _rx) = mpsc::sync_channel(1);
+        st.pending.insert([1; 8], (asked, tx));
+        assert_eq!((0..5000).filter(|_| st.reads(&asked, now)).count(), OF_ASKED as usize);
+        assert!(!st.reads(&SocketAddrV4::new(*asked.ip(), 1), now), "and nobody else at that address");
+        assert!(st.reads(&SocketAddrV4::new(*asked.ip(), 1), now + Duration::from_secs(1)));
+        // of others' records so much is told, to one and to all
+        let told = |st: &mut St, ip: u32| (0..100).filter(|_| st.tells(&Ipv4Addr::from(ip), 1000)).count();
+        assert_eq!((told(&mut st, 1), (2..100).map(|ip| told(&mut st, ip)).sum::<usize>()), (8, 57));
+    }
+
+    /// Nodes at one address with keys enough: two of them are known, and named to others; and one that asks more than is told in a second
+    /// is told of the node itself still.
+    #[test]
+    fn of_one_address_two_nodes_are_known() {
+        let b = local([0x2b; 32], None);
+        let to_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, b.port());
+        // (as many as are challenged in a second)
+        let all: Vec<Arc<Node>> = (0..CHALLENGES as u8).map(|i| local([0x30 + i; 32], Some(9222))).collect();
+        for a in &all {
+            assert_eq!(a.find(to_b, &pk_of([0x2b; 32]), &[0], Duration::from_secs(2)).len(), 1);
+        }
+        let s = b.stats();
+        assert_eq!((s.handshakes_in, s.known, s.sessions), (10, KNOWN_OF_ONE, SESSIONS_OF_ONE));
+        let known: HashSet<[u8; 32]> = b.st.lock().unwrap().known.keys().copied().collect();
+        assert_eq!(known, all[8..].iter().map(|a| a.id()).collect(), "the last that came");
+        let d = log_distance(&b.id(), &all[8].id());
+        let ask = |ds: &[u16]| all[9].find(to_b, &pk_of([0x2b; 32]), ds, Duration::from_secs(2)).len();
+        assert_eq!((ask(&[d]), ask(&[0])), (1, 1));
+        assert_eq!(ask(&[d, 0]), 2);
+        let mut st = b.st.lock().unwrap();
+        // (in a second that does not end so soon)
+        st.second = (Instant::now() + Duration::from_secs(60), 0);
+        st.came.entry(Ipv4Addr::LOCALHOST).or_default().told = TOLD.0;
+        drop(st);
+        assert_eq!(ask(&[d, 0]), 1);
     }
 
     #[test]
