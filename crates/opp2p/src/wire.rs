@@ -1,8 +1,9 @@
 // From cochain at 815eec8 (crates/opp2p/src/wire.rs): evm-shard's own copy, so that it builds alone. Kept in step by hand.
-// Not in cochain's yet (2026-12-23): `endless`, a line of multistream-select whose length never ends, and `FIELDS`, how
-// much is made of one message.
-//! What travels inside libp2p's channel, as much as a listen-only gossipsub peer needs: unsigned varints, protobuf
-//! fields, multistream-select's lines, yamux frames, gossipsub's RPC, and the identity key's protobuf.
+// Not in cochain's yet (2026-12-24): `endless`, a line of multistream-select whose length never ends, and `FIELDS`, how
+// much is made of one message; the topic in a message's id (`op_id`); GRAFT read, IHAVE and PRUNE written.
+//! What travels inside libp2p's channel, as much as a gossipsub peer needs that listens and passes on what it checked:
+//! unsigned varints, protobuf fields, multistream-select's lines, yamux frames, gossipsub's RPC, and the identity key's
+//! protobuf.
 
 // ---- varints and protobuf ----
 
@@ -259,6 +260,34 @@ pub fn rpc_iwant(ids: &[Vec<u8>]) -> Vec<u8> {
     o
 }
 
+/// An RPC that says which messages are held, by their topics: who has one of them not asks for it (IWANT).
+pub fn rpc_ihave(held: &[(Vec<u8>, Vec<[u8; 20]>)]) -> Vec<u8> {
+    let mut control = Vec::new();
+    for (topic, ids) in held {
+        let mut h = Vec::new();
+        put_bytes(&mut h, 1, topic);
+        ids.iter().for_each(|id| put_bytes(&mut h, 2, id));
+        put_bytes(&mut control, 1, &h);
+    }
+    let mut o = Vec::new();
+    put_bytes(&mut o, 3, &control);
+    o
+}
+
+/// An RPC that says no to a GRAFT, topic by topic: not to be asked again for `backoff` seconds.
+pub fn rpc_prune(topics: &[Vec<u8>], backoff: u64) -> Vec<u8> {
+    let mut control = Vec::new();
+    for t in topics {
+        let mut p = Vec::new();
+        put_bytes(&mut p, 1, t);
+        put_uint(&mut p, 3, backoff);
+        put_bytes(&mut control, 4, &p);
+    }
+    let mut o = Vec::new();
+    put_bytes(&mut o, 3, &control);
+    o
+}
+
 /// What an RPC from a peer holds, as far as a listener cares.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Rpc<'a> {
@@ -270,6 +299,8 @@ pub struct Rpc<'a> {
     pub iwant: Vec<&'a [u8]>,
     /// Its subscriptions: (subscribed, topic).
     pub subs: Vec<(bool, &'a [u8])>,
+    /// Topics it wants to be in our mesh of, and has us in its own (GRAFT).
+    pub graft: Vec<&'a [u8]>,
     /// Topics it took us out of the mesh of (PRUNE).
     pub prune: Vec<&'a [u8]>,
     /// The longest a PRUNE asked us to wait before asking again (seconds; 0: none said).
@@ -321,6 +352,13 @@ pub fn rpc_read(b: &[u8]) -> Option<Rpc<'_>> {
                                 }
                             }
                         }
+                        Field::Bytes(3, gr) => {
+                            for y in fields(gr)? {
+                                if let Field::Bytes(1, t) = y {
+                                    r.graft.push(t);
+                                }
+                            }
+                        }
                         Field::Bytes(4, pr) => {
                             for y in fields(pr)? {
                                 match y {
@@ -332,7 +370,7 @@ pub fn rpc_read(b: &[u8]) -> Option<Rpc<'_>> {
                         }
                         _ => {}
                     }
-                    if r.ihave.len() + r.iwant.len() + r.prune.len() > FIELDS {
+                    if r.ihave.len() + r.iwant.len() + r.graft.len() + r.prune.len() > FIELDS {
                         return None;
                     }
                 }
@@ -343,20 +381,15 @@ pub fn rpc_read(b: &[u8]) -> Option<Rpc<'_>> {
     Some(r)
 }
 
-/// `op_msg_id` in the form a session takes a network's rule (the topic is not part of OP Stack's).
-pub fn op_id(_topic: &[u8], data: &[u8], max: usize) -> [u8; 20] {
-    op_msg_id(data, max)
-}
-
-/// An OP Stack gossip message's id: SHA-256 of a domain and the message's data, snappy undone where it can be
-/// (op-node's `MsgId`), its first 20 bytes.
-pub fn op_msg_id(data: &[u8], max: usize) -> [u8; 20] {
+/// An OP Stack gossip message's id: SHA-256 of a domain, the topic (its length before it, eight bytes, the lowest first) and
+/// the message's data, snappy undone where it can be; its first 20 bytes. So op-node makes them, and Base's own client since
+/// May 2026. (An id without the topic is nobody's: what a peer announces would never be known for what is held, and be
+/// asked for again each time.)
+pub fn op_id(topic: &[u8], data: &[u8], max: usize) -> [u8; 20] {
     use sha2::{Digest, Sha256};
     let plain = snap::raw::decompress_len(data).ok().filter(|n| *n <= max).and_then(|_| snap::raw::Decoder::new().decompress_vec(data).ok());
-    let h = match &plain {
-        Some(p) => Sha256::new().chain_update([1u8, 0, 0, 0]).chain_update(p).finalize(),
-        None => Sha256::new().chain_update([0u8, 0, 0, 0]).chain_update(data).finalize(),
-    };
+    let (domain, body) = plain.as_ref().map_or(([0u8, 0, 0, 0], data), |p| ([1, 0, 0, 0], p));
+    let h = Sha256::new().chain_update(domain).chain_update((topic.len() as u64).to_le_bytes()).chain_update(topic).chain_update(body).finalize();
     h[..20].try_into().unwrap()
 }
 
@@ -471,9 +504,24 @@ mod tests {
         };
         assert_eq!(rpc_read(&rpc_of(10, &ids(5000, false))).map(|r| r.ihave.len()), Some(50_000));
         assert!(rpc_read(&rpc_of(1, &ids(2_000_000, true))).is_none() && rpc_read(&rpc_of(100, &ids(5000, true))).is_none());
-        // an id: the snappy-undone data under domain 1, else the raw data under domain 0
-        let packed = snap::raw::Encoder::new().compress_vec(b"block").unwrap();
-        assert_ne!(op_msg_id(&packed, 1 << 20), op_msg_id(b"\xffnot snappy", 1 << 20));
-        assert_eq!(op_msg_id(&packed, 1 << 20), op_msg_id(&packed, 1 << 20));
+        // what is said of messages held, of a GRAFT of the peer's, and of a no to one, read back
+        let held = vec![(topics[0].clone().into_bytes(), vec![[7u8; 20], [8; 20]])];
+        assert_eq!(rpc_read(&rpc_ihave(&held)).unwrap().ihave, vec![&[7u8; 20][..], &[8; 20]]);
+        assert_eq!(rpc_read(&sub).unwrap().graft, vec![topics[0].as_bytes()]);
+        let no = rpc_prune(&[b"a".to_vec(), b"b".to_vec()], 60);
+        assert_eq!(rpc_read(&no).map(|r| (r.prune, r.backoff, r.graft.len())), Some((vec![&b"a"[..], b"b"], 60, 0)));
+    }
+
+    /// The first value is that of the test of Base's own client (`compute_message_id`, tag v1.7.0).
+    #[test]
+    fn an_id_is_made_of_the_topic_and_of_what_is_packed() {
+        let pack = |b: &[u8]| snap::raw::Encoder::new().compress_vec(b).unwrap();
+        let theirs = [0xad, 0xbe, 0x54, 0x7b, 0x27, 0xf4, 0x12, 0x94, 0xa0, 0x8a, 0x09, 0x21, 0x0a, 0x5e, 0x85, 0x31, 0xe8, 0x3c, 0xdc, 0x16];
+        assert_eq!(op_id(b"test", &pack(&[1, 2, 3, 4, 5]), 10 << 20), theirs);
+        let id = |topic: &[u8], data: &[u8]| op_id(topic, data, 1 << 20);
+        assert_ne!(id(b"a", &pack(b"block")), id(b"b", &pack(b"block")), "another topic's");
+        // (what is no snappy, or larger than any message undone, goes as it came, and under a domain of its own)
+        assert_ne!(id(b"a", b"\xffnot snappy"), id(b"a", &pack(b"\xffnot snappy")));
+        assert_ne!(op_id(b"a", &pack(&[0; 100]), 99), op_id(b"a", &pack(&[0; 100]), 100));
     }
 }

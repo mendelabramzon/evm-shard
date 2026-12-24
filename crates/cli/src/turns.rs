@@ -15,6 +15,7 @@
 //!   ([`Manners`]). Said again and again to a view, it makes that smaller: what only the door asked for goes first, then half of
 //!   the list. What went comes back in portions.
 
+use crate::beat::{Beat, Rhythm};
 use crate::far::{Has, Miss};
 use crate::hex::hex;
 use crate::part::Address;
@@ -94,6 +95,8 @@ const EARLY: Duration = secs(1);
 const LOOKS: Duration = secs(15);
 /// The latest a side is thought to have the blocks.
 const LATEST: Duration = secs(10);
+/// How often in a row the newest block of one that is asked for that may be another before it has answered.
+const GOES_BY: u32 = 5;
 /// After so many looks in a row in which the machines behind one address were as far as each other they are taken to be.
 const EVEN: u32 = 3;
 
@@ -285,6 +288,12 @@ pub struct Side {
     less: Duration,
     most: Option<Duration>,
     olds: u32,
+    /// It proves the state after its newest block and after no other, and is asked for that, whichever it is: so it is once it
+    /// said of the blocks that were asked of it, twice in a row, that it has their state no more; or once, of one that was as
+    /// young as those it had not yet.
+    pub newest: bool,
+    /// And when it has just got one.
+    pub beat: Beat,
     /// How long a view takes from it, in ms.
     pub took: f64,
     /// How far apart it is asked, and when it may be next.
@@ -376,6 +385,9 @@ pub struct Turns {
     list: BTreeSet<Address>,
     /// How far apart the views are at the least.
     floor: Duration,
+    /// Whether one may be asked for its newest block, whichever that is: where the blocks' maker signs the state after each, so
+    /// that a proof says by itself which block it is of.
+    pub by_root: bool,
     /// What the newest view holds, and what it lacks of the list.
     held: Option<BTreeSet<Address>>,
     lacks: Vec<Address>,
@@ -425,6 +437,8 @@ impl Turns {
             less: Duration::ZERO,
             most: None,
             olds: 0,
+            newest: false,
+            beat: Beat::default(),
             took: 250.0,
             pace: floor,
             ready: now,
@@ -457,7 +471,7 @@ impl Turns {
             gave: 0,
             list_at: now,
         };
-        Turns { sides: sides.into_iter().map(side).collect(), list: list.iter().copied().collect(), floor, held: None, lacks: list, passed: HashMap::new(), tried: HashMap::new(), turn: 0, last_view: None, since: None, paced: now, portion: A_VIEW, choked: 0, stuck: HashMap::new(), short: BTreeSet::new(), filled: None, slots: SLOTS.0, most: SLOTS.1, room: CONTRACTS, room_at: now, quiet: false }
+        Turns { sides: sides.into_iter().map(side).collect(), list: list.iter().copied().collect(), floor, by_root: false, held: None, lacks: list, passed: HashMap::new(), tried: HashMap::new(), turn: 0, last_view: None, since: None, paced: now, portion: A_VIEW, choked: 0, stuck: HashMap::new(), short: BTreeSet::new(), filled: None, slots: SLOTS.0, most: SLOTS.1, room: CONTRACTS, room_at: now, quiet: false }
     }
 
     fn say(&self, i: usize, what: fmt::Arguments<'_>) {
@@ -698,6 +712,7 @@ impl Turns {
     /// did not say. That took so many ms. (None were heard yet: it is looked at in a moment.)
     pub fn looked(&mut self, i: usize, got: Result<Vec<(Duration, Has)>, Miss>, took: f64, now: Instant) {
         let (others, adds, turn, late, lately) = (self.another(i, now), self.adds(i, now), self.turn, self.late(now), self.lately(now));
+        let by_root = self.by_root;
         // (the view comes a second later then: many a side counts by the second, and the look would be missing for it)
         let rest = if self.weak(i, now) { SOON.0 } else { Duration::ZERO };
         let s = &mut self.sides[i];
@@ -707,6 +722,13 @@ impl Turns {
         // of those between. If there is nothing it is of no more use than one that says nothing
         if let Some(gone) = got.as_ref().ok().filter(|ages| ages.iter().all(|x| x.1 != Has::It)).and_then(|ages| ages.iter().rev().find(|x| x.1 == Has::NoMore)).map(|x| x.0) {
             let lack = got.iter().flatten().find(|x| x.0 < gone).map_or(Duration::ZERO, |x| x.0);
+            if by_root {
+                // (so that is what it proves: its newest, one between these two. It is well, and is asked for that)
+                (s.doubt, s.seen, s.well, s.misses, s.none, s.look_at) = (false, true, true, 0, 0, now + LOOKS);
+                (s.ready, s.took, s.lag) = (s.ready.max(now + rest), (s.took / 2.0).max(took), s.lag.clamp(lack, gone));
+                self.newest(i);
+                return;
+            }
             (s.less, s.most) = (lack, Some(gone));
             if finer < 4 && gone - lack > Duration::from_millis(50) {
                 (s.finer, s.doubt, s.ready) = (finer + 1, true, now + rest.max(Duration::from_millis(50)));
@@ -796,8 +818,26 @@ impl Turns {
                     (Some(_), None) => h.min(less * 5 / 3).min(if less < WITHOUT { WITHOUT - Duration::from_millis(100) } else { LATEST }),
                 };
                 s.lag = if often && !anew { s.lag.max(was) } else { s.lag }.min(LATEST);
+                // (it proves older ones beside its newest, by now: so it is asked for one by its hash again. How old they are says
+                // nothing of that: it may be behind)
+                s.newest &= oldest.is_none_or(|t| t < h + EARLY);
+                s.most = s.most.filter(|_| !s.newest);
                 s.look_at = now + if s.lag > was || mixed && s.even > 0 { secs(1) } else { LOOKS };
             }
+        }
+    }
+
+    /// How long to wait before side `i` is asked, if it is asked for its newest block.
+    pub fn beat(&self, i: usize, rhythm: impl FnOnce() -> Option<Rhythm>, now: u64) -> Duration {
+        Some(&self.sides[i]).filter(|s| s.newest).and_then(|s| Some(s.beat.wait(&rhythm()?, now))).unwrap_or_default()
+    }
+
+    /// Side `i` is asked for its newest block from now on, whichever that is.
+    fn newest(&mut self, i: usize) {
+        let s = &mut self.sides[i];
+        (s.less, s.most, s.olds) = (Duration::ZERO, None, 0);
+        if !std::mem::replace(&mut s.newest, true) {
+            self.say(i, format_args!("it proves the state after its newest block, and after no other: so it is asked for that one, whichever it is"));
         }
     }
 
@@ -1200,6 +1240,19 @@ impl Turns {
                 // (again and again: it is looked at how far it is behind)
                 if s.misses > 2 {
                     s.look_at = now;
+                    // (and what it proves, if it was only asked for its newest)
+                    s.doubt |= std::mem::take(&mut s.newest);
+                }
+            }
+            // (its newest block was another by the time that all of it was answered, and what was of the one before is gone: soon
+            // once more. But if that goes on it takes too long for this, or more than one machine answers: that is no way either)
+            Miss::TooOld if s.newest => {
+                (s.old, s.olds, s.ready) = (s.old + 1, s.olds + 1, now + s.pace.min(Duration::from_millis(100)));
+                if s.olds > GOES_BY {
+                    (s.newest, s.doubt, s.fails) = (false, true, s.fails + 1);
+                    let rest = failing(s.fails, others, adds, lately);
+                    s.ready = now + rest;
+                    self.say(i, format_args!("its newest block was another before it had answered, {} times in a row: asked again in {} s", GOES_BY + 1, rest.as_secs()));
                 }
             }
             // (it proves only its newest blocks: it is to be asked sooner, but not so soon that it had none yet. Not even those, if there
@@ -1209,6 +1262,11 @@ impl Turns {
                 // (again: then it has them sooner than it once did)
                 s.olds += 1;
                 s.less = if nothing { Duration::ZERO } else if s.olds > 1 { s.less * 3 / 4 } else { s.less };
+                if self.by_root && (s.olds > 1 || nothing) {
+                    (s.old, s.good, s.ready) = (s.old + 1, 0, now + s.pace.min(Duration::from_millis(100)));
+                    self.newest(i);
+                    return false;
+                }
                 (s.old, s.good, s.most, s.lag) = (s.old + 1, 0, Some(q.age), between(s.less, q.age, s.olds));
                 // (and again: it is looked at which it has)
                 s.doubt |= s.olds % 3 == 0;
@@ -1476,6 +1534,8 @@ mod tests {
         split: Option<(Range<f64>, f64, f64)>,
         chance: Chance,
         has: (f64, f64),
+        /// It is being asked for its newest block, whichever that is: it proves that one's state, however old it is.
+        newest: bool,
     }
 
     impl std::fmt::Debug for Chance {
@@ -1485,7 +1545,7 @@ mod tests {
     }
 
     fn made(takes: f64) -> Made {
-        Made { takes, behind: 0.0, window: 60.0, slower: 0.0, proves: 0.0, refuses: BTreeMap::new(), bears: None, holds: 0.0, trouble: Vec::new(), half: Vec::new(), by_chance: false, turn: false, met: None, a_slot: 0.0, fails: 0.0, further: 0.0, odd: BTreeMap::new(), lost: BTreeMap::new(), slot: BTreeMap::new(), body: usize::MAX, split: None, chance: Chance(1), has: (f64::MAX, 0.0) }
+        Made { takes, behind: 0.0, window: 60.0, slower: 0.0, proves: 0.0, refuses: BTreeMap::new(), bears: None, holds: 0.0, trouble: Vec::new(), half: Vec::new(), by_chance: false, turn: false, met: None, a_slot: 0.0, fails: 0.0, further: 0.0, odd: BTreeMap::new(), lost: BTreeMap::new(), slot: BTreeMap::new(), body: usize::MAX, split: None, chance: Chance(1), has: (f64::MAX, 0.0), newest: false }
     }
 
     impl Made {
@@ -1530,11 +1590,16 @@ mod tests {
             }
         }
 
+        /// Up to when it has all that was heard, and proves it.
+        fn up_to(&self, t: f64) -> f64 {
+            self.trouble.iter().find(|x| x.0.contains(&t) && x.1 == Trouble::Stuck).map_or(t, |x| x.0.start) - self.behind - self.proves
+        }
+
         /// How it is with a block heard at `block`, for one who has all up to `last`.
         fn has(&self, t: f64, block: f64, last: f64) -> Has {
             match block {
                 b if b > last - self.proves => Has::Not,
-                b if t - b > self.window + self.proves || self.met.is_some_and(|x| x.1 == Trouble::Old) => Has::NoMore,
+                b if t - b > self.window + self.proves && !self.newest || self.met.is_some_and(|x| x.1 == Trouble::Old) => Has::NoMore,
                 _ => Has::It,
             }
         }
@@ -1631,6 +1696,11 @@ mod tests {
         lacked: f64,
     }
 
+    /// These seconds as the clock would have them.
+    fn ns(t: f64) -> u64 {
+        1_000_000_000_000 + (t * 1e9) as u64
+    }
+
     /// The follower, with nothing in it but whose turn it is.
     struct Follower {
         fars: Vec<Made>,
@@ -1681,6 +1751,11 @@ mod tests {
             (block as f64 + self.uneven * (block as f64 * 0.618034).fract()) * self.blocks
         }
 
+        fn rhythm(&self) -> Option<Rhythm> {
+            let newest = self.old(0.0);
+            Rhythm::of(&(newest.saturating_sub(119)..=newest).rev().map(|b| (b, ns(self.heard(b)))).collect::<Vec<_>>())
+        }
+
         /// The newest block heard so long ago.
         fn old(&self, age: f64) -> u64 {
             let t = self.now - age + 1e-9;
@@ -1719,6 +1794,7 @@ mod tests {
                 self.now += 0.005;
                 return;
             }
+            self.now += self.turns.beat(i, || self.rhythm(), ns(self.now)).as_secs_f64();
             let lag = self.turns.sides[i].lag.as_secs_f64();
             let ripe = first + lag;
             if ripe > self.now + 0.1 {
@@ -1763,8 +1839,15 @@ mod tests {
             let wait = self.turns.patience(turn, slots.values().sum(), at).as_secs_f64();
             let mut q = self.turns.asks(turn, Duration::from_secs_f64((self.now - self.heard(said)).max(0.0)), jobs.len(), &more, slots.clone(), beside, !self.wanted.is_empty(), at);
             let mut calls = 1 + jobs.len() + more.len();
-            let (t, block) = (self.now, self.heard(said));
+            let (t, mut block) = (self.now, self.heard(said));
+            // (or for whichever is its newest: none, if that is not new)
+            self.fars[i].newest = self.turns.sides[i].newest;
+            if self.fars[i].newest {
+                said = self.old(t - self.fars[i].up_to(t));
+                block = if said > self.block { self.heard(said) - 1e-6 } else { f64::INFINITY };
+            }
             let (mut got, mut took) = self.fars[i].answer(t, wait, block, &jobs, calls, &slots);
+            self.fars[i].newest = false;
             // (what fails is asked for twice more, if there is time for that; and if that is all there is, only where it is little)
             let mut long = took;
             for _ in 0..2 {
@@ -1779,6 +1862,7 @@ mod tests {
                 }
             }
             // (a view goes in rounds: what the first proofs show to be needed beside is asked for then)
+            let (first, mut rounds) = (got.is_ok(), 1);
             for _ in 0..3 {
                 let f = &mut self.fars[i];
                 if got.is_err() || self.owed || f.further == 0.0 || !f.chance.is(f.further) {
@@ -1786,10 +1870,14 @@ mod tests {
                 }
                 let k = 1 + f.chance.next() as usize % 4;
                 let (more, long) = f.answer(t + took, wait - took, block, &BTreeSet::new(), k, &BTreeMap::new());
-                (calls, took) = (calls + k, took + long);
+                (calls, took, rounds) = (calls + k, took + long, rounds + 1);
                 if let Err(m) = more {
                     (got, q.partly) = (Err(m), true);
                 }
+            }
+            if self.turns.sides[i].newest && first {
+                let (gone, rhythm) = (matches!(got, Err((Miss::TooOld, _))), self.rhythm().unwrap());
+                self.turns.sides[i].beat.met(&rhythm, said, ns(t), rounds, took * 1e3, gone);
             }
             self.now += took;
             let now = self.at(self.now);
@@ -1983,12 +2071,14 @@ mod tests {
         out
     }
 
-    #[test]
-    fn whatever_is_wrong_with_the_sides_views_come_while_one_is_well_and_the_list_is_held() {
-        let (many, first) = (std::env::var("SITUATIONS").map_or(1000, |n| n.parse().unwrap()), std::env::var("FROM").map_or(0, |n| n.parse().unwrap()));
+    /// So many of these situations, each `changed`: in how many of a thousand some promise was not kept, which share of the calls was
+    /// for nothing, and how many views there were.
+    fn situations(many: u64, changed: impl Fn(u64, &mut Follower)) -> (u64, f64, usize) {
+        let (many, first) = (std::env::var("SITUATIONS").map_or(many, |n| n.parse().unwrap()), std::env::var("FROM").map_or(0, |n| n.parse().unwrap()));
         let (mut bad, mut of, mut calls, mut ages) = (Vec::new(), 0, [0usize; 2], (0.0, 0usize));
         for seed in first..first + many {
             let (mut f, is) = by_chance(seed);
+            changed(seed, &mut f);
             f.run(LONG);
             let b = broken(&f);
             if !b.is_empty() {
@@ -2009,8 +2099,30 @@ mod tests {
         }
         let wasted = calls[0] as f64 / (calls[0] + calls[1]) as f64;
         println!("{of} of {many} situations; {:.1} % of the calls were for nothing; {} views, {:.3} s old in the mean\n{}", 100.0 * wasted, ages.1, ages.0 / ages.1 as f64, bad.join("\n\n"));
+        (of * 1000 / many, wasted, ages.1)
+    }
+
+    #[test]
+    fn whatever_is_wrong_with_the_sides_views_come_while_one_is_well_and_the_list_is_held() {
+        let (of, wasted, _) = situations(1000, |_, _| {});
         // (a promise may be missed by a little where several troubles come together: not in more than one of a hundred)
-        assert!(of * 100 <= many as usize && wasted < 0.2, "{of} of {many}, {:.1} % for nothing", 100.0 * wasted);
+        assert!(of <= 10 && wasted < 0.2, "{of} of 1000, {:.1} % for nothing", 100.0 * wasted);
+    }
+
+    /// The same where half of the sides prove no block but their newest: asked for whichever that is they give more views than asked
+    /// for one by its hash, and the promises are kept more often. (No less is for nothing: where the next block is there before the
+    /// first answer is, what a view needs in a second round is always asked for too late.)
+    #[test]
+    fn whatever_is_wrong_with_sides_that_prove_only_their_newest_block_views_come() {
+        let [hash, root] = [false, true].map(|by_root| {
+            situations(300, |seed, f| {
+                let (mut c, blocks) = (Chance(seed ^ 0x2e8), f.blocks);
+                f.turns.by_root = by_root;
+                f.fars.iter_mut().filter(|_| c.is(0.5)).for_each(|x| x.window = x.behind + blocks);
+            })
+        });
+        println!("asked for one by its hash: {hash:?}; for whichever is the newest: {root:?}");
+        assert!(root.0 <= 20 && root.0 < hash.0 && root.1 < 0.35 && root.2 > hash.2, "{hash:?}, {root:?}");
     }
 
     /// A view goes in rounds. One that bears the first of these and refuses the last is asked less often: it is not left alone.
@@ -2268,6 +2380,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Where a proof says by itself which block it is of, one that proves only its newest is asked for whichever that is: then no
+    /// moment has to be met, but where a view needs a second round. And for one by its hash again when it proves older ones.
+    #[test]
+    fn one_that_proves_only_its_newest_block_is_asked_for_whichever_that_is() {
+        let (mut of_newest, mut bad) = (0, Vec::new());
+        for behind in [0.0, 0.15, 0.6, 2.0] {
+            for (blocks, every) in [(0.2, 0.2), (0.2, 0.5), (0.2, 1.0), (1.0, 0.5), (2.0, 0.5), (12.0, 0.5)] {
+                for (takes, further, known) in [(0.05, 0.0, false), (0.05, 0.3, true), (0.15, 0.3, false), (0.15, 0.3, true), (0.3, 0.6, false), (0.3, 0.6, true)] {
+                    let mut f = Follower { uneven: 0.6, ..Follower::new(5, every, blocks, vec![Made { behind, window: behind + blocks, further, ..made(takes) }]) };
+                    // (it may be known from before that it is of this kind)
+                    (f.turns.by_root, f.turns.sides[0].newest) = (true, known);
+                    f.run(200.0);
+                    let ((n, _), gap, age) = (f.views(20.0, 200.0), f.gap(20.0, 200.0), f.came.iter().map(|v| v.age).sum::<f64>() / f.came.len() as f64);
+                    let vain = f.asked.iter().filter(|q| q.0 > 20.0 && !q.3.starts_with("view") && !q.3.starts_with("look")).count();
+                    let is = format!("{behind} s behind, blocks each {blocks} s, views each {every} s in {takes} s, {further} of them in two rounds: {n} views, {age:.2} s old, {vain} for nothing, {gap:.1} s without one");
+                    println!("{is}");
+                    // (where the next block is there before the first answer is, a second round is asked for too late each time)
+                    let late = if takes >= blocks { further } else { 0.0 };
+                    let each = (f64::max(blocks, every) + takes * (1.0 + 2.0 * further)) / (1.0 - late);
+                    of_newest += f.turns.sides[0].newest as u32;
+                    if !(f.with(5, 0.0) < 15.0 + 1.6 * blocks && n as f64 > 0.6 * 180.0 / each && vain as f64 <= (0.6 + 2.0 * late) * n as f64 + 20.0 && gap < 4.0 * each + 2.0 && age < behind + takes + 0.7 * blocks + 0.4) {
+                        bad.push(format!("{is}\n{}", f.told(40.0, 50.0)));
+                    }
+                    f.fars[0].window = 60.0;
+                    f.run(260.0);
+                    let after = f.gap(200.0, 260.0);
+                    if after > 4.0 * each + 2.0 {
+                        bad.push(format!("{is}; then it proves all: {after:.1} s without one\n{}", f.told(200.0, 215.0)));
+                    }
+                }
+            }
+        }
+        println!("{of_newest} of 144 are asked so at the end");
+        assert!(bad.is_empty() && of_newest > 72, "{of_newest}; {} not as they should be:\n{}", bad.len(), bad.join("\n"));
+        // one whose newest is always another before it has answered is left alone, and another is asked
+        let mut f = Follower::new(5, 0.5, 0.2, vec![Made { trouble: vec![(0.0..1e9, Trouble::Old)], ..made(0.05) }, made(0.4)]);
+        f.turns.by_root = true;
+        f.run(200.0);
+        let (n, vain) = (f.views(20.0, 200.0).0, f.asked.iter().filter(|q| q.0 > 20.0 && q.1 == 0 && !q.3.starts_with("look")).count());
+        assert!(n > 150 && vain < 60 && f.gap(20.0, 200.0) < 4.0, "{n} views, {vain} questions to the first, {:.1} s without one\n{}", f.gap(20.0, 200.0), f.told(20.0, 60.0));
     }
 
     #[test]

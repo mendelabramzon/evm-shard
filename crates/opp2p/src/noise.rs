@@ -1,4 +1,5 @@
 // From cochain at 815eec8 (crates/opp2p/src/noise.rs): evm-shard's own copy, so that it builds alone. Kept in step by hand.
+// Not in cochain's yet (2026-12-24): its random bytes come from a file that is opened once (`crate::random`).
 //! libp2p's secure channel: Noise, pattern XX (`Noise_XX_25519_ChaChaPoly_SHA256`), with libp2p's handshake payload --
 //! the node's identity key and its signature over the Noise static key (the `noise` spec of libp2p).
 //!
@@ -105,13 +106,6 @@ impl Symmetric {
     }
 }
 
-fn random32() -> [u8; 32] {
-    let mut b = [0u8; 32];
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("/dev/urandom");
-    b
-}
-
 /// A handshake in progress, either side.
 pub struct Handshake {
     sym: Symmetric,
@@ -136,7 +130,7 @@ impl Handshake {
     /// A handshake with a fresh static key (this side's Noise key lives as long as the connection; the libp2p identity
     /// is another key, signed over it in the payload).
     pub fn new() -> Handshake {
-        Handshake { sym: Symmetric::new(), s: StaticSecret::from(random32()), e: StaticSecret::from(random32()), re: None, rs: None }
+        Handshake { sym: Symmetric::new(), s: StaticSecret::from(crate::random()), e: StaticSecret::from(crate::random()), re: None, rs: None }
     }
 
     pub fn static_public(&self) -> [u8; 32] {

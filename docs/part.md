@@ -22,8 +22,8 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
 ## What it does, block by block
 
 1. **Hears** a block. Arbitrum and Robinhood: the sequencer's feed (a WebSocket; a signature on every message). Base, OP
-   Mainnet, Unichain, Ink, World Chain: the network's own gossip, as one of its peers (discv5, libp2p). A block that the
-   sequencer's key did not sign is not taken; nor one whose own time is a minute behind this machine's clock or 15
+   Mainnet, Unichain, Ink, World Chain: the network's own gossip, as one of its peers (discv5, libp2p): it calls others, and
+   others may call it (`--listen`, below). A block that the sequencer's key did not sign is not taken; nor one whose own time is a minute behind this machine's clock or 15
    seconds ahead of it, because an old block is as well signed as the newest and anybody can pass it on again. (So the
    clock has to be right. A message that came by way of Ethereum does not say when its block was made: it counts as made
    when the one before it was.) What a feed hands on after a break of more than a minute is no newest block either, but
@@ -143,6 +143,21 @@ does, even if there is no other: the log says so. One that proves only its newes
 left at 0) is asked between the moment it has a block and the moment it has the next, and what the door asks for that is not
 held comes with the next view. When a block has waited five seconds for a view, all are asked in turn, the quickest first.
 
+**The newest block as such.** On Base a block is the newest for 200 ms, so a question that names one often comes too late to
+a JSON-RPC that proves no other. On the OP Stack such a one is asked for its newest block, whichever that is: every proof, and
+the header last, in one batch at `latest`. A proof begins with the root it leads to, so it says itself which block it is of,
+and it is taken if the sequencer signed a block with that root. (If the JSON-RPC had the block before the gossip brought it,
+the word of it is waited for, a second at the most.) If a new block came in the middle of the answer, what was proved of the
+older one is asked for once more, by the newer one's hash. So is what the first proofs show to be needed beside, in every other
+view or so. That has to come while the block is the newest there still, so the first question is put when the JSON-RPC has just
+got a block: when that is, its answers tell (which block it had, and when that one was heard here). If it is too late all the
+same there is no view this time, and the next asks at once for all that this one was found to need.
+
+This is no switch. It is learned of each JSON-RPC: one is asked so once it has said twice in a row that it has a block's state
+no more, or was looked at and proved none of the last ones for that reason; and by a block's hash again, after some seconds,
+when that gave nothing six times in a row. `newest` in the status says of which it is so. (On Arbitrum's chains and with
+`--chain-id` nothing of this is done: there no signature names the state's root.)
+
 Behind one address may be several machines, and one of them late or ill. What one of them has not is asked for again where
 the others had the rest; after a failure the next question goes over a new connection, to another of the name's addresses if
 there is one; and one that has the blocks only every other time is asked for them later.
@@ -174,7 +189,7 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 
 | switch | |
 |---|---|
-| `--far URL` (several) | the JSON-RPCs asked for proofs. They must answer `eth_getProof` for a block named by its hash. None named: the chain's own public one, alone, which on Robinhood and Base bears the fewest calls of all that were tried (Base's 25 a second, Robinhood's at times under 10; with that one alone 81 views came in 150 s, 0.9 s old, the whole list after 50 s): name others. One that is another chain's ends the program, and so does the same one named twice |
+| `--far URL` (several) | the JSON-RPCs asked for proofs. They must answer `eth_getProof` for a block named by its hash (on the OP Stack for their newest one is enough). None named: the chain's own public one, alone, which on Robinhood and Base bears the fewest calls of all that were tried (Base's 25 a second, Robinhood's at times under 10; with that one alone 81 views came in 150 s, 0.9 s old, the whole list after 50 s): name others. One that is another chain's ends the program, and so does the same one named twice |
 | `--every MS` (500) | the shortest time between two views asked of one of them. The forecast asks up to 64 calls a second of each beside them (a busy list wants some 40 in all); one that said "less often" is asked nothing for it for 15 seconds, then half as many, and all of them again after some minutes (`--no-ahead`: none). 0 with a node of one's own and no public one beside it: the forecast may then ask 1,600 a second of each |
 | `--idle MS` (0) | wait this long for the next proof while no transaction heard may have reached what is held: far fewer questions for a quiet list. Only where transactions are heard and run: not with `--chain-id` or `--no-ahead` |
 | `--ethereum URL` | an Ethereum JSON-RPC: asked at the start and every five minutes whether the signing key is still the chain's. If not, nothing more is taken; no answer at the start ends the program (exit 2), later it changes nothing and is asked for again in a minute. Its word is taken: name one that proves what it says (`evm-shard run`, holding the contract named below) -- or add `--attested` |
@@ -186,8 +201,36 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--send-to URL` (several), `--warm N` (2) | where transactions go, instead of the chain's own sequencer; how many connections to each stand ready for them (0: none, one is made for each transaction; 8 at the most; only with `--rpc`): "Sending" |
 | `--feed URL`, `--want N` (8), `--lag MS` (500), `--ring-mb N` (16), `--seconds N` | another relay of the sequencer's feed; how many peers of a gossip to keep (1 to 32); how long after a block is heard a JSON-RPC is taken to have it before it was looked at; the ring's size; the time to run |
 
+| `--listen 0.0.0.0:PORT`, `--at IP` | the OP Stack's chains alone: others may call this node at that port (UDP and TCP), and the address they reach it at, if it is not to be found out: the next section |
+
 A switch that is none of these ends the program, and so does `--attested` without `--ethereum`: what somebody counts on is
 not passed over in silence.
+
+## Called by others (`--listen 0.0.0.0:PORT`)
+
+Most peers of an OP Stack chain have no place for a stranger who calls. But they call others themselves, whom they find by
+the discovery. On a machine with a port that the world can reach, `--listen` lets them: this node's record in the discovery
+then names the chain, the machine's address and the port (1024 or above; UDP for the discovery, TCP for the gossip), and one
+who calls and brings signed blocks is a session as good as one that was won. Without the switch no port is opened.
+
+* **The address** is what others see. Nodes of the discovery are pinged, and their answer says where the ping came from: three
+  must say it, and more than half of them the same. They are asked again every ten minutes. `--at IP` says it instead. (IPv4
+  alone. Where something translates between this machine and the world, the same port there has to lead here.)
+* **What a stranger can cost** is bounded, for it is he who chooses when and how often he comes. There are 16 callers at once,
+  two of one address, and 120 calls let in in a minute; the handshake may take ten seconds. He is left when he has brought no
+  block of the present for 20 seconds, at the fourth message that is not the sequencer's, and when he has sent 4 MB more than
+  three times what all blocks weighed since he came. A message of his has 2 MB at the most, packed and unpacked. After a call
+  that came to nothing his address rests for a minute, each time twice as long, to an hour. Of the discovery's packets 50 a
+  second are read of one address, and 2,000 of all.
+* **Who calls does not decide what is heard.** Three sessions are always of this node's own choosing (all, if fewer are
+  wanted), however many call. Nobody more is dialled once there are `--want` sessions and three of its own among them.
+* **What is given back**, with `--listen` and without. A peer that has this node in its mesh sends it every block whole, and
+  has few such places: this node asks for `--want` of them at the most, and owes something for them. So it passes on what it
+  has checked to be the sequencer's and of the present, and nothing else. A peer that asked for that (gossipsub's GRAFT) gets
+  each block at once; the others are told once a second which there are that they have not shown to have, and get those they
+  ask for. All together that is 1 MB a second at the most. (Nobody asks for it: by their sources neither op-node nor Base's
+  client counts what a peer delivers unless its owner switched that on. What they do count is a block told of and then not
+  given, and more than ten peers of one address.)
 
 ## The ring and the status
 
@@ -216,9 +259,14 @@ how often two of the JSON-RPCs named different blocks at one height, `feed.not_r
 what `--ethereum` last said of the key and how long ago; `far` each JSON-RPC (`names`: with `--chain-id`, the newest block
 it named; `late`: how often it did not have a block yet, `too_old`: how often no more its state, `slower` and `failed`: how
 often it said "less often" to the views, or nothing of use, `ahead_most`: how many calls a second the forecast may ask of it
-now: fewer than 64 where it was told "less often"), `aside` what was asked of them for the door and the forecast. `send` says
+now: fewer than 64 where it was told "less often"; `newest`: whether it is asked for whichever block is its newest, how often
+it was, and how often all of the answer was of one block), `aside` what was asked of them for the door and the forecast. `send` says
 of each address that transactions go to how many connections stand `ready`, how many were `made`, found to be `over` and `used`,
 and how long one may stand (`lasts_s`).
+`gossip`, on the OP Stack: the `sessions` whose peers bring blocks and how many of these are `callers`; where others reach this
+node (`at`; null: not known, or no `--listen`); how many calls were let in (`called`), how many `turned_away`, and how many of
+the callers `stayed` to bring a block; the bytes `received`; the ids `announced` by peers, how many of them were `known` already
+and how many `asked` for; and the blocks `given` to peers with their bytes (`given_bytes`).
 
 ## As a service
 

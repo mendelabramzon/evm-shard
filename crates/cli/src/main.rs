@@ -9,7 +9,7 @@
 //! evm-shard run --network 137 --contracts FILE [--trust HEIGHT:0xHASH] [--trust-file FILE] [--heimdall URL ..] [--named 2] ..
 //!     the same for Polygon PoS, by its own nodes and no ring: its blocks as they tell each other of them, each held to the
 //!     seal of the producer whose turn it is, and to what Heimdall's validators signed as final
-//! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH]
+//! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH] [--listen 0.0.0.0:PORT]
 //!     a node for chosen slots where no peer hands out state: the sequencer's signed blocks (feed or gossip), any JSON-RPC's proofs held
 //!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on
 //! evm-shard attest --heads RING [--network 1] [--trust 0xROOT | --trust-file FILE] [--status FILE]
@@ -71,7 +71,9 @@ mod args;
 mod attest;
 mod bals;
 mod beacon;
+mod beat;
 mod board;
+mod callers;
 mod calls;
 mod chain;
 mod chains;
