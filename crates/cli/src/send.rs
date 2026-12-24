@@ -1230,7 +1230,14 @@ mod tests {
         n.sessions(2);
         assert!(n.send(&mine(11)).is_ok());
         until(|| each(&n.tx(&mine(11)), "is") == ["taken", "taken"]);
-        assert_eq!((n.nodes[1].given(), n.nodes[2].given()), (vec![vec![mine(11)]], vec![vec![mine(9), mine(10), mine(11)]]));
+        // (taken: written to the session; the node reads it a moment later)
+        let mut got = (Vec::new(), Vec::new());
+        until(|| {
+            got.0.extend(n.nodes[1].given());
+            got.1.extend(n.nodes[2].given());
+            !got.0.is_empty() && !got.1.is_empty()
+        });
+        assert_eq!(got, (vec![vec![mine(11)]], vec![vec![mine(9), mine(10), mine(11)]]));
         // no more of one than a node's pool is sure to keep
         assert!((12..25).all(|i| n.send(&mine(i)).is_ok()));
         let e = n.send(&mine(25)).unwrap_err();
