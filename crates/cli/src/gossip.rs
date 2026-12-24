@@ -133,7 +133,7 @@ const FEW: usize = 3;
 /// How soon the same address is dialled again while nobody brings blocks.
 const HURRY: Duration = Duration::from_secs(30);
 /// A session that lasted longer than this was one.
-const KEPT: Duration = Duration::from_secs(120);
+pub const KEPT: Duration = Duration::from_secs(120);
 
 pub fn chain_of(id_or_name: &str) -> Option<Chain> {
     CHAINS.iter().find(|c| c.name == id_or_name || c.id.to_string() == id_or_name).cloned()
@@ -297,8 +297,8 @@ pub struct Told {
 pub struct Net {
     chain: Chain,
     heads: Arc<Heads>,
-    /// Sessions wanted: so many are won by dialling, and with so many at the most we are in the mesh, whose peers send every
-    /// block whole, each of them.
+    /// Sessions wanted: so many are won by dialling. In the mesh, whose peers send every block whole, each of them, we are with
+    /// callers only while there are fewer than that.
     want: usize,
     seen: Mutex<Seen>,
     nodes: Mutex<Nodes>,
@@ -557,9 +557,11 @@ impl Sink for Ear {
         self.net.heads.tally(|t| t.connects += 1);
     }
 
+    /// (With those of our own choosing we always are: callers could take all the places, and it would be they who say when a block
+    /// is heard.)
     fn mesh(&mut self) -> bool {
-        let want = self.net.want;
-        self.meshed = self.meshed || self.net.mesh.try_update(Relaxed, Relaxed, |n| (n < want).then_some(n + 1)).is_ok();
+        let most = if self.called { self.net.want } else { usize::MAX };
+        self.meshed = self.meshed || self.net.mesh.try_update(Relaxed, Relaxed, |n| (n < most).then_some(n + 1)).is_ok();
         self.meshed
     }
 
@@ -787,11 +789,7 @@ fn be_called(net: &Arc<Net>, l: TcpListener, key: secp256k1::SecretKey, topics: 
         let me = Me { tick: TICK, ..Me::op(&key, "listener", &topics, MAX_CALLED, NO_NEWS) };
         let (t, mut ear) = (Instant::now(), Ear::new(&net, true));
         let end = peer::serve(s, &me, None, &mut ear, &mut |k| place.is(k));
-        place.call = match end {
-            _ if ear.brings && t.elapsed() > KEPT => Call::Held,
-            End::Idle if net.quiet() => Call::Blameless,
-            _ => Call::Nothing,
-        };
+        place.call = Call::of(&end, t.elapsed(), ear.brings, net.quiet());
         net.ended(format!("called: {end:?}"));
     })
 }
@@ -1142,6 +1140,15 @@ mod tests {
             net.enough()
         };
         assert_eq!([is(16, 0), is(16, 2), is(16, 3), is(8, 8), is(7, 7), is(7, 3)], [false, false, true, true, false, false]);
+        // where the blocks come from at once, too: callers have taken all the places there, and one we won is there all the same
+        let net = Net::new(chain_of("base").unwrap(), 2, Arc::default());
+        let mut callers: Vec<Ear> = (0..3).map(|_| Ear::new(&net, true)).collect();
+        let mut own = Ear::new(&net, false);
+        assert_eq!((callers.iter_mut().map(|e| e.grafted(b"")).collect::<Vec<_>>(), own.mesh()), (vec![true, true, false], true));
+        drop(callers.remove(0));
+        assert!(!callers[1].grafted(b""), "two are there still");
+        drop(own);
+        assert!(callers[1].grafted(b"") && net.mesh.load(Relaxed) == 2);
     }
 
     /// What is given is bounded over all peers, a second's worth and another at once; but what was promised is given.

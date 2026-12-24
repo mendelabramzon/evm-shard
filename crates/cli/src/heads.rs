@@ -475,17 +475,19 @@ impl Heads {
         Rhythm::of(&last)
     }
 
-    /// The newest block above `above` after which the state's root is one of these, where the blocks' maker signs it. While one of
-    /// them is no block's that was heard, that is waited for until `until`: whoever proves the newest state may have the block
-    /// before the word of it comes here.
-    pub fn of_roots(&self, roots: &[[u8; 32]], above: u64, until: Instant) -> Option<Said> {
+    /// The newest block above `above` after which the state's root is one of these, where the blocks' maker signs it; and whether one
+    /// of them is no block's that was heard. That is waited for until `until`: whoever proves the newest state may have the block
+    /// before the word of it comes here. But no longer than until the last block that it may be (`upto`) is heard, or a later one:
+    /// then nobody told of it.
+    pub fn of_roots(&self, roots: &[[u8; 32]], above: u64, upto: Option<u64>, until: Instant) -> (Option<Said>, bool) {
         let mut g = self.inner.lock().unwrap();
         loop {
             let of = |root: &[u8; 32]| g.recent.iter().rev().find(|b| b.state_root.as_ref() == Some(root));
             let known: Vec<&Said> = roots.iter().filter_map(of).collect();
-            let left = until.saturating_duration_since(Instant::now());
-            if known.len() == roots.len() || left.is_zero() {
-                return known.into_iter().max_by_key(|b| b.number).filter(|b| b.number > above).cloned();
+            let (all, left) = (known.len() == roots.len(), until.saturating_duration_since(Instant::now()));
+            let passed = g.recent.back().is_some_and(|b| upto.is_some_and(|n| b.number >= n));
+            if all || passed || left.is_zero() {
+                return (known.into_iter().max_by_key(|b| b.number).filter(|b| b.number > above).cloned(), !all);
             }
             g = self.news.wait_timeout(g, left).unwrap().0;
         }
@@ -575,18 +577,26 @@ mod tests {
         let h = std::sync::Arc::new(Heads::default());
         let at = |number: u64| Said { state_root: Some([number as u8; 32]), ..said(number, number as u8, 0) };
         (h.say(at(100)), h.say(at(101)));
-        let of = |roots: &[u8], above: u64, ms: u64| h.of_roots(&roots.iter().map(|r| [*r; 32]).collect::<Vec<_>>(), above, Instant::now() + Duration::from_millis(ms)).map(|b| b.number);
-        assert_eq!([of(&[100], 99, 0), of(&[101, 100], 99, 0), of(&[101], 101, 0), of(&[7], 99, 0)], [Some(100), Some(101), None, None]);
+        let upto = |roots: &[u8], above: u64, upto: Option<u64>, ms: u64| {
+            let (said, not) = h.of_roots(&roots.iter().map(|r| [*r; 32]).collect::<Vec<_>>(), above, upto, Instant::now() + Duration::from_millis(ms));
+            (said.map(|b| b.number), not)
+        };
+        let of = |roots: &[u8], above: u64, ms: u64| upto(roots, above, None, ms);
+        assert_eq!([of(&[100], 99, 0), of(&[101, 100], 99, 0), of(&[101], 101, 0), of(&[7], 99, 0)], [(Some(100), false), (Some(101), false), (None, false), (None, true)]);
         let (later, b) = (h.clone(), at(102));
         let word = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             later.say(b);
         });
-        assert_eq!(of(&[101, 102], 99, 5000), Some(102));
+        assert_eq!(upto(&[101, 102], 99, Some(102), 5000), (Some(102), false));
         word.join().unwrap();
         let t = Instant::now();
-        assert_eq!(of(&[7, 102], 99, 60), Some(102));
+        assert_eq!(of(&[7, 102], 99, 60), (Some(102), true));
         assert!((Duration::from_millis(60)..Duration::from_secs(3)).contains(&t.elapsed()));
+        // (nobody told of it, and a later one is here, or the last that it may be: so its word does not come any more)
+        let t = Instant::now();
+        assert_eq!([upto(&[7], 99, Some(101), 5000), upto(&[7], 99, Some(102), 5000), upto(&[7, 102], 102, Some(102), 5000)], [(None, true); 3]);
+        assert!(t.elapsed() < Duration::from_secs(3));
     }
 
     /// What a peer or a relay passes on again, or late, is no turn of the chain.

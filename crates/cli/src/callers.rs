@@ -9,8 +9,10 @@
 //! whose call came to nothing rests, each time longer. What he may cost from then on is bounded by what he brings: see `Ear` in
 //! [`crate::gossip`].
 
+use crate::gossip::KEPT;
 use secp256k1::PublicKey;
 use shard_opp2p::discv5::Node;
+use shard_opp2p::peer::End;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -24,8 +26,11 @@ const A_MINUTE: u32 = 120;
 const REST: Duration = Duration::from_secs(60);
 const REMEMBERED: Duration = Duration::from_secs(3600);
 const ADDRESSES: usize = 1024;
-/// The same where nobody brings blocks: that this one brought none is no fault of his.
+/// The same where that is no fault of his.
 const BLAMELESS: Duration = Duration::from_secs(10);
+/// Who hangs up so soon after he called has no place himself. (Base's client calls whomever the discovery finds it, and counts its
+/// sessions only when one more stands. Of the calls of such a one some later one finds a place there: so he is not kept waiting.)
+const FULL: Duration = Duration::from_secs(5);
 
 /// Who may come in.
 pub struct Door {
@@ -41,8 +46,20 @@ pub enum Call {
     /// He brought blocks, for a while.
     Held,
     Nothing,
-    /// He brought nothing while nobody did.
+    /// He brought nothing, and that is no fault of his: nobody did, or he had no place himself.
     Blameless,
+}
+
+impl Call {
+    /// One that ended so after so long; `brought`: blocks of the present; `quiet`: nobody brings any now.
+    pub fn of(end: &End, lasted: Duration, brought: bool, quiet: bool) -> Call {
+        match end {
+            _ if brought && lasted > KEPT => Call::Held,
+            End::GoAway if lasted < FULL => Call::Blameless,
+            End::Idle if quiet => Call::Blameless,
+            _ => Call::Nothing,
+        }
+    }
 }
 
 impl Door {
@@ -157,6 +174,17 @@ mod tests {
         assert!(!d.lets_in(ip(1), true, s(at + 189)) && d.lets_in(ip(1), true, s(at + 190 + 3600)));
         d.gone(ip(1), Call::Nothing, s(at + 4000));
         assert!(d.lets_in(ip(1), true, s(at + 4060)));
+    }
+
+    /// Who has no place himself says so by hanging up at once, and may call again soon; who stays and brings nothing, or speaks
+    /// something else, may not.
+    #[test]
+    fn what_a_call_came_to_is_told_by_how_it_ended() {
+        let of = |end: End, ms: u64, brought: bool, quiet: bool| Call::of(&end, Duration::from_millis(ms), brought, quiet);
+        let long = KEPT.as_millis() as u64 + 1000;
+        assert_eq!([of(End::GoAway, 200, false, false), of(End::GoAway, 20_000, false, false), of(End::GoAway, long, true, false)], [Call::Blameless, Call::Nothing, Call::Held]);
+        assert_eq!([of(End::Idle, 20_000, false, true), of(End::Idle, 20_000, false, false), of(End::Idle, long, true, false)], [Call::Blameless, Call::Nothing, Call::Held]);
+        assert_eq!([of(End::Io("not a multistream line".into()), 10, false, true), of(End::Silent, 10_000, false, true)], [Call::Nothing; 2]);
     }
 
     #[test]

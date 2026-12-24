@@ -109,8 +109,9 @@ pub struct Far {
     pub latest: (u64, u64),
 }
 
-/// Which block has one of these roots after it, the newest of them, if one is that is wanted: that may take until then.
-pub type Which<'a> = &'a dyn Fn(&[[u8; 32]], Instant) -> Option<Said>;
+/// Which block has one of these roots after it, the newest of them, if one is that is wanted: that may take until then. (With the
+/// number of the far side's newest block, if it said it. Nothing is held to that: it tells only how long a word may be to come.)
+pub type Which<'a> = &'a dyn Fn(&[[u8; 32]], Option<u64>, Instant) -> Option<Said>;
 
 /// What was proved of its newest block: which that is; its header, if that came with it; what of each contract, or why not, or
 /// nothing where that was proved of another block; and the codes that were asked for.
@@ -655,6 +656,10 @@ impl Far {
         calls.push(("eth_getBlockByNumber", format!("{latest},false")));
         let mut got = self.ask(&calls, wait)?;
         let (head, codes) = (got.pop().unwrap(), got.split_off(whose.len()));
+        // (one that said "less often" to some of it is not asked for that again at once)
+        if got.contains(&Err(Miss::Slower)) {
+            return Err(Miss::Slower);
+        }
         // (what is refused for many slots at once may be given for fewer)
         if let Some(most) = whose.iter().zip(&got).filter(|((_, some), r)| some.len() > FEW && matches!(r, Err(Miss::Refused(_)))).map(|x| x.0 .1.len()).max() {
             (self.slots, self.batch, self.fewer) = (most.div_ceil(2), batch, Instant::now());
@@ -671,7 +676,8 @@ impl Far {
         }
         self.latest = (self.latest.0 + 1, self.latest.1 + (roots.len() == 1) as u64);
         // (none that is wanted: its newest is one that was had already, or none that anybody signed)
-        let said = which(&roots, until).ok_or(Miss::NoBlock)?;
+        let number = head.as_ref().ok().and_then(|text| Val::parse(text.as_bytes())?.0.get("number")?.hex_u64());
+        let said = which(&roots, number, until).ok_or(Miss::NoBlock)?;
         let root = said.state_root.ok_or(Miss::NoBlock)?;
         let mut out: Vec<Option<Result<Proved, Miss>>> = asks.iter().map(|_| Some(Ok(Proved { account: Account::default(), nodes: Nodes::default() }))).collect();
         for ((i, some), (of, text)) in whose.into_iter().zip(of.into_iter().zip(got)) {
@@ -1294,8 +1300,12 @@ mod tests {
         let mut ask = |heard: u64, after: Option<usize>| {
             w.contracts.get_mut(&[1; 20]).unwrap().0.nonce += 1;
             chain.lock().unwrap().next = after.map(|n| (n, w.clone())).into_iter().collect();
-            let which = |roots: &[[u8; 32]], _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| b.number <= heard && roots.contains(&b.state_root.unwrap()));
-            let got = far.newest(&asks, &[[1; 20], [2; 20]], T, &which);
+            // (it is told which is the newest by its header, which is asked for last)
+            let newest = 100 + chain.lock().unwrap().blocks.len() as u64 - (after.is_none() as u64);
+            let got = far.newest(&asks, &[[1; 20], [2; 20]], T, &|roots, upto, _| {
+                assert_eq!(upto, Some(newest));
+                chain.lock().unwrap().said().into_iter().rev().find(|b| b.number <= heard && roots.contains(&b.state_root.unwrap()))
+            });
             let nonces = |n: &Newest| n.got.iter().map(|p| p.as_ref().map(|p| p.as_ref().unwrap().account.nonce)).collect::<Vec<_>>();
             (got.map(|n| (n.said.number, n.head.as_ref().map(|h| h.block.number), nonces(&n), n.codes.iter().filter(|c| c.is_ok()).count())), far.latest)
         };
@@ -1312,13 +1322,16 @@ mod tests {
         assert_eq!(far.prove(&before, None, &asks, &[], T).err(), Some(Miss::TooOld));
         // one contract of which the state is gone each time is lost; and where it is so of all, that is said of the node
         chain.lock().unwrap().lost = Some([2; 20]);
-        let which = |roots: &[[u8; 32]], _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| roots.contains(&b.state_root.unwrap()));
+        let which = |roots: &[[u8; 32]], _: Option<u64>, _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| roots.contains(&b.state_root.unwrap()));
         let mut lost = |asks: &[Ask]| far.newest(asks, &[], T, &which).map(|n| n.got.into_iter().map(|p| p.map(|p| p.map(|p| p.account.nonce))).collect::<Vec<_>>());
         for _ in 0..2 {
             assert_eq!(lost(&asks).unwrap(), [Some(Ok(5)), None, Some(Ok(3))]);
         }
         assert!(matches!(&lost(&asks).unwrap()[..], [Some(Ok(5)), Some(Err(Miss::Refused(_))), Some(Ok(3))]));
         assert_eq!(lost(&asks[1..2]).err(), Some(Miss::TooOld));
+        // one that says "less often" to a part of it has said it to all
+        chain.lock().unwrap().twist = Some(|text| text.replace("missing trie node 5c1f (path )", "rate limit exceeded"));
+        assert_eq!(lost(&asks).err(), Some(Miss::Slower));
     }
 
     /// Many slots of one contract are asked for in as few calls as it takes, and in as few as it took the last time.

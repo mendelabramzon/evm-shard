@@ -23,10 +23,11 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
 
 1. **Hears** a block. Arbitrum and Robinhood: the sequencer's feed (a WebSocket; a signature on every message). Base, OP
    Mainnet, Unichain, Ink, World Chain: the network's own gossip, as one of its peers (discv5, libp2p): it calls others, and
-   others may call it (`--listen`, below). A block that the sequencer's key did not sign is not taken; nor one whose own time is a minute behind this machine's clock or 15
-   seconds ahead of it, because an old block is as well signed as the newest and anybody can pass it on again. (So the
-   clock has to be right. A message that came by way of Ethereum does not say when its block was made: it counts as made
-   when the one before it was.) What a feed hands on after a break of more than a minute is no newest block either, but
+   others may call it (`--listen`, below). A block that the sequencer's key did not sign is not taken; nor one whose own
+   time is a minute behind this machine's clock or 15 seconds ahead of it, because an old block is as well signed as the
+   newest and anybody can pass it on again. (So the clock has to be right. A message that came by way of Ethereum does not
+   say when its block was made: it counts as made when the one before it was.) What a feed hands on after a break of more
+   than a minute is no newest block either, but
    its transactions are in the chain, and `shard_tx` tells where. Arbitrum and Robinhood are heard from two feeds at once
    (`--feed URL`, several times, for others): the second is some half a second behind the first, and takes its place where that
    breaks off. What neither said within two seconds is fetched from the feed's archive (`--archive URL`, or `none`). That has
@@ -147,15 +148,17 @@ held comes with the next view. When a block has waited five seconds for a view, 
 a JSON-RPC that proves no other. On the OP Stack such a one is asked for its newest block, whichever that is: every proof, and
 the header last, in one batch at `latest`. A proof begins with the root it leads to, so it says itself which block it is of,
 and it is taken if the sequencer signed a block with that root. (If the JSON-RPC had the block before the gossip brought it,
-the word of it is waited for, a second at the most.) If a new block came in the middle of the answer, what was proved of the
-older one is asked for once more, by the newer one's hash. So is what the first proofs show to be needed beside, in every other
+the word of it is waited for, a second at the most. While no block is heard it is asked for nothing: what it proved could be
+held to nothing.) If a new block came in the middle of the answer, what was proved of the older one is asked for once more, by
+the newer one's hash. So is what the first proofs show to be needed beside, in every other
 view or so. That has to come while the block is the newest there still, so the first question is put when the JSON-RPC has just
 got a block: when that is, its answers tell (which block it had, and when that one was heard here). If it is too late all the
 same there is no view this time, and the next asks at once for all that this one was found to need.
 
 This is no switch. It is learned of each JSON-RPC: one is asked so once it has said twice in a row that it has a block's state
-no more, or was looked at and proved none of the last ones for that reason; and by a block's hash again, after some seconds,
-when that gave nothing six times in a row. `newest` in the status says of which it is so. (On Arbitrum's chains and with
+no more (or once, of a block as young as those it had not yet), or was looked at and proved none of the last ones for that
+reason; and by a block's hash again, after some seconds, when that gave nothing six times in a row, or as soon as it is seen to
+prove older blocks too. `newest` in the status says of which it is so. (On Arbitrum's chains and with
 `--chain-id` nothing of this is done: there no signature names the state's root.)
 
 Behind one address may be several machines, and one of them late or ill. What one of them has not is asked for again where
@@ -222,14 +225,15 @@ who calls and brings signed blocks is a session as good as one that was won. Wit
   that came to nothing his address rests for a minute, each time twice as long, to an hour. Of the discovery's packets 50 a
   second are read of one address, and 2,000 of all.
 * **Who calls does not decide what is heard.** Three sessions are always of this node's own choosing (all, if fewer are
-  wanted), however many call. Nobody more is dialled once there are `--want` sessions and three of its own among them.
-* **What is given back**, with `--listen` and without. A peer that has this node in its mesh sends it every block whole, and
-  has few such places: this node asks for `--want` of them at the most, and owes something for them. So it passes on what it
-  has checked to be the sequencer's and of the present, and nothing else. A peer that asked for that (gossipsub's GRAFT) gets
-  each block at once; the others are told once a second which there are that they have not shown to have, and get those they
-  ask for. All together that is 1 MB a second at the most. (Nobody asks for it: by their sources neither op-node nor Base's
-  client counts what a peer delivers unless its owner switched that on. What they do count is a block told of and then not
-  given, and more than ten peers of one address.)
+  wanted), however many call. Nobody more is dialled once there are `--want` sessions and three of its own among them. A
+  peer that has this node in its mesh sends it every block whole and at once: with callers it is in the mesh only while there
+  are fewer than `--want` such peers, with those of its own choosing always.
+* **What is given back**, with `--listen` and without. Of such places a peer has few, and something is owed for one. So this
+  node passes on what it has checked to be the sequencer's and of the present, and nothing else. A peer that asked for that
+  (gossipsub's GRAFT) gets each block at once; the others are told once a second which there are that they have not shown to
+  have, and get those they ask for. All together that is 1 MB a second at the most. (Nobody insists on it: by their sources
+  neither op-node nor Base's client counts what a peer delivers unless its owner switched that on. What they do count is a
+  block told of and then not given, and more than ten peers of one address.)
 
 ## The ring and the status
 
@@ -565,8 +569,16 @@ could enter a block has been sent: that needs its owner's word.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
   fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
-  114 s; and in the first minutes the last session may be lost again (27 and 81 s without a block were seen). After ten
-  minutes four or five were open, and none was lost. `--want` says how many sessions are sought.
+  114 s; and in the first minutes the last session may be lost again (27 to 81 s without a block were seen). After ten
+  minutes four or five were open, and none was lost. `--want` says how many sessions are sought, and `--listen` lets others
+  call beside that: above it is told what came of it.
+* **Of `--listen`**: IPv4 alone. The node has a new key at every start, so to the network it is a new node each time, and those
+  who have its old record call in vain for a while. Whoever calls 120 times a minute from many addresses keeps other callers
+  out for as long as he does (the sessions there are, and those this node wins itself, are not touched). The address is what
+  most of the nodes asked say: a wrong one brings no calls, and nothing worse.
+* **A JSON-RPC that is asked for its newest block has to answer sooner than the next one comes.** If its answer to six calls takes
+  three blocks, or the machines behind its address are at different ones, few answers are of one block (bloXroute's on Base:
+  above).
 * **Tips and forecasts miss what does not show**: a transaction that names neither a pool nor its tokens, and goes through a contract
   not met before, is counted among all and not among the pool's.
 * What was missed for longer than the archive keeps it (some minutes) stays missed: the views go on from the next block heard,

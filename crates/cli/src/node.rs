@@ -1598,12 +1598,16 @@ impl Follower {
                 return false;
             }
         }
-        // (one that is asked for its newest block: when it has just got it)
-        std::thread::sleep(self.turns.beat(i, || self.node.heads.rhythm(), shard_base::now_ns()));
         let ripe = |above| self.node.heads.pick(above, self.turns.sides[i].lag, Instant::now() + Duration::from_millis(100));
         let age = |b: &Said| Duration::from_nanos(shard_base::now_ns().saturating_sub(b.heard));
         // (the newest that it may have; or the next one, where it proves none as old as that any more)
         let Some(said) = ripe(above).and_then(|b| if self.turns.fresh(i, age(&b)) { Some(b) } else { ripe(b.number) }) else { return false };
+        // (one that is asked for its newest block: when it has just got it, and while blocks are heard)
+        let Some(moment) = self.turns.beat(i, || self.node.heads.rhythm(), shard_base::now_ns(), Instant::now()) else {
+            std::thread::sleep(Duration::from_millis(5));
+            return false;
+        };
+        std::thread::sleep(moment);
         let mut more = self.more(i, view.as_deref());
         let (drop, beside) = self.less(i, view.as_deref(), &more);
         more.retain(|a, _| !drop.contains(a));
@@ -1627,19 +1631,20 @@ impl Follower {
         let may = |a: &Address, lost: usize| turns.may(&q, a, lost, Instant::now());
         let mut left = Left { may: &may, out: BTreeMap::new(), rounds: 0 };
         let far = self.fars[i].as_mut().expect("nobody is asked for a view while it is looked at");
-        // (which block that was, and for how many ms the word of it was waited for)
-        let (asked, found) = (shard_base::now_ns(), Cell::new(None));
-        let which = |roots: &[Word], until: Instant| {
+        // (which block that was, and for how many ms the word of it was waited for; or whether that did not come)
+        let (asked, found, unheard) = (shard_base::now_ns(), Cell::new(None), Cell::new(false));
+        let which = |roots: &[Word], upto: Option<u64>, until: Instant| {
             let t = Instant::now();
-            let said = self.node.heads.of_roots(roots, above, until.min(t + HEARD));
+            let (said, not) = self.node.heads.of_roots(roots, above, upto, until.min(t + HEARD));
             found.set(said.as_ref().map(|b| (b.number, t.elapsed().as_secs_f64() * 1e3)));
+            unheard.set(not && said.is_none());
             said
         };
         let of = if newest { Of::Newest(&which) } else { Of::Block(&said) };
         let got = bring(far, thinner.as_ref().or(view.as_deref()), of, &more, &drop, told.as_deref(), wait, &mut left);
         let but = std::mem::take(&mut far.but);
         let (out, rounds, took, now) = (left.out, left.rounds, t.elapsed().as_secs_f64() * 1e3, Instant::now());
-        q.partly = rounds > 1;
+        (q.partly, q.unheard) = (rounds > 1, unheard.get());
         if let (Some((number, waited)), Some(rhythm)) = (found.get(), self.node.heads.rhythm()) {
             self.turns.sides[i].beat.met(&rhythm, number, asked, rounds, took - waited, matches!(got, Err(Miss::TooOld)));
         }
@@ -1820,7 +1825,7 @@ impl Follower {
             let ([bodies, calls, slower, received, latest, one], addr) = (self.fars[i].as_ref().map_or(self.counted[i], counted), &self.node.fars[i]);
             let m = self.node.manners(addr);
             let named = m.named.map_or(String::new(), |n| format!("\"names\":{n},"));
-            let newest = if s.newest || latest > 0 { format!("\"newest\":{{\"is\":{},\"asked\":{latest},\"of_one\":{one}}},", s.newest) } else { String::new() };
+            let newest = if s.newest || latest > 0 { format!("\"newest\":{{\"is\":{},\"asked\":{latest},\"of_one\":{one},\"unheard\":{}}},", s.newest, s.unheard) } else { String::new() };
             format!("{{\"url\":{},{named}\"views\":{},\"late\":{},\"too_old\":{},\"slower\":{slower},\"failed\":{},\"lied\":{},{newest}\"lag_ms\":{},\"took_ms\":{:.0},\"bodies\":{bodies},\"calls\":{calls},\"received\":{received},\"ahead_most\":{:.0}}}", text(&crate::web::shown(addr)), s.views, s.late, s.old, s.failed, s.lied, s.lag.as_millis(), s.took, m.purse.rate)
         };
         let sides: Vec<String> = self.turns.sides.iter().enumerate().map(side).collect();
@@ -3366,7 +3371,8 @@ mod tests {
     }
 
     /// The same where the blocks' maker signs the state after each, and they come so fast that a question that names one is too late:
-    /// such a one is asked for whichever is its newest, though the word of that one comes here only when it is not that any more.
+    /// such a one is asked for whichever is its newest, though the word of that one comes here only when it is not that any more. And
+    /// while no word of any block comes it is asked for nothing.
     #[test]
     fn where_the_state_is_signed_such_a_side_is_asked_for_whichever_block_is_its_newest() {
         let (chain, mut w, heads) = (Arc::new(Mutex::new(Chain { newest_only: true, ..Chain::default() })), world(), Arc::new(Heads::default()));
@@ -3374,7 +3380,8 @@ mod tests {
         node.wanted.lock().unwrap().insert([1; 20], [n(7)].into());
         let mut f = follower(node.clone(), vec![[1; 20]]);
         f.turns.by_root = true;
-        let (over, began) = (AtomicBool::new(false), Instant::now());
+        let (over, silent, began) = (AtomicBool::new(false), AtomicBool::new(false), Instant::now());
+        let asked = |f: &Follower| f.fars[0].as_ref().map_or(f.counted[0], counted)[4];
         std::thread::scope(|s| {
             s.spawn(|| {
                 // (a block each 60 ms, and the word of it 80 ms after it)
@@ -3388,7 +3395,10 @@ mod tests {
                     for _ in 0..6 {
                         std::thread::sleep(Duration::from_millis(10));
                         while words.front().is_some_and(|x| x.0.elapsed() > Duration::from_millis(80)) {
-                            heads.say(Said { heard: shard_base::now_ns(), ..words.pop_front().unwrap().1 });
+                            let word = words.pop_front().unwrap().1;
+                            if !silent.load(Relaxed) {
+                                heads.say(Said { heard: shard_base::now_ns(), ..word });
+                            }
                         }
                     }
                     if over.load(Relaxed) || began.elapsed() > Duration::from_secs(20) {
@@ -3399,10 +3409,22 @@ mod tests {
             while f.told.views < 12 && began.elapsed() < Duration::from_secs(20) {
                 f.step();
             }
+            silent.store(true, Relaxed);
+            let (before, t) = (asked(&f), Instant::now());
+            while t.elapsed() < Duration::from_secs(4) {
+                f.step();
+            }
+            let more = asked(&f) - before;
+            silent.store(false, Relaxed);
+            while f.told.views < 24 && began.elapsed() < Duration::from_secs(20) {
+                f.step();
+            }
             over.store(true, Relaxed);
+            // (the last that were heard, and one or two while the next was thought to be late)
+            assert!(more <= 8 && f.told.views == 24, "{more} times in four seconds of silence: {}", f.say());
         });
         let (v, s, said) = (node.newest().expect("a view"), &f.turns.sides[0], f.say());
-        assert_eq!((v.slot(&[1; 20], &n(7)), f.told.views), (Some(n(v.number() + 7)), 12), "{said}");
+        assert_eq!(v.slot(&[1; 20], &n(7)), Some(n(v.number() + 7)), "{said}");
         assert!(s.newest && s.old >= 2 && s.failed == 0 && said.contains("\"newest\":{\"is\":true,\"asked\":"), "{said}");
     }
 
