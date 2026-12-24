@@ -92,6 +92,54 @@ const CULL_TIMES: f64 = 3.0;
 const CULL_FLOOR: f64 = 150.0;
 const CULL_EVERY: Duration = Duration::from_secs(60);
 const CULL_YOUNG: Duration = Duration::from_secs(120);
+/// Where all are far, the slowest is let go for another this long after the last, and twice as long each time it did not
+/// help, up to this: on a small network there may be no near node that has room.
+const FAR_FIRST: Duration = Duration::from_secs(120);
+const FAR_LAST: Duration = Duration::from_secs(3600);
+
+/// Why a session is let go for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slow {
+    /// It is far slower than the fastest.
+    Beside,
+    /// Even the fastest is far, and this is the slowest. The nodes near by are few and mostly full, so the first that let a
+    /// stranger in are far ones, and these have a block's state seconds after the near ones (2026-12-24: 4.8 s a block for ten
+    /// minutes, by three nodes 270 to 750 ms away; 60 ms by one that was 15 ms away).
+    Far,
+}
+
+/// Which of these sessions (round trip in ms, age) is let go now, if one is, and why.
+fn too_slow(of: &[(f64, Duration)]) -> Option<(usize, Slow)> {
+    let fastest = of.iter().map(|x| x.0).fold(f64::MAX, f64::min);
+    let (i, slow) = of.iter().enumerate().filter(|(_, x)| x.1 >= CULL_YOUNG).max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
+    match slow.0 {
+        _ if of.len() < 2 => None,
+        ms if ms > (CULL_TIMES * fastest).max(CULL_FLOOR) => Some((i, Slow::Beside)),
+        _ if fastest > CULL_FLOOR => Some((i, Slow::Far)),
+        _ => None,
+    }
+}
+
+/// When the next session is let go because all are far.
+struct Patience {
+    since: Instant,
+    wait: Duration,
+}
+
+impl Patience {
+    fn new(now: Instant) -> Patience {
+        Patience { since: now, wait: FAR_FIRST }
+    }
+
+    /// Whether the time has come, at `now`; if so the next is twice as far off.
+    fn spent(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.since) < self.wait {
+            return false;
+        }
+        (self.since, self.wait) = (now, (self.wait * 2).min(FAR_LAST));
+        true
+    }
+}
 /// A round trip not yet measured is taken for this (ms): a new session is tried now and then, not first.
 const UNKNOWN_RTT: f64 = 400.0;
 /// Every this many races, every session is asked (a new one is measured, a far one may have come nearer).
@@ -178,6 +226,7 @@ impl<S: Session> Crew<S> {
             .name("crew".into())
             .spawn(move || {
                 let mut culled_at = Instant::now();
+                let mut far = Patience::new(culled_at);
                 while !keeper.stop.load(Relaxed) {
                     keeper.members.lock().unwrap().retain(|m| m.alive.load(Relaxed));
                     if keeper.live() < want.max(1) {
@@ -190,11 +239,14 @@ impl<S: Session> Crew<S> {
                     if culled_at.elapsed() >= CULL_EVERY {
                         culled_at = Instant::now();
                         let m = keeper.members.lock().unwrap();
-                        let measured: Vec<&Member<S>> = m.iter().filter(|x| x.alive.load(Relaxed) && x.rtt.is_some()).collect();
-                        let fastest = measured.iter().filter_map(|x| x.rtt).fold(f64::MAX, f64::min);
-                        if let Some(slow) = measured.iter().filter(|x| x.since.elapsed() >= CULL_YOUNG).max_by(|a, b| a.rtt.partial_cmp(&b.rtt).unwrap()) {
-                            if measured.len() >= 2 && slow.rtt.unwrap() > (CULL_TIMES * fastest).max(CULL_FLOOR) {
-                                slow.retire.store(true, Relaxed);
+                        let measured: Vec<(&Member<S>, f64)> = m.iter().filter(|x| x.alive.load(Relaxed) && !x.retire.load(Relaxed)).filter_map(|x| x.rtt.map(|r| (x, r))).collect();
+                        if measured.iter().any(|x| x.1 <= CULL_FLOOR) {
+                            far = Patience::new(culled_at);
+                        }
+                        let of: Vec<(f64, Duration)> = measured.iter().map(|(x, r)| (*r, x.since.elapsed())).collect();
+                        if let Some((i, why)) = too_slow(&of) {
+                            if why == Slow::Beside || far.spent(culled_at) {
+                                measured[i].0.retire.store(true, Relaxed);
                                 keeper.culled.fetch_add(1, Relaxed);
                             }
                         }
@@ -359,6 +411,28 @@ mod tests {
             crew.shared.add(s);
         }
         (crew, stop)
+    }
+
+    #[test]
+    fn the_slowest_session_is_let_go_beside_a_far_faster_one_and_where_all_are_far() {
+        let (old, young) = (CULL_YOUNG, CULL_YOUNG / 2);
+        // one is near: those that are far slower go; never one that has just come
+        assert_eq!(too_slow(&[(15.0, old), (269.0, old), (753.0, old)]), Some((2, Slow::Beside)));
+        assert_eq!(too_slow(&[(15.0, old), (269.0, old), (753.0, young)]), Some((1, Slow::Beside)));
+        for none in [vec![], vec![(753.0, old)], vec![(15.0, old), (753.0, young)], vec![(15.0, old), (140.0, old)], vec![(100.0, old), (160.0, old), (290.0, old)]] {
+            assert_eq!(too_slow(&none), None, "{none:?}");
+        }
+        // all are far, and none far slower than the fastest: the slowest makes room
+        assert_eq!(too_slow(&[(269.0, old), (288.0, old), (753.0, old)]), Some((2, Slow::Far)));
+        assert_eq!(too_slow(&[(269.0, young), (288.0, old), (753.0, young)]), Some((1, Slow::Far)));
+    }
+
+    #[test]
+    fn where_no_near_node_is_to_be_had_sessions_are_let_go_less_and_less_often() {
+        let t = Instant::now();
+        let mut far = Patience::new(t);
+        let gone: Vec<u64> = (0..=4 * 60).filter(|m| far.spent(t + Duration::from_secs(60 * m))).collect();
+        assert_eq!(gone, [2, 6, 14, 30, 62, 122, 182]);
     }
 
     #[test]
