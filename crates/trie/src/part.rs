@@ -55,6 +55,11 @@ impl Nodes {
     pub fn hashes(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.by_hash.keys()
     }
+
+    /// The node of this hash, if it was given.
+    pub fn get(&self, hash: &[u8; 32]) -> Option<&[u8]> {
+        self.by_hash.get(hash).map(|n| n.as_slice())
+    }
 }
 
 /// Why a part was not brought to a root: what is held stays as it was.

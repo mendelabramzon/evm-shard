@@ -81,6 +81,7 @@ impl Tokens {
 }
 
 /// A watched pool: where its words lie and what it trades.
+#[derive(Clone)]
 pub struct Def {
     pub name: String,
     pub v4: bool,
@@ -341,6 +342,18 @@ impl Def {
             }
         }
         need
+    }
+
+    /// Every slot of a v3 pool that its layout names, as far as `get` knows the pool: its words, all of the bitmap, the ticks that it marks
+    /// ([`Def::window`] of every tick), and all of the oracle's observations. What is left are the positions: whose each is, is in its slot's number.
+    pub fn layout(&self, get: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>) -> Vec<[u8; 32]> {
+        let mut all = self.window(get, MAX_TICK);
+        if let (false, Some(w)) = (self.v4, get(&self.words[0])) {
+            // (one that is still to be written is no longer zero: whoever paid for it wrote a one)
+            let many = u16::from_be_bytes([w[3], w[4]]).max(u16::from_be_bytes([w[5], w[6]]));
+            all.extend((0..many).map(|i| self.observation(i)));
+        }
+        all
     }
 
     /// The slot of a v3 pool's `i`th observation. (There are no more than 65,535.)

@@ -57,6 +57,9 @@
 //! evm-shard pools --tree .. --network 1 --tokens FILE [--out FILE]
 //!     the Uniswap v3 and v4 pools that trade two tokens of a list, found in the exchanges' own storage
 //!     (`watch --contracts FILE` then keeps them)
+//! evm-shard whole --chain arbitrum|robinhood|base|.. --contract 0xADDRESS[=v3-A-B-FEE] [--contract ..] [--far URL ..] [--no-pages] [--again S]
+//!     a contract's storage taken whole where no peer hands out state: by pages of slots where a JSON-RPC gives them, by proofs where none
+//!     does, held to the storage root in a signed block: what that takes (--again: and what a newer block does, every S seconds)
 //! evm-shard relay --tree .. --network 1 --eth 68,69,70,71 --pending RING [--seconds 600]
 //!     the pending transactions cochain's listener hears, passed on to a node: how many it had not got yet
 //! ```
@@ -90,6 +93,7 @@ mod few;
 mod fees;
 mod gloas;
 mod gossip;
+mod ground;
 mod guess;
 mod heads;
 mod heal;
@@ -120,6 +124,7 @@ mod store;
 mod swaps;
 mod sync;
 mod tail;
+mod take;
 mod tips;
 mod turns;
 mod txs;
@@ -130,6 +135,7 @@ mod validity;
 mod warm;
 mod watch;
 mod web;
+mod whole;
 mod ws;
 
 /// What build this is: the commit it was built from (`EVM_SHARD_REV` at build time), or "dev".
@@ -152,6 +158,7 @@ fn main() {
         "size" => sizes::run(&a),
         "pools" => pools::run(&a),
         "relay" => relay::run(&a),
+        "whole" => take::run(&a),
         "run" => run::run(&a),
         "part" => node::run(&a),
         "attest" => attest::run(&a),
