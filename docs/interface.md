@@ -84,8 +84,8 @@ is said above.
   block as its header says it. What is held answers at once. What the call touches beside it -- the token a pool pays out,
   its code, its balance of the pool -- is asked of the sessions by `snap`: each account and slot with its proof against the
   head's state root, each code by its hash. A run that lacked something is no answer: all it lacked is fetched, up to 128 things
-  together, and it is run again. So the first call of a kind costs a round trip for each step of its way (an account, its
-  code, the slots that code reads, the account that a slot names), not one for each slot.
+  together, and it is run again, up to 256 times. So the first call of a kind costs a round trip for each step of its way (an
+  account, its code, the slots that code reads, the account that a slot names), not one for each slot.
 * **The next call of the kind asks nobody.** What the answers read is remembered for ten minutes after the last of them (200
   accounts, 20,000 slots, 16 MB of code at the most) and proved again at every new block, before anybody asks: the
   accounts, and of those whose storage moved the slots (the 512 used last; the others when a call reads them). A block that

@@ -20,7 +20,7 @@
 use crate::chain::{self, Block};
 use crate::crew::{Crew, Slow, ASIDE_WAIT};
 use crate::hex::unhex;
-use crate::node::{refuse, returned, Node, PASSES, RETURNED};
+use crate::node::{refuse, returned, Node, RETURNED};
 use crate::part::{env_of, Address, Word};
 use crate::rpc::{self, data, quantity, word_of, Answers, Refusal, Request};
 use crate::run::{Held, STOP};
@@ -52,6 +52,10 @@ const AGAIN: usize = 512;
 const OF_A_BLOCK: (usize, usize) = (40_000, 64 << 20);
 /// Accounts, slots and codes that one question may fetch.
 const OF_A_QUESTION: usize = 3_000;
+/// A call's runs at the most. Each finds what the one before could not know of: the slots that a contract's code reads, the
+/// contract that a slot names. A way through a dozen contracts nobody asked about before takes some thirty; most questions that
+/// go on and on are ended by their time.
+const RUNS: usize = 256;
 /// So many of them are asked of a session together.
 const TOGETHER: usize = 128;
 /// Bytes asked for with one slot: more than any slot has.
@@ -917,7 +921,7 @@ impl Calls {
     /// Runs a call on the block: again and again while it lacks something, all it lacks fetched at once each time. `keys` is
     /// what it is known to read, from its runs here and on the heads before.
     fn run(&self, at: &At, env: &Env, call: &Call, keys: &mut Keys, asked: &mut usize, until: Instant) -> Result<Ran, Stop> {
-        for _ in 0..PASSES {
+        for _ in 0..RUNS {
             if Instant::now() >= until {
                 return Err(no(-32010, "the call took all the time a request has: ask again"));
             }
@@ -949,7 +953,7 @@ impl Calls {
             }
             self.fetch(at, &self.want(at, &ran.missing, true)?, asked, until)?;
         }
-        Err(no(-32010, format!("the call lacked something still after {PASSES} runs: ask again")))
+        Err(no(-32010, format!("the call lacked something still after {RUNS} runs: ask again")))
     }
 
     fn call(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
@@ -1094,6 +1098,8 @@ mod tests {
     /// Returns, or reverts with, so many zeros.
     const LONG: Address = [0xc8; 20];
     const REVERTS: Address = [0xc9; 20];
+    /// Goes from slot to slot, each naming the next, to the one that holds nothing.
+    const CHAIN: Address = [0xca; 20];
     const RICH: Address = [0xd1; 20];
     const NOBODY: Address = [0xd2; 20];
 
@@ -1120,6 +1126,8 @@ mod tests {
         put(BLOB, 1, 0, &[], &[0x4a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
         put(LONG, 1, 0, &[], &[0x5f, 0x35, 0x5f, 0xf3]);
         put(REVERTS, 1, 0, &[], &[0x5f, 0x35, 0x5f, 0xfd]);
+        let links: Vec<(u64, u64)> = (1..=100).map(|k| (k, k + 1)).collect();
+        put(CHAIN, 1, 0, &links, &[0x5f, 0x35, 0x5b, 0x54, 0x80, 0x60, 2, 0x57, 0x5f, 0x5f, 0xf3]);
         put(RICH, 9, 1_000_000_000_000_000_000, &[], &[]);
         (0..200u64).for_each(|i| put(keccak256(&i.to_be_bytes())[..20].try_into().unwrap(), i, i, &[], &[]));
         world
@@ -1256,6 +1264,12 @@ mod tests {
         // one read that leads to another: each run finds what the one before could not know of
         assert_eq!(n.call(&READS, &w(5)), Ok(data(&w(42))));
         assert_eq!(slots_of(&n.asked()), [keccak256(&w(5)), keccak256(&w(9)), keccak256(&w(0))].into());
+        // however long the way is; and the half of it that is known is not asked for again
+        for from in [51, 1] {
+            assert_eq!(n.call(&CHAIN, &w(from)), Ok("\"0x\"".into()));
+            let asked = n.asked();
+            assert!(!twice(&asked) && slots_of(&asked).len() == if from == 1 { 50 } else { 51 }, "{asked:?}");
+        }
         // the accounts' own questions; one that is not there has nothing, and that is proved as well
         assert_eq!(n.of("eth_getStorageAt", &TOKEN, ",\"0x2\""), Ok(data(&w(7))));
         assert_eq!(n.of("eth_getStorageAt", &TOKEN, ",\"0x3\""), Ok(data(&w(0))));
@@ -1273,7 +1287,7 @@ mod tests {
         // what a sender has, for who passes its transactions on
         let (b, x) = n.calls.account(None, &RICH, false, Instant::now() + Duration::from_secs(5)).unwrap();
         assert_eq!((b.state_root, x.nonce, x.balance), (root, 9, w(1_000_000_000_000_000_000)));
-        assert!(n.calls.say().starts_with("{\"answered\":13,\"refused\":0,\"begun_again\":0,\"asked\":"), "{}", n.calls.say());
+        assert!(n.calls.say().starts_with("{\"answered\":15,\"refused\":0,\"begun_again\":0,\"asked\":"), "{}", n.calls.say());
     }
 
     #[test]

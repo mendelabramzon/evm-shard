@@ -147,7 +147,7 @@ const HEAVY: usize = 60;
 /// time goes out together.
 const WAITED: (Duration, Duration) = (Duration::from_secs(5), Duration::from_millis(100));
 /// A call's runs at the most: each finds what the one before could not see for want of an answer.
-pub(crate) const PASSES: usize = 24;
+const PASSES: usize = 24;
 /// Transactions on a held contract that needed another's slot before that one is followed as well.
 const NEEDED: u32 = 3;
 /// How often a slot so followed is fetched again: at first, and once it was found right again and again.
