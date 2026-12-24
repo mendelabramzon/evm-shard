@@ -13,11 +13,12 @@ evm-shard run --network 137 --contracts data/pools-polygon.txt --tokens data/tok
 ```
 
 What it gives is what it gives on Ethereum: `docs/interface.md` says it for the door, the ring, the status and the
-snapshot. What differs is told here. `deploy/polygon.args` has the flags for a service.
+snapshot. What differs is told here. `deploy/peers-polygon.args` has the flags for a service (`evm-shard-peers@polygon`).
 
 One thing does not come from Polygon's peers: **whose turn it is to make blocks, and which blocks are final**. That is
 kept by Polygon's second chain, Heimdall. It is fetched over HTTPS from public nodes of Heimdall's, each answer with its
-proof: such a node can keep silent, or be late; it cannot lie.
+proof: nothing false that such a node says is believed. It can keep silent, or say what was true a while ago; then the
+next one is asked.
 
 ## What is proved, and what is taken on trust
 
@@ -32,8 +33,8 @@ A block climbs three rungs. Every one of them is told (`shard_attested`, below).
 **What is followed** is the highest block that is named and sealed. Every slot is proved against that block's state
 root, by the Merkle proofs of `snap/1` when a contract is taken and by the trie's nodes, each by its hash, from then on.
 So a wrong value can come only with a wrong block. A block with another one than the final one among its forebears is
-never followed; if one had been, the next block of the right chain puts all of it right, because a walk goes from any
-state to any other.
+never followed. If the block that is held turns out to be such a one, because a newer block became final, the highest
+block that is built on the final one is gone to, be it higher or lower: a walk goes from any state to any other.
 
 Whoever acts on a value decides which rung it needs, as with any node's head: the door serves the newest at once.
 
@@ -84,12 +85,17 @@ of Heimdall's will do.
   named is asked for its record, and only those with Polygon's current fork id (`f97dd23d`) that serve state are kept. A
   walk of a minute finds some 1,700 to 2,000. They are knocked at after the list's, since most are not to be reached: of
   220 tried, 193 did not take the connection.
-* **The nodes that let it in before** (`--peers`, `--remember`) come first.
+* **The nodes that it followed before** (`--peers`, `--remember`) come first. A node is written there once a block that it
+  named is held: that it lets this side in is no sign that it is of this chain.
+
+While a session is looked for the discovery is walked again every half hour, and every node of it may be knocked at anew.
 
 One in ten of the list's nodes lets a stranger in, and half of these serve state. A node is taken only if it is at the
 current fork, serves `snap/1`, gives the header of its own head, and that head is less than a minute old: some that
 answer are months behind. One that was full is knocked at again after 45 seconds; a node that sees the same address
-sooner than that closes without a word. A session whose node named no block for a minute, while others did, is ended.
+sooner than that closes without a word. A session is ended whose node is a minute behind the block that is held; all of
+them are, for others, if none named a block to follow for a minute (half of one if Heimdall says that there is a newer
+final block). One that is silent altogether is asked for a sign of life after 25 seconds, and ended if none comes.
 
 After the chain's next fork the id has to be told until it is written into `crates/cli/src/chains.rs`: `--fork-id
 0x........`.
@@ -98,12 +104,16 @@ After the chain's next fork the id has to be told until it is written into `crat
 
 Every session listens. A node sends a new block whole to a few of its peers before it has run it, and names it by its
 hash to the rest once it has. All sessions write on one board: which block, named by whom, since when. The first two who
-name one are asked for its header.
+name one are asked for its header; if it does not come within a quarter of a second, the next who named it.
 
 A block is followed once `--named` (2) sessions named it and its seal is that of the producer whose span it is. One
 after the other as long as the node is no more than two behind; further behind it goes on to the newest at once. The
-chain may turn at any time: a higher block on another branch is followed as any other. What a node names and nobody else
-does is kept for a minute, 32 of them for each session, so a liar fills no memory.
+chain may turn at any time: a higher block on another branch is followed as any other. A block whose number the chain
+cannot have come to since the last final one is not followed, whoever sealed it.
+
+What a session may take of the board is its share: 64 blocks that do not stand (yet), whoever else named them, each kept
+for a minute at the most. Who names more than that again and again is let go. So whoever names blocks that are none
+fills no memory, and two of them together keep no others' blocks out.
 
 ## Taking and following at this pace
 
@@ -118,6 +128,9 @@ A block comes every 1.5 seconds, and Polygon's nodes keep the state of the last 
   nothing else, since a node counts only by the hash that its parent has for it. A block that changes nothing here is
   one round trip, at times two; one that changes a pool is two if all was guessed (half of them). What was not guessed
   is looked for two levels at a time, each node that is needed with those held below it: four round trips, seldom more.
+* **Starting again.** The snapshot, and the ring behind it, are gone on from: what changed since is walked to. If three
+  blocks in a row could not be walked to, the contracts that changed are taken whole. A snapshot older than 50,000
+  blocks (21 hours) is not gone on from: everything is taken anew, which takes seconds.
 
 ## At the door and in the status
 
@@ -134,7 +147,7 @@ have come:
 ```
 
 * `proposed`: the highest block that is sealed as it should be, and how many sessions named it. `final`: the last final
-  one; `ours` says whether the newest is built on it (`null`: a header between them was not heard).
+  one; `ours` says whether it is on one chain with the block that is held (`null`: a header between them was not heard).
 * `first_after_ms`, `enough_after_ms`: how long after their time blocks were first named, and named by enough. A
   header's time is in whole seconds and blocks come every 1.5, so half of them seem half a second later than they are.
 * `turn`: whose blocks these are. `trusted`, `trusted_by`: where the chain of proofs begins, and by whose word.
@@ -198,8 +211,9 @@ it is now, begun from a snapshot.
   a transaction (its own forks and contracts) was not looked at: a call run here would be run by Ethereum's rules.
 * **Two sessions may be one party.** Nodes cost nothing. That matters little: what they name must be sealed by the
   producer. What they could do together is to show a block that the producer sealed and the network did not take, or to
-  keep a new one back. The first ends with the next milestone, the second as soon as one honest session speaks. `--named
-  3 --sessions 8` makes both harder.
+  keep a new one back. The first ends with the next milestone; the second needs all sessions but one (with `--named 2`
+  a block is followed as soon as two honest ones name it), and ends when Heimdall's final block is half a minute above
+  the held one. `--named 3 --sessions 8` makes both harder.
 * **A sealed block is not run here.** Whether its transactions were run rightly is the producer's word until two thirds
   of the stake have voted for it.
 * **Getting in.** The first session came 1 to 9 seconds after the first knock in ten starts, but that is luck: nine in
