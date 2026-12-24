@@ -904,7 +904,10 @@ pub fn run(a: &Args) {
                 let patient = |asked: i32| if board.is_some() { t_block.elapsed() < 2 * of.block } else { asked < if heard.is_some() { 140 } else { 20 } };
                 let got = loop {
                     let walked = accounts::walk(&root, &keys, &mut ways, &mut |places, hashes| match ahead.as_mut() {
-                        Some(x) => x.accounts(places, hashes, &|i| slots_ahead(&held, &moves, i), &mut |sets, want| guess::ask(&crew, root, sets, want)),
+                        Some(x) => {
+                            let had = x.had.clone();
+                            x.accounts(places, hashes, &|i| slots_ahead(&held, &moves, i), &mut |sets, want| guess::ask(&crew, root, sets, want, &had))
+                        }
                         None => nodes(&crew, root, places.iter().map(|c| vec![c.clone()]).collect(), hashes.to_vec()),
                     });
                     let had = walked.map(|w| {
@@ -1791,7 +1794,10 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
             let read: Vec<(&Contract, [u8; 32])> = g.contracts.iter().zip(proved).map(|(w, acct)| (&w.c, acct.storage_root)).collect();
             heal::plan_with(
                 &mut |sets, hashes| match ahead.as_mut() {
-                    Some(x) => x.storage(sets, hashes, &read, &mut |sets, want| guess::ask(crew, root, sets, want)),
+                    Some(x) => {
+                        let had = x.had.clone();
+                        x.storage(sets, hashes, &read, &mut |sets, want| guess::ask(crew, root, sets, want, &had))
+                    }
                     None => nodes(crew, root, sets, hashes),
                 },
                 &read,

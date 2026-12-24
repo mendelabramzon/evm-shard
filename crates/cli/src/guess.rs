@@ -13,8 +13,10 @@
 //! that is needed those held below it are asked for ([`below`]), since one of them has moved with it. From nodes 200 ms away
 //! that is what counts: a level at a time it was seven to nine questions, and a second and a half.
 //!
-//! What comes is kept by its hash, and a level that is all there is not asked for. Nothing else is different: the walks take a
-//! node only by the hash that its parent has for it, so a wrong guess costs its bytes and nothing more.
+//! What comes is kept by its hash, and a level that is all there is not asked for. Every question goes to two sessions, and what
+//! the slower one brings is kept as well: a node that answers soon and with next to nothing costs no more than the way to the
+//! second nearest. Nothing else is different: the walks take a node only by the hash that its parent has for it, so a wrong
+//! guess costs its bytes and nothing more.
 
 use crate::accounts::Ways;
 use crate::crew::Crew;
@@ -26,7 +28,7 @@ use shard_state::Contract;
 use shard_trie::nibbles::{compact, from_compact, span, starts_with};
 use shard_trie::Link;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The levels of the state that move with nearly every block (a few hundred accounts change in one: of the 256 nodes of the
@@ -51,8 +53,32 @@ const WAIT: Duration = Duration::from_secs(2);
 /// What is asked for: a set for each account's place, or for places in an account's storage (its hash before them).
 type Sets = Vec<Vec<Vec<u8>>>;
 type Nodes = (Vec<Vec<u8>>, u64);
-/// Asks for the places of `Sets`, and hands over what came if any node of the hashes is among it.
-pub type Ask<'a> = &'a mut dyn FnMut(Sets, Vec<[u8; 32]>) -> Result<Nodes, Miss>;
+/// Asks for the places of `Sets` until a node of the hashes has come; how many bytes came. (What came is in [`Had`].)
+pub type Ask<'a> = &'a mut dyn FnMut(Sets, Vec<[u8; 32]>) -> Result<u64, Miss>;
+
+/// The nodes that came for one block, by their hashes: whoever gave them, and whether they were still waited for or not.
+#[derive(Clone, Default)]
+pub struct Had(Arc<Mutex<HashMap<[u8; 32], Vec<u8>>>>);
+
+impl Had {
+    /// Takes in an answer: whether any node that is wanted was in it.
+    fn put(&self, nodes: Vec<Vec<u8>>, want: &[[u8; 32]]) -> bool {
+        let nodes: Vec<([u8; 32], Vec<u8>)> = nodes.into_iter().filter(|n| !n.is_empty()).map(|n| (keccak256(&n), n)).collect();
+        let any = nodes.iter().any(|(h, _)| want.contains(h));
+        self.all().extend(nodes);
+        any
+    }
+
+    fn all(&self) -> MutexGuard<'_, HashMap<[u8; 32], Vec<u8>>> {
+        self.0.lock().unwrap()
+    }
+
+    /// Those of some hashes that there are, in their order.
+    fn of(&self, hashes: &[[u8; 32]]) -> Vec<Vec<u8>> {
+        let all = self.all();
+        hashes.iter().filter_map(|h| all.get(h).cloned()).collect()
+    }
+}
 
 /// The slots of each contract that change, by their keys, those that do so most often first.
 pub struct Moves(Vec<Vec<([u8; 32], f32)>>);
@@ -112,7 +138,7 @@ pub struct Ahead<'a> {
     keys: &'a [[u8; 32]],
     /// The places on the way to each watched account, as they were a block ago; at the first block all that may be on it.
     ways: Vec<Vec<Vec<u8>>>,
-    got: HashMap<[u8; 32], Vec<u8>>,
+    pub had: Had,
     /// The accounts' places guessed already, and the contracts whose storage's are.
     guessed: HashSet<Vec<u8>>,
     opened: HashSet<usize>,
@@ -123,14 +149,18 @@ pub struct Ahead<'a> {
 impl<'a> Ahead<'a> {
     pub fn new(ways: &Ways, keys: &'a [[u8; 32]]) -> Ahead<'a> {
         let way = |k: &[u8; 32]| Some(ways.way(k)).filter(|w| !w.is_empty()).unwrap_or_else(|| (0..=ACCOUNT).map(|d| span(k, 0, d)).collect());
-        Ahead { keys, ways: keys.iter().map(way).collect(), got: HashMap::new(), guessed: HashSet::new(), opened: HashSet::new(), trips: 0 }
+        Ahead { keys, ways: keys.iter().map(way).collect(), had: Had::default(), guessed: HashSet::new(), opened: HashSet::new(), trips: 0 }
     }
 
     /// The nodes of the account trie at `places` whose hashes are `hashes`, for the walk of the accounts. `slots` says which
     /// places of a contract's storage move with it ([`Moves::places`]).
     pub fn accounts(&mut self, places: &[Vec<u8>], hashes: &[[u8; 32]], slots: &dyn Fn(usize) -> Vec<Vec<u8>>, ask: Ask) -> Result<Nodes, Miss> {
         let (mut sets, mut below, mut want, mut room) = (Sets::new(), Sets::new(), Vec::new(), MOST);
-        for (place, hash) in places.iter().zip(hashes).filter(|(_, h)| !self.got.contains_key(*h)) {
+        let missing: Vec<bool> = {
+            let had = self.had.all();
+            hashes.iter().map(|h| !had.contains_key(h)).collect()
+        };
+        for ((place, hash), _) in places.iter().zip(hashes).zip(missing).filter(|(_, m)| *m) {
             sets.push(vec![place.clone()]);
             want.push(*hash);
             let Some((at, _)) = from_compact(place) else { continue };
@@ -155,24 +185,27 @@ impl<'a> Ahead<'a> {
         // (what is needed first: a node that stops short has given that)
         sets.append(&mut below);
         let bytes = self.fetch(sets, want, ask)?;
-        Ok((hashes.iter().filter_map(|h| self.got.get(h).cloned()).collect(), bytes))
+        Ok((self.had.of(hashes), bytes))
     }
 
     /// The same for the walk of the contracts' storage: `sets` as it asks for them, `hashes` of all their places in order, `held`
     /// the contracts as they are.
     pub fn storage(&mut self, sets: Sets, hashes: Vec<[u8; 32]>, held: &[(&Contract, [u8; 32])], ask: Ask) -> Result<Nodes, Miss> {
         let (mut left, mut want, mut n) = (Sets::new(), Vec::new(), 0);
-        for s in &sets {
-            let mut set = vec![s[0].clone()];
-            for place in &s[1..] {
-                if !self.got.contains_key(&hashes[n]) {
-                    set.push(place.clone());
-                    want.push(hashes[n]);
+        {
+            let had = self.had.all();
+            for s in &sets {
+                let mut set = vec![s[0].clone()];
+                for place in &s[1..] {
+                    if !had.contains_key(&hashes[n]) {
+                        set.push(place.clone());
+                        want.push(hashes[n]);
+                    }
+                    n += 1;
                 }
-                n += 1;
-            }
-            if set.len() > 1 {
-                left.push(set);
+                if set.len() > 1 {
+                    left.push(set);
+                }
             }
         }
         // (after all that is needed: a node that stops short has given that)
@@ -190,7 +223,7 @@ impl<'a> Ahead<'a> {
             }
         }
         let bytes = self.fetch(left, want, ask)?;
-        Ok((hashes.iter().filter_map(|h| self.got.get(h).cloned()).collect(), bytes))
+        Ok((self.had.of(&hashes), bytes))
     }
 
     fn fetch(&mut self, sets: Sets, want: Vec<[u8; 32]>, ask: Ask) -> Result<u64, Miss> {
@@ -198,28 +231,27 @@ impl<'a> Ahead<'a> {
             return Ok(0);
         }
         self.trips += 1;
-        let (nodes, bytes) = ask(sets, want).inspect_err(|_| {
+        ask(sets, want).inspect_err(|_| {
             // (nothing came of it: guessed again with the next)
             self.guessed.clear();
             self.opened.clear();
-        })?;
-        self.got.extend(nodes.into_iter().filter(|n| !n.is_empty()).map(|n| (keccak256(&n), n)));
-        Ok(bytes)
+        })
     }
 }
 
-/// One request to the crew, raced: the first answer that has a node wanted. (Whatever else is in it is of no consequence: it is
-/// looked for by its hash, or never.)
-pub fn ask(crew: &Crew<Peer>, root: [u8; 32], sets: Sets, want: Vec<[u8; 32]>) -> Result<Nodes, Miss> {
+/// One request to the crew, raced: until the first answer that has a node wanted; the other's goes into `had` when it comes. (What
+/// else is in them is of no consequence: it is looked for by its hash, or never.)
+pub fn ask(crew: &Crew<Peer>, root: [u8; 32], sets: Sets, want: Vec<[u8; 32]>, had: &Had) -> Result<u64, Miss> {
+    let had = had.clone();
     crew.race(
         2,
         true,
         Arc::new(move |p: &mut Peer| {
             let before = p.received;
             let got = p.trie_nodes(&root, &sets, WAIT)?;
-            Ok((got, p.received - before))
+            Ok((had.put(got, &want), p.received - before))
         }),
-        &mut |(got, bytes): Nodes| if got.iter().any(|n| !n.is_empty() && want.contains(&keccak256(n))) { Ok((got, bytes)) } else { Err(Miss::NoState) },
+        &mut |(any, bytes): (bool, u64)| if any { Ok(bytes) } else { Err(Miss::NoState) },
     )
 }
 
@@ -290,18 +322,39 @@ mod tests {
         }
     }
 
+    /// How the nearest node answers.
+    #[derive(Clone, Copy, PartialEq)]
+    enum As {
+        Honest,
+        /// Everything but what is wanted is rubbish.
+        Rubbish,
+        /// One node that is wanted and no more, and the other's answer comes before the next question is asked, or never.
+        Scraps(bool),
+    }
+
     /// The watched contracts brought to the state: how many requests it took, and how many bytes.
-    fn follow(s: &mut State, held: &mut [Contract], keys: &[[u8; 32]], ways: &mut Ways, moves: &mut Moves, lie: bool) -> (u32, u64) {
+    fn follow(s: &mut State, held: &mut [Contract], keys: &[[u8; 32]], ways: &mut Ways, moves: &mut Moves, how: As) -> (u32, u64) {
         let (root, mut ahead, mut bytes) = (s.accounts.root(), Ahead::new(ways, keys), 0);
+        let had = ahead.had.clone();
         let mut ask = |sets: Sets, want: Vec<[u8; 32]>| {
             let mut got = s.serve(&sets);
             assert!(got.len() <= 1024);
-            if lie {
-                // everything but what is wanted is rubbish
-                got.iter_mut().filter(|n| !want.contains(&keccak256(n))).for_each(|n| *n = vec![0xc0; 40]);
+            let bytes = |got: &[Vec<u8>]| got.iter().map(|n| n.len() as u64).sum();
+            match how {
+                As::Honest => {}
+                As::Rubbish => got.iter_mut().filter(|n| !want.contains(&keccak256(n))).for_each(|n| *n = vec![0xc0; 40]),
+                As::Scraps(late) => {
+                    let one = vec![got.iter().find(|n| want.contains(&keccak256(n))).unwrap().clone()];
+                    let n = bytes(&one);
+                    assert!(had.put(one, &want));
+                    if late {
+                        had.put(got, &want);
+                    }
+                    return Ok(n);
+                }
             }
-            let n = got.iter().map(|n| n.len() as u64).sum();
-            Ok((got, n))
+            let n = bytes(&got);
+            if had.put(got, &want) { Ok(n) } else { Err(Miss::NoState) }
         };
         let pools = Pools::default();
         bytes += accounts::walk(&root, keys, ways, &mut |places, hashes| ahead.accounts(places, hashes, &|i| moves.places(i, &held[i], &pools), &mut ask)).unwrap().bytes;
@@ -322,17 +375,17 @@ mod tests {
         let keys: Vec<[u8; 32]> = s.contracts.iter().map(|c| c.key).collect();
         let mut held: Vec<Contract> = s.contracts.iter().map(|c| Contract::new(c.address)).collect();
         let (mut ways, mut moves) = (Ways::default(), Moves::new(keys.len()));
-        let (first, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+        let (first, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, As::Honest);
         let same = |s: &mut State, held: &mut Vec<Contract>| (0..10).all(|i| s.contracts[i].storage.root() == held[i].storage.root());
         assert!(same(&mut s, &mut held) && first > 6, "of the storage nothing is held yet: {first}");
         // begun again with what was held: the ways to the accounts are not known, but the places they can lead by are
         ways = Ways::default();
         s.block(9, &[(4, 17)]);
-        let (again, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+        let (again, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, As::Honest);
         assert!(same(&mut s, &mut held) && again <= 4, "{again}");
         // a block that changes no contract: what moved with it are the first levels, all asked for at once
         s.block(1, &[]);
-        let (quiet, few) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+        let (quiet, few) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, As::Honest);
         assert!(quiet <= 2, "{quiet}");
         // slots that changed once are found on the way down; once they did it again they are asked for beforehand
         // (all of them changed when the contracts were taken: once for each that is remembered)
@@ -340,7 +393,7 @@ mod tests {
         let mut bytes = 0;
         for n in 2..5 {
             s.block(n, &[(3, 17), (3, 18)]);
-            let (t, b) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+            let (t, b) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, As::Honest);
             trips.push(t);
             bytes = b;
         }
@@ -350,8 +403,18 @@ mod tests {
         assert!(same(&mut s, &mut held));
         // a node that gives rubbish where nothing was needed: nothing comes of it but round trips
         s.block(5, &[(3, 17), (5, 40)]);
-        let (lied_to, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, true);
+        let (lied_to, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, As::Rubbish);
         assert!(same(&mut s, &mut held) && lied_to > known, "{lied_to}");
+        // one that gives a single node each time, and gives it first: with what the second nearest brings a moment later it is
+        // done as soon as by that one alone
+        let mut scraps = |n: u64, how: As| {
+            s.block(n, &[(3, 17), (3, 18), (6, 40 + n)]);
+            let (trips, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, how);
+            assert!(same(&mut s, &mut held));
+            trips
+        };
+        let (honest, scrap, alone) = (scraps(6, As::Honest), scraps(7, As::Scraps(true)), scraps(8, As::Scraps(false)));
+        assert!(scrap <= honest + 1 && alone > 5 * honest, "{honest}, {scrap}, {alone}");
     }
 
     #[test]
