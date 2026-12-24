@@ -142,8 +142,8 @@ pub fn read(raw: &[u8], chain: u64) -> Result<Offer, Refusal> {
     }
     match txs::chain_of(raw) {
         Some(Some(c)) if c == chain => {}
-        Some(None) => return no("a transaction signed for no chain (before EIP-155): not passed on"),
-        Some(Some(c)) => return no(&format!("a transaction of chain {c}: this is chain {chain}")),
+        Some(None) => return no("only replay-protected (EIP-155) transactions allowed: this one is signed for no chain"),
+        Some(Some(c)) => return no(&format!("invalid sender: invalid chain id for signer: have {c} want {chain}")),
         None => return no("not a signed transaction"),
     }
     let Some(tx) = txs::read(raw, chain) else { return no("not a signed transaction: something in it does not read, or its signature is nobody's") };
@@ -205,7 +205,7 @@ impl Offer {
         }
         // (the least that a node's pool takes, if nobody told it another)
         if t.tip == 0 {
-            return Err("transaction underpriced: gas tip cap 0, minimum needed 1".into());
+            return Err("transaction gas price below minimum: gas tip cap 0, minimum needed 1".into());
         }
         Ok(())
     }
@@ -405,10 +405,10 @@ mod tests {
         (zero[at - 1], zero[2]) = (0x83, raw[2] + 1);
         zero.insert(at, 0);
         no(&zero, "not a signed transaction");
-        no(&Draft { chain: 5, ..d.clone() }.signed(&key(7)), "a transaction of chain 5: this is chain 1");
-        no(&Draft { chain: 5, kind: 0, ..d.clone() }.signed(&key(7)), "a transaction of chain 5: this is chain 1");
+        no(&Draft { chain: 5, ..d.clone() }.signed(&key(7)), "invalid sender: invalid chain id for signer: have 5 want 1");
+        no(&Draft { chain: 5, kind: 0, ..d.clone() }.signed(&key(7)), "invalid sender: invalid chain id for signer: have 5 want 1");
         let none = [&[0x80, 9, 0x82, 0x52, 8, 0x94][..], &[7; 20], &[0x80, 0x80, 27, 3, 4]].concat();
-        no(&[&[0xc0 + none.len() as u8], &none[..]].concat(), "a transaction signed for no chain (before EIP-155)");
+        no(&[&[0xc0 + none.len() as u8], &none[..]].concat(), "only replay-protected (EIP-155) transactions allowed");
         let long = Draft { data: vec![1; SIZE], ..d.clone() }.signed(&key(7));
         no(&long, &format!("oversized data: transaction size {}, limit 131072", long.len()));
         // what it names beforehand and whom it lets take on code: written as that is written, or it is none
@@ -434,7 +434,7 @@ mod tests {
             assert_eq!(says(d.clone(), r), "");
             assert_eq!(says(Draft { tip: d.max_fee, ..d.clone() }, r), "");
             assert!(says(Draft { tip: d.max_fee + 1, ..d.clone() }, r).starts_with("max priority fee per gas higher than max fee per gas"));
-            assert!(says(Draft { tip: 0, ..d.clone() }, r).starts_with("transaction underpriced"));
+            assert!(says(Draft { tip: 0, ..d.clone() }, r).starts_with("transaction gas price below minimum: gas tip cap 0"));
             assert!(says(Draft { nonce: u64::MAX, ..d.clone() }, r).starts_with("nonce has max value"));
             assert!(says(Draft { gas: r.gas_limit + 1, ..d.clone() }, &Rules { amsterdam: true, ..*r }).starts_with("exceeds block gas limit"));
             // (its least by the data's own price is more than what it costs to begin)

@@ -25,19 +25,22 @@ use crate::chain::Block;
 use crate::crew::Crew;
 use crate::gloas::ordered_root;
 use crate::hex::{hex, unhex};
-use crate::lp::text_of;
+use crate::keep::{address_of, one_object};
+use crate::lp::{json_whole, text_of};
 use crate::node::refuse;
 use crate::offer::{self, Offer, Rules, Wei};
 use crate::part::{Address, Word};
 use crate::rpc::{self, data, quantity, text, word_of, Answers, Refusal, Request};
 use crate::sync::Miss;
 use crate::{txs, web};
+use secp256k1::{Message, Secp256k1, SecretKey};
 use shard_base::header::{answer_items, Header};
 use shard_base::keccak::keccak256;
 use shard_base::rlp;
 use shard_evm::Acct;
 use shard_net::peer::{Lookout, Start};
 use shard_net::Peer;
+use shard_p2p::ecies::new_key;
 use shard_trie::EMPTY_ROOT;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -265,8 +268,8 @@ impl Book {
         n
     }
 
-    /// It goes out at this head, if nothing speaks against it. Err: the code, and why.
-    fn enter(&mut self, hash: Word, goods: Goods, head: &Block, rules: &Rules, who: &Acct) -> Result<(), (i32, String)> {
+    /// It goes out at this head, if nothing speaks against it. False: it is out already. Err: the code, and why.
+    fn enter(&mut self, hash: Word, goods: Goods, head: &Block, rules: &Rules, who: &Acct) -> Result<bool, (i32, String)> {
         let no = |why: String| (-32000, why);
         let (o, from, nonce) = (&goods.offer, goods.offer.tx.from, goods.offer.tx.nonce);
         o.fits(rules).map_err(no)?;
@@ -277,7 +280,7 @@ impl Book {
         o.payable(rules, who, self.next(&from, who.nonce), spent).map_err(no)?;
         // (it is out, and nobody has it yet: whoever sent it first waits still, or it is tried again)
         if self.0.get(&hash).is_some_and(Sent::counts) {
-            return Ok(());
+            return Ok(false);
         }
         let same = mine.iter().find(|x| x.0 == nonce).map(|x| x.1);
         if let Some(old) = same.and_then(|h| self.0[&h].goods.clone()) {
@@ -318,7 +321,7 @@ impl Book {
             instead: same,
         };
         self.0.insert(hash, s);
-        Ok(())
+        Ok(true)
     }
 
     /// Nobody took it: it is as if it had not gone.
@@ -460,23 +463,49 @@ fn transactions(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
-/// What a builder's answer says.
-fn verdict(url: &str, got: Result<String, rpc::Failure>) -> Is {
-    let e = match got {
-        Ok(_) => return Is::Took(0.0),
-        Err(rpc::Failure::Other(e)) => return Is::Unsure(e),
-        Err(rpc::Failure::Rpc(e)) => e,
-    };
-    let said = text_of(rpc::member(&e, "message").unwrap_or(&e));
+/// Who asks, as builders want it said (`X-Flashbots-Signature`): the hash of the body in hex, signed as a message is (EIP-191).
+/// BuilderNet takes nothing without it, and Quasar likes to see the same key again. It is made when the node begins, and nobody's.
+fn signature(key: &SecretKey, body: &str) -> String {
+    let said = format!("0x{}", hex(&keccak256(body.as_bytes())));
+    let digest = keccak256(format!("\x19Ethereum Signed Message:\n{}{said}", said.len()).as_bytes());
+    let (id, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(digest), key).serialize_compact();
+    format!("0x{}:0x{}{:02x}", hex(&address_of(key)), hex(&sig), 27 + id.to_i32())
+}
+
+/// A builder is asked to take it. What he says to that.
+fn offered(url: &str, raw: &[u8], key: &SecretKey) -> Is {
+    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(raw));
+    let line = format!("x-flashbots-signature: {}\r\n", signature(key, &body));
+    match web::post_with(url, &body, &line, ANSWER.0, ANSWER.1) {
+        Ok(a) => verdict(url, a.status, a.body.trim()),
+        Err(e) => Is::Unsure(e),
+    }
+}
+
+/// What a builder's answer says. (They answer nearly as a JSON-RPC does: Titan and Quasar tell no version and an `error` of null
+/// beside the result, and BuilderNet's no has HTTP 400 or 403.)
+fn verdict(url: &str, status: u16, body: &str) -> Is {
+    let part = |k: &str| (json_whole(body) && one_object(body)).then(|| rpc::member(body, k)).flatten();
+    let error = part("error").filter(|e| *e != "null");
+    if error.is_none() && status == 200 && part("result").is_some() {
+        return Is::Took(0.0);
+    }
+    let said = error.map(|e| text_of(rpc::member(e, "message").unwrap_or(e)));
+    let why = said.as_ref().map_or_else(|| format!("HTTP {status}: {}", web::words(url, body, 200)), |w| web::words(url, w, 300));
     // (an "unknown transaction type" is no known transaction)
-    let (why, low) = (web::words(url, &said, 300), said.to_ascii_lowercase().replace("unknown", ""));
+    let low = said.unwrap_or_default().to_ascii_lowercase().replace("unknown", "");
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
     if has(&["already known", "known transaction", "already imported"]) {
         return Is::Took(0.0);
     }
-    // his own failure, or his own time that was over, does not say where the transaction was by then
-    let not_said = rpc::member(&e, "code").is_some_and(|c| c.trim() == "-32603") || has(&["deadline exceeded", "timeout", "timed out", "canceled", "cancelled"]);
-    if not_said { Is::Unsure(why) } else { Is::Refused(why) }
+    // his own failure, his own time that was over, or too much asked of him at this moment: that is no no
+    let code = error.and_then(|e| rpc::member(e, "code")).map_or("", str::trim);
+    let his = match status {
+        200 => error.is_none() || ["-32603", "-32005"].contains(&code) || has(&["deadline exceeded", "timeout", "timed out", "canceled", "cancelled"]),
+        400..=499 => [408, 425, 429].contains(&status),
+        _ => true,
+    };
+    if his { Is::Unsure(why) } else { Is::Refused(why) }
 }
 
 /// To whom one goes now, of those who have not had it.
@@ -509,6 +538,7 @@ pub struct Sending {
     /// Whoever answers all that is not of sending.
     rest: Arc<dyn Answers>,
     to: Vec<String>,
+    key: SecretKey,
     looked: Arc<Lookout>,
     out: Arc<Out>,
     waiting: AtomicU64,
@@ -520,7 +550,7 @@ impl Sending {
     /// relays. `looked`: what the sessions of `crew` hear by ([`Peer::look_out`]).
     pub(crate) fn new(chain: u64, calls: Arc<Calls>, crew: Arc<Crew<Peer>>, rest: Arc<dyn Answers>, to: Vec<String>, looked: Arc<Lookout>) -> Arc<Sending> {
         let (bell, rings) = channel();
-        let s = Arc::new(Sending { chain, crew, calls, rest, to, looked, out: Default::default(), waiting: AtomicU64::new(0), bell });
+        let s = Arc::new(Sending { chain, crew, calls, rest, to, key: new_key(), looked, out: Default::default(), waiting: AtomicU64::new(0), bell });
         let me = Arc::downgrade(&s);
         let started = std::thread::Builder::new().name("sending".into()).spawn(move || Sending::follow(&me, &rings));
         if started.is_err() {
@@ -561,14 +591,22 @@ impl Sending {
         let known = {
             let mut g = self.out.book.lock().unwrap();
             let known = offer::known(head.number, &who, g.next(&from, who.nonce), &rules);
-            if let Err((code, why)) = g.enter(hash, Goods { raw, offer }, &head, &rules, &who) {
-                return Err(Refusal { code, why, data: Some(known) });
+            if let Some(s) = g.0.get_mut(&hash) {
+                s.hear(self.looked.told(&hash));
+            }
+            match g.enter(hash, Goods { raw, offer }, &head, &rules, &who) {
+                Err((code, why)) => return Err(Refusal { code, why, data: Some(known) }),
+                // (what was told of it when it went out an earlier time says nothing of this one)
+                Ok(true) => {
+                    self.looked.leave(&hash);
+                    self.looked.look(hash);
+                }
+                Ok(false) => {}
             }
             self.out.out.store(g.counted() as u64, Relaxed);
             known
         };
         println!("sending: 0x{} (0x{}, number {nonce}): it goes out at block {}", hex(&hash), hex(&from), head.number);
-        self.looked.look(hash);
         self.give(&hash, who.nonce, Round::First);
         self.took(&hash, who.nonce, until).map_err(|r| Refusal { data: Some(known), ..r })
     }
@@ -612,11 +650,10 @@ impl Sending {
         // nobody has it, and that is certain
         g.undo(hash);
         self.out.out.store(g.counted() as u64, Relaxed);
-        let still = g.0.get(hash).is_some_and(|s| s.goods.is_some());
-        drop(g);
-        if !still {
+        if g.0.get(hash).is_none_or(|s| s.goods.is_none()) {
             self.looked.leave(hash);
         }
+        drop(g);
         self.out.news.notify_all();
         println!("sending: 0x{}: nobody took it", hex(hash));
         if no.is_empty() {
@@ -682,11 +719,9 @@ impl Sending {
             });
         }
         for i in named {
-            let (url, goods) = (self.to[i].clone(), goods.clone());
+            let (url, goods, key) = (self.to[i].clone(), goods.clone(), self.key);
             let mut hand = Hand::of(&self.out, vec![*hash], To::Named(i));
-            let _ = std::thread::Builder::new().name("send-to".into()).spawn(move || {
-                hand.says(verdict(&url, rpc::call_within(&url, "eth_sendRawTransaction", &[data(&goods.raw)], ANSWER.1, ANSWER.0)));
-            });
+            let _ = std::thread::Builder::new().name("send-to".into()).spawn(move || hand.says(offered(&url, &goods.raw, &key)));
         }
     }
 
@@ -856,7 +891,6 @@ impl Sending {
     /// Those that need not be looked after any more are let go, and the oldest are forgotten.
     fn settle(&self, head: u64) {
         let mut g = self.out.book.lock().unwrap();
-        let mut left = Vec::new();
         for (h, s) in g.0.iter_mut().filter(|(_, s)| s.goods.is_some()) {
             let done = match s.is {
                 Where::Out => s.t0.elapsed() >= HOUR,
@@ -865,15 +899,13 @@ impl Sending {
             if done {
                 s.hear(self.looked.told(h));
                 (s.goods, s.before) = (None, None);
-                left.push(*h);
+                self.looked.leave(h);
             }
         }
         if g.0.len() >= MANY {
             g.0.retain(|_, s| s.goods.is_some() || s.t0.elapsed() < HOUR);
         }
         self.out.out.store(g.counted() as u64, Relaxed);
-        drop(g);
-        left.iter().for_each(|h| self.looked.leave(h));
     }
 
     // -------------------------------------------------------------------------------------------------- what is told
@@ -969,11 +1001,11 @@ impl Answers for Sending {
 mod tests {
     use super::*;
     use crate::far::testing::World;
-    use crate::keep::address_of;
     use crate::madeup::{crew_that_looks, Asked, Chain, Lie, Node as Far};
     use crate::offer::draft::{key, Draft};
     use crate::run::Held;
     use shard_state::Account;
+    use std::io::{Read, Write};
     use std::sync::atomic::AtomicBool;
     use std::sync::RwLock;
 
@@ -1347,9 +1379,13 @@ mod tests {
         });
         n.given(&[0, 0]);
         assert_eq!(n.pending(), "\"0x9\"");
-        // sent again it goes out anew: whoever had it may have let it go
+        // sent again it goes out anew: whoever had it may have let it go. (What they told of it before says nothing of that.)
+        n.nodes.iter().for_each(|x| x.tell(&[keccak256(&raw)]));
+        until(|| each(&n.tx(&raw), "told_after_ms").iter().filter(|t| *t != "null").count() == 2);
+        assert_ne!(f(&n.tx(&raw), "spread_after_ms"), "null");
         assert!(n.send(&raw).is_ok());
         n.given(&[1, 1]);
+        assert_eq!((each(&n.tx(&raw), "told_after_ms"), f(&n.tx(&raw), "spread_after_ms")), (vec!["null".to_string(); 2], "null"));
         (0..BLOCKS).for_each(|_| _ = n.next(&[], &[]));
         assert_eq!(f(&n.tx(&raw), "counted"), "false");
         n.next(&[(ME, 10)], &[&raw]);
@@ -1367,8 +1403,8 @@ mod tests {
             (d.signed(&key(33)), -32000, "nonce too high: next nonce 0, tx nonce 9"),
             (by(Draft { max_fee: 17_501_749, tip: 1, ..d.clone() }), -32000, "max fee per gas less than block base fee: 17501749 and 17501750"),
             (by(Draft { gas: 20_999, ..d.clone() }), -32000, "intrinsic gas too low"),
-            (by(Draft { tip: 0, ..d.clone() }), -32000, "transaction underpriced"),
-            (by(Draft { chain: 5, ..d.clone() }), -32602, "a transaction of chain 5: this is chain 1"),
+            (by(Draft { tip: 0, ..d.clone() }), -32000, "transaction gas price below minimum"),
+            (by(Draft { chain: 5, ..d.clone() }), -32602, "invalid sender: invalid chain id for signer: have 5 want 1"),
             ([&[3], &mine(9)[1..]].concat(), -32602, "transaction type not supported: 3"),
             (d.sign(&key(ME), true), -32602, "invalid sender"),
             (mine(9)[..50].to_vec(), -32602, "not a signed transaction"),
@@ -1444,22 +1480,31 @@ mod tests {
         assert_eq!((f(&n.tx(&mine(9)), "why"), f(&n.tx(&mine(10)), "why")), ("null", "null"));
     }
 
-    /// A builder made up: what it says, and what it was asked.
-    struct Builder(Result<&'static str, (i32, &'static str)>, Mutex<Vec<String>>);
+    /// What a builder made up was asked: each question's head and its body.
+    type Heard = Arc<Mutex<Vec<(String, String)>>>;
 
-    impl Answers for Builder {
-        fn answer(&self, r: &Request, _: Instant) -> Result<String, Refusal> {
-            self.1.lock().unwrap().push(format!("{} {}", r.method, r.params.join(",")));
-            self.0.map(String::from).map_err(|(code, why)| Refusal { code, why: why.into(), data: None })
-        }
-    }
-
-    fn builder(says: Result<&'static str, (i32, &'static str)>) -> (String, Arc<Builder>) {
-        let b = Arc::new(Builder(says, Mutex::default()));
-        // (a port that was free a moment ago)
-        let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        rpc::serve(&at, b.clone());
-        (format!("http://{at}/key/0123456789abcdef"), b)
+    /// A builder made up: this status and this answer to everybody.
+    fn builder(status: u16, says: &str) -> (String, Heard) {
+        let (l, heard, says) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), Heard::default(), says.to_string());
+        let (at, all) = (l.local_addr().unwrap(), heard.clone());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let (mut b, mut some) = (Vec::new(), [0; 4096]);
+                let (head, body) = loop {
+                    let n = s.read(&mut some).unwrap();
+                    b.extend_from_slice(&some[..n]);
+                    let t = String::from_utf8(b.clone()).unwrap();
+                    let Some((head, body)) = t.split_once("\r\n\r\n") else { continue };
+                    let long: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                    if body.len() >= long {
+                        break (head.to_string(), body.to_string());
+                    }
+                };
+                all.lock().unwrap().push((head, body));
+                let _ = s.write_all(format!("HTTP/1.1 {status} so\r\ncontent-length: {}\r\n\r\n{says}", says.len()).as_bytes());
+            }
+        });
+        (format!("http://{at}/key/0123456789abcdef"), heard)
     }
 
     /// Nobody answers there.
@@ -1469,7 +1514,9 @@ mod tests {
 
     #[test]
     fn builders_are_given_it_too_and_what_each_says_is_kept() {
-        let (yes, no, known) = (builder(Ok("\"0x01\"")), builder(Err((-32000, "bundle pool is full"))), builder(Err((-32000, "already known"))));
+        let yes = builder(200, "{\"result\":200,\"error\":null,\"id\":1}");
+        let no = builder(400, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"bundle pool is full\"}}");
+        let known = builder(200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"already known\"}}");
         let (n, raw) = (net(&[69], &[yes.0.clone(), no.0.clone(), known.0.clone(), nobody()]), mine(9));
         assert!(n.send(&raw).is_ok());
         let told = n.said(&raw);
@@ -1477,17 +1524,30 @@ mod tests {
         assert_eq!(each(&told, "said")[2], "bundle pool is full");
         // (what comes after the host may be a key)
         assert!(told.contains(&format!("\"to\":\"{}/..\"", yes.0.trim_end_matches("/key/0123456789abcdef"))) && !told.contains("0123456789abcdef"), "{told}");
-        assert_eq!(*yes.1 .1.lock().unwrap(), [format!("eth_sendRawTransaction 0x{}", hex(&raw))]);
+        let (head, body) = yes.1.lock().unwrap()[0].clone();
+        assert_eq!(body, format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(&raw)));
+        // (signed by the same key for everybody, and for each question)
+        let signed = head.lines().find_map(|l| l.strip_prefix("x-flashbots-signature: ")).unwrap();
+        assert_eq!(signed, signature(&n.s.key, &body));
+        assert!(no.1.lock().unwrap()[0].0.contains(signed));
         // at the next block whoever gave no answer is asked again, and nobody else
         n.next(&[], &[]);
         n.said(&raw);
-        assert_eq!([&yes, &no, &known].map(|b| b.1 .1.lock().unwrap().len()), [1, 1, 1]);
+        assert_eq!([&yes, &no, &known].map(|b| b.1.lock().unwrap().len()), [1, 1, 1]);
+    }
+
+    /// The example that Flashbots' library is held to (its key is printed in a book).
+    #[test]
+    fn who_asks_is_said_as_flashbots_library_says_it() {
+        let key = SecretKey::from_slice(&unhex::<32>("0xfad9c8855b740a0b7ed4c221dbad0f33a83a49cad6b3fe8d5817ac83d38b6a19").unwrap()).unwrap();
+        let says = "0x96216849c49358b10257cb55b28ea603c874b05e:0x1446053488f02d460c012c84c4091cd5054d98c6cfca01b65f6c1a72773e80e60b8a4931aeee7ed18ce3adb45b2107e8c59e25556c1f871a8334e30e5bddbed21c";
+        assert_eq!(signature(&key, "Hello"), says);
     }
 
     #[test]
     fn one_that_nobody_takes_is_as_if_it_had_not_gone() {
         let at = |percent: u128| Draft { max_fee: 20_000_000 * percent, tip: 10_000_000 * percent, ..Draft::default() }.signed(&key(ME));
-        let no = builder(Err((-32000, "bundle pool is full")));
+        let no = builder(200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"bundle pool is full\"}}");
         let alone = |to: &[String]| {
             // (one of the same number goes first; then every session ends)
             let n = net(&[69], to);
@@ -1581,19 +1641,32 @@ mod tests {
     #[test]
     fn what_a_builder_says_is_a_yes_a_no_or_neither() {
         let url = "https://a.example/0123456789abcdef";
-        let of = |code: i32, m: &str| verdict(url, Err(rpc::Failure::Rpc(format!("{{\"code\":{code},\"message\":{}}}", text(m)))));
-        assert_eq!(verdict(url, Ok("null".into())), Is::Took(0.0));
+        let at = |status: u16, code: i32, m: &str| verdict(url, status, &format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":{code},\"message\":{}}}}}", text(m)));
+        let of = |code: i32, m: &str| at(200, code, m);
+        for yes in ["{\"result\":200,\"error\":null,\"id\":1}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x01\"}", "{\"result\":null}"] {
+            assert_eq!(verdict(url, 200, yes), Is::Took(0.0), "{yes}");
+        }
         for m in ["already known", "ALREADY_EXISTS: already known", "known transaction: 0x12", "transaction already imported"] {
             assert_eq!(of(-32000, m), Is::Took(0.0), "{m}");
         }
-        for (code, m) in [(-32603, "internal error"), (-32000, "context deadline exceeded"), (-32000, "request timed out"), (-32000, "context canceled")] {
+        for (code, m) in [(-32603, "internal error"), (-32005, "rate limited"), (-32000, "context deadline exceeded"), (-32000, "request timed out"), (-32000, "context canceled")] {
             assert_eq!(of(code, m), Is::Unsure(m.into()));
         }
+        // (BuilderNet's: the no's have the code of a failure of its own, and are told by the status)
+        for (status, m) in [(400, "Invalid signature"), (403, "Filtered: so")] {
+            assert_eq!(at(status, -32603, m), Is::Refused(m.into()));
+        }
+        assert_eq!((at(500, -32603, "Disk full"), at(429, -32000, "slower")), (Is::Unsure("Disk full".into()), Is::Unsure("slower".into())));
         for m in ["nonce too low", "invalid signature", "unknown transaction type"] {
             assert_eq!(of(-32000, m), Is::Refused(m.into()));
         }
         assert_eq!(of(-32000, "no /0123456789abcdef here"), Is::Refused("no .. here".into()));
-        assert_eq!(verdict(url, Err(rpc::Failure::Other("https://a.example/..: HTTP 502: ".into()))), Is::Unsure("https://a.example/..: HTTP 502: ".into()));
+        // no JSON, or none that says it: the status alone tells
+        assert_eq!(verdict(url, 401, "who is /0123456789abcdef"), Is::Refused("HTTP 401: who is ..".into()));
+        for (status, body) in [(502, "<html>"), (429, ""), (200, "ok"), (200, "{\"id\":1}"), (200, "{\"result\":1} {}")] {
+            assert_eq!(verdict(url, status, body), Is::Unsure(format!("HTTP {status}: {body}")));
+        }
+        assert_eq!(verdict(url, 200, "{\"error\":\"no such thing\"}"), Is::Refused("no such thing".into()));
     }
 
     #[test]
