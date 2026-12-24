@@ -24,6 +24,8 @@ use secp256k1::{PublicKey, SecretKey};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Why a session did not begin, or ended.
@@ -198,6 +200,54 @@ pub struct Relay {
 /// Announced transactions are kept, to be handed over when asked for, up to this many.
 const RELAY_HELD: usize = 32_768;
 
+/// Transactions that somebody looks out for, in all his sessions at once ([`Peer::look_out`]): a node that tells of one of them
+/// -- names it, or sends it whole unasked -- is written down here, with the time. A node does not tell whoever gave it one, so
+/// one that was not given a transaction and tells of it has it from the network.
+#[derive(Default)]
+pub struct Lookout {
+    /// How many are looked for. (None: what the nodes send is not even read for it.)
+    some: AtomicUsize,
+    told: Mutex<HashMap<[u8; 32], Vec<(SocketAddr, Instant)>>>,
+}
+
+impl Lookout {
+    pub fn look(&self, hash: [u8; 32]) {
+        let mut g = self.told.lock().unwrap();
+        g.entry(hash).or_default();
+        self.some.store(g.len(), Relaxed);
+    }
+
+    /// It is looked for no longer, and what was heard of it is forgotten.
+    pub fn leave(&self, hash: &[u8; 32]) {
+        let mut g = self.told.lock().unwrap();
+        g.remove(hash);
+        self.some.store(g.len(), Relaxed);
+    }
+
+    /// Who told of it, each with the first time it did, in that order.
+    pub fn told(&self, hash: &[u8; 32]) -> Vec<(SocketAddr, Instant)> {
+        self.told.lock().unwrap().get(hash).cloned().unwrap_or_default()
+    }
+
+    fn heard(&self, by: SocketAddr, hashes: impl Iterator<Item = [u8; 32]>) {
+        let (mut g, now) = (self.told.lock().unwrap(), Instant::now());
+        for h in hashes {
+            if let Some(who) = g.get_mut(&h).filter(|who| who.iter().all(|w| w.0 != by)) {
+                who.push((by, now));
+            }
+        }
+    }
+}
+
+/// A transaction as it stands in a list of them: a typed one as a string, a legacy one as the list it is.
+fn put_tx(raw: &[u8], out: &mut Vec<u8>) {
+    if raw.first().is_some_and(|b| *b < 0x80) {
+        rlp::put_bytes(raw, out);
+    } else {
+        out.extend_from_slice(raw);
+    }
+}
+
 pub struct Peer {
     s: TcpStream,
     frames: Frames,
@@ -225,6 +275,7 @@ pub struct Peer {
     pub answered: u64,
     pub waited: Duration,
     pub relay: Relay,
+    lookout: Option<Arc<Lookout>>,
 }
 
 impl Peer {
@@ -275,6 +326,7 @@ impl Peer {
             answered: 0,
             waited: Duration::ZERO,
             relay: Relay::default(),
+            lookout: None,
         };
         p.greet(key, client, eths, snaps, network)?;
         Ok(p)
@@ -459,11 +511,7 @@ impl Peer {
                     }
                     if let Some(raw) = self.relay.held.get(h).filter(|raw| txs.len() + raw.len() + 9 <= MAX_SERVED) {
                         self.relay.served += 1;
-                        if raw.first().is_some_and(|b| *b < 0x80) {
-                            rlp::put_bytes(raw, &mut txs);
-                        } else {
-                            txs.extend_from_slice(raw);
-                        }
+                        put_tx(raw, &mut txs);
                     }
                 }
                 rlp::put_num(r, &mut items);
@@ -477,6 +525,18 @@ impl Peer {
                 if wire::read_announce(msg, &mut told) {
                     self.relay.theirs += told.len() as u64;
                     self.relay.theirs_known += told.iter().filter(|a| self.relay.held.contains_key(&a.hash)).count() as u64;
+                    if let Some(l) = self.lookout.as_ref().filter(|l| l.some.load(Relaxed) > 0) {
+                        l.heard(self.addr, told.iter().map(|a| a.hash));
+                    }
+                }
+                Ok(())
+            }
+            // what it sends whole, unasked: read only for what somebody looks out for
+            wire::TRANSACTIONS => {
+                if let Some(l) = self.lookout.as_ref().filter(|l| l.some.load(Relaxed) > 0) {
+                    let mut hashes = Vec::new();
+                    wire::read_txs(msg, false, |raw| hashes.push(keccak256(raw)));
+                    l.heard(self.addr, hashes.into_iter());
                 }
                 Ok(())
             }
@@ -611,6 +671,21 @@ impl Peer {
         Ok(types.len())
     }
 
+    /// Gives the node these transactions whole, unasked, each as [`Peer::announce`] takes it. (The same message in every version of
+    /// `eth` offered here.) They have to be right, and none in it twice: a node ends the session with whoever gives it one that is
+    /// not valid.
+    pub fn push(&mut self, txs: &[&[u8]]) -> Result<(), Fail> {
+        let (mut items, mut msg) = (Vec::new(), Vec::new());
+        txs.iter().for_each(|raw| put_tx(raw, &mut items));
+        rlp::put_list(&items, &mut msg);
+        self.send(wire::TRANSACTIONS, &msg, true)
+    }
+
+    /// From now on what the node tells of the transactions looked for there is written down there.
+    pub fn look_out(&mut self, l: Arc<Lookout>) {
+        self.lookout = Some(l);
+    }
+
     /// Says goodbye.
     pub fn leave(mut self) {
         let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x08), true);
@@ -636,6 +711,12 @@ impl Peer {
         rlp::put_num(reverse as u64, &mut q);
         rlp::put_list(&q, &mut rest);
         self.begin(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, (amount as usize).saturating_mul(2048).saturating_add(SLACK))
+    }
+
+    /// The bodies of blocks by their hashes, asked for and not waited for: read by [`shard_base::header::answer_items`], those the
+    /// node has, in the order asked: `[transactions, uncles, withdrawals]` each.
+    pub fn begin_bodies(&mut self, blocks: &[[u8; 32]]) -> Result<Pending, Fail> {
+        self.begin(wire::GET_BLOCK_BODIES, &snap::eth_get_access_lists(blocks), wire::BLOCK_BODIES, MAX_MESSAGE)
     }
 
     fn snap_ask(&mut self, id: u64, rest: &[u8], max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
@@ -1037,6 +1118,69 @@ mod tests {
         assert_eq!(p.idle(Duration::from_secs(5)), Err(Fail::Disconnected(8)));
         assert_eq!((p.relay.announced, p.relay.asked, p.relay.served, p.relay.theirs, p.relay.theirs_known), (2, 3, 2, 2, 1));
         t.join().unwrap();
+    }
+
+    /// Transactions given whole; and one that is looked for, told of by nodes in either way: written down once a node.
+    #[test]
+    fn a_transaction_is_given_whole_and_heard_of_when_a_node_tells_of_it() {
+        let (typed, legacy) = (vec![0x02u8, 0xc3, 0x01, 0x02, 0x03], vec![0xc4u8, 0x01, 0x02, 0x03, 0x04]);
+        let (ours, other) = (keccak256(&typed), [0x99; 32]);
+        for eth in ETH_VERSIONS {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+            let node_key = new_key();
+            let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+            let (t2, l2) = (typed.clone(), legacy.clone());
+            let t = std::thread::spawn(move || {
+                let mut p = Node_::accept(l, node_key);
+                p.recv();
+                p.send(wire::HELLO, &caps_hello(&[("eth", eth), ("snap", 1)]));
+                p.hello = true;
+                p.send(wire::STATUS, &status69(1, 9, [7; 32]));
+                p.recv();
+                let (id, given) = p.recv();
+                assert_eq!(id, wire::TRANSACTIONS);
+                let mut txs = Vec::new();
+                assert_eq!(wire::read_txs(&given, false, |raw| txs.push(raw.to_vec())), Some((0, 2)));
+                assert_eq!(txs, [t2.clone(), l2.clone()]);
+                // the bodies of two blocks are asked for: it has the second
+                let (id, q) = p.recv();
+                assert_eq!((id, &q), (wire::GET_BLOCK_BODIES, &wire::get_bodies(wire::request_id(&q).unwrap(), &[[1; 32], [2; 32]])));
+                // it names two that are looked for or not, and sends one of them whole after that; then the body
+                let (mut sizes, mut hs, mut items) = (Vec::new(), Vec::new(), Vec::new());
+                for h in [keccak256(&l2), [0x99; 32]] {
+                    rlp::put_num(100, &mut sizes);
+                    rlp::put_bytes(&h, &mut hs);
+                }
+                rlp::put_bytes(&[0, 2], &mut items);
+                rlp::put_list(&sizes, &mut items);
+                rlp::put_list(&hs, &mut items);
+                if eth == 72 {
+                    items.push(0x80); // (and the cells it has of blobs: none)
+                }
+                p.send(wire::NEW_POOLED, &list(&items));
+                let mut whole = Vec::new();
+                rlp::put_bytes(&t2, &mut whole);
+                p.send(wire::TRANSACTIONS, &list(&[&whole[..], &l2].concat()));
+                p.send(wire::BLOCK_BODIES, &wire::reply_items(wire::request_id(&q).unwrap(), &[vec![0xc3, 0xc0, 0xc0, 0xc0]]));
+            });
+            let (mut p, looked) = (Peer::dial(&node, &new_key(), "evm-shard/test", &[1], Some(1)).unwrap(), Arc::new(Lookout::default()));
+            assert_eq!(p.eth, eth);
+            p.look_out(looked.clone());
+            [ours, keccak256(&legacy)].into_iter().for_each(|h| looked.look(h));
+            p.push(&[&typed, &legacy]).unwrap();
+            let asked = p.begin_bodies(&[[1; 32], [2; 32]]).unwrap();
+            let got = p.finish(&[asked], Duration::from_secs(5)).unwrap().pop().unwrap();
+            assert_eq!(shard_base::header::answer_items(&got).unwrap(), [&[0xc3, 0xc0, 0xc0, 0xc0]]);
+            // each once, by the first way it was told; and what nobody looks for is not kept
+            for h in [ours, keccak256(&legacy)] {
+                assert_eq!(looked.told(&h).iter().map(|x| x.0).collect::<Vec<_>>(), [SocketAddr::V4(addr)], "eth/{eth}");
+            }
+            assert!(looked.told(&keccak256(&legacy))[0].1 <= looked.told(&ours)[0].1 && looked.told(&other).is_empty());
+            looked.leave(&ours);
+            assert!(looked.told(&ours).is_empty() && looked.some.load(Relaxed) == 1);
+            t.join().unwrap();
+        }
     }
 
     #[test]
