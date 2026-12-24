@@ -268,8 +268,8 @@ impl Book {
         n
     }
 
-    /// It goes out at this head, if nothing speaks against it. Err: the code, and why.
-    fn enter(&mut self, hash: Word, goods: Goods, head: &Block, rules: &Rules, who: &Acct) -> Result<(), (i32, String)> {
+    /// It goes out at this head, if nothing speaks against it. False: it is out already. Err: the code, and why.
+    fn enter(&mut self, hash: Word, goods: Goods, head: &Block, rules: &Rules, who: &Acct) -> Result<bool, (i32, String)> {
         let no = |why: String| (-32000, why);
         let (o, from, nonce) = (&goods.offer, goods.offer.tx.from, goods.offer.tx.nonce);
         o.fits(rules).map_err(no)?;
@@ -280,7 +280,7 @@ impl Book {
         o.payable(rules, who, self.next(&from, who.nonce), spent).map_err(no)?;
         // (it is out, and nobody has it yet: whoever sent it first waits still, or it is tried again)
         if self.0.get(&hash).is_some_and(Sent::counts) {
-            return Ok(());
+            return Ok(false);
         }
         let same = mine.iter().find(|x| x.0 == nonce).map(|x| x.1);
         if let Some(old) = same.and_then(|h| self.0[&h].goods.clone()) {
@@ -321,7 +321,7 @@ impl Book {
             instead: same,
         };
         self.0.insert(hash, s);
-        Ok(())
+        Ok(true)
     }
 
     /// Nobody took it: it is as if it had not gone.
@@ -591,14 +591,22 @@ impl Sending {
         let known = {
             let mut g = self.out.book.lock().unwrap();
             let known = offer::known(head.number, &who, g.next(&from, who.nonce), &rules);
-            if let Err((code, why)) = g.enter(hash, Goods { raw, offer }, &head, &rules, &who) {
-                return Err(Refusal { code, why, data: Some(known) });
+            if let Some(s) = g.0.get_mut(&hash) {
+                s.hear(self.looked.told(&hash));
+            }
+            match g.enter(hash, Goods { raw, offer }, &head, &rules, &who) {
+                Err((code, why)) => return Err(Refusal { code, why, data: Some(known) }),
+                // (what was told of it when it went out an earlier time says nothing of this one)
+                Ok(true) => {
+                    self.looked.leave(&hash);
+                    self.looked.look(hash);
+                }
+                Ok(false) => {}
             }
             self.out.out.store(g.counted() as u64, Relaxed);
             known
         };
         println!("sending: 0x{} (0x{}, number {nonce}): it goes out at block {}", hex(&hash), hex(&from), head.number);
-        self.looked.look(hash);
         self.give(&hash, who.nonce, Round::First);
         self.took(&hash, who.nonce, until).map_err(|r| Refusal { data: Some(known), ..r })
     }
@@ -642,11 +650,10 @@ impl Sending {
         // nobody has it, and that is certain
         g.undo(hash);
         self.out.out.store(g.counted() as u64, Relaxed);
-        let still = g.0.get(hash).is_some_and(|s| s.goods.is_some());
-        drop(g);
-        if !still {
+        if g.0.get(hash).is_none_or(|s| s.goods.is_none()) {
             self.looked.leave(hash);
         }
+        drop(g);
         self.out.news.notify_all();
         println!("sending: 0x{}: nobody took it", hex(hash));
         if no.is_empty() {
@@ -884,7 +891,6 @@ impl Sending {
     /// Those that need not be looked after any more are let go, and the oldest are forgotten.
     fn settle(&self, head: u64) {
         let mut g = self.out.book.lock().unwrap();
-        let mut left = Vec::new();
         for (h, s) in g.0.iter_mut().filter(|(_, s)| s.goods.is_some()) {
             let done = match s.is {
                 Where::Out => s.t0.elapsed() >= HOUR,
@@ -893,15 +899,13 @@ impl Sending {
             if done {
                 s.hear(self.looked.told(h));
                 (s.goods, s.before) = (None, None);
-                left.push(*h);
+                self.looked.leave(h);
             }
         }
         if g.0.len() >= MANY {
             g.0.retain(|_, s| s.goods.is_some() || s.t0.elapsed() < HOUR);
         }
         self.out.out.store(g.counted() as u64, Relaxed);
-        drop(g);
-        left.iter().for_each(|h| self.looked.leave(h));
     }
 
     // -------------------------------------------------------------------------------------------------- what is told
@@ -1375,9 +1379,13 @@ mod tests {
         });
         n.given(&[0, 0]);
         assert_eq!(n.pending(), "\"0x9\"");
-        // sent again it goes out anew: whoever had it may have let it go
+        // sent again it goes out anew: whoever had it may have let it go. (What they told of it before says nothing of that.)
+        n.nodes.iter().for_each(|x| x.tell(&[keccak256(&raw)]));
+        until(|| each(&n.tx(&raw), "told_after_ms").iter().filter(|t| *t != "null").count() == 2);
+        assert_ne!(f(&n.tx(&raw), "spread_after_ms"), "null");
         assert!(n.send(&raw).is_ok());
         n.given(&[1, 1]);
+        assert_eq!((each(&n.tx(&raw), "told_after_ms"), f(&n.tx(&raw), "spread_after_ms")), (vec!["null".to_string(); 2], "null"));
         (0..BLOCKS).for_each(|_| _ = n.next(&[], &[]));
         assert_eq!(f(&n.tx(&raw), "counted"), "false");
         n.next(&[(ME, 10)], &[&raw]);
