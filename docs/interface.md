@@ -1,9 +1,9 @@
 # Using evm-shard
 
-(This is `evm-shard run`, for Ethereum. On Polygon, `--network 137`, all of it holds but for how the newest block is
-known, and `shard_attested` says other things: `docs/peers-only.md`. For chosen slots of a rollup there is `evm-shard
-part`: `docs/part.md`; its ring has these records but CODE, and one more, for slots it holds no longer; its door answers
-more, but neither `shard_pool` nor `shard_attested`.)
+(This is `evm-shard run`, for Ethereum. On Polygon, `--network 137`, and BNB Smart Chain, `--network 56`, all of it holds
+but for how the newest block is known, and `shard_attested` says other things: `docs/peers-only.md`. For chosen slots of a
+rollup there is `evm-shard part`: `docs/part.md`; its ring has these records but CODE, and one more, for slots it holds no
+longer; its door answers more, but neither `shard_pool` nor `shard_attested`.)
 
 evm-shard is a process that holds a part of an EVM chain's state -- the contracts it is told to watch, whole -- keeps
 that part true block after block, and gives it to whoever asks. This is what it gives, and how to take it. cochain
@@ -42,7 +42,8 @@ Being dialled (a port of its own, sprint E7) is what takes the wait away.
 ## What is watched
 
 `--contracts FILE`: a line a contract, `0xADDRESS=name` (the name is for people; one like `v3-A-B-FEE` also says that it is
-a Uniswap v3 pool, which `shard_pools` then lists). `--contract` adds one. A line `v4:ID=name`, named like
+a Uniswap v3 pool, and one like `pancake3-A-B-FEE` a v3 pool of PancakeSwap's: `shard_pools` then lists it). `--contract` adds
+one. A line `v4:ID=name`, named like
 `v4-A-B-FEE-SPACING`, names a pool INSIDE a contract (Uniswap v4's PoolManager): it tells a reader which pools to decode
 and changes nothing of what the node holds. A contract is held whole or not at all.
 
@@ -269,8 +270,10 @@ bytes is an older writer's, with no base fee.
 * BLOCK `flags` bit 0: the block was learned from the consensus layer's gossip. Bit 1: it is NOT the child of its
   base -- blocks between were not followed one by one (filled in by their access lists, or walked over), or the
   chain turned (blocks it left taken back). What is held is this block's all the same: the SLOT records before it
-  say every slot that differs from the base. Bit 2: followed by its access list (from Glamsterdam on; bit 1 set
-  too if blocks between were filled in by theirs). Bit 3: the block came whole from the consensus layer's gossip --
+  say every slot that differs from the base. (Where a chain is held by its peers alone, its number may then be lower
+  than its base's: the held block turned out to be none of the chain's.) Bit 2: followed by its access list (from
+  Glamsterdam on; bit 1 set too if blocks between were filled in by theirs). Bit 3: the block came whole from the
+  consensus layer's gossip --
   a builder's envelope (`execution_payload`), its list with it: nothing was asked of a node but the proofs.
 * ACCOUNT: a held contract's account after the block (its storage root is the root the block's slots bring it to);
   CODE: its code changed (the ACCOUNT record names the new code's hash).
@@ -293,7 +296,9 @@ bytes is an older writer's, with no base fee.
   the v4 pool's id; `sqrt_price` (Q64.96) and the fee counters (`fee_growth`, Q128.128: what a unit of liquidity in
   range earned since the pool began) big endian as the chain keeps them; `tick`; `liquidity` in range; `lp_fee` the
   fee its liquidity is paid and `protocol_fee` the protocol's (hundredths of a basis point; v3: the pool's fee and
-  its `feeProtocol` byte). `flags`: which words changed (bit 0 the price word, 1 liquidity, 2 and 3 the counters),
+  its `feeProtocol` byte; PancakeSwap: the pool's fee and its `feeProtocol`, which is what the protocol keeps of that fee in
+  ten-thousandths, the low 16 bits for what is paid in token 0 and the high 16 for token 1).
+  `flags`: which words changed (bit 0 the price word, 1 liquidity, 2 and 3 the counters),
   bit 8 a listing of every pool. Read from the held state after the block, so said even of a contract the block
   calls HELD: a reader of pools needs nothing else of the ring.
 * BLOCK `base_fee`: wei a unit of gas, from the block's header.
@@ -307,12 +312,16 @@ bytes is an older writer's, with no base fee.
 | Uniswap v3 pool (its own contract) | 0 | sqrtPriceX96 (low 160 bits), then the tick (24 bits, signed) |
 | | 1, 2 | the fees ever earned by a unit of in-range liquidity, token 0 and 1 (X128) |
 | | 4 | the liquidity in range |
+| PancakeSwap v3 pool (its own contract) | 0 | as Uniswap's |
+| | 2, 3 | the fees ever earned by a unit of in-range liquidity (slot 1 has the protocol's part of the fee) |
+| | 5 | the liquidity in range; the ticks are in 6, their bitmap in 7 (Uniswap's: 5 and 6) |
 | Uniswap v4 pool (inside the PoolManager) | `s = keccak(id, 6)` | sqrtPriceX96, tick, then the fees' settings |
 | | `s+1`, `s+2` | the fees ever earned by a unit of liquidity |
 | | `s+3` | the liquidity in range |
 
 The key on the ring is `keccak(slot)`: for a v3 pool `keccak(0)`, `keccak(4)`; for a v4 pool `keccak(s)`,
-`keccak(s+3)`. `evm-shard pools` finds the pools and their ids; `data/pools-ethereum.txt` is the list as found.
+`keccak(s+3)`. `evm-shard pools` finds the pools and their ids; `data/pools-ethereum.txt` is the list as found. The door says
+`"pancake":true` of a pool of PancakeSwap's, after `"v4":false`; of others it says nothing of the kind.
 The POOL records say all of this decoded; the door's `shard_pools` says each pool as the head leaves it:
 
 ```json

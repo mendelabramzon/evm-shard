@@ -15,60 +15,53 @@
 //! whose slots do not make its storage root is left out (it is taken from the network again).
 
 use crate::chain::Block;
-use shard_base::keccak::Keccak;
+use shard_base::keccak::{keccak256, Keccak};
 use shard_state::{Account, Contract};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 
 const MAGIC: &[u8; 10] = b"EVMSHARD1\n";
 
-struct Hashed<W: Write> {
-    w: W,
-    h: Keccak,
-}
-
-impl<W: Write> Hashed<W> {
-    fn put(&mut self, b: &[u8]) -> std::io::Result<()> {
-        self.h.update(b);
-        self.w.write_all(b)
-    }
-}
-
-/// Writes the state: `contracts` as of `head`.
-pub fn save<'a>(path: &str, chain: u64, head: &Block, contracts: impl Iterator<Item = &'a Contract>, count: usize) -> std::io::Result<u64> {
-    let tmp = format!("{path}.tmp");
-    let mut f = Hashed { w: BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?), h: Keccak::new() };
-    f.put(MAGIC)?;
-    f.put(&chain.to_le_bytes())?;
-    f.put(&head.number.to_le_bytes())?;
-    f.put(&head.hash)?;
-    f.put(&head.state_root)?;
-    f.put(&(count as u32).to_le_bytes())?;
+/// The state as its file has it, but for the hash at its end: `contracts` as of `head`; and how many slots they have. It is copied out
+/// in one go, some hundred milliseconds for some millions of slots: what takes seconds after that, the hash and the disk
+/// ([`write`]), may be done while the next blocks are followed already.
+pub fn copy<'a>(chain: u64, head: &Block, contracts: impl Iterator<Item = &'a Contract> + Clone, count: usize) -> (Vec<u8>, u64) {
+    let size = |c: &Contract| 150 + c.code.len() + c.storage.len() * (32 + 1 + 33);
+    let mut f = Vec::with_capacity(100 + contracts.clone().map(size).sum::<usize>());
+    f.extend_from_slice(MAGIC);
+    f.extend_from_slice(&chain.to_le_bytes());
+    f.extend_from_slice(&head.number.to_le_bytes());
+    f.extend_from_slice(&head.hash);
+    f.extend_from_slice(&head.state_root);
+    f.extend_from_slice(&(count as u32).to_le_bytes());
     let mut slots = 0u64;
     for c in contracts {
-        f.put(&c.address)?;
-        f.put(&c.account.nonce.to_le_bytes())?;
-        f.put(&[c.account.balance.len() as u8])?;
-        f.put(&c.account.balance)?;
-        f.put(&c.account.storage_root)?;
-        f.put(&c.account.code_hash)?;
-        f.put(&(c.code.len() as u32).to_le_bytes())?;
-        f.put(&c.code)?;
-        f.put(&(c.storage.len() as u64).to_le_bytes())?;
-        let mut err = Ok(());
+        f.extend_from_slice(&c.address);
+        f.extend_from_slice(&c.account.nonce.to_le_bytes());
+        f.push(c.account.balance.len() as u8);
+        f.extend_from_slice(&c.account.balance);
+        f.extend_from_slice(&c.account.storage_root);
+        f.extend_from_slice(&c.account.code_hash);
+        f.extend_from_slice(&(c.code.len() as u32).to_le_bytes());
+        f.extend_from_slice(&c.code);
+        f.extend_from_slice(&(c.storage.len() as u64).to_le_bytes());
         c.storage.each(&mut |k, v| {
-            if err.is_ok() {
-                err = f.put(k).and_then(|_| f.put(&[v.len() as u8])).and_then(|_| f.put(v));
-            }
+            f.extend_from_slice(k);
+            f.push(v.len() as u8);
+            f.extend_from_slice(v);
         });
-        err?;
         slots += c.storage.len() as u64;
     }
-    let digest = f.h.digest();
-    f.w.write_all(&digest)?;
-    f.w.flush()?;
-    f.w.get_ref().sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(slots)
+    (f, slots)
+}
+
+/// Writes a state ([`copy`]) with its hash at its end, beside its place, and moves it there whole.
+pub fn write(path: &str, state: &[u8]) -> std::io::Result<()> {
+    let tmp = format!("{path}.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(state)?;
+    f.write_all(&keccak256(state))?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 struct Reading<R: Read> {
@@ -163,7 +156,7 @@ pub fn load(path: &str, chain: u64) -> std::io::Result<Loaded> {
                 let Some(slot) = work.get(i) else { break };
                 let (at, (mut c, leaves)) = slot.lock().unwrap().take().unwrap();
                 // its code must be the code its account names, its slots the storage its account names
-                let code_ok = if c.code.is_empty() { !c.account.has_code() } else { shard_base::keccak::keccak256(&c.code) == c.account.code_hash };
+                let code_ok = if c.code.is_empty() { !c.account.has_code() } else { keccak256(&c.code) == c.account.code_hash };
                 let held = code_ok
                     && match shard_trie::Trie::from_sorted(leaves) {
                         Some(mut t) => {
@@ -198,6 +191,12 @@ mod tests {
     use super::*;
     use shard_state::bal::word;
 
+    fn save(path: &str, chain: u64, head: &Block, contracts: [&Contract; 2]) -> u64 {
+        let (state, slots) = copy(chain, head, contracts.into_iter(), 2);
+        write(path, &state).unwrap();
+        slots
+    }
+
     #[test]
     fn a_state_is_written_and_read_back_whole_or_not_at_all() {
         let path = std::env::temp_dir().join(format!("evm-shard-store-test-{}", std::process::id()));
@@ -206,12 +205,12 @@ mod tests {
         for n in 0..300u16 {
             a.set_slot(&word(&n.to_be_bytes()), &[1 + (n % 200) as u8, 7, 7]);
         }
-        a.account = Account { nonce: 3, balance: vec![9, 9], storage_root: a.root(), code_hash: shard_base::keccak::keccak256(&[0x60, 0x80]) };
+        a.account = Account { nonce: 3, balance: vec![9, 9], storage_root: a.root(), code_hash: keccak256(&[0x60, 0x80]) };
         a.code = vec![0x60, 0x80];
         let mut b = Contract::new([0x22; 20]);
         b.account = Account::default();
         let head = Block { number: 77, hash: [1; 32], parent: [2; 32], state_root: [3; 32], bal_hash: None, time: 5, gas_used: 0, base_fee: 0, fields: 21, raw: Default::default() };
-        assert_eq!(save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap(), 300);
+        assert_eq!(save(path, 1, &head, [&a, &b]), 300);
         let mut got = load(path, 1).unwrap();
         assert_eq!((got.number, got.hash, got.state_root, got.contracts.len(), got.broken), (77, [1; 32], [3; 32], 2, 0));
         let back = &mut got.contracts[0];
@@ -228,7 +227,7 @@ mod tests {
         std::fs::write(path, &bytes[..n - 40]).unwrap();
         assert!(load(path, 1).is_err());
         // something after the file's hash: not read
-        save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap();
+        save(path, 1, &head, [&a, &b]);
         let mut bytes = std::fs::read(path).unwrap();
         bytes.push(0);
         std::fs::write(path, &bytes).unwrap();
@@ -236,12 +235,12 @@ mod tests {
         // a contract whose account names another storage root than its slots make, or other code than it holds: left
         // out, the rest read
         a.account.storage_root = [0xee; 32];
-        save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap();
+        save(path, 1, &head, [&a, &b]);
         let got = load(path, 1).unwrap();
         assert_eq!((got.contracts.len(), got.broken, got.contracts[0].address), (1, 1, [0x22; 20]));
         a.account.storage_root = a.root();
         a.code = vec![0x60, 0x81];
-        save(path, 1, &head, [&a, &b].into_iter(), 2).unwrap();
+        save(path, 1, &head, [&a, &b]);
         assert_eq!(load(path, 1).unwrap().broken, 1, "code that is not the account's");
         let _ = std::fs::remove_file(path);
     }

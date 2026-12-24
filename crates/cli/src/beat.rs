@@ -17,6 +17,8 @@ use std::time::Duration;
 pub const LAST: usize = 120;
 const PHASE: usize = 60;
 const EARLIEST: usize = 8;
+/// Of a second, in ns.
+const HUNDREDTH: f64 = 1e7;
 /// Where so little of the time between two blocks is left beside a round, no moment is better than another.
 const LITTLE: f64 = 0.1;
 /// So many ms after a block should have been heard nobody brings them, it seems.
@@ -46,6 +48,10 @@ impl Rhythm {
         // (over as many blocks as can be: then what is wrong with one of them is little)
         let steps = last.iter().zip(&last[last.len().div_ceil(2)..]).filter(|(b, a)| b.0 > a.0);
         let apart = end_of(2, steps.map(|(b, a)| (b.1 as f64 - a.1 as f64) / (b.0 - a.0) as f64).collect()).filter(|x| *x > 0.0)?;
+        // (every chain has settled on a whole number of hundredths of a second: what is as good as one is that. By half a
+        // millisecond too much the first of sixty would seem to have come thirty too soon)
+        let whole = (apart / HUNDREDTH).round() * HUNDREDTH;
+        let apart = if (apart - whole).abs() < apart / 100.0 { whole } else { apart };
         let off = end_of(EARLIEST, last.iter().take(PHASE).map(|(n, t)| (*t as f64 - heard as f64) + number.saturating_sub(*n) as f64 * apart).collect())?;
         Some(Rhythm { number, at: heard as f64 + off, apart })
     }
@@ -213,5 +219,10 @@ mod tests {
         assert_eq!(last[0], (1000, now + 700 * ms), "the newest itself was heard late");
         let r = Rhythm::of(&last).unwrap();
         assert!((r.apart - 200.0 * MS).abs() < 1.0 && r.age(1000, now).abs() < 0.1, "{r:?}");
+        // and nearly even is even, but what is made by another measure stays that
+        let every = |us: u64| Rhythm::of(&(0..LAST as u64).map(|k| (1000 - k, now - k * us * 1000)).collect::<Vec<_>>()).unwrap().apart / MS;
+        for (us, ms) in [(199_300, 200.0), (200_900, 200.0), (2_004_000, 2000.0), (203_500, 203.5), (61_000, 61.0), (4_000, 4.0)] {
+            assert!((every(us) - ms).abs() < 1e-3, "{us}: {}", every(us));
+        }
     }
 }

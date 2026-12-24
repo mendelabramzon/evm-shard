@@ -38,7 +38,8 @@ impl Votes {
         // (as much as the chain's nodes allow for later)
         f[3].bytes().filter(|b| b.len() <= 256)?;
         let hash = |i: usize| d[i].bytes()?.try_into().ok();
-        Some(Votes { by: f[0].uint()?, signature: f[1].bytes()?.try_into().ok()?, source: (d[0].uint()?, hash(1)?), target: (d[2].uint()?, hash(3)?), message: keccak256(f[2].raw) })
+        let (source, target) = ((d[0].uint()?, hash(1)?), (d[2].uint()?, hash(3)?));
+        Some(Votes { by: f[0].uint()?, signature: f[1].bytes()?.try_into().ok()?, source, target, message: keccak256(f[2].raw) })
     }
 
     /// How many voted, and of how many.
