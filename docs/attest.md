@@ -94,6 +94,24 @@ Nothing here is believed; everything is checked against the root that is trusted
 
 ## Measured
 
+2026-12-24, whose a gossiped block is:
+
+* **On mainnet** (`run --attest --calls --send`, two pools, eight minutes, on a machine of two small processors to which the
+  listener's blocks were passed on): 35 blocks followed, the first before the turns were known, 34 signed by their proposers. To hash a
+  block and check its signature took 5 ms in the median and 9 at the 90th percentile; for six minutes nobody lied, and nine in ten
+  blocks waited less than a millisecond for it. In the last two minutes three false copies went before every block (another
+  signature, another validator's name, another execution block): 30, all refused, one line a slot. The ten blocks behind them, now
+  looked at first, were followed in 132 ms in the median; the 22 before, with the same nodes, in 128.
+* **On the listener's machine**, beside the live services (five and a half minutes, 89 blocks): from the moment the turns were
+  known all of them, 27, were signed by their proposers. There the same work takes 22 ms in the median and 71 at the 90th
+  percentile: the processor is busy, and has no instructions for SHA-256. (It took 60 before a block's transactions were hashed eight
+  at a time.) That is why it is done while the nodes are asked, and not before.
+* **On Hoodi, after Glamsterdam** (eight minutes; blocks and envelopes polled from a beacon node): 42 blocks followed from their
+  envelopes, two before the turns were known, 40 signed by their proposers; of 63 false copies, three before each of 21 blocks, all
+  were refused. The check took 4 ms in the median and held no block up: the bid is there before its envelope.
+* From a start until the turns and the keys were proved: 8 and 18 seconds on the listener's machine, some 25 on Hoodi, a minute in the
+  first trial above. The public node that cuts the proofs answers one question every few seconds.
+
 2026-12-23, on the box, the program beside the live services and reading the listener's ring:
 
 * **Mainnet, seven minutes, 73 blocks**: every one attested by its own slot's votes, none only by the next block's; 363 to 465
