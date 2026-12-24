@@ -1,7 +1,8 @@
 // From cochain at 815eec8 (crates/opp2p/src/discv5.rs): evm-shard's own copy, so that it builds alone. Kept in step by hand.
 // Not in cochain's yet (2026-12-24): the signature of every record a node names is checked, of one answer sixteen are taken
-// at the most, a crawl brings two records of one address at the most, and packets are counted, by their address and all (a
-// node whose record names a port is written to by anybody).
+// at the most, a crawl brings two records of one address at the most, packets are counted, by their address and all (a
+// node whose record names a port is written to by anybody), a node may be of a network with a protocol id of its own
+// (`Node::start_in`), and a record's `opel` is read (the fork id of an OP Stack chain's execution node).
 //! Node discovery v5 (discv5.1): a node of the DHT on one UDP socket. It asks -- the records a node knows (FINDNODE),
 //! at the distances where most of them are, and the nodes it names in turn -- and it answers, so that it can be found:
 //! a packet from a node with no session gets a challenge (WHOAREYOU), a handshake opens a session, and then PING is
@@ -17,6 +18,9 @@
 //! The DHT is shared by many networks: an OP Stack node's record has `opstack` (its chain id and a version, two
 //! unsigned varints), an Ethereum node's `eth` (its fork id), so the nodes of one network are the records that name
 //! it. Only a node that proved its key in a handshake, at the address its signed record names, is named to others.
+//!
+//! The six bytes that begin every packet's header say of which DHT it is: `discv5` is everybody's, and Base's execution
+//! nodes have one of their own (`basev0`, since Azul): a packet of another is as if it were none.
 
 use aes::cipher::{KeyIvInit, StreamCipher};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -33,7 +37,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Ctr = ctr::Ctr128BE<aes::Aes128>;
 
-const PROTOCOL: &[u8; 6] = b"discv5";
+/// The DHT that everybody shares.
+pub const EVERYBODYS: [u8; 6] = *b"discv5";
 const FLAG_MSG: u8 = 0;
 const FLAG_WHOAREYOU: u8 = 1;
 const FLAG_HANDSHAKE: u8 = 2;
@@ -138,6 +143,8 @@ pub struct Record {
     pub opstack: Option<(u64, u64)>,
     /// `eth`: the fork id (EIP-2124): its hash and the next fork's block or time.
     pub eth: Option<([u8; 4], u64)>,
+    /// `opel`: the same of an OP Stack chain's execution node (op-reth, Base's nodes).
+    pub opel: Option<([u8; 4], u64)>,
     /// `eth2`: a consensus node's `ENRForkID` (fork digest, next fork version, next fork epoch).
     pub eth2: Option<[u8; 16]>,
     /// `cgc`: a consensus node's custody group count.
@@ -180,7 +187,7 @@ pub fn read_record(rlp: &[u8]) -> Option<Record> {
     }
     let items = rlp_items(body)?;
     let seq = be_u64(items.get(1)?.1)?;
-    let (mut key, mut ip, mut tcp, mut udp, mut opstack, mut eth, mut eth2, mut cgc) = (None, None, None, None, None, None, None, None);
+    let (mut key, mut ip, mut tcp, mut udp, mut opstack, mut eth, mut opel, mut eth2, mut cgc) = (None, None, None, None, None, None, None, None, None);
     for kv in items.get(2..)?.chunks(2) {
         let [(_, k), (vlist, v)] = kv else { return None };
         match *k {
@@ -195,18 +202,20 @@ pub fn read_record(rlp: &[u8]) -> Option<Record> {
             }
             b"eth2" if !vlist => eth2 = <[u8; 16]>::try_from(*v).ok(),
             b"cgc" if !vlist => cgc = be_u64(v),
-            // [[fork hash, next], ...]
-            b"eth" if *vlist => {
-                if let Some((true, id, _)) = rlp_item(v) {
-                    if let Some([(false, h), (false, next), ..]) = rlp_items(id).as_deref() {
-                        eth = <[u8; 4]>::try_from(*h).ok().zip(be_u64(next));
-                    }
-                }
-            }
+            b"eth" if *vlist => eth = fork_id(v),
+            b"opel" if *vlist => opel = fork_id(v),
             _ => {}
         }
     }
-    Some(Record { key: key?, ip, tcp, udp, opstack, eth, eth2, cgc, seq })
+    Some(Record { key: key?, ip, tcp, udp, opstack, eth, opel, eth2, cgc, seq })
+}
+
+/// A fork id as a record has it: `[[fork hash, next], ...]`.
+fn fork_id(v: &[u8]) -> Option<([u8; 4], u64)> {
+    let (true, id, _) = rlp_item(v)? else { return None };
+    let items = rlp_items(id)?;
+    let [(false, hash), (false, next), ..] = items[..] else { return None };
+    <[u8; 4]>::try_from(hash).ok().zip(be_u64(next))
 }
 
 /// A record read and its signature checked (identity scheme v4: over the keccak of the record without it), at the
@@ -309,8 +318,8 @@ fn mask(dest: &[u8; 32], iv: &[u8; 16], header: &mut [u8]) {
     c.apply_keystream(header);
 }
 
-fn static_header(flag: u8, nonce: &[u8; 12], authdata_len: u16) -> Vec<u8> {
-    let mut h = PROTOCOL.to_vec();
+fn static_header(network: &[u8; 6], flag: u8, nonce: &[u8; 12], authdata_len: u16) -> Vec<u8> {
+    let mut h = network.to_vec();
     h.extend_from_slice(&[0, 1, flag]);
     h.extend_from_slice(nonce);
     h.extend_from_slice(&authdata_len.to_be_bytes());
@@ -337,7 +346,7 @@ struct Parsed<'a> {
     message: &'a [u8],
 }
 
-fn parse<'a>(our_id: &[u8; 32], p: &'a [u8]) -> Option<Parsed<'a>> {
+fn parse<'a>(network: &[u8; 6], our_id: &[u8; 32], p: &'a [u8]) -> Option<Parsed<'a>> {
     if p.len() < 16 + 23 || p.len() > 1280 {
         return None;
     }
@@ -345,7 +354,7 @@ fn parse<'a>(our_id: &[u8; 32], p: &'a [u8]) -> Option<Parsed<'a>> {
     let mut st = p[16..39].to_vec();
     let mut c = Ctr::new(our_id[..16].into(), (&iv).into());
     c.apply_keystream(&mut st);
-    if &st[..6] != PROTOCOL || st[6..8] != [0, 1] {
+    if st[..6] != network[..] || st[6..8] != [0, 1] {
         return None;
     }
     let auth_len = u16::from_be_bytes([st[21], st[22]]) as usize;
@@ -550,6 +559,8 @@ fn drop_oldest<K: Copy + Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>, at: imp
 /// A node of the DHT: our key, one socket, the sessions it has, the nodes it knows; a thread of its own answers.
 pub struct Node {
     sock: UdpSocket,
+    /// Of which DHT it is.
+    network: [u8; 6],
     id: [u8; 32],
     st: Mutex<St>,
 }
@@ -558,6 +569,11 @@ impl Node {
     /// A node on `bind` (port 0: any), its record saying `entries`; it answers from a thread of its own for as long as
     /// the node is held.
     pub fn start(sk: SecretKey, bind: SocketAddrV4, entries: Entries) -> std::io::Result<Arc<Node>> {
+        Self::start_in(EVERYBODYS, sk, bind, entries)
+    }
+
+    /// The same in a DHT of its own, whose packets begin with these six bytes.
+    pub fn start_in(network: [u8; 6], sk: SecretKey, bind: SocketAddrV4, entries: Entries) -> std::io::Result<Arc<Node>> {
         let sock = UdpSocket::bind(bind)?;
         sock.set_read_timeout(Some(Duration::from_millis(500)))?;
         let id = node_id(&PublicKey::from_secret_key(&Secp256k1::new(), &sk));
@@ -565,7 +581,7 @@ impl Node {
         let seq = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs());
         let record = own_record(&sk, seq, &entries);
         let st = St { sk, entries, seq, record, sessions: HashMap::new(), challenges: HashMap::new(), sent: HashMap::new(), pending: HashMap::new(), known: HashMap::new(), stats: Stats::default(), budget: (Instant::now(), 0), second: (Instant::now(), 0), came: HashMap::new() };
-        let node = Arc::new(Node { sock, id, st: Mutex::new(st) });
+        let node = Arc::new(Node { sock, network, id, st: Mutex::new(st) });
         let w = Arc::downgrade(&node);
         std::thread::Builder::new().name("discv5".into()).spawn(move || serve(w))?;
         Ok(node)
@@ -652,7 +668,7 @@ impl Node {
         let mut st = self.st.lock().unwrap();
         st.pending.insert(req, tx);
         let (iv, nonce) = (random::<16>(), random::<12>());
-        let mut header = static_header(FLAG_MSG, &nonce, 32);
+        let mut header = static_header(&self.network, FLAG_MSG, &nonce, 32);
         header.extend_from_slice(&self.id);
         let mut ad = iv.to_vec();
         ad.extend_from_slice(&header);
@@ -674,7 +690,7 @@ impl Node {
             st.stats.dropped += 1;
             return;
         }
-        let Some(p) = parse(&self.id, pkt) else {
+        let Some(p) = parse(&self.network, &self.id, pkt) else {
             st.stats.not_ours += 1;
             return;
         };
@@ -716,7 +732,7 @@ impl Node {
             auth.extend_from_slice(&st.record);
         }
         let (iv, nonce) = (random::<16>(), random::<12>());
-        let mut header = static_header(FLAG_HANDSHAKE, &nonce, auth.len() as u16);
+        let mut header = static_header(&self.network, FLAG_HANDSHAKE, &nonce, auth.len() as u16);
         header.extend_from_slice(&auth);
         let mut ad = iv.to_vec();
         ad.extend_from_slice(&header);
@@ -757,7 +773,7 @@ impl Node {
         let seq = st.known.get(&src).map_or(0, |k| k.rec.seq);
         let mut auth = random::<16>().to_vec();
         auth.extend_from_slice(&seq.to_be_bytes());
-        let mut header = static_header(FLAG_WHOAREYOU, nonce, 24);
+        let mut header = static_header(&self.network, FLAG_WHOAREYOU, nonce, 24);
         header.extend_from_slice(&auth);
         let iv = random::<16>();
         let mut data = iv.to_vec();
@@ -906,7 +922,7 @@ impl Node {
     fn reply(&self, st: &St, src: [u8; 32], to: SocketAddrV4, m: &[u8]) {
         let Some(s) = st.sessions.get(&src) else { return };
         let (iv, nonce) = (random::<16>(), random::<12>());
-        let mut header = static_header(FLAG_MSG, &nonce, 32);
+        let mut header = static_header(&self.network, FLAG_MSG, &nonce, 32);
         header.extend_from_slice(&self.id);
         let mut ad = iv.to_vec();
         ad.extend_from_slice(&header);
@@ -1056,6 +1072,21 @@ mod tests {
         let r = read_record(&own_record(&sk, 2, &Entries { eth: Some(([0x5e, 0x65, 0x2c, 0x8e], 1_765_290_071)), ..Default::default() })).unwrap();
         assert_eq!(r.eth, Some(([0x5e, 0x65, 0x2c, 0x8e], 1_765_290_071)));
         assert!(own_record(&sk, 2, &Entries { eth: r.eth, ..Default::default() }).windows(v.len()).any(|w| w == &v[..]), "eth = [[hash, next]]");
+        // an OP Stack chain's execution node says the same under a name of its own; what is no fork id there is none
+        let opel = |v: &[u8]| {
+            let mut b = Vec::new();
+            rlp_bytes(&mut b, &[0; 64]);
+            rlp_uint(&mut b, 4);
+            rlp_bytes(&mut b, b"opel");
+            b.extend_from_slice(v);
+            rlp_bytes(&mut b, b"secp256k1");
+            rlp_bytes(&mut b, &PublicKey::from_secret_key(&Secp256k1::new(), &sk).serialize());
+            let mut o = Vec::new();
+            rlp_list(&mut o, &b);
+            read_record(&o).map(|r| (r.opel, r.eth, r.seq))
+        };
+        assert_eq!(opel(&v), Some((Some(([0x5e, 0x65, 0x2c, 0x8e], 1_765_290_071)), None, 4)));
+        assert_eq!((opel(&[0xc0]), opel(&[0x83, 1, 2, 3])), (Some((None, None, 4)), Some((None, None, 4))));
     }
 
     #[test]
@@ -1126,6 +1157,20 @@ mod tests {
     }
 
     #[test]
+    fn a_network_with_a_dht_of_its_own_hears_nobody_elses_and_is_not_heard_there() {
+        let start = |network: [u8; 6], sk: [u8; 32]| {
+            let n = Node::start_in(network, SecretKey::from_slice(&sk).unwrap(), "127.0.0.1:0".parse().unwrap(), Entries::default()).unwrap();
+            n.set_entries(Entries { ip: Some(Ipv4Addr::LOCALHOST), udp: Some(n.port()), ..Default::default() });
+            n
+        };
+        let (a, b, c) = (start(*b"basev0", [0x2a; 32]), start(*b"basev0", [0x2b; 32]), start(EVERYBODYS, [0x2c; 32]));
+        let to_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, b.port());
+        assert_eq!(a.find(to_b, &pk_of([0x2b; 32]), &[0], Duration::from_secs(2)).len(), 1);
+        assert!(c.find(to_b, &pk_of([0x2b; 32]), &[0], Duration::from_millis(500)).is_empty());
+        assert_eq!((b.stats().handshakes_in, b.stats().not_ours), (1, 1));
+    }
+
+    #[test]
     fn a_node_that_lies_about_its_address_is_not_named_and_one_that_lost_our_session_is_shaken_hands_with_again() {
         let (ka, kb) = ([0x1a; 32], [0x1b; 32]);
         let a = Node::start(SecretKey::from_slice(&ka).unwrap(), "127.0.0.1:0".parse().unwrap(), Entries::default()).unwrap();
@@ -1150,12 +1195,13 @@ mod tests {
     fn a_packet_is_masked_and_unmasked() {
         let dest = [0xbbu8; 32];
         let (iv, nonce) = ([1u8; 16], [2u8; 12]);
-        let mut header = static_header(FLAG_MSG, &nonce, 32);
+        let mut header = static_header(&EVERYBODYS, FLAG_MSG, &nonce, 32);
         header.extend_from_slice(&[0xaa; 32]);
         let p = packet(&dest, &iv, &header, b"message");
-        let got = parse(&dest, &p).unwrap();
+        let got = parse(&EVERYBODYS, &dest, &p).unwrap();
         assert_eq!((got.flag, got.nonce, got.authdata, got.message, got.header), (FLAG_MSG, nonce, vec![0xaa; 32], &b"message"[..], header));
-        assert!(parse(&[0u8; 32], &p).is_none(), "masked for another node");
+        assert!(parse(&EVERYBODYS, &[0u8; 32], &p).is_none(), "masked for another node");
+        assert!(parse(b"basev0", &dest, &p).is_none(), "of another network's DHT");
         // a FINDNODE reads back as RLP
         let m = findnode(&[1; 8], &[256, 255]);
         assert_eq!(m[0], FINDNODE);

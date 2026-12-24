@@ -12,7 +12,7 @@
 //! names, each taking as many ids as its version has messages. `eth` comes first (`eth/68`: 17 ids, `eth/69` and
 //! `eth/70`: 18, `eth/71`: 20, `eth/72`: 22), `snap` after it.
 
-use crate::snap;
+use crate::{receipts, snap};
 use shard_p2p::ecies::{new_key, pub64, random, secp};
 use shard_p2p::frame::Frames;
 use shard_p2p::handshake::{make_auth, read_ack, secrets, size_of};
@@ -79,6 +79,8 @@ const ACCOUNT_ANSWER: usize = 64 << 10;
 const CODES: (u64, usize) = (4 << 20, 8 << 20);
 /// What has come is read for no longer than this at a time ([`Peer::laid`]).
 const LOOK: Duration = Duration::from_millis(1);
+/// One block's receipts (the largest blocks there are have a few of these MiB; an answer is cut by the node before that).
+const RECEIPTS_ANSWER: usize = 8 << 20;
 /// Answers waited for together are held up to this, all of them.
 const MAX_HELD: usize = 128 << 20;
 /// Transactions handed over in one answer: no more bytes than this (the nodes' own soft limit).
@@ -862,6 +864,40 @@ impl Peer {
         self.begin(wire::GET_BLOCK_BODIES, &snap::eth_get_access_lists(blocks), wire::BLOCK_BODIES, MAX_MESSAGE)
     }
 
+    /// The receipts of the block of this hash, as they travel: [`receipts::read`] reads them, and nobody has said yet that they
+    /// are the block's. None: the node has not that block, or not yet.
+    pub fn receipts(&mut self, block: &[u8; 32], wait: Duration) -> Result<Option<Vec<u8>>, Fail> {
+        if self.eth < 69 {
+            return Err(Fail::Protocol("receipts of the old form are not read here"));
+        }
+        let (until, mut all, mut n) = (Instant::now() + wait, Vec::new(), 0);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let msg = self.ask(wire::GET_RECEIPTS, &receipts::asks(self.eth, n, &[*block]), wire::RECEIPTS, RECEIPTS_ANSWER, left)?;
+            let (lists, whole) = receipts::answers(&msg, self.eth).ok_or(Fail::Protocol("receipts do not read"))?;
+            let Some(list) = lists.first() else { return Ok(None) };
+            all.extend_from_slice(list);
+            if whole {
+                return Ok(Some(all));
+            }
+            // (the rest of a large block's: from the next one on)
+            n += receipts::count(list).filter(|n| *n > 0).ok_or(Fail::Protocol("receipts that are said not to be all, and are none"))?;
+            if all.len() > MAX_MESSAGE {
+                return Err(Fail::Protocol("more receipts than a block has"));
+            }
+        }
+    }
+
+    /// The transactions of the block of this hash, each as it is hashed. None: the node has not that block.
+    pub fn body(&mut self, block: &[u8; 32], wait: Duration) -> Result<Option<Vec<Vec<u8>>>, Fail> {
+        let (mut hash, mut rest) = (Vec::new(), Vec::new());
+        rlp::put_bytes(block, &mut hash);
+        rlp::put_list(&hash, &mut rest);
+        let msg = self.ask(wire::GET_BLOCK_BODIES, &rest, wire::BLOCK_BODIES, MAX_MESSAGE, wait)?;
+        let bodies = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("bodies do not read"))?;
+        bodies.first().map(|b| receipts::transactions(b).ok_or(Fail::Protocol("a body does not read"))).transpose()
+    }
+
     fn snap_ask(&mut self, id: u64, rest: &[u8], max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
         if self.snap == 0 {
             return Err(Fail::Protocol("the node does not speak snap"));
@@ -1434,6 +1470,72 @@ mod tests {
             assert!(looked.told(&ours).is_empty() && looked.some.load(Relaxed) == 1);
             t.join().unwrap();
         }
+    }
+
+    /// A block's receipts come in as many answers as the node makes of them, each asked for from where the last one ended; of a
+    /// block that it has not, nothing comes.
+    #[test]
+    fn a_blocks_receipts_are_asked_for_until_all_are_here_and_its_transactions_come_as_they_are_hashed() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let (node_key, my_key) = (new_key(), new_key());
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        // (a receipt without logs: its type, its status, the gas so far)
+        let receipt = |gas: u64| {
+            let mut f = vec![2, 1];
+            rlp::put_num(gas, &mut f);
+            f.push(0xc0);
+            list(&f)
+        };
+        let all = [receipt(21_000), receipt(42_000), receipt(63_000)];
+        let mine = all.clone();
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 70)]));
+            p.hello = true;
+            p.send(wire::STATUS, &status69(8453, 9, [7; 32]));
+            p.recv();
+            let mut asked = |block: [u8; 32], first: u64, answer: &dyn Fn(u64) -> Vec<u8>| {
+                let (id, q) = p.recv();
+                let r = wire::request_id(&q).unwrap();
+                let mut want = Vec::new();
+                rlp::put_num(r, &mut want);
+                want.extend_from_slice(&receipts::asks(70, first, &[block]));
+                assert_eq!((id, q), (wire::GET_RECEIPTS, list(&want)));
+                p.send(wire::RECEIPTS, &answer(r));
+            };
+            let answer = |r: u64, cut: bool, lists: &[Vec<u8>]| {
+                let mut a = Vec::new();
+                rlp::put_num(r, &mut a);
+                rlp::put_num(cut as u64, &mut a);
+                a.extend(list(&lists.concat()));
+                list(&a)
+            };
+            asked([1; 32], 0, &|r| answer(r, true, &[list(&mine[..2].concat())]));
+            asked([1; 32], 2, &|r| answer(r, false, &[list(&mine[2])]));
+            // a block it has not; one without receipts; one of which it says that more is to come, and gives nothing
+            asked([2; 32], 0, &|r| answer(r, false, &[]));
+            asked([3; 32], 0, &|r| answer(r, false, &[vec![0xc0]]));
+            asked([4; 32], 0, &|r| answer(r, true, &[vec![0xc0]]));
+            // a body: one transaction of the old form, one of a new one; and of a block that it has not
+            let mut txs = vec![0xc2, 1, 2];
+            rlp::put_bytes(&[2, 0xc1, 7], &mut txs);
+            for bodies in [vec![list(&[list(&txs), vec![0xc0]].concat())], vec![]] {
+                let (id, q) = p.recv();
+                assert_eq!(id, wire::GET_BLOCK_BODIES);
+                p.send(wire::BLOCK_BODIES, &wire::reply_items(wire::request_id(&q).unwrap(), &bodies));
+            }
+        });
+        let mut p = Peer::dial_with(&node, &my_key, "evm-shard/test", &[69, 70, 71], &[], Some(8453)).unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(p.receipts(&[1; 32], wait), Ok(Some(all.concat())));
+        assert_eq!(p.receipts(&[2; 32], wait), Ok(None));
+        assert_eq!(p.receipts(&[3; 32], wait), Ok(Some(vec![])));
+        assert!(matches!(p.receipts(&[4; 32], wait), Err(Fail::Protocol(_))));
+        assert_eq!(p.body(&[1; 32], wait), Ok(Some(vec![vec![0xc2, 1, 2], vec![2, 0xc1, 7]])));
+        assert_eq!(p.body(&[2; 32], wait), Ok(None));
+        t.join().unwrap();
     }
 
     #[test]
