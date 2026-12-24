@@ -33,8 +33,8 @@ trusted root on, before and after the fork (`docs/attest.md`).
 **Polygon by its peers alone** (2026-12-24): `evm-shard run --network 137` is one process that joins Polygon's network,
 hears its blocks from its nodes and holds each to its producer's signature, takes whole contracts from them, and proves
 every slot. Which blocks are final it proves from Polygon's second chain. Eight v3 pools and all of v4, 857,000 slots,
-were whole in six seconds; of ten minutes every block was followed, a third of a second after its time, in 230 MB of
-memory (`docs/peers-only.md`).
+were whole in six seconds; of ten minutes every block was followed, half a second after its time, in 230 MB of memory
+(`docs/peers-only.md`).
 
 **Rollups too** (2026-12-22): `evm-shard part` keeps chosen slots of Arbitrum One, Robinhood Chain, Base and other OP
 Stack chains, where no peer hands out state. It hears each block signed by whoever makes it, takes the slots from any
