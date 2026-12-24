@@ -1,0 +1,21 @@
+# Polygon PoS: the Uniswap pools most traded on 2026-12-24 (the day's volume, as a public index of exchanges had it), the most traded
+# first. Some 857,000 slots: v3's WBTC-WETH-500 (132,000 slots), WPOL-WETH-500 (148,000), USDC-WETH-500 (89,000) and USDCe-WETH-500
+# (293,000), which come in between, are left out to keep the sum under a million.
+0x9b08288c3be4f62bbf8d1c20ac9c5e6f9467d8b7=v3-WPOL-USDT0-500
+0x31083a78e11b18e450fd139f9abea98cd53181b7=v3-USDC-USDT0-100
+0x3dc10d7bfb94eeb009203e84a653e5764f71771d=v3-LINK-WETH-500
+0xdac8a8e6dbf8c690ec6815e0ff03491b2770255d=v3-USDCe-USDT0-100
+0xbb98b3d2b18aef63a3178023a920971cf5f29be4=v3-WETH-USDT0-500
+0xd36ec33c8bed5a9f7b6630855f1533455b98a418=v3-USDCe-USDC-100
+0xeef1a9507b3d505f0062f2be9453981255b503c8=v3-WBTC-USDCe-500
+0x5645dcb64c059aa11212707fbf4e7f984440a8cf=v3-USDCe-DAI-100
+# v4: the PoolManager whole (439,000 slots: every v4 pool's), and the seven most traded pools in it, by their ids. The first three trade
+# more than any v3 pool here.
+0x67366782805870060151383f4bbff9dab53e5cd6=uniswap-v4
+v4:a37d3e6da98dfeb7dc8103a6614f586916a6e04d41ea0a929bc19a029de1a399=v4-USDC-USDT0-8-1
+v4:e3f907c3512aea11d4cf0c2990970016b5ee5b1f83368c388287001f419052a4=v4-USDCe-USDC-13-1
+v4:e1882ad75ae55f11733eb6a8b969fceabf23def0dd9fc8242395ef03f3fd49ff=v4-DAI-USDT0-20-1
+v4:6da799cefb9ea6ceb8e45b37585c4cd7844b3aec34aa999c266beff925af1829=v4-USDC-DAI-50-1
+v4:122e37f08bd7a1fe52f5d32704c40ca38f5e4a6f5d1ad228c7cc667aa9d6ce73=v4-USDCe-DAI-98-2
+v4:0babfcba4097bc612025341a5951718f484487e6aeeeab69b8263116f68dcc90=v4-USDCe-USDC-19-1
+v4:01a927b3d582be97425ba23fd4ed5be27a5764533880214fe55b1412c5adc4f8=v4-USDCe-DAI-100-1

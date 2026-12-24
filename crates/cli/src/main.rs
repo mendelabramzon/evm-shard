@@ -5,6 +5,9 @@
 //!               --status FILE --rpc 127.0.0.1:8547
 //!     the node: the contracts held and kept true for as long as it runs; every change on a ring, a door that
 //!     answers as a node does for what is held, its state in a file and read back at the next start
+//! evm-shard run --network 137 --contracts FILE [--trust HEIGHT:0xHASH] [--trust-file FILE] [--heimdall URL ..] [--named 2] ..
+//!     the same for Polygon PoS, by its own nodes and no ring: its blocks as they tell each other of them, each held to the
+//!     seal of the producer whose turn it is, and to what Heimdall's validators signed as final
 //! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH]
 //!     a node for chosen slots where no peer hands out state: the sequencer's signed blocks (feed or gossip), any JSON-RPC's proofs held
 //!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on
@@ -56,7 +59,9 @@
 //! those the serving node names. Candidates: `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs),
 //! `--bootnodes FILE` (a discv4 walk from them). `--dials N` (400): no more
 //! nodes are knocked at. `--snap 1,2`: the versions of snap offered. `--remember FILE`: the nodes that let this side
-//! in are written there (give it as `--peers` another time). `--verbose`: every session, to stderr.
+//! in are written there (give it as `--peers` another time). `--verbose`: every session, to stderr. Where a chain's nodes are
+//! known by their fork id, the list is its own if none is named, and the discovery is walked too, `--walk` seconds (60) at a
+//! time; `--fork-id 0x..`: the id to go by, after a fork that this program does not know.
 
 mod accounts;
 mod agreed;
@@ -65,13 +70,16 @@ mod args;
 mod attest;
 mod bals;
 mod beacon;
+mod board;
 mod chain;
+mod chains;
 mod check;
 mod crew;
 mod far;
 mod fees;
 mod gloas;
 mod gossip;
+mod guess;
 mod heads;
 mod heal;
 mod history;
@@ -82,6 +90,7 @@ mod nitro;
 mod node;
 mod part;
 mod peers;
+mod polygon;
 mod pool;
 mod pools;
 mod relay;

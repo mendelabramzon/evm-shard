@@ -219,7 +219,7 @@ fn last_by(server: &str) -> Option<Root> {
 }
 
 /// The root that at least `enough` of them say.
-fn agreed(said: &[(&str, Option<Root>)], enough: usize) -> Option<Root> {
+pub fn agreed(said: &[(&str, Option<Root>)], enough: usize) -> Option<Root> {
     said.iter().filter_map(|s| s.1).find(|r| said.iter().filter(|s| s.1 == Some(*r)).count() >= enough)
 }
 

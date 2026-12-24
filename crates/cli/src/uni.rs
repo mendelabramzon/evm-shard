@@ -321,6 +321,19 @@ impl Def {
         need
     }
 
+    /// Where a v3 pool's oracle writes next: the slot of the observation after the newest, as the chain keys it.
+    pub fn next_observation(&self, c: &Contract) -> Option<[u8; 32]> {
+        let w = c.slot(&self.words[0]);
+        // the newest one's place, how many there are, and how many there are to be once they are all written: 16 bits each
+        let n = |i: usize| u16::from_be_bytes([w[i], w[i + 1]]) as u64;
+        let (index, many, soon) = (n(7), n(5), n(3));
+        if self.v4 || many == 0 {
+            return None;
+        }
+        let many = if soon > many && index == many - 1 { soon } else { many };
+        Some(keccak256(&word(&((index + 1) % many + V3_OBSERVATIONS as u64).to_be_bytes())))
+    }
+
     /// Its tick spacing said by whoever knows it (a v3 pool of a fee outside the first deployment's table).
     pub fn set_spacing(&self, s: i32) {
         let _ = self.spacing.set(s);

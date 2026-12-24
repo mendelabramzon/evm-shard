@@ -2,9 +2,10 @@
 //! the most, each node once in half a minute -- before one lets a stranger in.
 
 use crate::args::Args;
+use crate::chains::{self, Chain};
 use shard_p2p::nodes::Node;
 use secp256k1::SecretKey;
-use shard_net::{find, Fail, Peer};
+use shard_net::{find, roam, Fail, Peer};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -32,11 +33,18 @@ fn remember(file: &str, enode: &str) {
         let _ = std::fs::rename(&new, file);
     }
 }
-/// The nodes that let this side in before are put at the front again this often, those not knocked at for this long.
+/// The nodes that let this side in before are put at the front again this often, those not knocked at for a while
+/// ([`Chain::rest`]).
 const FAVOURED_EVERY: Duration = Duration::from_secs(15);
-const FAVOURED_REST: Duration = Duration::from_secs(30);
+/// A walk that asks everybody named which chain it is on begins from so many nodes at the most, and again no sooner than this.
+const ROAM_FROM: usize = 400;
+const ROAM_AGAIN: Duration = Duration::from_secs(120);
 /// How long a node that has let this side in is listened to before it is taken for a session.
 const SETTLE: Duration = Duration::from_millis(700);
+
+/// What is asked of a node that let this side in before it is taken for a session, on the thread that dialled it: why it is
+/// not wanted, or nothing.
+pub type Greet = std::sync::Arc<dyn Fn(&mut Peer) -> Result<(), &'static str> + Send + Sync>;
 
 pub struct Pool {
     key: SecretKey,
@@ -45,6 +53,23 @@ pub struct Pool {
     eths: Vec<u64>,
     snaps: Vec<u64>,
     network: Option<u64>,
+    chain: &'static Chain,
+    /// The fork ids its nodes have: where there are any, the discovery is walked for more of them.
+    forks: Vec<[u8; 4]>,
+    greet: Option<Greet>,
+    /// Where such a walk begins, besides the list; how long it takes; the one under way, and when it began.
+    seeds: Vec<Node>,
+    roam_for: Duration,
+    roam: Option<std::sync::mpsc::Receiver<Node>>,
+    roamed: Option<Instant>,
+    /// The nodes it met. They come after all others, and are not written to `--known`: most of those that answer the discovery
+    /// on Polygon are not to be reached, or never say their Status (of 220, 193 and 21; of the list's 304 every twelfth lets a
+    /// stranger in: 2026-12-24).
+    met: Vec<Node>,
+    /// Nodes that had no room, and since when: there (where the list is as short as that) they are knocked at again after the
+    /// chain's `rest`, by turns with those not tried yet.
+    full: VecDeque<(Instant, Node)>,
+    full_next: bool,
     tree: Option<String>,
     candidates: VecDeque<Node>,
     /// Every node ever named, in the order learned: knocked at again when the lists have no more.
@@ -90,9 +115,12 @@ impl Pool {
     /// `--network N` (1: Ethereum mainnet, unless said). `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs,
     /// node records: knocked at first; a file not there yet is none), `--bootnodes
     /// FILE` (a discv4 walk from them, `--walk` seconds); `--network N`; `--dials N`; `--snap 1,2` (the versions of
-    /// snap offered); `--remember FILE` (the nodes that let this side in, written there for another time).
+    /// snap offered); `--remember FILE` (the nodes that let this side in, written there for another time). What a chain's
+    /// own entry says of where its nodes are found ([`crate::chains`]) counts where the command line says nothing.
     pub fn new(a: &Args) -> Pool {
         let (tx, rx) = std::sync::mpsc::channel();
+        let chain = chains::of(a.num("--network", 1));
+        let forks = chain.fork_ids(a);
         let mut p = Pool {
             in_flight: 0,
             first_ends: Vec::new(),
@@ -104,7 +132,15 @@ impl Pool {
             eths: a.get("--eth").map_or(shard_net::peer::ETH_VERSIONS.to_vec(), |v| v.split(',').filter_map(|x| x.parse().ok()).collect()),
             snaps: a.get("--snap").unwrap_or("1,2").split(',').filter_map(|v| v.parse().ok()).collect(),
             network: Some(a.num("--network", 1)),
-            tree: a.get("--tree").map(str::to_string),
+            chain,
+            seeds: chain.seeds.iter().filter_map(|s| shard_p2p::nodes::from_enode(s)).collect(),
+            roam_for: Duration::from_secs(a.num("--walk", 60)),
+            roam: None,
+            roamed: None,
+            met: Vec::new(),
+            full: VecDeque::new(),
+            full_next: false,
+            tree: a.get("--tree").map(str::to_string).or(if a.has("--bootnodes") { None } else { chain.tree.map(str::to_string) }),
             candidates: VecDeque::new(),
             all: Vec::new(),
             favourites: Vec::new(),
@@ -122,6 +158,8 @@ impl Pool {
             dials: 0,
             ends: BTreeMap::new(),
             verbose: a.has("--verbose"),
+            forks,
+            greet: None,
         };
         if let Some(file) = a.get("--peers") {
             match std::fs::read_to_string(file) {
@@ -143,10 +181,15 @@ impl Pool {
                 Err(e) => eprintln!("pool: {file}: {e}"),
             }
         }
-        // a chain without a DNS list (BSC, Polygon): its network walked by discv4 from its bootnodes, for --walk seconds
+        // a chain without a DNS list: its network walked by discv4 from its bootnodes, for --walk seconds (where the chain's
+        // nodes are known by their fork id, beside everything else, once the first is looked for: `walk_ahead`)
         if let Some(file) = a.get("--bootnodes") {
             let text = std::fs::read_to_string(file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
             let (boot, mut found) = (find::from_text(&text), Vec::new());
+            if !p.forks.is_empty() {
+                p.seeds.extend(boot);
+                return p;
+            }
             let walked = shard_p2p::discv4::walk(&p.key, &boot, a.num("--walk", 25), 4000, 600, &mut |n| {
                 found.push(n.clone());
                 true
@@ -158,7 +201,7 @@ impl Pool {
             let found: Vec<_> = found.into_iter().filter(|n| shard_p2p::nodes::dialable(&n.addr)).collect();
             p.add(found);
         }
-        if p.tree.is_none() && p.candidates.is_empty() {
+        if p.tree.is_none() && p.candidates.is_empty() && p.seeds.is_empty() {
             crate::die("no candidates: --tree NAME (a DNS node list), --peers FILE (enode URLs) or --bootnodes FILE (a discv4 walk)");
         }
         p
@@ -193,16 +236,60 @@ impl Pool {
     }
 
     /// The list walked on a thread of its own from now on, while the favourites are knocked at: its nodes are
-    /// candidates as soon as they are had.
+    /// candidates as soon as they are had. Then, where the chain's nodes are known by their fork id, the discovery: each
+    /// node of the chain that it names is a candidate as it is met.
     pub fn walk_ahead(&mut self) {
-        let Some(tree) = self.tree.clone() else { return };
+        let (tree, forks) = (self.tree.clone(), self.forks.clone());
+        if tree.is_none() && forks.is_empty() {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
-        let stop = self.stop;
+        let (met, ours) = std::sync::mpsc::channel();
+        let (stop, time, verbose) = (self.stop, self.roam_for, self.verbose);
+        // (those that were alive the last time are as good to begin from as the list's)
+        let mut from: Vec<Node> = self.seeds.iter().chain(&self.favourites).chain(self.all.iter().rev()).take(ROAM_FROM).cloned().collect();
+        let (listed, roams) = (tree.is_some(), !forks.is_empty());
         let walk = move || {
-            let _ = tx.send(find::from_tree(&tree, 400, &|| stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))));
+            let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+            if let Some(tree) = &tree {
+                let named = find::from_tree(tree, 400, &stopped);
+                from.extend(named.iter().flatten().cloned());
+                let _ = tx.send(named);
+            }
+            if !forks.is_empty() && !stopped() {
+                match roam::walk(&from, &forks, time, &stopped, &mut |n| met.send(n).is_ok()) {
+                    Ok(w) if verbose => eprintln!("pool: a walk from {} nodes: {} named, {} answered, {} gave a record, {} of this chain", from.len(), w.named, w.answered, w.records, w.found),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("pool: the discovery: {e}"),
+                }
+            }
         };
         if std::thread::Builder::new().name("walk".into()).spawn(walk).is_ok() {
-            self.ahead = Some(rx);
+            self.ahead = listed.then_some(rx);
+            (self.roam, self.roamed) = if roams { (Some(ours), Some(Instant::now())) } else { (None, None) };
+        }
+    }
+
+    /// The nodes of the chain met since the last time are candidates now, the last ones. False: the walk has ended.
+    fn take_met(&mut self, wait: Duration) -> bool {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let Some(rx) = self.roam.take() else { return false };
+        let mut got = rx.recv_timeout(wait).map_err(|e| if e == RecvTimeoutError::Timeout { TryRecvError::Empty } else { TryRecvError::Disconnected });
+        loop {
+            match got {
+                Ok(n) => {
+                    if self.seen.insert(n.key.serialize(), n.addr).is_none() {
+                        self.met.push(n.clone());
+                        self.candidates.push_back(n);
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.roam = Some(rx);
+                    return true;
+                }
+                Err(TryRecvError::Disconnected) => return false,
+            }
+            got = rx.try_recv();
         }
     }
 
@@ -247,6 +334,21 @@ impl Pool {
         if self.ahead.is_some() && self.take_ahead(true) {
             return true;
         }
+        // where the discovery is walked, that is where more come from (the list was read whole at its beginning)
+        if !self.forks.is_empty() {
+            if self.take_met(Duration::from_millis(500)) || !self.candidates.is_empty() {
+                return true;
+            }
+            if !self.full.is_empty() {
+                std::thread::sleep(Duration::from_millis(200));
+                return true;
+            }
+            let again = self.roamed.is_none_or(|t| t.elapsed() >= ROAM_AGAIN);
+            if again {
+                self.walk_ahead();
+            }
+            return again && self.roam.is_some();
+        }
         let Some(tree) = self.tree.clone() else { return false };
         // a walk takes its way through the list at random: one that names nobody new is not yet the list's end
         while self.walks < 40 && self.dry < 4 {
@@ -284,6 +386,11 @@ impl Pool {
         self.stop = Some(stop);
     }
 
+    /// Every node that lets this side in is asked so from now on.
+    pub fn greet_by(&mut self, greet: Greet) {
+        self.greet = Some(greet);
+    }
+
     /// The versions of `eth` and `snap` offered, where the command line does not say (`--eth`, `--snap`).
     pub fn offer(&mut self, a: &Args, eths: &[u64], snaps: &[u64]) {
         if !a.has("--eth") {
@@ -302,9 +409,31 @@ impl Pool {
     /// Every node named (and not knocked at in the last half minute) is a candidate again, and the lists may be walked
     /// anew.
     pub fn again(&mut self) {
-        let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= FAVOURED_REST);
-        self.candidates = self.all.iter().filter(|n| rested(n)).cloned().collect();
+        self.candidates = self.all.iter().chain(&self.met).filter(|n| self.rested(n)).cloned().collect();
         (self.walks, self.dry) = (0, 0);
+    }
+
+    fn rested(&self, n: &Node) -> bool {
+        self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= self.chain.rest)
+    }
+
+    /// The node to knock at next.
+    fn next(&mut self) -> Option<Node> {
+        if self.forks.is_empty() {
+            return self.candidates.pop_front();
+        }
+        let rested = self.full.front().is_some_and(|(t, _)| t.elapsed() >= self.chain.rest);
+        self.full_next = rested && !self.full_next;
+        if self.full_next || (rested && self.candidates.is_empty()) {
+            return self.full.pop_front().map(|(_, n)| n);
+        }
+        // (one may wait in both)
+        while let Some(n) = self.candidates.pop_front() {
+            if self.rested(&n) {
+                return Some(n);
+            }
+        }
+        None
     }
 
     /// The newest `KNOWN` nodes named, written to `--known` whole (then moved into place).
@@ -330,8 +459,14 @@ impl Pool {
     /// `AT_ONCE` nodes are knocked at together; one that lets this side in while another session was already given is
     /// kept for the next call.
     pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        let mut said = Instant::now();
         loop {
+            if self.verbose && said.elapsed() >= Duration::from_secs(10) {
+                said = Instant::now();
+                eprintln!("pool: {}; {} nodes known, {} to be knocked at", self.said(), self.all.len(), self.candidates.len());
+            }
             self.take_ahead(false);
+            self.take_met(Duration::ZERO);
             while let Ok(d) = self.rx.try_recv() {
                 self.in_flight -= 1;
                 if let Some(p) = self.judge(d, good) {
@@ -344,7 +479,7 @@ impl Pool {
             let mut wait = self.in_flight > 0;
             if self.in_flight < AT_ONCE && self.dials < self.max_dials {
                 self.favour();
-                match self.candidates.pop_front() {
+                match self.next() {
                     Some(node) => {
                         self.knock(node);
                         wait = self.in_flight >= AT_ONCE;
@@ -372,7 +507,7 @@ impl Pool {
     }
 
     /// The favourites again, at the front, every `FAVOURED_EVERY` -- those not waiting there already and not knocked
-    /// at for `FAVOURED_REST`, eight at a time -- once eight other nodes had their turns (or none waits, and the list
+    /// at for the chain's `rest`, eight at a time -- once eight other nodes had their turns (or none waits, and the list
     /// has no more to name: until then an empty queue has the list walked). A node that let this side in before is
     /// the likeliest to have room again soon.
     fn favour(&mut self) {
@@ -383,8 +518,7 @@ impl Pool {
             self.others = 0;
             self.favoured = Instant::now();
             let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
-            let rested = |n: &Node| self.knocked.get(&n.key.serialize()).is_none_or(|t| t.elapsed() >= FAVOURED_REST);
-            let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize()) && rested(n)).take(8).cloned().collect();
+            let again: Vec<Node> = self.favourites.iter().filter(|n| !waiting.contains(&n.key.serialize()) && self.rested(n)).take(8).cloned().collect();
             for n in again.into_iter().rev() {
                 self.candidates.push_front(n);
             }
@@ -407,9 +541,20 @@ impl Pool {
         }
         // a node that greets and then finds it has no room says so within a moment: that is a full node, not a session
         let (key, client, eths, snaps, network, tx) = (self.key, self.client.clone(), self.eths.clone(), self.snaps.clone(), self.network, self.tx.clone());
+        let greet = self.greet.clone();
         let dial = move |n: Node| {
             let began = Instant::now();
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Peer::dial_with(&n, &key, &client, &eths, &snaps, network).and_then(|mut p| p.idle(SETTLE).map(|_| p)))).unwrap_or(Err(Fail::Protocol("the dial failed")));
+            let settled = |mut p: Peer| {
+                p.idle(SETTLE)?;
+                match greet.as_ref().map_or(Ok(()), |g| g(&mut p)) {
+                    Ok(()) => Ok(p),
+                    Err(why) => {
+                        p.leave();
+                        Err(Fail::Protocol(why))
+                    }
+                }
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Peer::dial_with(&n, &key, &client, &eths, &snaps, network).and_then(settled))).unwrap_or(Err(Fail::Protocol("the dial failed")));
             let _ = tx.send((n, r, Instant::now(), began));
         };
         let (n, dial_) = (node.clone(), dial.clone());
@@ -453,6 +598,9 @@ impl Pool {
                 None
             }
             Err(f) => {
+                if f == Fail::Disconnected(4) && !self.forks.is_empty() {
+                    self.full.push_back((at, node));
+                }
                 let kind = match &f {
                     Fail::Disconnected(4) => "full".to_string(),
                     Fail::Disconnected(r) => format!("left: {}", shard_p2p::wire::reason(*r)),
@@ -460,6 +608,7 @@ impl Pool {
                     Fail::Handshake(_) => "handshake".to_string(),
                     Fail::OtherNetwork(_) => "another network".to_string(),
                     Fail::NoEth => "no eth".to_string(),
+                    Fail::Protocol(why) if self.greet.is_some() => why.to_string(),
                     Fail::Protocol(_) => "protocol".to_string(),
                 };
                 self.note(&kind);
@@ -472,5 +621,66 @@ impl Pool {
     pub fn said(&self) -> String {
         let parts: Vec<String> = self.ends.iter().map(|(k, n)| format!("{k} {n}")).collect();
         format!("{} dials: {}", self.dials, parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(words: &str) -> Pool {
+        Pool::new(&Args::of(("run ".to_string() + words).split_whitespace().map(str::to_string)))
+    }
+
+    fn node(n: u8) -> Node {
+        let key = secp256k1::PublicKey::from_secret_key(shard_p2p::ecies::secp(), &SecretKey::from_slice(&[n; 32]).unwrap());
+        Node { key, addr: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(9, 9, 9, n), 30303), udp: 30303 }
+    }
+
+    #[test]
+    fn where_nodes_come_from_is_the_command_lines_word_or_else_the_chains_own() {
+        let p = pool("--network 137");
+        assert!(p.tree.as_deref().is_some_and(|t| t.ends_with("pos.polygon-peers.io")) && p.forks == [[0xf9, 0x7d, 0xd2, 0x3d]]);
+        let p = pool("--network 137 --tree one.example --fork-id 0x01020304");
+        assert_eq!((p.tree.as_deref(), p.forks), (Some("one.example"), vec![[1, 2, 3, 4]]));
+        // Ethereum: what the command line says and nothing else
+        let p = pool("--tree one.example");
+        assert_eq!((p.tree.as_deref(), p.forks.len(), p.chain.rest), (Some("one.example"), 0, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_node_that_was_full_is_knocked_at_again_after_its_rest_by_turns_with_new_ones() {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(50)).unwrap();
+        let mut p = pool("--network 137");
+        p.add((1..=3).map(node).collect());
+        p.full = [(long_ago, node(8)), (long_ago, node(9)), (Instant::now(), node(10))].into();
+        // (named by the lists again and knocked at a moment ago: not now)
+        p.candidates.push_back(node(10));
+        p.knocked.insert(node(10).key.serialize(), Instant::now());
+        let order: Vec<u8> = std::iter::from_fn(|| p.next()).map(|n| n.addr.ip().octets()[3]).collect();
+        assert_eq!(order, [8, 1, 9, 2, 3]);
+        assert_eq!(p.full.len(), 1);
+        // on Ethereum a full node waits for the next round, as ever
+        let mut p = pool("--tree one.example");
+        p.add((1..=2).map(node).collect());
+        p.full.push_back((long_ago, node(8)));
+        assert_eq!(std::iter::from_fn(|| p.next()).map(|n| n.addr.ip().octets()[3]).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn nodes_met_in_the_discovery_come_last_and_are_not_written_down() {
+        let mut p = pool("--network 137");
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.roam = Some(rx);
+        tx.send(node(5)).unwrap();
+        tx.send(node(1)).unwrap();
+        p.add(vec![node(1)]);
+        assert!(p.take_met(Duration::ZERO), "the walk goes on");
+        p.add(vec![node(2)]);
+        assert_eq!((p.all.len(), p.met.len()), (2, 1));
+        drop(tx);
+        assert!(!p.take_met(Duration::ZERO), "it has ended");
+        p.again();
+        assert_eq!(p.candidates.iter().map(|n| n.addr.ip().octets()[3]).collect::<Vec<_>>(), [1, 2, 5]);
     }
 }
