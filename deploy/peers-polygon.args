@@ -1,6 +1,7 @@
 # the flags of `evm-shard run` for some of Polygon PoS's pools, by its peers alone: the instance `polygon` of the unit
 # evm-shard-peers@ (installed as /etc/evm-shard/peers-polygon.args: a change takes effect at the next restart, with no change to
 # the unit). docs/peers-only.md says what is proved, and what is taken on trust.
+# To expect with these pools: 230 MB of memory, 3% of one processor, some 7 GB a day from the nodes, a snapshot of 46 MB.
 --network 137                                             # its nodes are found by its own list and the discovery: no --tree to give
 --sessions 5
 --peers /var/lib/evm-shard-peers/polygon/peers.txt        # the nodes whose blocks were followed before: knocked at first

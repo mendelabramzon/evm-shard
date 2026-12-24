@@ -336,6 +336,9 @@ Live on 2026-12-24, on the same machine. A block's time is the one in its header
   round trips, at times up to seven. With nodes 25 ms away that is a tenth of a second; with nodes 200 ms away the
   better part of one. What would save one more: contracts that change in most blocks asked for with the first question,
   for some 30 KB more a block (not built).
+* **A contract is taken from one end to the other**, each portion asked of the two nearest nodes. The largest in these lists,
+  439,000 slots, is there in seconds. One of tens of millions would take many minutes, going on from state to state; to ask
+  several nodes for several parts of it at once would shorten that (not built).
 * **The next fork.** Without `--fork-id` a node that does not know it finds nobody after it.
 * **Heimdall is asked over HTTPS**, not by its own peers. For whom that is one house too many: `--heimdall` with a node
   of one's own.
