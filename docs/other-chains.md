@@ -169,7 +169,8 @@ block that two thirds of Ethereum's sync committee signed (2026-12-24; `docs/par
 
 * **That the rungs are of one ladder** is proved too: each of these chains keeps the hashes of its own last blocks in
   a contract, so one slot says whether the asserted block is in the chain that is signed now. It was on all seven
-  (run). Walking there by the blocks' parents would have been 14,000 headers an hour on Arbitrum One.
+  (run). Walking there by the blocks' parents would have been 14,000 headers an hour on Arbitrum One. Of the confirmed
+  block it is known once the node has run for as long as that took: nobody proves a state so old for nothing (run).
 * It costs an Ethereum JSON-RPC two to four calls every five minutes, and one of the chain's a single one.
 * What was thought to be missing is not: the claims of OP Mainnet, Unichain and Ink, which are for several chains at
   once, are read too (their code holds the list of the roots; run).
