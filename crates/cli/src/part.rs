@@ -1020,6 +1020,7 @@ mod tests {
         let none = BTreeSet::new();
         let more: Wanted = [([7; 20], (0..700).map(n).collect())].into();
         let mut v = bring(&mut far, None, &said(100, h), &more, &none, None, T, &mut Left::none()).unwrap().0;
+        chain.lock().unwrap().still = true;
         for block in 101..103u64 {
             // (others each time: nothing says beforehand which)
             for i in 0..9 {
