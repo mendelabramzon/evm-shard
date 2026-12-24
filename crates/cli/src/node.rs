@@ -1629,24 +1629,23 @@ impl Follower {
         let mut q = self.turns.asks(turn, age(&said), jobs, &new, grown, beside, wants, t);
         let turns = &self.turns;
         let may = |a: &Address, lost: usize| turns.may(&q, a, lost, Instant::now());
-        let mut left = Left { may: &may, out: BTreeMap::new(), rounds: 0 };
+        let mut left = Left { may: &may, out: BTreeMap::new(), rounds: 0, number: None };
         let far = self.fars[i].as_mut().expect("nobody is asked for a view while it is looked at");
-        // (which block that was, and for how many ms the word of it was waited for; or whether that did not come)
-        let (asked, found, unheard) = (shard_base::now_ns(), Cell::new(None), Cell::new(false));
+        // (for how many ms the word of its newest block was waited for)
+        let (asked, waited) = (shard_base::now_ns(), Cell::new(0.0));
         let which = |roots: &[Word], upto: Option<u64>, until: Instant| {
             let t = Instant::now();
-            let (said, not) = self.node.heads.of_roots(roots, above, upto, until.min(t + HEARD));
-            found.set(said.as_ref().map(|b| (b.number, t.elapsed().as_secs_f64() * 1e3)));
-            unheard.set(not && said.is_none());
+            let said = self.node.heads.of_roots(roots, above, upto, until.min(t + HEARD));
+            waited.set(waited.get() + t.elapsed().as_secs_f64() * 1e3);
             said
         };
         let of = if newest { Of::Newest(&which) } else { Of::Block(&said) };
         let got = bring(far, thinner.as_ref().or(view.as_deref()), of, &more, &drop, told.as_deref(), wait, &mut left);
         let but = std::mem::take(&mut far.but);
-        let (out, rounds, took, now) = (left.out, left.rounds, t.elapsed().as_secs_f64() * 1e3, Instant::now());
-        (q.partly, q.unheard) = (rounds > 1, unheard.get());
-        if let (Some((number, waited)), Some(rhythm)) = (found.get(), self.node.heads.rhythm()) {
-            self.turns.sides[i].beat.met(&rhythm, number, asked, rounds, took - waited, matches!(got, Err(Miss::TooOld)));
+        let (out, rounds, number, took, now) = (left.out, left.rounds, left.number, t.elapsed().as_secs_f64() * 1e3, Instant::now());
+        q.partly = rounds > 1;
+        if let (Some(number), Some(rhythm)) = (number, self.node.heads.rhythm()) {
+            self.turns.sides[i].beat.met(&rhythm, number, asked, rounds, took - waited.get(), matches!(got, Err(Miss::TooOld)));
         }
         match got {
             Ok((v, ..)) if self.node.heads.dead(v.number(), &v.hash()) => self.turns.turned(&q, now),
@@ -1659,7 +1658,7 @@ impl Follower {
             }
             Err(m) => {
                 // (the next question may go to another machine behind its address)
-                if out.is_empty() && !matches!(m, Miss::Slower | Miss::NoBlock | Miss::TooOld) {
+                if out.is_empty() && !matches!(m, Miss::Slower | Miss::NoBlock | Miss::TooOld | Miss::Unheard) {
                     self.fars[i].iter_mut().for_each(Far::anew);
                 }
                 if self.turns.failed(&q, &m, &out, &but, took, now) {
@@ -3425,7 +3424,7 @@ mod tests {
         });
         let (v, s, said) = (node.newest().expect("a view"), &f.turns.sides[0], f.say());
         assert_eq!(v.slot(&[1; 20], &n(7)), Some(n(v.number() + 7)), "{said}");
-        assert!(s.newest && s.old >= 2 && s.failed == 0 && said.contains("\"newest\":{\"is\":true,\"asked\":"), "{said}");
+        assert!(s.newest && s.old > 0 && s.failed == 0 && said.contains("\"newest\":{\"is\":true,\"asked\":"), "{said}");
     }
 
     /// What a call sees of prices: of the most that is offered the base fee and the tip, and on a Nitro chain that takes no

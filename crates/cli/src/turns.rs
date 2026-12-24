@@ -378,10 +378,8 @@ pub struct Asked {
     /// Whether another side gives views at present, and whether it does so about as soon.
     others: bool,
     as_soon: bool,
-    /// Whether some of the view's questions were answered before one was not (a view goes in rounds). And whether it was not for the
-    /// far side, which proved its newest block, but nobody had told of that one.
+    /// Whether some of the view's questions were answered before one was not (a view goes in rounds).
     pub partly: bool,
-    pub unheard: bool,
 }
 
 /// Everything known of the far sides, and of the list.
@@ -912,7 +910,6 @@ impl Turns {
             others: !self.late(now) && self.another(i, now),
             as_soon: self.as_soon(i, now),
             partly: false,
-            unheard: false,
         }
     }
 
@@ -1205,7 +1202,7 @@ impl Turns {
         // (another that gave views when this one was asked gives none any more if a block waits for so long)
         let others = q.others && !late;
         // whether the view may have been too much for it, whoever else is to blame
-        let whole = out.is_empty() && !matches!(m, Miss::NoBlock | Miss::TooOld);
+        let whole = out.is_empty() && !matches!(m, Miss::NoBlock | Miss::TooOld | Miss::Unheard);
         if whole && q.slots > SLOTS.2 {
             self.fewer(q.slots);
         }
@@ -1240,11 +1237,11 @@ impl Turns {
         match m {
             Miss::NoBlock | Miss::TooOld if odd => {}
             Miss::TooOld if perhaps => {}
-            // (that says nothing of how late it has the blocks. But again and again: it may be that it has none of those that are heard)
-            Miss::NoBlock if q.unheard => {
+            // (that says nothing of how late it has the blocks. But again and again: is it that it has none of those that are heard?)
+            Miss::Unheard => {
                 (s.unheard, s.ready, s.misses) = (s.unheard + 1, soon(s.misses + 1), s.misses + 1);
                 if s.misses > 2 {
-                    (s.look_at, s.doubt) = (now, s.doubt | std::mem::take(&mut s.newest));
+                    s.look_at = now;
                 }
             }
             Miss::NoBlock => {
@@ -1270,8 +1267,6 @@ impl Turns {
                 // (again and again: it is looked at how far it is behind)
                 if s.misses > 2 {
                     s.look_at = now;
-                    // (and what it proves, if it was only asked for its newest)
-                    s.doubt |= std::mem::take(&mut s.newest);
                 }
             }
             // (its newest block was another by the time that all of it was answered, and what was of the one before is gone: soon
@@ -1791,8 +1786,7 @@ mod tests {
         }
 
         fn rhythm(&self) -> Option<Rhythm> {
-            let newest = self.old(0.0);
-            Rhythm::of(&(newest.saturating_sub(119)..=newest).rev().filter(|b| self.told_of(*b)).map(|b| (b, ns(self.heard(b)))).collect::<Vec<_>>())
+            Rhythm::of(&(0..=self.old(0.0)).rev().filter(|b| self.told_of(*b)).take(120).map(|b| (b, ns(self.heard(b)))).collect::<Vec<_>>())
         }
 
         /// The newest block at this time, whether it was heard or not.
@@ -1898,14 +1892,9 @@ mod tests {
             self.fars[i].newest = self.turns.sides[i].newest;
             if self.fars[i].newest {
                 said = self.made(self.fars[i].up_to(t) + 1e-9);
-                block = if said > self.block && self.told_of(said) { self.heard(said) - 1e-6 } else { f64::INFINITY };
+                block = if said > self.block { self.heard(said) - 1e-6 } else { f64::INFINITY };
             }
             let (mut got, mut took) = self.fars[i].answer(t, wait, block, &jobs, calls, &slots);
-            // (the word of it is waited for, until a later one is heard)
-            if self.fars[i].newest && !self.told_of(said) && matches!(got, Err((Miss::NoBlock, _))) {
-                took += (self.heard(self.above(said)) - t - took).clamp(0.0, 1.0);
-                q.unheard = true;
-            }
             self.fars[i].newest = false;
             // (what fails is asked for twice more, if there is time for that; and if that is all there is, only where it is little)
             let mut long = took;
@@ -1935,8 +1924,16 @@ mod tests {
                 }
             }
             if self.turns.sides[i].newest && first {
-                let (gone, rhythm) = (matches!(got, Err((Miss::TooOld, _))), self.rhythm().unwrap());
-                self.turns.sides[i].beat.met(&rhythm, said, ns(t), rounds, took * 1e3, gone);
+                let gone = matches!(got, Err((Miss::TooOld, _)));
+                if let Some(rhythm) = self.rhythm() {
+                    self.turns.sides[i].beat.met(&rhythm, said, ns(t), rounds, took * 1e3, gone);
+                }
+                // (the word of it is waited for, until a later one is heard)
+                let told = self.told_of(said);
+                took += (self.heard(if told { said } else { self.above(said) }) - t - took).clamp(0.0, 1.0);
+                if got.is_ok() && !told {
+                    got = Err((Miss::Unheard, BTreeSet::new()));
+                }
             }
             self.now += took;
             let now = self.at(self.now);
@@ -2177,6 +2174,8 @@ mod tests {
             situations(300, |seed, f| {
                 let (mut c, blocks) = (Chance(seed ^ 0x2e8), f.blocks);
                 f.turns.by_root = by_root;
+                // (one may have a block before the word of it comes here)
+                f.fars.iter_mut().filter(|x| x.behind < 0.2 && c.is(0.3)).for_each(|x| x.behind = -0.6 * blocks.min(0.5));
                 f.fars.iter_mut().filter(|_| c.is(0.5)).for_each(|x| x.window = x.behind + blocks);
                 f.missed = if blocks < 1.0 { c.of(&[0.0, 0.0, 0.04, 0.15]) } else { 0.0 };
             })
@@ -2470,7 +2469,7 @@ mod tests {
     #[test]
     fn one_that_proves_only_its_newest_takes_from_the_others_no_turn_for_nothing() {
         let mut bad = Vec::new();
-        for (missed, further, late) in [(0.0, 0.8, 0.0), (0.06, 0.8, 0.0), (0.06, 0.8, 0.1), (0.2, 0.8, 0.0), (0.0, 0.3, 0.0), (0.0, 1.0, 0.1)] {
+        for (missed, further, late) in [(0.0, 0.8, 0.0), (0.06, 0.8, 0.0), (0.06, 0.8, 0.1), (0.06, 0.8, -0.15), (0.2, 0.8, 0.0), (0.0, 0.3, 0.0), (0.0, 1.0, 0.1)] {
             let [hash, root] = [false, true].map(|by_root| {
                 let near = Made { behind: late, window: late + 0.2, further, ..made(0.065) };
                 let mut f = Follower { uneven: 0.2, missed, ..Follower::new(4, 0.5, 0.2, vec![Made { behind: 0.28, further, ..made(0.115) }, near, Made { further, ..made(0.13) }]) };

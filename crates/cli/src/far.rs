@@ -31,6 +31,8 @@ pub enum Miss {
     NoBlock,
     /// It has the block and no more its state: it gives proofs of newer ones only.
     TooOld,
+    /// What it proved is of a block that nobody told of here: it can be held to nothing.
+    Unheard,
     /// It says to ask less often.
     Slower,
     /// It refuses the question (its own words).
@@ -50,6 +52,7 @@ impl fmt::Display for Miss {
         match self {
             Miss::NoBlock => write!(f, "it does not have the block"),
             Miss::TooOld => write!(f, "it has the block's state no more"),
+            Miss::Unheard => write!(f, "its newest block is one that nobody told of here"),
             Miss::Slower => write!(f, "it says to ask less often (429)"),
             Miss::Refused(w) => write!(f, "refused: {w}"),
             Miss::Silent => write!(f, "{}", crate::web::SILENT),
@@ -109,14 +112,17 @@ pub struct Far {
     pub latest: (u64, u64),
 }
 
-/// Which block has one of these roots after it, the newest of them, if one is that is wanted: that may take until then. (With the
-/// number of the far side's newest block, if it said it. Nothing is held to that: it tells only how long a word may be to come.)
-pub type Which<'a> = &'a dyn Fn(&[[u8; 32]], Option<u64>, Instant) -> Option<Said>;
+/// Which block has one of these roots after it, by the word of who makes the blocks: the newest of them, if one is that is wanted;
+/// and whether nobody told of one of them. That word may take until then. (With the number of the far side's newest block, if it
+/// said it. Nothing is held to that: it tells only how long a word may be to come.)
+pub type Which<'a> = &'a dyn Fn(&[[u8; 32]], Option<u64>, Instant) -> (Option<Said>, bool);
 
-/// What was proved of its newest block: which that is; its header, if that came with it; what of each contract, or why not, or
-/// nothing where that was proved of another block; and the codes that were asked for.
+/// What was proved of its newest block: which that is (its number, its hash), as who makes the blocks said it; or, where that word
+/// is not here yet, by its header alone, which came with it. What of each contract, or why not, or nothing where that was proved
+/// of another block; and the codes that were asked for.
 pub struct Newest {
-    pub said: Said,
+    pub of: (u64, [u8; 32]),
+    pub said: Option<Said>,
     pub head: Option<Head>,
     pub got: Vec<Option<Result<Proved, Miss>>>,
     pub codes: Given<Vec<u8>>,
@@ -233,6 +239,13 @@ fn header(v: &Val<'_>, hash: &[u8; 32]) -> Result<Head, Miss> {
         return Err(Miss::False("a header that is not the block's"));
     }
     Ok(Head { block, raw })
+}
+
+/// The header of a block that was not asked for by its hash: one that hashes to the hash it names.
+fn own_header(v: &Val<'_>) -> Result<Head, Miss> {
+    let mut h = Vec::new();
+    let hash: [u8; 32] = v.get("hash").filter(|x| x.hex(&mut h)).and_then(|_| h.try_into().ok()).ok_or(Miss::NoBlock)?;
+    header(v, &hash)
 }
 
 /// The nodes of one way down a trie. (Some servers say an empty trie's as one byte: that is no node.)
@@ -547,14 +560,15 @@ impl Far {
         Ok(got)
     }
 
-    /// Once more the state of this contract was not there, and others' was: whether the node has lost it.
-    fn loses(&mut self, whose: &str) -> bool {
+    /// Once more the state of this contract was not there, and others' was: how often in a row. Said again and again it is no
+    /// matter of the block: the node has lost it.
+    fn loses(&mut self, whose: &str) -> u32 {
         if self.lost.len() > 1000 {
             self.lost.clear();
         }
         let n = self.lost.entry(whose.to_string()).or_default();
         *n += 1;
-        *n >= LOST
+        *n
     }
 
     /// The contracts of `asks` as they are after the block `hash`, each proved, or why not. The block's header is asked for
@@ -641,8 +655,12 @@ impl Far {
 
     /// The same as [`Far::prove`], of whichever block is its newest. All is asked in one breath, and the header with it; but its
     /// newest block may be one for the first of these calls and the next one for the last. So each proof is taken for what it
-    /// leads to, and of the blocks these are the newest that `which` knows is the one. What was proved of another is to be asked
-    /// for again, by that block's hash: it has just come, and is the newest for a moment yet.
+    /// leads to, and of the blocks these are the newest is the one. What was proved of another is to be asked for again, by that
+    /// block's hash: it has just come, and is the newest for a moment yet.
+    ///
+    /// Which blocks there are says `which`. Where it knows nothing yet of the last of these, and that is the block whose header
+    /// came with them, it is gone by that header: whoever asks sees to it that the word comes, before anything is made of this.
+    /// (Were it waited for now, the next block would be there by the time that the rest is asked for.)
     pub fn newest(&mut self, asks: &[Ask], codes: &[[u8; 20]], wait: Duration, which: Which) -> Result<Newest, Miss> {
         self.but.clear();
         let (until, batch) = (Instant::now() + wait, self.batch);
@@ -668,21 +686,33 @@ impl Far {
             v if v.is_null() => Err(Miss::NoBlock),
             v => root_of(&v).ok_or_else(bad),
         };
-        let of: Vec<Result<[u8; 32], Miss>> = got.iter().map(read).collect();
+        let leads: Vec<Result<[u8; 32], Miss>> = got.iter().map(read).collect();
         let mut roots: Vec<[u8; 32]> = Vec::new();
-        of.iter().flatten().for_each(|r| if !roots.contains(r) { roots.push(*r) });
-        if let Some(m) = of.iter().find_map(|r| r.as_ref().err()).filter(|_| roots.is_empty()) {
+        leads.iter().flatten().for_each(|r| if !roots.contains(r) { roots.push(*r) });
+        if let Some(m) = leads.iter().find_map(|r| r.as_ref().err()).filter(|_| roots.is_empty()) {
             return Err(m.clone());
         }
         self.latest = (self.latest.0 + 1, self.latest.1 + (roots.len() == 1) as u64);
-        // (none that is wanted: its newest is one that was had already, or none that anybody signed)
-        let number = head.as_ref().ok().and_then(|text| Val::parse(text.as_bytes())?.0.get("number")?.hex_u64());
-        let said = which(&roots, number, until).ok_or(Miss::NoBlock)?;
-        let root = said.state_root.ok_or(Miss::NoBlock)?;
+        let own = head.ok().and_then(|text| own_header(&Val::parse(text.as_bytes())?.0).ok());
+        let number = own.as_ref().map(|h| h.block.number);
+        let (mut said, mut unheard) = which(&roots, number, Instant::now());
+        let own = own.filter(|h| roots.contains(&h.block.state_root));
+        let ahead = unheard && own.as_ref().is_some_and(|h| said.as_ref().is_none_or(|s| s.hash != h.block.hash));
+        if ahead {
+            said = None;
+        } else if unheard {
+            (said, unheard) = which(&roots, number, until);
+        }
+        let (of, root) = match (&said, &own) {
+            (Some(s), _) => ((s.number, s.hash), s.state_root.ok_or(Miss::NoBlock)?),
+            (None, Some(h)) if ahead => ((h.block.number, h.block.hash), h.block.state_root),
+            // (none that is wanted: its newest is one that was had already, or none that anybody told of)
+            _ => return Err(if unheard { Miss::Unheard } else { Miss::NoBlock }),
+        };
         let mut out: Vec<Option<Result<Proved, Miss>>> = asks.iter().map(|_| Some(Ok(Proved { account: Account::default(), nodes: Nodes::default() }))).collect();
-        for ((i, some), (of, text)) in whose.into_iter().zip(of.into_iter().zip(got)) {
+        for ((i, some), (leads, text)) in whose.into_iter().zip(leads.into_iter().zip(got)) {
             let a = &asks[i].address;
-            match of {
+            match leads {
                 Ok(r) if r == root => {
                     self.lost.remove(&format!("\"0x{}\"", hex(a)));
                     let Some(Ok(p)) = &mut out[i] else { continue };
@@ -695,14 +725,14 @@ impl Far {
                 // (of another block; or it was too much in one call)
                 Ok(_) => out[i] = None,
                 Err(Miss::Refused(_)) if some.len() > FEW => out[i] = None,
-                // (the next block came while it was being looked for. But the same one each time is lost: see `whole`)
-                Err(m @ (Miss::NoBlock | Miss::TooOld)) => out[i] = self.loses(&format!("\"0x{}\"", hex(a))).then(|| Err(Miss::Refused(m.to_string()))),
+                // (the next block came while it was being looked for: that may happen to the same one some times in a row, by chance.
+                // But if it goes on that one is lost: see `whole`)
+                Err(m @ (Miss::NoBlock | Miss::TooOld)) => out[i] = (self.loses(&format!("\"0x{}\"", hex(a))) >= 2 * LOST).then(|| Err(Miss::Refused(m.to_string()))),
                 Err(m) => out[i] = out[i].take().map(|_| Err(m)),
             }
         }
         // (another block's header is of no use: this one's is asked for by its hash)
-        let head = head.ok().and_then(|text| header(&Val::parse(text.as_bytes())?.0, &said.hash).ok());
-        Ok(Newest { said, head, got: out, codes: codes_of(codes) })
+        Ok(Newest { of, said, head: own.filter(|h| h.block.hash == of.1), got: out, codes: codes_of(codes) })
     }
 
     /// Of which of these blocks (the oldest first) it proves the state, by the smallest question of that kind: an account that
@@ -745,10 +775,7 @@ impl Far {
 
     fn named(&mut self, which: String, wait: Duration) -> Result<Head, Miss> {
         let text = self.one("eth_getBlockByNumber", format!("{which},false"), wait)?;
-        let v = Val::parse(text.as_bytes()).ok_or_else(bad)?.0;
-        let mut h = Vec::new();
-        let hash: [u8; 32] = v.get("hash").filter(|x| x.hex(&mut h)).and_then(|_| h.try_into().ok()).ok_or(Miss::NoBlock)?;
-        header(&v, &hash)
+        own_header(&Val::parse(text.as_bytes()).ok_or_else(bad)?.0)
     }
 }
 
@@ -888,6 +915,14 @@ pub mod testing {
                 m => format!("\"error\":{{\"code\":-32601,\"message\":\"the method {m} does not exist\"}}"),
             }
         }
+    }
+
+    /// What is known of its blocks where those up to `heard` were told of, and those above `above` are wanted.
+    pub fn told(chain: &Mutex<Chain>, roots: &[[u8; 32]], above: u64, heard: u64) -> (Option<Said>, bool) {
+        let all = chain.lock().unwrap().said();
+        let of = |r: &[u8; 32]| all.iter().rev().find(|b| b.number <= heard && b.state_root.as_ref() == Some(r));
+        let known: Vec<&Said> = roots.iter().filter_map(of).collect();
+        (known.iter().max_by_key(|b| b.number).filter(|b| b.number > above).map(|b| (*b).clone()), known.len() < roots.len())
     }
 
     /// Serves the chain at an address of its own, for as long as the process lives.
@@ -1297,37 +1332,41 @@ mod tests {
         let asks: Vec<Ask> = (1..=3).map(|a| Ask { address: [a; 20], slots: vec![w32(&[1])] }).collect();
         // (three proofs, two codes, a header. `heard`: up to which block the word of them has come; `after`: how many calls are
         // answered before the next block is there)
-        let mut ask = |heard: u64, after: Option<usize>| {
+        let mut ask = |above: u64, heard: u64, after: Option<usize>| {
             w.contracts.get_mut(&[1; 20]).unwrap().0.nonce += 1;
             chain.lock().unwrap().next = after.map(|n| (n, w.clone())).into_iter().collect();
             // (it is told which is the newest by its header, which is asked for last)
             let newest = 100 + chain.lock().unwrap().blocks.len() as u64 - (after.is_none() as u64);
             let got = far.newest(&asks, &[[1; 20], [2; 20]], T, &|roots, upto, _| {
                 assert_eq!(upto, Some(newest));
-                chain.lock().unwrap().said().into_iter().rev().find(|b| b.number <= heard && roots.contains(&b.state_root.unwrap()))
+                told(&chain, roots, above, heard)
             });
             let nonces = |n: &Newest| n.got.iter().map(|p| p.as_ref().map(|p| p.as_ref().unwrap().account.nonce)).collect::<Vec<_>>();
-            (got.map(|n| (n.said.number, n.head.as_ref().map(|h| h.block.number), nonces(&n), n.codes.iter().filter(|c| c.is_ok()).count())), far.latest)
+            let of = |n: &Newest| (n.of.0, n.said.as_ref().map(|s| (s.number, s.hash)) == Some(n.of), n.head.as_ref().map(|h| (h.block.number, h.block.hash)) == Some(n.of));
+            (got.map(|n| (of(&n), nonces(&n), n.codes.iter().filter(|c| c.is_ok()).count())), far.latest)
         };
-        assert_eq!(ask(100, None), (Ok((100, Some(100), vec![Some(1), Some(2), Some(3)], 2)), (1, 1)));
-        assert_eq!(ask(101, Some(2)), (Ok((101, Some(101), vec![None, None, Some(3)], 2)), (2, 1)));
-        // (it is here before its block is heard; the header is the next one's; nothing of it is any that was heard)
-        assert_eq!(ask(101, Some(1)), (Ok((101, None, vec![Some(3), None, None], 2)), (3, 1)));
-        assert_eq!(ask(103, Some(4)), (Ok((102, None, vec![Some(4), Some(2), Some(3)], 2)), (4, 2)));
-        assert_eq!(ask(102, None), (Err(Miss::NoBlock), (5, 3)));
+        // (of which block; whether by the word of its maker; and whether with its header)
+        assert_eq!(ask(99, 100, None), (Ok(((100, true, true), vec![Some(1), Some(2), Some(3)], 2)), (1, 1)));
+        assert_eq!(ask(100, 101, Some(2)), (Ok(((101, true, true), vec![None, None, Some(3)], 2)), (2, 1)));
+        // it is here before its block is heard: it is gone by its header. That one may be the next one's: then nothing but the word
+        // of one of these helps, or there is none that is wanted
+        assert_eq!(ask(101, 101, Some(1)), (Ok(((102, false, true), vec![None, Some(2), Some(3)], 2)), (3, 1)));
+        assert_eq!(ask(101, 103, Some(4)), (Ok(((102, true, false), vec![Some(4), Some(2), Some(3)], 2)), (4, 2)));
+        assert_eq!(ask(102, 102, None), (Ok(((103, false, true), vec![Some(5), Some(2), Some(3)], 2)), (5, 3)));
+        assert_eq!(ask(102, 102, Some(4)), (Err(Miss::Unheard), (6, 4)));
+        assert_eq!(ask(104, 104, None), (Err(Miss::NoBlock), (7, 5)));
         // what came of another block is given of this one, by its hash
-        let [before, hash] = [102, 103].map(|n| chain.lock().unwrap().blocks[n - 100].1);
+        let [before, hash] = [103, 104].map(|n| chain.lock().unwrap().blocks[n - 100].1);
         let (_, got, _) = far.prove(&hash, None, &asks[..2], &[], T).unwrap();
-        assert_eq!(got.into_iter().map(|p| p.unwrap().account.nonce).collect::<Vec<_>>(), [5, 2]);
+        assert_eq!(got.into_iter().map(|p| p.unwrap().account.nonce).collect::<Vec<_>>(), [7, 2]);
         assert_eq!(far.prove(&before, None, &asks, &[], T).err(), Some(Miss::TooOld));
         // one contract of which the state is gone each time is lost; and where it is so of all, that is said of the node
         chain.lock().unwrap().lost = Some([2; 20]);
-        let which = |roots: &[[u8; 32]], _: Option<u64>, _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| roots.contains(&b.state_root.unwrap()));
-        let mut lost = |asks: &[Ask]| far.newest(asks, &[], T, &which).map(|n| n.got.into_iter().map(|p| p.map(|p| p.map(|p| p.account.nonce))).collect::<Vec<_>>());
-        for _ in 0..2 {
-            assert_eq!(lost(&asks).unwrap(), [Some(Ok(5)), None, Some(Ok(3))]);
+        let mut lost = |asks: &[Ask]| far.newest(asks, &[], T, &|roots, _, _| told(&chain, roots, 0, u64::MAX)).map(|n| n.got.into_iter().map(|p| p.map(|p| p.map(|p| p.account.nonce))).collect::<Vec<_>>());
+        for _ in 1..2 * LOST {
+            assert_eq!(lost(&asks).unwrap(), [Some(Ok(7)), None, Some(Ok(3))]);
         }
-        assert!(matches!(&lost(&asks).unwrap()[..], [Some(Ok(5)), Some(Err(Miss::Refused(_))), Some(Ok(3))]));
+        assert!(matches!(&lost(&asks).unwrap()[..], [Some(Ok(7)), Some(Err(Miss::Refused(_))), Some(Ok(3))]));
         assert_eq!(lost(&asks[1..2]).err(), Some(Miss::TooOld));
         // one that says "less often" to a part of it has said it to all
         chain.lock().unwrap().twist = Some(|text| text.replace("missing trie node 5c1f (path )", "rate limit exceeded"));
