@@ -3098,7 +3098,8 @@ mod tests {
         let body = [&[0x82, 0x12, 0x37, 1, 0x80, 9, 0x82, 0x52, 8][..], &word(7), &[0x80, 0x80, 0xc0, 1, 3, 4]].concat();
         let raw = [&[2u8, 0xc0 + body.len() as u8][..], &body].concat();
         let refused = node.send(&format!("0x{}", hex(&raw)), Instant::now() + WAIT).unwrap_err();
-        assert!(refused.why.contains("http://127.0.0.1:1/..: ") && !refused.why.contains("KEY"), "{}", refused.why);
+        let (why, said) = (refused.why, refused.data.unwrap());
+        assert!(said.contains("http://127.0.0.1:1/..: ") && !said.contains("KEY") && !why.contains("KEY"), "{why}: {said}");
     }
 
     /// One that answers at once and then says nothing (PublicNode: for three seconds, and "less often" only then) is not
