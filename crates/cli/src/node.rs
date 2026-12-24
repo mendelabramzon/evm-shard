@@ -1975,6 +1975,12 @@ fn flags_ok(a: &Args) -> Result<(), String> {
     if let Some(f) = ["--agree", "--poll"].iter().find(|f| a.has(f) && !a.has("--chain-id")) {
         return Err(format!("{f}: with --chain-id: where the blocks are signed the JSON-RPCs are not asked for them"));
     }
+    if let Some(f) = ["--feed", "--archive"].iter().find(|f| a.has(f) && a.get("--chain").and_then(nitro::chain_of).is_none()) {
+        return Err(format!("{f}: with a chain whose sequencer has a feed (--chain arbitrum, robinhood)"));
+    }
+    if a.has("--want") && a.get("--chain").and_then(gossip::chain_of).is_none() {
+        return Err("--want: with a chain whose blocks are gossiped (--chain base, optimism, unichain, ink, world)".into());
+    }
     Ok(())
 }
 
@@ -2288,9 +2294,10 @@ mod tests {
         read.iter().for_each(|f| assert!(VALUED.contains(f) || SWITCHES.contains(f), "{f}"));
         let of = |w: &str| flags_ok(&Args::of(format!("part {w}").split_whitespace().map(str::to_string)));
         assert_eq!(of("--chain base --every 500 --no-ahead --far 127.0.0.1:1 --far 127.0.0.1:2 --ethereum URL --attested --trust 0x00"), Ok(()));
-        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them")] {
+        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --archive none", "whose sequencer has a feed"), ("--chain-id 5 --feed URL", "whose sequencer has a feed"), ("--chain robinhood --want 3", "are gossiped")] {
             assert!(of(w).is_err_and(|e| e.contains(why)), "{w}");
         }
+        assert_eq!((of("--chain arbitrum --feed URL --feed URL --archive none"), of("--chain base --want 3")), (Ok(()), Ok(())));
     }
 
     #[test]

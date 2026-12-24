@@ -13,6 +13,16 @@ const TXS: usize = 1 << 16;
 /// long ago is as well signed as the newest: whoever passes blocks on could pass that one on again.)
 const BEHIND: u64 = 60;
 const BEFORE: u64 = 15;
+/// A block signed so many seconds before the one before it, by both their times, is of a branch that was given up. (Two
+/// machines may sign one after the other, and their clocks differ a little.)
+const APART: u64 = 2;
+
+/// Who says a block that a feed says: a feed, as they come or again after a break; or the archive of what the feeds said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Feed,
+    Archive,
+}
 
 /// A block as its maker says it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +87,8 @@ struct Inner {
     /// The highest number that was said, and which below it did not come (of the last of them).
     high: u64,
     missing: BTreeSet<u64>,
+    /// Which of those remembered were said by a message that did not read as they are written: their transactions are not known.
+    bare: BTreeSet<u64>,
 }
 
 impl Inner {
@@ -85,9 +97,24 @@ impl Inner {
         self.recent.partition_point(|b| b.number < number)
     }
 
-    /// The blocks from `i` on are the chain's no more, nor are their transactions.
-    fn turn(&mut self, i: usize) {
+    /// The blocks from `number` on are the chain's no more. What comes there next comes for the first time, and what did not
+    /// come there is missed no longer.
+    fn turn(&mut self, number: u64) {
+        let i = self.at(number);
+        let came = (self.recent.len() - i) as u64;
+        self.leave(i);
+        let high = number.saturating_sub(1);
+        if high < self.high {
+            self.tally.gaps = self.tally.gaps.saturating_sub((self.high - high).saturating_sub(came));
+            self.missing.split_off(&number);
+            self.high = high;
+        }
+    }
+
+    /// The blocks from the place `i` on are no more, nor are their transactions.
+    fn leave(&mut self, i: usize) {
         for b in self.recent.drain(i..) {
+            self.bare.remove(&b.number);
             for t in &b.txs {
                 let h = shard_base::keccak::keccak256(t);
                 if self.places.get(&h).is_some_and(|p| p.block == b.number) {
@@ -110,7 +137,9 @@ impl Inner {
         let late = self.missing.remove(&number) as u64;
         (self.tally.gaps, self.tally.late) = (self.tally.gaps - late, self.tally.late + late);
         self.high = self.high.max(number);
-        while self.missing.len() > BLOCKS {
+        // (what is so far back is looked for no longer)
+        let far = self.high.saturating_sub(BLOCKS as u64);
+        while self.missing.first().is_some_and(|n| *n < far) {
             self.missing.pop_first();
         }
     }
@@ -134,9 +163,72 @@ impl Inner {
     /// The same of all blocks up to `number`: their branch ended somewhere at or below it.
     fn turn_below(&mut self, number: u64) {
         let above = self.recent.split_off(self.at(number + 1));
-        self.turn(0);
+        self.leave(0);
         self.recent = above;
         self.doubt = self.doubt.max(number);
+        // (nor is it known of which branch one of these is that comes now)
+        self.missing = self.missing.split_off(&(number + 1));
+    }
+
+    /// Whether its time is the present's. One that says none has that of the block before it: it is only where blocks near it
+    /// were heard, and in the last minute.
+    fn timely(&self, b: &Said) -> bool {
+        let now = b.heard / 1_000_000_000;
+        match b.time {
+            0 => self.recent.back().is_some_and(|l| b.number <= l.number + BLOCKS as u64 && l.time + BEHIND >= now),
+            t => t + BEHIND >= now && t <= now + BEFORE,
+        }
+    }
+
+    fn untimely(&mut self, b: &Said) {
+        self.tally.untimely += 1;
+        if b.time > 0 {
+            self.tally.off = (b.heard / 1_000_000_000) as i64 - b.time as i64;
+        }
+    }
+
+    /// See [`Heads::say`]. Whether it was taken.
+    fn say(&mut self, mut b: Said) -> bool {
+        if self.gone.contains(&b.hash) {
+            return false;
+        }
+        let mut i = self.at(b.number);
+        let there = self.recent.get(i).filter(|x| x.number == b.number).map(|x| x.hash);
+        let not_its = |child: &Said, of: &Said| child.number == of.number + 1 && child.parent.is_some_and(|p| p != of.hash);
+        let mut turned = there.is_some();
+        match there {
+            Some(h) if h == b.hash => return false,
+            Some(_) => self.turn(b.number),
+            // before everything that is remembered: of no use
+            None if i == 0 && !self.recent.is_empty() => return false,
+            // late, and not the parent of what was heard to come after it: of another branch, whichever is the chain's
+            None if self.recent.get(i).is_some_and(|x| not_its(x, &b)) => return false,
+            None => {}
+        }
+        if i > 0 && not_its(&b, &self.recent[i - 1]) {
+            // the one before it is of another branch than this one, and so may be all before that
+            self.turn_below(b.number - 1);
+            (i, turned) = (0, true);
+        }
+        if let Some(before) = i.checked_sub(1).map(|k| &self.recent[k]) {
+            // (as Nitro makes a block of a message that was long under way: neither goes back)
+            if b.time == 0 {
+                b.time = before.time;
+            }
+            b.l1_block = b.l1_block.max(before.l1_block);
+        }
+        self.tally.turned += turned as u64;
+        self.tally.blocks += 1;
+        if b.state_root.is_some() {
+            self.count(b.number);
+        }
+        self.place(&b);
+        self.recent.insert(i, b);
+        if self.recent.len() > BLOCKS {
+            let old = self.recent.pop_front().unwrap();
+            self.bare.remove(&old.number);
+        }
+        true
     }
 }
 
@@ -151,30 +243,12 @@ pub struct Heads {
 }
 
 impl Heads {
-    /// A block signed by its maker, passed on by anybody: taken if its time is the present's. One that says no time has that
-    /// of the block before it: it is taken only where blocks near it were heard, and in the last minute. `missed`: it comes
-    /// after all that were taken, so it is no old one said again; if it is of a while ago it is no head for that (who passes
-    /// it on may be as far behind with all of them), but what is in it is in the chain, and is told. Whether anything was
-    /// taken of it.
-    pub fn signed(&self, b: Said, missed: bool) -> bool {
-        let now = b.heard / 1_000_000_000;
+    /// A block signed by its maker, passed on by anybody: taken if its time is the present's. Whether it is.
+    pub fn signed(&self, b: Said) -> bool {
         {
             let mut g = self.inner.lock().unwrap();
-            let timely = match b.time {
-                0 => g.recent.back().is_some_and(|l| b.number <= l.number + BLOCKS as u64 && l.time + BEHIND >= now),
-                t => t + BEHIND >= now && t <= now + BEFORE,
-            };
-            if !timely {
-                g.tally.untimely += 1;
-                if b.time > 0 {
-                    g.tally.off = now as i64 - b.time as i64;
-                }
-                if missed && !self.shut.load(Relaxed) {
-                    g.place(&b);
-                    drop(g);
-                    self.news.notify_all();
-                    return true;
-                }
+            if !g.timely(&b) {
+                g.untimely(&b);
                 return false;
             }
         }
@@ -183,18 +257,71 @@ impl Heads {
     }
 
     /// The same of a chain whose blocks are all said one after the other by a feed, whoever passes it on: another feed that is some
-    /// way behind, or an archive. One that did not come before, or comes after all that did, is no old one said again.
-    pub fn fed(&self, b: Said) -> bool {
-        let number = b.number;
-        let missed = {
-            let g = self.inner.lock().unwrap();
-            g.high > 0 && (number > g.high || g.missing.contains(&number))
+    /// way behind, one that says what it has again after a break, or an archive. Whether anything was taken of it that was not known.
+    ///
+    /// One that did not come before, or comes after all that did, is no old one said again: if it is of a while ago it is no head
+    /// for that (who passes it on may be as far behind with all of them), but what is in it is in the chain, and is told.
+    ///
+    /// Another at a number that is known is the chain's only if it was signed after all that are, by its own time: what was signed
+    /// before the chain turned is as well signed, and whoever keeps it says it again. An archive turns nothing: it is asked for
+    /// what is missing, and has whichever was signed first. `whole`: the message says its transactions.
+    pub fn fed(&self, b: Said, by: By, whole: bool) -> bool {
+        if self.shut.load(Relaxed) {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let (g, number) = (&mut *guard, b.number);
+        let (new, missed, i) = (number > g.high, g.missing.contains(&number), g.at(number));
+        let first = g.high == 0;
+        if by == By::Archive && !missed {
+            return false;
+        }
+        match g.recent.get(i).filter(|x| x.number == number).map(|x| (x.hash, x.time, x.l1_block, x.heard)) {
+            Some((hash, time, l1_block, heard)) if hash == b.hash => {
+                if whole && g.bare.remove(&number) {
+                    g.place(&b);
+                    g.recent[i] = Said { time: b.time.max(time), l1_block: b.l1_block.max(l1_block), heard, ..b };
+                    drop(guard);
+                    self.news.notify_all();
+                }
+                return false;
+            }
+            Some(_) if b.time == 0 || g.recent.back().is_some_and(|l| b.time < l.time) => return false,
+            None if !new && b.time > 0 && i.checked_sub(1).is_some_and(|k| b.time + APART < g.recent[k].time) => return false,
+            _ => {}
+        }
+        let took = if g.timely(&b) {
+            let took = g.say(b);
+            if took && !whole {
+                g.bare.insert(number);
+            }
+            took
+        } else {
+            if first || new || missed {
+                g.untimely(&b);
+            }
+            // (without its transactions there is nothing in it to tell: it is looked for as if it had not come)
+            let told = whole && !first && (new || missed);
+            if told {
+                g.place(&b);
+            }
+            told
         };
-        let took = self.signed(b, missed);
         if took {
-            self.inner.lock().unwrap().count(number);
+            g.count(number);
+            drop(guard);
+            self.news.notify_all();
         }
         took
+    }
+
+    /// Whether a message of this number that names this block has nothing to say that is not known.
+    pub fn knows(&self, number: u64, hash: Option<[u8; 32]>, by: By) -> bool {
+        let g = self.inner.lock().unwrap();
+        match by {
+            By::Archive => !g.missing.contains(&number),
+            By::Feed => !g.bare.contains(&number) && g.recent.get(g.at(number)).is_some_and(|x| x.number == number && Some(x.hash) == hash),
+        }
     }
 
     /// Which blocks did not come, and the newest that did (0: none did).
@@ -213,51 +340,10 @@ impl Heads {
 
     /// The next block; or one that comes late, and goes to its place; or another at a number that was heard: the chain
     /// turned there. A block below the newest is no turn by itself -- anybody can say an old one again.
-    pub fn say(&self, mut b: Said) {
-        if self.shut.load(Relaxed) {
-            return;
+    pub fn say(&self, b: Said) {
+        if !self.shut.load(Relaxed) && self.inner.lock().unwrap().say(b) {
+            self.news.notify_all();
         }
-        let mut g = self.inner.lock().unwrap();
-        if g.gone.contains(&b.hash) {
-            return;
-        }
-        let mut i = g.at(b.number);
-        let there = g.recent.get(i).filter(|x| x.number == b.number).map(|x| x.hash);
-        let not_its = |child: &Said, of: &Said| child.number == of.number + 1 && child.parent.is_some_and(|p| p != of.hash);
-        let mut turned = there.is_some();
-        match there {
-            Some(h) if h == b.hash => return,
-            Some(_) => g.turn(i),
-            // before everything that is remembered: of no use
-            None if i == 0 && !g.recent.is_empty() => return,
-            // late, and not the parent of what was heard to come after it: of another branch, whichever is the chain's
-            None if g.recent.get(i).is_some_and(|x| not_its(x, &b)) => return,
-            None => {}
-        }
-        if i > 0 && not_its(&b, &g.recent[i - 1]) {
-            // the one before it is of another branch than this one, and so may be all before that
-            g.turn_below(b.number - 1);
-            (i, turned) = (0, true);
-        }
-        if let Some(before) = i.checked_sub(1).map(|k| &g.recent[k]) {
-            // (as Nitro makes a block of a message that was long under way: neither goes back)
-            if b.time == 0 {
-                b.time = before.time;
-            }
-            b.l1_block = b.l1_block.max(before.l1_block);
-        }
-        g.tally.turned += turned as u64;
-        g.tally.blocks += 1;
-        if b.state_root.is_some() {
-            g.count(b.number);
-        }
-        g.place(&b);
-        g.recent.insert(i, b);
-        if g.recent.len() > BLOCKS {
-            g.recent.pop_front();
-        }
-        drop(g);
-        self.news.notify_all();
     }
 
     /// The newest block there is now, where nobody signs one and [`crate::agreed`] finds out which it is: so there is none above
@@ -274,8 +360,7 @@ impl Heads {
             if turned && !follows && b.number > 0 {
                 g.turn_below(b.number - 1);
             }
-            let end = g.at(b.number) + known as usize;
-            g.turn(end);
+            g.turn(b.number.saturating_add(known as u64));
             // (what was given up may be the chain's again: here only the last word counts)
             g.gone.retain(|h| *h != b.hash);
             g.tally.turned += turned as u64;
@@ -469,31 +554,30 @@ mod tests {
         let at = |number: u64, tag: u8, time: u64| Said { time, ..said(number, tag, 0) };
         // an old one, though nothing else was heard yet; one of the future; one that says no time, with nothing near it
         for b in [at(5, 5, now - 61), at(6, 6, now + 60), at(7, 7, 0)] {
-            h.signed(b, false);
+            h.signed(b);
         }
         assert!(h.newest().is_none() && h.told().untimely == 3 && (-60..-50).contains(&h.told().off));
-        h.signed(at(100, 100, now - 2), false);
-        h.signed(at(102, 102, now), false);
-        h.signed(at(103, 103, 0), false);
+        h.signed(at(100, 100, now - 2));
+        h.signed(at(102, 102, now));
+        h.signed(at(103, 103, 0));
         assert_eq!((numbers(&h), h.of(103).unwrap().time), (vec![(100, 100), (102, 102), (103, 103)], now), "its time is the one's before it");
         // 101 late: in its place; heard before, too old, below all: nothing
-        h.signed(at(101, 101, now - 1), false);
+        h.signed(at(101, 101, now - 1));
         for b in [at(101, 101, now - 1), at(102, 102, now), at(40, 40, now - 900), at(99, 99, now - 3), at(50, 50, 0)] {
-            h.signed(b, false);
+            h.signed(b);
         }
         assert_eq!((numbers(&h), h.told().turned, h.told().blocks), (vec![(100, 100), (101, 101), (102, 102), (103, 103)], 0, 4));
         // no time said, and the newest is a minute old: who passes these on may be far behind (its transactions are told)
         let mut late = Said { heard: (now + 61) * 1_000_000_000, ..said(104, 104, 0) };
-        assert!(!h.signed(late.clone(), false) && h.signed(late.clone(), true) && h.newest().unwrap().0 == 103);
-        assert_eq!(h.wait_for(&shard_base::keccak::keccak256(&[104, 104]), Instant::now()).map(|p| p.block), Some(104));
+        assert!(!h.signed(late.clone()) && h.newest().unwrap().0 == 103);
         late.heard = (now + 60) * 1_000_000_000;
-        assert!(h.signed(late, false) && h.newest().unwrap().0 == 104);
+        assert!(h.signed(late) && h.newest().unwrap().0 == 104);
         // another 102: the chain turned there. The first 102 and its 103, said again, do not turn it back
         let tx = shard_base::keccak::keccak256(&[102, 102]);
         assert!(h.tx(&tx).is_some() && !h.dead(102, &[102; 32]));
-        h.signed(at(102, 7, now), false);
+        h.signed(at(102, 7, now));
         for b in [at(102, 102, now), at(103, 103, now)] {
-            h.signed(b, false);
+            h.signed(b);
         }
         assert_eq!((numbers(&h), h.told().turned), (vec![(100, 100), (101, 101), (102, 7)], 1));
         assert_eq!((h.dead(102, &[102; 32]), h.dead(103, &[103; 32]), h.dead(101, &[101; 32]), h.dead(102, &[7; 32]), h.dead(90, &[90; 32])), (true, true, false, false, false));
@@ -504,6 +588,65 @@ mod tests {
         assert!(!ran(&[(101, 101), (102, 102)]) && !ran(&[(102, 7)]) && !ran(&[(101, 101), (102, 7), (103, 103)]));
         // (what is so long ago that it is remembered no more was right then)
         assert!(h.still(90, &[(91, [91; 32]), (100, [100; 32]), (101, [101; 32])]));
+    }
+
+    /// The sequencer signs other blocks at numbers it has signed already, and the chain is those. What was signed before is as well
+    /// signed, and whoever keeps it says it again: a relay asked for what did not come, the archive in its pieces. That turns nothing.
+    #[test]
+    fn what_was_signed_before_the_chain_turned_turns_nothing_back() {
+        let (h, now) = (Heads::default(), shard_base::now_ns() / 1_000_000_000);
+        let at = |number: u64, tag: u8, time: u64| Said { time: now - 20 + time, ..said(number, tag, 0) };
+        let feed = |number: u64, tag: u8, time: u64| h.fed(at(number, tag, time), By::Feed, true);
+        let block_of = |number: u64, tag: u8| h.wait_for(&shard_base::keccak::keccak256(&[tag, number as u8]), Instant::now()).map(|p| p.block);
+        for n in [100, 101, 102, 104, 105, 106, 107] {
+            assert!(feed(n, n as u8, 0));
+        }
+        assert!((h.missing(), h.told().gaps) == ((vec![103], 107), 1) && block_of(106, 106) == Some(106));
+        // the chain turns at 105: of the new branch 107 and 110 do not come, and that is known, though numbers above 107 were heard before
+        for n in [105, 106, 108, 109, 111, 112] {
+            assert!(feed(n, n as u8 + 100, 5));
+        }
+        assert_eq!((h.missing(), h.told().gaps, h.told().turned), ((vec![103, 107, 110], 112), 3, 1));
+        assert_eq!((block_of(106, 106), block_of(106, 206)), (None, Some(106)));
+        // the relay says all it has again from 103 on; the archive's piece was signed in part before the turn, in part after it
+        assert!(!feed(100, 100, 0) && feed(103, 103, 0) && !feed(104, 104, 0));
+        for by in [By::Feed, By::Archive] {
+            for n in [105, 106, 107, 108, 110] {
+                assert!(!h.fed(at(n, n as u8, 0), by, true), "{n}: signed five seconds before the one before it");
+            }
+        }
+        assert!(h.fed(at(107, 207, 5), By::Archive, true) && !h.fed(at(112, 3, 6), By::Archive, true) && !h.knows(110, None, By::Archive) && h.knows(112, None, By::Archive));
+        assert!(feed(110, 210, 5) && h.knows(110, Some([210; 32]), By::Feed) && !h.knows(110, Some([110; 32]), By::Feed));
+        assert_eq!((h.missing(), h.told().gaps, h.told().late, h.told().turned), ((vec![], 112), 0, 3, 1));
+        assert_eq!(numbers(&h), [(100, 100), (101, 101), (102, 102), (103, 103), (104, 104)].into_iter().chain((105..=112).map(|n| (n, n as u8 + 100))).collect::<Vec<_>>());
+        // one that says no time turns nothing either: the one after it will. One of the newest's own second does
+        assert!(!h.fed(Said { time: 0, ..said(111, 11, 0) }, By::Feed, true) && !feed(111, 12, 4) && feed(111, 13, 5));
+        assert_eq!((h.missing(), h.told().gaps, h.told().turned, h.newest().unwrap().0), ((vec![], 111), 0, 2, 111));
+        // what did not come of the branch that is no more is not missed
+        assert!(feed(115, 15, 6) && h.told().gaps == 3 && feed(111, 14, 7));
+        assert_eq!((h.missing(), h.told().gaps), ((vec![], 111), 0));
+        // and what nobody brought is looked for no longer than blocks are remembered
+        assert!(feed(113, 16, 8) && feed(112 + BLOCKS as u64, 17, 9) && h.missing().0[..2] == [112, 114] && feed(113 + BLOCKS as u64, 18, 9));
+        assert_eq!((h.missing().0[0], h.missing().0.len()), (114, BLOCKS - 2));
+    }
+
+    /// A message can be passed on with its borders moved: still signed, and its transactions not to be read. Whoever says it as it
+    /// was written says them.
+    #[test]
+    fn a_block_without_its_transactions_is_completed_by_whoever_has_them() {
+        let (h, now) = (Heads::default(), shard_base::now_ns() / 1_000_000_000);
+        let whole = |number: u64, time: u64| Said { time, l1_block: 9, ..said(number, number as u8, 0) };
+        let bare = |number: u64| Said { time: 0, txs: vec![], ..said(number, number as u8, 0) };
+        let block_of = |n: u64| h.wait_for(&shard_base::keccak::keccak256(&[n as u8, n as u8]), Instant::now()).map(|p| p.block);
+        assert!(h.fed(whole(100, now - 3), By::Feed, true) && h.fed(bare(101), By::Feed, false) && h.fed(whole(102, now), By::Feed, true));
+        assert!(block_of(101).is_none() && !h.knows(101, Some([101; 32]), By::Feed) && h.knows(102, Some([102; 32]), By::Feed) && h.of(101).unwrap().time == now - 3);
+        assert!(!h.fed(bare(101), By::Feed, false) && block_of(101).is_none());
+        assert!(!h.fed(whole(101, now - 1), By::Feed, true), "it is no block that was not known");
+        assert_eq!((block_of(101), h.knows(101, Some([101; 32]), By::Feed), h.of(101).unwrap().time, h.told().blocks, h.told().gaps), (Some(101), true, now - 1, 3, 0));
+        // one that is no head, for its time, has nothing else to tell: it counts as one that did not come
+        let late = |b: Said| Said { heard: (now + 90) * 1_000_000_000, ..b };
+        assert!(!h.fed(late(bare(103)), By::Feed, false) && h.fed(late(whole(104, now + 90)), By::Feed, true) && h.missing().0 == [103]);
+        assert!(h.fed(late(whole(103, now + 1)), By::Archive, true) && block_of(103) == Some(103) && h.told().gaps == 0);
     }
 
     /// Where nobody signs, the last word counts: a higher block that is not said any more is gone, and may come again; and what may be

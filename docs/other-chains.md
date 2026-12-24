@@ -65,7 +65,7 @@ Tycho indexes pools of both chains without proofs; Helios does neither: found), 
   `eth_getBlockByHash`); fewer views (`--idle`, `--every`: a pool that nobody trades costs next to nothing); a node of
   one's own (pruned: Arbitrum 2.87 TB, Robinhood 1.32 TB, 64 GB of memory; found).
 * **Gaps in the feed: built** (2026-12-24). Two feeds are listened to at once, and what neither brought comes from the archive of
-  signed messages (`GET /feed/v1/chunk/N`: 2.6 minutes back on Arbitrum, 40 seconds on Robinhood). A longer gap needs no filling for
+  signed messages (`GET /feed/v1/chunk/N`: at least 800 messages back on both). A longer gap needs no filling for
   the state: the next signed head is proved by itself.
 * **Units: built** (`deploy/evm-shard-part@.service`, an instance a chain; `docs/part.md`, "As a service").
 * **Robinhood's terms** give its services for testing and development (2.4), call its RPC not meant for production (2.1) and

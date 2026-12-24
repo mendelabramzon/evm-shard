@@ -29,9 +29,11 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
    when the one before it was.) What a feed hands on after a break of more than a minute is no newest block either, but
    its transactions are in the chain, and `shard_tx` tells where. Arbitrum and Robinhood are heard from two feeds at once
    (`--feed URL`, several times, for others): the second is some half a second behind the first, and takes its place where that
-   breaks off. What neither said within two seconds is fetched from the feed's archive (`--archive URL`, or `none`), which keeps
-   the last two and a half minutes on Arbitrum One and forty seconds on Robinhood. Each message is signed, whoever
-   passes it on.
+   breaks off. What neither said within two seconds is fetched from the feed's archive (`--archive URL`, or `none`). That has
+   whole pieces of fifty messages, so it is asked once the piece is full: up to 13 seconds later on Arbitrum One, up to 5 on
+   Robinhood. (On 2026-12-24 it had the last 800 messages of either and not the last 1,600: at least three and a half
+   minutes, and one and a half.) Each message is signed, whoever passes it on. If the sequencer signs a number again, the
+   chain is what it signed last, by the messages' own times: a relay or an archive that still has the first turns nothing back.
 2. **Runs** the block's transactions that may reach what is held, here, on the last proved state (revm). That gives the
    state after the block about a millisecond after it was heard. It is a forecast and is told as one: `pending`.
 3. **Proves** the block's state as soon as some JSON-RPC has it: the header (its hash must be the signed one), each held
@@ -202,7 +204,7 @@ yet, stays small where nothing is heard any more, and `heard_ms_ago` where only 
 `apart_ms` are of the last 600 views, the other counts of all; `feed.gaps` counts what did not come between the first and the
 newest that were heard (the feed's messages, a gossip's blocks): their transactions are not known here, what they changed
 is, by the next proof. `feed.late` counts what did not come in its turn and came later, by the other feed or from the archive.
-`feeds` says of each feed whether it is connected (`up`), how many messages it `told` and how many of these `first`. `feed.untimely` counts blocks signed by the right key and of another time, `feed.off_s` how far the
+`feeds` says of each feed whether it is connected (`up`), how many messages it `told` and how many of these were not known (`first`). `feed.untimely` counts blocks signed by the right key and of another time, `feed.off_s` how far the
 last one was off (after a break: those that were missed; many of them, and nothing else heard: this machine's clock is
 wrong, or the relay is behind); `feed.odd` blocks whose message is signed and not written as the sequencer writes one (the
 block is taken, its transactions are not); `feed.turned` numbers signed twice. With `--chain-id`, `feed.not_theirs` counts
@@ -223,7 +225,7 @@ tools/box.sh svc start arbitrum               # (or stop, restart)
 tools/box.sh status                           # what each says of itself
 ```
 
-| instance | door | ring and status, in `/dev/shm/evm-shard/` |
+| instance | door | ring and status, in `/dev/shm/evm-shard-part/` |
 |---|---|---|
 | `arbitrum` | 127.0.0.1:8557 | `arbitrum.ring`, `arbitrum.status` |
 | `robinhood` | 127.0.0.1:8558 | `robinhood.ring`, `robinhood.status` |
@@ -231,6 +233,8 @@ tools/box.sh status                           # what each says of itself
 * **An address with a key in it** (a paid JSON-RPC) does not go into `deploy/`: it goes into
   `/etc/evm-shard/private/part-NAME.args` on the machine, as `--far https://...`, beside the free ones. Only root and the
   service can read that folder. `--args-if FILE` reads it if it is there.
+* It runs as a user of its own (`evm-shard-part`), which can write nothing that is the Ethereum node's.
+* `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
   chain's, and how long ago it was asked).
@@ -245,8 +249,9 @@ sequencer signed. The tests change one byte of a node, of a header, of a value, 
 **Taken on trust**: that the sequencer ran the block honestly, and says one thing to everybody. Ethereum settles that
 later: an assertion with the block's hash is posted about hourly on Arbitrum One and every 30-42 minutes on Robinhood,
 and stands undisputed after 6.4 days. (On Arbitrum One anybody may post and dispute one; on Robinhood two named
-validators.) Two blocks signed for one number are both well signed: the later is followed, the earlier's transactions
-are no more, and the status counts it (`feed.turned`).
+validators.) Two blocks signed for one number are both well signed: the one signed later is followed (by their own times where
+a feed says them; the one heard later in a gossip, until a block names its parent), the earlier's transactions are no more,
+and the status counts it (`feed.turned`).
 
 **Whose signature counts** is written in the code, and Ethereum's state says the same. Arbitrum and Robinhood: the key
 is a batch poster of the chain's `SequencerInbox` (slot `keccak(key, 3)` holds 1). OP Stack: the key is a word of the
@@ -378,5 +383,5 @@ enter a block has been sent: that needs its owner's word.
   fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
   114 s; and in the first minutes the last session may be lost again (27 and 81 s without a block were seen). After ten
   minutes four or five were open, and none was lost. `--want` says how many sessions are sought.
-* What was missed for longer than the archive keeps it (2.6 minutes on Arbitrum One, 40 seconds on Robinhood) stays missed: the
-  views go on from the next block heard, but `shard_tx` does not know those transactions.
+* What was missed for longer than the archive keeps it (some minutes) stays missed: the views go on from the next block heard,
+  but `shard_tx` does not know those transactions.

@@ -16,7 +16,7 @@
 //! `FeedMessage` and `signer_of` are cochain's (crates/evm/src/arb.rs at 815eec8), copied so that evm-shard builds
 //! alone.
 
-use crate::heads::{Heads, Said};
+use crate::heads::{By, Heads, Said};
 use crate::hex::hex;
 use crate::ws::{Msg, Ws};
 use shard_base::json::Val;
@@ -290,7 +290,7 @@ pub struct Line {
 
 /// All that messages of the feed say, whoever passed them on (as JSON: `messages`), said to `heads`: how many there were, and how
 /// many of them nobody had said before.
-fn take(text: &[u8], chain: &Chain, heads: &Heads) -> (u64, u64) {
+fn take(text: &[u8], chain: &Chain, heads: &Heads, by: By) -> (u64, u64) {
     let now = shard_base::now_ns();
     let Some((v, _)) = Val::parse(text) else {
         heads.tally(|t| t.not_read += 1);
@@ -301,13 +301,15 @@ fn take(text: &[u8], chain: &Chain, heads: &Heads) -> (u64, u64) {
         told += 1;
         // (what is known already, by its number and its block's hash, is not looked at again)
         let number = fm.get("sequenceNumber").and_then(|s| s.u64()).and_then(|s| s.checked_add(chain.genesis));
-        if number.is_some_and(|n| fixed(fm.get("blockHash")).is_some_and(|h| heads.hash_of(n) == Some(h))) {
+        if number.is_some_and(|n| heads.knows(n, fixed(fm.get("blockHash")), by)) {
             continue;
         }
-        let got = read(&fm, chain, now);
-        heads.tally(|t| t.odd += matches!(got, Heard::Odd(_)) as u64);
-        match got {
-            Heard::Block(b) | Heard::Odd(b) => first += heads.fed(b) as u64,
+        match read(&fm, chain, now) {
+            Heard::Block(b) => first += heads.fed(b, by, true) as u64,
+            Heard::Odd(b) => {
+                heads.tally(|t| t.odd += 1);
+                first += heads.fed(b, by, false) as u64;
+            }
             Heard::NotTheirs => heads.tally(|t| t.not_theirs += 1),
             Heard::NotRead => heads.tally(|t| t.not_read += 1),
         }
@@ -357,7 +359,7 @@ fn hear(chain: &Chain, line: &Line, heads: &Heads, stop: &AtomicBool) {
                         Ok(None) | Ok(Some(Msg::Binary(_))) => {}
                         Ok(Some(Msg::Text(text))) => {
                             (last, wait, any) = (Instant::now(), 1, true);
-                            let (told, first) = take(&text, chain, heads);
+                            let (told, first) = take(&text, chain, heads, By::Feed);
                             line.told.fetch_add(told, Relaxed);
                             line.first.fetch_add(first, Relaxed);
                         }
@@ -382,7 +384,7 @@ fn hear(chain: &Chain, line: &Line, heads: &Heads, stop: &AtomicBool) {
 }
 
 /// Messages in one piece of the archive. A piece is there once all of it is said, and until it is as old as what the archive
-/// keeps (on 2026-12-24 a little over two minutes at Arbitrum One, forty seconds at Robinhood).
+/// keeps (on 2026-12-24 more than the last 800 messages and less than 1,600, at Arbitrum One and at Robinhood).
 const PIECE: u64 = 50;
 /// How long what did not come is left to the feeds: one may be behind the other. And how often a piece is asked for that is not
 /// given.
@@ -412,22 +414,24 @@ fn fill(chain: &Chain, archive: &str, heads: &Heads, stop: &AtomicBool) {
         let Some(p) = next_piece(&missing, high.saturating_sub(chain.genesis), &mut due, Instant::now()) else { continue };
         let up_to = |end: u64| heads.give_up(missing.iter().filter(|n| **n < end).map(|n| n + chain.genesis));
         let got = crate::web::get(archive, &format!("/feed/v1/chunk/{p}"), "application/json", Duration::from_secs(10), 64 << 20);
-        match got {
-            Ok((200, text)) => {
-                take(&text, chain, heads);
-                // (what is not in it now never will be)
+        let why = match got {
+            // (what is not in a whole piece never will be)
+            Ok((200, text)) if take(&text, chain, heads, By::Archive).0 == PIECE => {
                 heads.give_up(missing.iter().filter(|n| (p..p + PIECE).contains(n)).map(|n| n + chain.genesis));
+                continue;
             }
-            Ok((410, _)) => up_to(p + PIECE),
-            other => {
-                let (at, tries) = due.get_mut(&p).expect("one of those that are due");
-                (*at, *tries) = (Instant::now() + GRACE * (1 << (*tries).min(5)), *tries + 1);
-                if *tries >= TRIES {
-                    let why = other.map_or_else(|e| e, |(status, _)| format!("{}: {status}", crate::web::shown(archive)));
-                    eprintln!("part: the feed's messages {p} to {}: not to be had: {why}", p + PIECE - 1);
-                    up_to(p + PIECE);
-                }
+            Ok((410, _)) => {
+                up_to(p + PIECE);
+                continue;
             }
+            Ok((status, _)) => format!("{}: {status}{}", crate::web::shown(archive), if status == 200 { ", and not all of the piece" } else { "" }),
+            Err(e) => e,
+        };
+        let (at, tries) = due.get_mut(&p).expect("one of those that are due");
+        (*at, *tries) = (Instant::now() + GRACE * (1 << (*tries).min(5)), *tries + 1);
+        if *tries >= TRIES {
+            eprintln!("part: the feed's messages {p} to {}: not to be had: {why}", p + PIECE - 1);
+            up_to(p + PIECE);
         }
     }
 }
@@ -504,31 +508,33 @@ mod tests {
     #[test]
     fn after_a_break_of_minutes_nothing_that_was_missed_is_passed_over() {
         let (heads, now) = (Heads::default(), shard_base::now_ns() / 1_000_000_000);
-        let said = |seq: u64, ago: u64| Said { number: 1000 + seq, hash: [seq as u8; 32], parent: None, state_root: None, time: now - ago, l1_block: 0, heard: shard_base::now_ns(), txs: vec![vec![0xc0, seq as u8]] };
+        // (signed at the second `time`, heard at the second `at`)
+        let said = |seq: u64, time: i64, at: u64| Said { number: 1000 + seq, hash: [seq as u8; 32], parent: None, state_root: None, time: (now as i64 + time) as u64, l1_block: 0, heard: (now + at) * 1_000_000_000, txs: vec![vec![0xc0, seq as u8]] };
         // the newest that anything was taken of
-        let hear = |seq: u64, ago: u64| {
-            heads.fed(said(seq, ago));
+        let hear = |seq: u64, time: i64, at: u64| {
+            heads.fed(said(seq, time, at), By::Feed, true);
             heads.missing().1
         };
         let newest = || heads.newest().map(|n| n.0);
         // (a relay that begins with old ones: none of them is taken, nor what follows them)
-        assert_eq!([hear(50, 900), hear(51, 899), hear(60, 1)], [0, 0, 1060]);
-        assert_eq!((hear(61, 300), newest()), (1061, Some(1060)), "the first after the break");
-        assert_eq!([hear(62, 299), hear(64, 298)], [1062, 1064]);
-        assert_eq!((newest(), hear(65, 0), newest()), (Some(1060), 1065, Some(1065)));
-        assert_eq!(hear(55, 600), 1065);
+        assert_eq!([hear(50, -900, 0), hear(51, -899, 0), hear(60, -1, 0)], [0, 0, 1060]);
+        assert_eq!((hear(61, 0, 300), newest()), (1061, Some(1060)), "the first after the break");
+        assert_eq!([hear(62, 1, 300), hear(64, 2, 300)], [1062, 1064]);
+        assert_eq!((newest(), hear(65, 300, 300), newest()), (Some(1060), 1065, Some(1065)));
+        // (one from before all that was heard: nothing is off for that)
+        assert_eq!(hear(55, -600, 300), 1065);
         let t = heads.told();
-        assert_eq!((t.gaps, t.late, t.untimely, t.turned, t.blocks), (1, 0, 6, 0, 2));
+        assert_eq!((t.gaps, t.late, t.untimely, t.turned, t.blocks), (1, 0, 5, 0, 2));
         assert_eq!(heads.since(1050).iter().map(|b| b.number).collect::<Vec<_>>(), [1060, 1065]);
         let block_of = |seq: u8| heads.wait_for(&keccak256(&[0xc0, seq]), Instant::now()).map(|p| p.block);
         assert_eq!([60, 61, 62, 64, 65].map(block_of), [1060, 1061, 1062, 1064, 1065].map(Some));
         assert_eq!([50, 51, 55, 63].map(block_of), [None; 4]);
         // the one that did not come is said by another feed, or fetched: however old it is; and once
-        assert_eq!((heads.missing(), hear(63, 299), heads.missing()), ((vec![1063], 1065), 1065, (vec![], 1065)));
+        assert_eq!((heads.missing(), hear(63, 1, 301), heads.missing()), ((vec![1063], 1065), 1065, (vec![], 1065)));
         assert_eq!((block_of(63), heads.told().gaps, heads.told().late), (Some(1063), 0, 1));
-        assert!(!heads.fed(said(63, 299)) && newest() == Some(1065));
+        assert!(!heads.fed(said(63, 1, 301), By::Feed, true) && newest() == Some(1065));
         // nobody has it: it is looked for no more, and counted
-        assert_eq!((hear(68, 0), heads.missing().0), (1068, vec![1066, 1067]));
+        assert_eq!((hear(68, 301, 301), heads.missing().0), (1068, vec![1066, 1067]));
         heads.give_up([1066].into_iter());
         assert_eq!((heads.missing().0, heads.told().gaps), (vec![1067], 2));
     }
@@ -559,14 +565,14 @@ mod tests {
         let key = SecretKey::from_slice(&[0x33; 32]).unwrap();
         let chain = Chain { signer: crate::keep::address_of(&key), genesis: 1000, ..CHAINS[0].clone() };
         let now = shard_base::now_ns() / 1_000_000_000;
-        let message = |seq: u64| {
-            let l2 = [&[SIGNED][..], &[0xc1, (seq % 100) as u8]].concat();
-            let m = FeedMessage { seq, block_hash: Some([seq as u8; 32]), metadata: &[], delayed_read: 900, kind: 3, poster: SEQUENCER, l1_block: 77, timestamp: now, request_id: None, l1_base_fee: 0, l2msg: &l2 };
+        let message = |seq: u64, tag: u8| {
+            let l2 = [&[SIGNED][..], &[0xc1, tag % 100]].concat();
+            let m = FeedMessage { seq, block_hash: Some([tag; 32]), metadata: &[], delayed_read: 900, kind: 3, poster: SEQUENCER, l1_block: 77, timestamp: now, request_id: None, l1_base_fee: 0, l2msg: &l2 };
             let (rec, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(m.signature_hash(chain.id)), &key).serialize_compact();
             written(&m, &[&sig[..], &[rec.to_i32() as u8]].concat())
         };
-        let say = |all: &[u64]| format!("{{\"version\":1,\"messages\":[{}]}}", all.iter().map(|s| message(*s)).collect::<Vec<_>>().join(","));
-        // the archive: 100 .. 149 is gone, 150 .. 199 is there; what it was asked for
+        let say = |all: &[u64]| format!("{{\"version\":1,\"messages\":[{}]}}", all.iter().map(|s| message(*s, *s as u8)).collect::<Vec<_>>().join(","));
+        // the archive: 100 .. 149 is gone, 150 .. 199 is there, the second time it is asked for; what it was asked for
         let whole = say(&(150..200).collect::<Vec<_>>());
         let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = format!("http://{}", door.local_addr().unwrap());
@@ -579,16 +585,23 @@ mod tests {
                     n += s.read(&mut buf[n..]).unwrap();
                 }
                 let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap().to_string();
-                let (status, body) = if path.ends_with("/150") { ("200 OK", whole.as_str()) } else { ("410 Gone", "") };
-                told.lock().unwrap().push(path);
+                let mut told = told.lock().unwrap();
+                let (status, body) = match path.ends_with("/150") {
+                    true if told.contains(&path) => ("200 OK", whole.as_str()),
+                    true => ("200 OK", "{\"version\":1,\"messages\":[]}"),
+                    false => ("410 Gone", ""),
+                };
+                told.push(path);
                 let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes());
             }
         });
         let heads = Arc::new(Heads::default());
-        assert_eq!(take(say(&[120, 121, 160, 162, 200]).as_bytes(), &chain, &heads), (5, 5));
+        assert_eq!(take(say(&[120, 121, 160, 162, 200]).as_bytes(), &chain, &heads, By::Feed), (5, 5));
         assert_eq!((heads.told().gaps, heads.missing().1), (76, 1200));
         // the feed that is behind: what is known is not taken again
-        assert_eq!(take(say(&[160, 161, 162]).as_bytes(), &chain, &heads), (3, 1));
+        assert_eq!(take(say(&[160, 161, 162]).as_bytes(), &chain, &heads, By::Feed), (3, 1));
+        // the sequencer signs another at the newest number: the archive has the one before
+        assert_eq!(take(format!("{{\"messages\":[{},{}]}}", message(199, 7), message(200, 8)).as_bytes(), &chain, &heads, By::Feed), (2, 2));
         static STOP: AtomicBool = AtomicBool::new(false);
         let (c, h) = (chain.clone(), heads.clone());
         let filler = std::thread::spawn(move || fill(&c, &at, &h, &STOP));
@@ -598,10 +611,11 @@ mod tests {
         }
         STOP.store(true, Relaxed);
         filler.join().unwrap();
-        assert_eq!(*asked.lock().unwrap(), ["/feed/v1/chunk/150", "/feed/v1/chunk/100"]);
+        assert_eq!(*asked.lock().unwrap(), ["/feed/v1/chunk/150", "/feed/v1/chunk/100", "/feed/v1/chunk/150"]);
         let t = heads.told();
-        assert_eq!((t.gaps, t.late, t.not_theirs, t.not_read, t.turned), (28, 48, 0, 0, 0), "122 .. 149 are gone");
-        assert!((1150..=1200).all(|n| heads.hash_of(n) == Some([(n - 1000) as u8; 32])) && heads.hash_of(1140).is_none());
+        assert_eq!((t.gaps, t.late, t.not_theirs, t.not_read, t.turned), (28, 48, 0, 0, 1), "122 .. 149 are gone");
+        assert!((1150..1199).all(|n| heads.hash_of(n) == Some([(n - 1000) as u8; 32])) && heads.hash_of(1140).is_none());
+        assert_eq!([1199, 1200].map(|n| heads.hash_of(n)), [Some([7; 32]), Some([8; 32])]);
     }
 
     /// A message as JSON, signed by `key` (v: 27, 28), with the borders between its fields as `m` has them.

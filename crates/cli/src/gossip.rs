@@ -254,7 +254,7 @@ impl Sink for Ear {
         }
         match read(topic, data, &self.chain, now) {
             Some(Some(b)) => {
-                if self.heads.signed(b, false) {
+                if self.heads.signed(b) {
                     let mut g = self.seen.lock().unwrap();
                     g.good.push_back((id, Instant::now()));
                     if g.good.len() > 256 {
