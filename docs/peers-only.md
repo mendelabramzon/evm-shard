@@ -17,7 +17,7 @@ evm-shard run --network 56 --contracts data/pools-bsc.txt --tokens data/tokens-b
 ```
 
 What it gives is what it gives on Ethereum: `docs/interface.md` says it for the door, the ring, the status and the
-snapshot. What differs is told here. `deploy/peers-polygon.args` and `deploy/peers-bsc.args` have the flags for a service
+snapshot (`--calls` and `--send` are not to be had here: below, under limits). What differs is told here. `deploy/peers-polygon.args` and `deploy/peers-bsc.args` have the flags for a service
 (`evm-shard-peers@polygon`, `evm-shard-peers@bsc`).
 
 | | Polygon PoS (137) | BNB Smart Chain (56) |
@@ -358,7 +358,8 @@ Live on 2026-12-24, on the same machine. A block's time is the one in its header
 ## Limits
 
 * **Only what is held.** The door answers for the contracts held, as on Ethereum (`docs/interface.md`). How these chains
-  run a transaction (their own forks and contracts) was not looked at: a call run here would be run by Ethereum's rules.
+  run a transaction (their own forks and contracts, what a contract is told of its block) was not looked at: a call would be run
+  by Ethereum's rules, and the next block's price reckoned as there. So `--calls` and `--send` are refused.
 * **Two sessions may be one party.** Nodes cost nothing. That matters little: what they name must be sealed by whoever may
   make it, and built on the last final block. What they could do together is to show a block that was sealed and that the
   network did not take, or to keep a new one back. On Polygon the first ends with the next milestone; the second needs all

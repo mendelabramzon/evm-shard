@@ -20,13 +20,13 @@
 use crate::chain::{self, Block};
 use crate::crew::{Crew, Slow, ASIDE_WAIT};
 use crate::hex::unhex;
-use crate::node::{refuse, returned, Node, RETURNED};
+use crate::node::{refuse, returned, Node, CALL_GAS, RETURNED};
 use crate::part::{env_of, Address, Word};
 use crate::rpc::{self, data, quantity, word_of, Answers, Refusal, Request};
 use crate::run::{Held, STOP};
 use crate::sync::{account_in, Miss};
 use shard_base::keccak::keccak256;
-use shard_evm::{Acct, Call, Env, Keys, Out, Ran, State};
+use shard_evm::{Acct, Call, Env, Keys, Out, Ran, State, TX_GAS};
 use shard_net::peer::{Pending, Start};
 use shard_net::{snap, Fail, Peer};
 use shard_state::bal::word;
@@ -77,6 +77,15 @@ const KEPT_HASHES: u64 = 8191;
 /// Where that contract keeps a block's hash.
 fn hash_at(number: u64) -> Word {
     word(&(number % KEPT_HASHES).to_be_bytes())
+}
+
+/// A place among those that wait for the network, for as long as this is held.
+pub(crate) struct Place<'a>(&'a AtomicU64);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
 /// Why a question did not come to its answer.
@@ -609,7 +618,7 @@ fn read(root: &Word, keys: &[Key], roots: &HashMap<Address, Word>, answers: &[Ve
         }
     }
     if !codes.is_empty() {
-        let got = each.next().and_then(|m| snap::read_strings(m)).ok_or(Miss::Bad("codes that do not read"))?;
+        let got = each.next().and_then(|m| snap::read_strings(m, codes.len())).ok_or(Miss::Bad("codes that do not read"))?;
         for code in got.into_iter().filter(|c| !c.is_empty()) {
             let h = keccak256(&code);
             if !codes.remove(&h) {
@@ -627,7 +636,7 @@ fn slot_in(root: &Word, slot: &Word, msg: &[u8]) -> Result<Option<Word>, Miss> {
         return Ok(Some([0; 32]));
     }
     let key = keccak256(slot);
-    let (runs, nodes) = snap::read_storage_ranges(msg).ok_or(Miss::Bad("a slot's answer that does not read"))?;
+    let (runs, nodes) = snap::read_storage_ranges(msg, 1).ok_or(Miss::Bad("a slot's answer that does not read"))?;
     let items = runs.into_iter().next().unwrap_or_default();
     let value = match (nodes.is_empty(), items.is_empty()) {
         (false, _) => proof::get(root, &key, &nodes).map_err(|_| Miss::Bad("a slot's proof does not hold"))?,
@@ -965,20 +974,36 @@ impl Calls {
         Err(no(-32010, format!("the call lacked something still after {RUNS} runs: ask again")))
     }
 
+    /// A call with the gas it names, up to what one may use here ([`CALL_GAS`]). From Amsterdam on new state costs many times what
+    /// it did, and a block has more gas for it: there a call has as much as a block, and that bound is on all else it does.
     fn call(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
-        let (call, mut keys) = (Node::call_of(r)?, Keys::default());
+        let (named, mut keys) = (Node::call_of(r, self.chain, u64::MAX)?, Keys::default());
         let ran = self.at_head(r.params.get(1).map(String::as_str), until, &mut |at| {
-            let (env, mut asked) = (self.env(at, until)?, 0);
+            let (mut env, mut asked) = (self.env(at, until)?, 0);
+            env.most = env.amsterdam.then_some(CALL_GAS);
+            let most = if env.amsterdam { env.gas_limit.max(CALL_GAS) } else { CALL_GAS };
+            let call = Call { gas: named.gas.min(most), ..named.clone() };
             self.fetch(at, &self.want(at, &keys, true)?, &mut asked, until)?;
-            self.run(at, &env, &call, &mut keys, &mut asked, until)
+            let ran = self.run(at, &env, &call, &mut keys, &mut asked, until)?;
+            // (where it ended by the bound of this node, and not by its own, that says nothing of the call)
+            if ran.out.out_of_gas() && named.gas > CALL_GAS {
+                let more = if env.amsterdam { format!(", and {most} with what new state costs") } else { String::new() };
+                return Err(no(-32005, format!("the call ran out of gas: here one has {CALL_GAS} at the most{more}")));
+            }
+            Ok(ran)
         })?;
         Ok(data(&returned(ran.out)?))
     }
 
+    /// The least gas with which a transaction does what is asked for. It is looked for among what one may have: no more than a block
+    /// has, and no more than the rules allow ([`shard_evm::TX_GAS`]), which from Amsterdam on bound all but what is for new state.
     fn estimate(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
-        let (call, keys) = (Node::call_of(r)?, RefCell::new(Keys::default()));
+        let (call, keys) = (Node::call_of(r, self.chain, u64::MAX)?, RefCell::new(Keys::default()));
         let gas = self.at_head(r.params.get(1).map(String::as_str), until, &mut |at| {
-            let (env, mut call, asked, moved) = (self.env(at, until)?, call.clone(), Cell::new(0), Cell::new(false));
+            let (mut env, mut call, asked, moved) = (self.env(at, until)?, call.clone(), Cell::new(0), Cell::new(false));
+            env.most = Some(TX_GAS);
+            let most = if env.amsterdam { env.gas_limit } else { env.gas_limit.min(TX_GAS) };
+            call.gas = call.gas.min(most);
             let mut n = 0;
             self.fetch(at, &self.want(at, &keys.borrow(), true)?, &mut n, until)?;
             asked.set(n);
@@ -999,7 +1024,7 @@ impl Calls {
                 })
             };
             let on = self.on(at);
-            let gas = Node::least_gas(&call, &run, &|to| on.account(to).is_some_and(|x| !x.has_code()));
+            let gas = Node::least_gas(&call, most, &run, &|to| on.account(to).is_some_and(|x| !x.has_code()));
             if moved.get() || on.moved.get() { Err(Stop::Moved) } else { Ok(gas?) }
         })?;
         Ok(quantity(gas))
@@ -1074,10 +1099,16 @@ impl Calls {
         (by_hash || !self.held.read().unwrap().by_address.contains_key(&a)).then_some(a)
     }
 
+    /// A place among those that wait for the network, if there is one: there are [`ASKING`], and `more` for whoever these are not
+    /// to keep out.
+    pub(crate) fn place(&self, more: u64) -> Result<Place<'_>, Refusal> {
+        let place = Place(&self.asking);
+        if self.asking.fetch_add(1, Relaxed) < ASKING + more { Ok(place) } else { refuse(-32010, "too many questions wait for the network at this moment: ask again") }
+    }
+
     /// One question more, if there are not too many already.
     fn one(&self, f: impl FnOnce() -> Result<String, Refusal>) -> Result<String, Refusal> {
-        let got = if self.asking.fetch_add(1, Relaxed) < ASKING { f() } else { refuse(-32010, "too many questions wait for the network at this moment: ask again") };
-        self.asking.fetch_sub(1, Relaxed);
+        let got = self.place(0).and_then(|_place| f());
         // (a call that reverts is an answer)
         if got.as_ref().is_err_and(|e| e.code != 3) { &self.told.refused } else { &self.told.answered }.fetch_add(1, Relaxed);
         got
@@ -1100,7 +1131,7 @@ mod tests {
     use super::*;
     use crate::far::testing::World;
     use crate::hex::hex;
-    use crate::madeup::{crew_of, slots_of, time_of, twice, Asked, Chain, Lie, Node as Far};
+    use crate::madeup::{crew_of, slots_of, twice, Asked, Chain, Lie, Node as Far};
     use shard_state::bal::write;
     use std::sync::atomic::AtomicBool;
 
@@ -1589,12 +1620,53 @@ mod tests {
         assert_eq!(ask(&REVERTS, "").unwrap_err().0, 3);
     }
 
+    /// (Found by a review: code of any length was allowed, gas was looked for up to a hundred million whatever a transaction may have, a
+    /// call that ended by that bound was told as one that failed, and the chain that a call names was passed over. The numbers and words
+    /// are those that public nodes of mainnet, and of Hoodi after Amsterdam, answered to the same questions.)
+    #[test]
+    fn what_makes_a_contract_or_takes_much_gas_ends_as_on_the_chain_or_is_told_as_a_bound_of_this_node() {
+        let n = net(2, &world(5));
+        let ask = |how: &str, what: &str, more: &str| n.ask(how, &format!("{{\"data\":\"0x{what}\"{more}}},\"latest\""));
+        let (call, least) = (|what: &str, more: &str| ask("eth_call", what, more), |what: &str, more: &str| ask("eth_estimateGas", what, more));
+        let exceeds = |most: u64| Err((-32000, format!("gas required exceeds allowance ({most})")));
+        // code of 24,576 zeros, and of one more; what makes it; and a contract that makes another, and returns what it is told of that
+        assert_eq!(least("6160005ff3", ""), Ok("\"0x4c7b84\"".into()));
+        assert_eq!(least("6160015ff3", ""), Err((-32000, "CreateContractSizeLimit".into())));
+        let e = least(&"00".repeat(49_153), "").unwrap_err();
+        assert!(e.0 == -32000 && e.1.contains("create initcode size limit"), "{e:?}");
+        assert!(call("646160005ff35f526005601b5ff05f5260205ff3", "").is_ok_and(|a| a != data(&w(0))));
+        assert_eq!(call("646160015ff35f526005601b5ff05f5260205ff3", ""), Ok(data(&w(0))));
+        // 600,000 turns of 26 gas, and a million: a call may do more than a transaction
+        let (some, many) = ("620927c05b600190038060045700", "620f42405b600190038060045700");
+        assert_eq!((least(some, ""), least(many, "")), (Ok("\"0xf0c338\"".into()), exceeds(16_777_216)));
+        assert_eq!((least(many, ",\"gas\":\"0x5f5e100\""), least(many, ",\"gas\":\"0xf4240\"")), (exceeds(16_777_216), exceeds(1_000_000)));
+        assert_eq!(call(many, ""), Ok("\"0x\"".into()));
+        // what goes on for ever ends by the gas it names, or by the most there is here
+        let ever = "5b5f56";
+        assert_eq!(call(ever, ",\"gas\":\"0x5f5e100\""), Err((-32000, "OutOfGas(Basic)".into())));
+        for more in ["", ",\"gas\":\"0x5f5e101\""] {
+            assert_eq!(call(ever, more), Err((-32005, "the call ran out of gas: here one has 100000000 at the most".into())));
+        }
+        // the chain it names
+        assert_eq!(call("", ",\"chainId\":\"0x2105\""), Err((-32000, "chainId does not match node's (have=8453, want=1)".into())));
+        assert_eq!((call("", ",\"chainId\":\"0x1\""), call("", ",\"chainId\":\"1\"").unwrap_err().0), (Ok("\"0x\"".into()), -32602));
+        // from Amsterdam on a block has gas for new state that nothing else may have, and code may be longer (the block made up here has
+        // 60 million, a third of what is said to come)
+        n.next(&world(5), Some(&write::list(&[])));
+        assert_eq!((least(some, ""), least(many, "")), (Ok("\"0xf323eb\"".into()), exceeds(60_000_000)));
+        assert_eq!(call(many, ""), Ok("\"0x\"".into()));
+        assert_eq!(call("6160015ff3", "").map(|c| c.len()), Ok(4 + 2 * 24_577));
+        assert_eq!((call("620100005ff3", "").unwrap_err().0, call("620100015ff3", "")), (-32005, Err((-32000, "CreateContractSizeLimit".into()))));
+        assert_eq!(call(ever, ""), Err((-32005, "the call ran out of gas: here one has 100000000 at the most, and 100000000 with what new state costs".into())));
+        assert_eq!(call(ever, ",\"gas\":\"0x5f5e100\""), Err((-32000, "OutOfGas(Basic)".into())));
+    }
+
     #[test]
     fn a_head_known_from_the_ring_alone_is_asked_for_its_header() {
         let n = net(2, &world(5));
         n.held.write().unwrap().head.as_mut().unwrap().raw = Default::default();
         *n.nodes[0].lies.lock().unwrap() = Some(Lie::Header);
-        let said = [w(1000), w(time_of(1000)), word(&[0xcb; 20]), [1000u64 as u8; 32], w(60_000_000)].concat();
+        let said = [w(1000), w(n.chain.lock().unwrap().head().time), word(&[0xcb; 20]), [1000u64 as u8; 32], w(60_000_000)].concat();
         assert_eq!(n.call(&BLOCK, &[]), Ok(data(&said)));
         assert_eq!(n.calls.crew.counts().1, 1, "a header that is not of that hash");
         assert_eq!(n.asked().iter().filter(|a| **a == Asked::Header).count(), 2);

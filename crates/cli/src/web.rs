@@ -173,9 +173,11 @@ impl Write for Timed {
 pub(crate) fn resolve(host: &str, port: u16, until: Instant) -> Result<Vec<SocketAddr>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let name = host.to_string();
-    std::thread::spawn(move || {
+    // (a process may have only so many threads: one more that is not to be had is this question's failure, not the process's end)
+    let looks = std::thread::Builder::new().name("name".into()).spawn(move || {
         let _ = tx.send((name.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
     });
+    looks.map_err(|e| format!("{host}: no thread to look for its address: {e}"))?;
     match rx.recv_timeout(left(until, Duration::from_secs(10))?) {
         Ok(Ok(a)) if !a.is_empty() => Ok(a),
         Ok(Ok(_)) => Err(format!("{host}: no address")),

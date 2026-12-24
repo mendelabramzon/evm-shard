@@ -196,14 +196,17 @@ impl Node {
         let (uses, went) = (self.uses(s), shard_base::now_ns());
         let before = self.out.book().goes(s.hash, uses, lasts, went);
         let body: Arc<str> = rpc::call_body(method, params).into();
+        let (mut why, mut unsure, mut looked) = (Vec::new(), false, false);
         let (tell, told) = channel();
         for to in &self.out.to {
-            let (to, tell, body) = (to.clone(), tell.clone(), body.clone());
-            std::thread::spawn(move || {
+            let (addr, to, tell, body) = (web::shown(&to.addr), to.clone(), tell.clone(), body.clone());
+            let asks = std::thread::Builder::new().name("send-to".into()).spawn(move || {
                 let posted = to.post(&body, ANSWER.0, ANSWER.1);
                 // (nobody waits for it any more)
                 let _ = tell.send((to, posted));
             });
+            // (it did not go there, and that is certain)
+            why.extend(asks.err().map(|e| format!("{addr}: no thread here to send it with: {e}")));
         }
         drop(tell);
         // (its sender's next transactions are judged by what is held of him; and the next base fee is told with a refusal)
@@ -214,7 +217,6 @@ impl Node {
         // it went before, and nobody refused it for certain: what is said against its second coming is not said of the first, however
         // long ago that was. (Nor is that its price is too low now: they look at that before they look at its number)
         let (again, mut doubt) = (before.is_some(), false);
-        let (mut why, mut unsure, mut looked) = (Vec::new(), false, false);
         loop {
             let (to, posted) = match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(x) => x,

@@ -93,7 +93,7 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 | `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction for certain, in its words, or a block has another one of its sender's with its number: what is known here of its sender is told with it, in words and in `data` |
 | `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list; a code that is not held at this moment |
 | `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
-| `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
+| `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it needs more gas than a call has here, or hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
 | `-32006`, `-32007` | nowhere to send it; **not known whether it was taken**: it may have been, now or before. Whoever signs another with a later number may pay twice ("Sending" says what tells) |
 | `-32010` | not to be had with a proof at this moment, or too many wait: **ask again**, some seconds later. (It is tried for up to 8 seconds, in smaller parts where a JSON-RPC says "less often", and for two or three where each says that it has not the block, its state or the contract; where all of them are left alone for longer than that -- a single one for 15 seconds, one of several for two minutes at the most -- it is refused at once.) The same where a call took 30 seconds, or had no turn in them, or lacked something still after 24 runs, and for the rest of a batch that took 30 seconds or 16 MB: ask for that in another |
 | `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over; so are conditions that are not well formed); not a request |
@@ -116,7 +116,11 @@ here.
 **Two calls are run at a time**, whatever the number of processors: `eth_call`, `eth_estimateGas` and `shard_cost`. Each has 100
 million gas at the most, and one that writes transient storage until they are gone takes 141 MB and 1.6 seconds (measured on
 2026-12-24). Ten of these at once would be more than the whole service is given. The others wait for their turn, for as long as a request may take. What
-is no call does not wait for them, and neither does the forecast.
+is no call does not wait for them, and neither does the forecast. A call that ends by that bound, and not by a limit it named, is
+refused with `-32005`: that says nothing of the call. One that names another chain (`chainId`) is refused, as nodes do.
+`eth_estimateGas` looks among the limits that a transaction may have: on the OP Stack 16,777,216 at the most, as on Ethereum. Code
+is as long as Ethereum's rules allow and no longer on the OP Stack and Arbitrum One; Robinhood Chain allows more, and how much is
+not looked at. (Asked of the public nodes of seven chains on 2026-12-24.)
 
 ## The list (`--list FILE`, `--contract 0x..`)
 

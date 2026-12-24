@@ -61,12 +61,18 @@ impl<'a> Header<'a> {
 
 /// The items of a `[request-id, [item..]]` answer (`BlockHeaders`), each as it came.
 pub fn answer_items(msg: &[u8]) -> Option<Vec<&[u8]>> {
+    first_items(msg, usize::MAX)
+}
+
+/// The first of them, so many at the most: what comes after these is not looked at. (An item may be a byte long, and what is
+/// kept of each is sixteen: of an answer that may be large no more are read than were asked for.)
+pub fn first_items(msg: &[u8], most: usize) -> Option<Vec<&[u8]>> {
     let (outer, _) = rlp::item(msg)?;
     let mut f = outer.list.then_some(outer.body)?;
     rlp::take(&mut f)?.uint()?;
     let items = rlp::take(&mut f)?;
     let (mut r, mut out) = (items.list.then_some(items.body)?, Vec::new());
-    while !r.is_empty() {
+    while !r.is_empty() && out.len() < most {
         out.push(rlp::take(&mut r)?.raw);
     }
     Some(out)
@@ -106,5 +112,6 @@ mod tests {
         rlp::put_list(&two, &mut ans);
         rlp::put_list(&ans, &mut msg);
         assert_eq!(answer_items(&msg), Some(vec![&raw[..], &raw[..]]));
+        assert_eq!([0, 1, 2, 3].map(|n| first_items(&msg, n).map(|x| x.len())), [Some(0), Some(1), Some(2), Some(2)]);
     }
 }

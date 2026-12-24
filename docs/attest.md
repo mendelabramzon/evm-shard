@@ -37,16 +37,19 @@ evm-shard part --chain arbitrum .. --ethereum https://any-rpc --attested     # t
 * **A gossiped block that is proved not to be by the validator whose turn it was is not followed.** Whose turn each slot is, and
   that one's key, are known here minutes before the slot begins, so a block is held to them the moment it is heard. One that names
   another validator, or whose signature is not his, is as if it had not been heard: it is no sign that the gossip
-  speaks, and after the fork no builder's envelope is taken for its bid. The log says it once for a slot, and `proposers` in the
-  status counts: `signed`, `refused`, `not_known`.
+  speaks, and after the fork no builder's envelope is taken for its bid. The log says it once in the time of a slot, and `proposers`
+  in the status counts: `signed`, `refused`, `not_known`.
+* **The slot it names has to be of the time it was heard at.** One that had not begun then (half a second is allowed), or that began
+  more than four slots before, is not followed either, whoever signed it. Whose turn such a slot is may not be known here, or not any
+  more: a block could name one for just that.
 * **It does not hold a block up.** To hash a block and check its signature is some milliseconds of work (`check_ms`). It is done while
   the nodes are asked for the block, which takes longer: they have to run it first. How long blocks waited for it after all is
   `waited_ms`. For an hour after a false block the check comes first, so that no number of them has the nodes asked after blocks
   that nobody has; a block then waits as long as the check takes. After the fork it is done when the bid comes, a second
   or more before the execution block.
 * **What it is worth.** Before, anybody who reached the listener could have the node ask after a block that nobody has, for up to eight
-  seconds, while the true one waited; and with a serving node of his own he could have it follow one. Now he needs the key of the one
-  validator whose turn it is, who loses his stake if he signs two blocks.
+  seconds, while the true one waited; and with a serving node of his own he could have it follow one. Now he needs the key of a
+  validator whose turn it is, or was in the last four slots, who loses his stake if he signs two blocks.
 * **It waits for nothing.** Where the turns or the key are not known (yet), the block is followed as without the switch, and counted
   as `not_known`: that is so for the first moments after a start, and for as long as `--proofs` gives nothing. The rungs
   above are not waited for either: the newest state is served at once, and `shard_attested` says how far the blocks have
@@ -89,6 +92,8 @@ Nothing here is believed; everything is checked against the root that is trusted
   that the blocks are followed as without `--attest`. (Both names of Glamsterdam are tried for every block: should the fork come
   sooner or later than the time written here, nothing is refused for it.)
 * Whose turns the slots are is not kept on disk: after a start it is asked again.
+* When a block was heard is told by the clock of the listener's machine. One that is slow by more than a second or two has true
+  blocks refused as too early, and after 36 seconds of that the nodes' headers are followed.
 * A light client believes two thirds of a committee, not that every rule was kept. `docs/research/2026-12-22/heads.md` says what
   that has been worth so far.
 

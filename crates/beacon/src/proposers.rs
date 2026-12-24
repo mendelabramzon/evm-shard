@@ -18,6 +18,9 @@ use crate::{key, signed, Net, BY_PROPOSER, EPOCH};
 use blst::min_pk::PublicKey;
 use std::collections::{BTreeMap, HashMap};
 
+/// How many slots after its own a block may be heard and count as one of the newest.
+const LATE: u64 = 4;
+
 /// (A copy is some thousand bytes: whoever has to know at once is given one, and waits for nobody.)
 #[derive(Clone)]
 pub struct Proposers {
@@ -121,13 +124,23 @@ impl Proposers {
         Some(signed(&[k], &self.net.message(BY_PROPOSER, b.header.slot, &b.root), &b.signature))
     }
 
-    /// The same of a signed block as the network carries it, which is read and hashed only where that can tell something. Bytes that
-    /// are a block by neither fork's layout have no root, and nobody signed them.
-    pub fn made_of(&self, ssz: &[u8]) -> Option<bool> {
+    /// The same of a signed block as the network carries it, heard at this time (ns), which is read and hashed only where that can
+    /// tell something. Bytes that are a block by neither fork's layout have no root, and nobody signed them.
+    ///
+    /// The slot is the block's own word, so it is held to the time first. One of another time is nobody's: whose turn a slot far ahead
+    /// is nobody knows, and whoever named one would be let by without a key; and a validator whose turn is yet to come could have his
+    /// block taken for the newest now.
+    pub fn made_of(&self, ssz: &[u8], heard: u64) -> Option<bool> {
         // (the message begins at byte 100, with its slot and its proposer)
         let at = |i: usize| ssz.get(i..i + 8).map(block::number);
         let (slot, proposer) = (at(100)?, at(108)?);
-        let whose = self.whose(slot).filter(|_| ssz[..4] == 100u32.to_le_bytes())?;
+        if ssz[..4] != 100u32.to_le_bytes() {
+            return None;
+        }
+        if !self.net.in_time(slot, heard, LATE) {
+            return Some(false);
+        }
+        let whose = self.whose(slot)?;
         if whose != proposer {
             return Some(false);
         }
@@ -212,36 +225,58 @@ mod tests {
     #[test]
     fn a_gossiped_block_is_told_from_one_that_its_proposer_did_not_sign() {
         for (net, _, c) in cuts() {
+            let slot = block::number(&c.block[100..108]);
+            let heard = net.begins(slot) + 2_000_000_000;
             let mut p = Proposers::new(net);
-            assert_eq!(p.made_of(&c.block), None, "whose turn it was is not known");
+            assert_eq!(p.made_of(&c.block, heard), None, "whose turn it was is not known");
             assert!(p.turns(c.slot, &c.root, &c.turns));
-            assert_eq!(p.made_of(&c.block), None, "nor is the key");
+            assert_eq!(p.made_of(&c.block, heard), None, "nor is the key");
             let with = |at: usize, to: &[u8]| {
                 let mut b = c.block.clone();
                 b[at..at + to.len()].copy_from_slice(to);
                 b
             };
-            let slot = block::number(&c.block[100..108]);
             let another = with(108, &(c.who + 1).to_le_bytes());
-            assert_eq!(p.made_of(&another), Some(false), "one that names another validator needs no key to be told");
+            assert_eq!(p.made_of(&another, heard), Some(false), "one that names another validator needs no key to be told");
             assert!(p.keys(c.slot, &c.root, &[c.who], &[c.key], &c.of_key));
-            assert_eq!(p.made_of(&c.block), Some(true));
+            assert_eq!(p.made_of(&c.block, heard), Some(true));
             // the parent, the state, two bytes of the body (its randao, its graffiti), the signature: another block, or not signed
             for at in [116, 148, 184, 360, 4, 99] {
-                assert_eq!(p.made_of(&with(at, &[c.block[at] ^ 1])), Some(false), "byte {at}");
+                assert_eq!(p.made_of(&with(at, &[c.block[at] ^ 1]), heard), Some(false), "byte {at}");
             }
-            assert_eq!(p.made_of(&another), Some(false));
+            assert_eq!(p.made_of(&another, heard), Some(false));
             // what cannot be read has no root that anybody could have signed
-            assert_eq!((p.made_of(&c.block[..c.block.len() / 2]), p.made_of(&with(180, &[85]))), (Some(false), Some(false)));
-            // of another time nothing is known, nor of what names no slot and no proposer
-            assert_eq!(p.made_of(&with(100, &(slot + 64).to_le_bytes())), None);
+            assert_eq!((p.made_of(&c.block[..c.block.len() / 2], heard), p.made_of(&with(180, &[85]), heard)), (Some(false), Some(false)));
+            // nothing is known of what names no slot and no proposer
             for b in [&c.block[..110], &c.block[..60], &[], &with(0, &[96])[..]] {
-                assert_eq!(p.made_of(b), None);
+                assert_eq!(p.made_of(b, heard), None);
             }
             // the turns let go: nothing is known of that epoch any more, nor of those after it
             let mut q = p.clone();
             q.forget(slot / EPOCH);
-            assert!(q.made_of(&c.block).is_none() && q.made_of(&another).is_none() && !q.knows(c.slot / EPOCH + 1) && p.made_of(&c.block) == Some(true));
+            assert!(q.made_of(&c.block, heard).is_none() && q.made_of(&another, heard).is_none() && !q.knows(c.slot / EPOCH + 1) && p.made_of(&c.block, heard) == Some(true));
+        }
+    }
+
+    /// A slot is what a block says of itself. Whose turn one far ahead or long ago is nobody knows here, so a copy that names such a one was
+    /// let by, without any key: it is held to the time the block was heard, whether the turns are known or not. And the turn of an hour
+    /// from now is not a turn now, however rightly signed.
+    #[test]
+    fn a_block_of_another_time_than_the_one_it_was_heard_at_is_nobodys() {
+        for (net, _, c) in cuts() {
+            let slot = block::number(&c.block[100..108]);
+            let (begins, second) = (net.begins(slot), 1_000_000_000);
+            let of = |slot: u64| [&c.block[..100], &slot.to_le_bytes(), &c.block[108..]].concat();
+            let (none, mut p) = (Proposers::new(net), Proposers::new(net));
+            assert!(p.turns(c.slot, &c.root, &c.turns) && p.keys(c.slot, &c.root, &[c.who], &[c.key], &c.of_key));
+            for far in [slot + 1, slot + 64, slot + 7200, u64::MAX, slot - LATE - 1, slot - 1000, 0] {
+                assert_eq!((none.made_of(&of(far), begins + 2 * second), p.made_of(&of(far), begins + 2 * second)), (Some(false), Some(false)), "slot {far} in slot {slot}");
+            }
+            // the proposer's own: from half a second before its slot on, and for some slots; and by the time it was heard, however long ago that
+            // is (a listener's ring has the blocks of the last hour when it is opened)
+            let at = |ns: u64| p.made_of(&c.block, ns);
+            assert_eq!([at(begins - second), at(begins - second / 2), at(begins), at(begins + (12 * LATE + 11) * second), at(begins + 12 * (LATE + 1) * second)], [Some(false), Some(true), Some(true), Some(true), Some(false)]);
+            assert_eq!((at(begins - 32 * 12 * second), at(0), at(u64::MAX)), (Some(false), Some(false), Some(false)));
         }
     }
 
@@ -263,6 +298,7 @@ mod tests {
                 let (given, root) = p.plan_keys(state, &[who]).made_up(|_| hash);
                 assert!(p.keys(state, &root, &[who], &[key], &given));
                 // a block of the test network's, made that slot's and that validator's, and signed anew
+                let made_of = |b: &[u8]| p.made_of(b, net.begins(block::number(&b[100..108])) + 1_500_000_000);
                 let block = |slot: u64, by: u64, signed_as_of: u64| {
                     let mut b = include_bytes!("../tests/data/hoodi-4647462.ssz").to_vec();
                     b[100..108].copy_from_slice(&slot.to_le_bytes());
@@ -271,9 +307,9 @@ mod tests {
                     b[4..100].copy_from_slice(&signs(&k, &net.message(BY_PROPOSER, signed_as_of, &root)));
                     b
                 };
-                assert_eq!(p.made_of(&block(next, who, next)), Some(true));
-                assert_eq!(p.made_of(&block(next, who, first - 1)), Some(false), "signed under the name of the fork before");
-                assert_eq!((p.made_of(&block(next + 1, who, next)), p.made_of(&block(next + 2, who, next))), (Some(false), Some(true)), "a turn of another's, and one of its own");
+                assert_eq!(made_of(&block(next, who, next)), Some(true));
+                assert_eq!(made_of(&block(next, who, first - 1)), Some(false), "signed under the name of the fork before");
+                assert_eq!((made_of(&block(next + 1, who, next)), made_of(&block(next + 2, who, next))), (Some(false), Some(true)), "a turn of another's, and one of its own");
             }
             // the network goes over sooner than is written here, or later: a block of the other fork, signed under that one's name
             let (new, old) = (&include_bytes!("../tests/data/hoodi-4647462.ssz")[..], &include_bytes!("../tests/data/mainnet-15929917.ssz")[..]);
@@ -282,13 +318,13 @@ mod tests {
                 let (given, root) = p.plan_turns(state).made_up(list(of));
                 assert!(p.turns(state, &root, &given));
                 p.keys.insert(who, k.sk_to_pk());
-                let mut b = whole.to_vec();
-                b[100..108].copy_from_slice(&((state / EPOCH + 1) * EPOCH).to_le_bytes());
+                let (mut b, slot) = (whole.to_vec(), (state / EPOCH + 1) * EPOCH);
+                b[100..108].copy_from_slice(&slot.to_le_bytes());
                 b[108..116].copy_from_slice(&who.to_le_bytes());
-                assert_eq!(p.made_of(&b), Some(false));
+                assert_eq!(p.made_of(&b, net.begins(slot)), Some(false));
                 let root = block::read(&b, gloas).unwrap().root;
                 b[4..100].copy_from_slice(&signs(&k, &net.message_as(gloas, BY_PROPOSER, &root)));
-                assert_eq!(p.made_of(&b), Some(true));
+                assert_eq!(p.made_of(&b, net.begins(slot)), Some(true));
             }
         }
     }

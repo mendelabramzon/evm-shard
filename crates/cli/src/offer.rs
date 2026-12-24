@@ -332,6 +332,10 @@ pub mod draft {
             if k == 4 {
                 f.push(self.sets.clone());
             }
+            if k == 3 {
+                // (what it pays for its blobs' gas, and one blob's hash)
+                f.extend([number(1), list(&[put(&[1; 32])])]);
+            }
             let mut signed = f.clone();
             if k == 0 {
                 signed.extend([number(self.chain as u128), number(0), number(0)]);
@@ -393,6 +397,7 @@ mod tests {
         };
         no(&[], "a signed transaction's bytes are asked for");
         no(&[&[3], &raw[1..]].concat(), "transaction type not supported: 3: a transaction with blobs goes with the blobs themselves");
+        no(&Draft { kind: 3, ..d.clone() }.signed(&key(7)), "transaction type not supported: 3");
         for kind in [0, 5, 6, 0x7e] {
             no(&[&[kind], &raw[1..]].concat(), &format!("transaction type not supported: {kind}"));
         }
