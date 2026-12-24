@@ -109,8 +109,10 @@ sessions are being won: only one call in 25 to 60 finds a peer with room (run).
   that is its newest, and that lasts 200 ms: two of the four free JSON-RPCs answered "too old" to 17 of 22 questions (run),
   so one is all there is to lean on. Asked for `latest`, with the header in the same batch, they would give a view of
   whichever block it is -- held to the signed block of that hash. About 150 lines.
-* **Send on condition**: Base takes a transaction with "only if this slot still holds X" (`base_sendRawTransactionValidity`;
-  found). A node that holds exactly those slots is made for it. To be tried on its test network first.
+* **Send on condition: built** (2026-12-24; `shard_sendIf` and `shard_ifPrice`, `docs/part.md`). Base takes a transaction with
+  "only if this slot still holds X" (`base_sendRawTransactionValidity`; found). A node that holds exactly those slots is made for
+  it. Its test network's sequencer read one of a key that owns nothing, with its conditions, and refused it for want of funds
+  (run). None has been in a block yet: that takes money, if only a test network's.
 * Its access lists will not come: the change that would bring them was closed unmerged (found). Not worth waiting for.
 
 ### 4. BSC by peers alone, Polygon first as the easy ground

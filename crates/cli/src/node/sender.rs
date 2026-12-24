@@ -113,7 +113,7 @@ impl Node {
             return Ok(data(&s.hash));
         }
         if let Some(t) = &s.tx {
-            self.not_used(t)?;
+            self.not_used(t, &s.hash)?;
         }
         // (known from before it goes: a block may have it before anybody answers)
         let now = shard_base::now_ns();
@@ -153,7 +153,11 @@ impl Node {
                     self.out.book().taken(&s.hash, shard_base::now_ns());
                     return Ok(data(&s.hash));
                 }
-                Verdict::Refused(e) => why.push(e),
+                Verdict::Refused(e) => {
+                    // (its number is used: if it went before, however long ago, then perhaps by itself, in a block not heard)
+                    doubt |= before.is_some() && e.to_ascii_lowercase().contains("nonce too low");
+                    why.push(e);
+                }
                 Verdict::Known(e) => {
                     known = true;
                     why.push(e);
@@ -183,14 +187,18 @@ impl Node {
         }
     }
 
-    /// Refuses one whose number is proved to be used. (Whatever is not proved is the sequencer's to judge.)
-    fn not_used(&self, t: &Tx) -> Result<(), Refusal> {
+    /// Refuses one whose number is proved to be used: for certain, unless it went from here before and may have used it itself.
+    /// (Whatever is not proved is the sequencer's to judge.)
+    fn not_used(&self, t: &Tx, hash: &Word) -> Result<(), Refusal> {
         let Some(v) = self.newest().filter(|v| !self.heads.dead(v.number(), &v.hash())) else { return Ok(()) };
         if v.account(&t.from).is_none_or(|x| x.nonce <= t.nonce) {
             return Ok(());
         }
         let (here, json) = self.known_at(&v, &t.from, Instant::now()).unwrap_or_default();
-        Err(Refusal { code: -32000, why: format!("nonce too low: it has number {}, which is used ({here})", t.nonce), data: Some(json) })
+        let why = format!("nonce too low: it has number {}, which is used ({here})", t.nonce);
+        let went = self.out.book().of(hash).is_some();
+        let (code, why) = if went { (-32007, format!("it went from here before and may have been taken, in a block that was not heard: its receipt tells: {why}")) } else { (-32000, why) };
+        Err(Refusal { code, why, data: Some(json) })
     }
 
     /// What is known here of an account, for whoever has to find out why a transaction of it was refused: in words, and as JSON.
@@ -338,7 +346,7 @@ impl Node {
             return refuse(-32002, "no block's header is proved yet, and with it its base fee");
         }
         let blocks = (newest.saturating_sub(many - 1)..=newest).filter_map(|n| self.heads.of(n));
-        let told = tips::tell(blocks, &fees, what.as_ref(), |n, tx| what.as_ref().is_some_and(|w| self.seen.changed(n, tx, w)));
+        let told = tips::tell(blocks, &fees, what.as_ref(), |n, w| self.seen.changed(n, w));
         told.ok_or_else(|| (-32005, "nobody's transactions were heard in these blocks: they are where the sequencer's own blocks are (--chain)".to_string()).into())
     }
 
@@ -552,6 +560,28 @@ mod tests {
         assert!(node.wanted.lock().unwrap().contains_key(&nitro::ARBOS));
     }
 
+    /// One that went and was in no block that was heard may be in one that was not: whoever sends it again is not told that it is
+    /// refused because its number is used. (For any other reason it is: were it in a block, that would be the reason.)
+    #[test]
+    fn what_went_long_ago_and_was_not_heard_of_may_have_used_its_number_itself() {
+        let (to, asked) = sequencer(&[(200, &refuses(-32000, "nonce too low: next 9")), (200, &refuses(-32000, "insufficient funds")), (200, &refuses(-32000, "nonce too low: next 9"))]);
+        let (node, ..) = sending(to);
+        let went = |nonce: u64| node.out.book().goes(keccak256(&tx(4663, nonce)), Some((keep::address_of(&key()), nonce)), Duration::ZERO, shard_base::now_ns());
+        // by the proof 4 is used, and it is not asked again
+        went(4);
+        let said = sends(&node, &tx(4663, 4));
+        assert!(of(&said, &["error", "code"]) == "-32007" && said.contains("its receipt tells: nonce too low: it has number 4") && of(&said, &["error", "data", "next_nonce"]) == "5", "{said}");
+        // by the sequencer's word; one that is refused for want of money is refused; one that never went from here too
+        for (nonce, before, code) in [(8, true, "-32007"), (8, true, "-32000"), (7, false, "-32000")] {
+            if before {
+                went(nonce);
+            }
+            let said = sends(&node, &tx(4663, nonce));
+            assert_eq!(of(&said, &["error", "code"]), code, "{nonce}: {said}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 3);
+    }
+
     /// A line that ends without a word may have brought it all the same: a refusal of the second coming is not believed at once,
     /// and the feed is asked.
     #[test]
@@ -741,8 +771,9 @@ mod tests {
         // the usual one is written here: of a pool of the list, by a price in whole tokens or as the pool has it
         let tokens = Tokens::read_text("A 0x0101010101010101010101010101010101010101 6 USD\nB 0x0202020202020202020202020202020202020202 18 ETH").unwrap();
         let code = [word(&[1; 20]), word(&[2; 20])].concat();
-        let list = format!("0x{}=v3-A-B-500\n0x{}=v3-A-C-500", "77".repeat(20), "78".repeat(20));
-        *node.pools.write().unwrap() = Some(Arc::new((Pools::of_list(&list, [0; 20], &tokens, &|_| Some(code.clone())), tokens)));
+        let id = crate::pools::v4_id(&[1; 20], &[2; 20], 3000, 60, &[0; 20]);
+        let list = format!("0x{}=v3-A-B-500\n0x{}=v3-A-C-500\nv4:0x{}=v4-A-B-3000-60", "77".repeat(20), "78".repeat(20), hex(&id));
+        *node.pools.write().unwrap() = Some(Arc::new((Pools::of_list(&list, [4; 20], &tokens, &|_| Some(code.clone())), tokens)));
         let said = ask(&node, "shard_ifPrice", "\"v3-A-B-500\",0.0001,\"0.0002\"");
         let c = of(&said, &["result"]);
         assert_eq!(validity::read(c, 100, 300).map(|r| (r.json, r.last)), Ok((c.to_string(), 110)));
@@ -751,6 +782,9 @@ mod tests {
             assert!(ask(&node, "shard_ifPrice", what).contains(why), "{what}: {}", ask(&node, "shard_ifPrice", what));
         }
         assert!(of(&ask(&node, "shard_ifPrice", "\"v3-A-C-500\",\"0x10\",\"0x20\",7"), &["result"]).contains("\"value\":\"0x6b\""), "their decimals do not matter then");
+        // (a v4 pool's price lies in the contract that holds them all)
+        let (said, slot) = (ask(&node, "shard_ifPrice", "\"v4-A-B-3000-60\",1e-6,2e-6"), hex(&crate::pools::v4_state(&id, 6)));
+        assert!(of(&said, &["result"]).starts_with(&format!("{{\"validity\":[{{\"type\":\"storage\",\"params\":{{\"address\":\"0x{}\",\"slot\":\"0x{}\",\"mask\":\"0x{}\",\"op\":\">=\"", "04".repeat(20), slot.trim_start_matches('0'), "f".repeat(40))), "{said}");
         drop((heads, chain));
     }
 }

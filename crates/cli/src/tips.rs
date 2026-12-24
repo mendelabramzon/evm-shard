@@ -15,7 +15,7 @@ use crate::txs;
 use crate::uni::Def;
 use shard_base::keccak::keccak256;
 use shard_state::bal::word;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Of so many blocks is remembered what the runs of their transactions changed, and what their base fee was: as many as the heard
@@ -67,12 +67,19 @@ impl Seen {
         last_ones(&mut g);
     }
 
-    /// Whether it changed that when it was run here.
-    pub fn changed(&self, block: u64, tx: &Word, what: &What) -> bool {
+    /// Those of a block's transactions that changed that when they were run here.
+    pub fn changed(&self, block: u64, what: &What) -> HashSet<Word> {
         let g = self.changed.lock().unwrap();
-        let all = g.get(&block).and_then(|b| b.get(tx)).into_iter().flatten();
-        all.filter(|(a, _)| *a == what.holder).any(|(_, s)| what.words.is_none_or(|w| w.iter().any(|x| s.contains(x))))
+        let did = |all: &[(Address, Vec<Word>)]| all.iter().any(|(a, s)| *a == what.holder && what.words.is_none_or(|w| w.iter().any(|x| s.contains(x))));
+        g.get(&block).into_iter().flatten().filter(|(_, all)| did(all)).map(|(tx, _)| *tx).collect()
     }
+}
+
+/// Whether `n` stands somewhere in `b`. (Much is looked through: only where the first byte of it that is not zero fits is all of it
+/// compared.)
+fn stands_in(b: &[u8], n: &[u8]) -> bool {
+    let at = n.iter().position(|x| *x != 0).unwrap_or(0);
+    b.windows(n.len()).any(|w| w[at] == n[at] && w == n)
 }
 
 /// A contract or a pool, and how a transaction names it.
@@ -109,7 +116,7 @@ impl What {
     }
 
     fn is_named(&self, t: &txs::Light) -> bool {
-        self.words.is_none() && t.to == self.holder || self.named.iter().any(|n| t.data.windows(n.len()).any(|w| w == &n[..]))
+        self.words.is_none() && t.to == self.holder || self.named.iter().any(|n| stands_in(t.data, n))
     }
 }
 
@@ -134,9 +141,9 @@ fn paid(tips: &[u128]) -> String {
     format!("{{\"all\":{},\"paid\":{},\"share\":{share},\"p50\":{},\"p90\":{},\"p99\":{},\"most\":{}}}", tips.len(), p.len(), at(50), at(90), at(99), at(100))
 }
 
-/// What is told of the transactions of these blocks (in their order), and of those among them that have to do with `what`.
-/// None: no base fee is known yet, or there is no transaction.
-pub(crate) fn tell(blocks: impl Iterator<Item = Said>, fees: &BTreeMap<u64, u64>, what: Option<&What>, changed: impl Fn(u64, &Word) -> bool) -> Option<String> {
+/// What is told of the transactions of these blocks (in their order), and of those among them that have to do with `what`:
+/// `changed` says which of a block's changed it. None: no base fee is known yet, or there is no transaction.
+pub(crate) fn tell(blocks: impl Iterator<Item = Said>, fees: &BTreeMap<u64, u64>, what: Option<&What>, changed: impl Fn(u64, &What) -> HashSet<Word>) -> Option<String> {
     // a block's own base fee, or that of the nearest whose header is proved
     let fee_of = |n: u64| {
         let (below, above) = (fees.range(..=n).next_back(), fees.range(n..).next());
@@ -147,7 +154,7 @@ pub(crate) fn tell(blocks: impl Iterator<Item = Said>, fees: &BTreeMap<u64, u64>
     for b in blocks {
         let (is, base_fee) = fee_of(b.number)?;
         (span, n, own) = (Some((span.map_or(b.number, |s: (u64, u64)| s.0), b.number)), n + 1, own + is as usize);
-        let mut leads = true;
+        let (mut leads, did) = (true, what.map(|w| changed(b.number, w)).unwrap_or_default());
         // (what an OP Stack chain puts into its blocks by itself, before all others and after them, pays for no place)
         for (index, raw) in b.txs.iter().enumerate().filter(|(_, t)| !matches!(t.first(), Some(0x7d | 0x7e))) {
             let Some(t) = txs::light(raw) else {
@@ -159,9 +166,10 @@ pub(crate) fn tell(blocks: impl Iterator<Item = Said>, fees: &BTreeMap<u64, u64>
             if std::mem::take(&mut leads) {
                 first.push(tip);
             }
-            if let Some(w) = what {
+            let named = what.is_some_and(|w| w.is_named(&t));
+            if named || !did.is_empty() {
                 let hash = keccak256(raw);
-                let (ran, named) = (changed(b.number, &hash), w.is_named(&t));
+                let ran = did.contains(&hash);
                 if ran || named {
                     ones.push(One { block: b.number, index, of: b.txs.len(), hash, tip, ran, named });
                 }
@@ -227,7 +235,7 @@ mod tests {
         ];
         let fees: BTreeMap<u64, u64> = [(10, 100), (13, 995)].into();
         let last = keccak256(&blocks[3].txs[0]);
-        let ran = |n: u64, h: &Word| n == 14 && *h == last;
+        let ran = |n: u64, _: &What| if n == 14 { [last].into() } else { HashSet::new() };
         let tell = |some: &[Said], fees: &BTreeMap<u64, u64>, what: Option<&What>| super::tell(some.iter().cloned(), fees, what, ran);
         let told = tell(&blocks, &fees, None).unwrap();
         assert!(shard_base::json::valid(told.as_bytes()), "{told}");
@@ -246,6 +254,8 @@ mod tests {
         assert_eq!(of(&What::pool(&v3)), [one("10", "1", "4", "name"), one("11", "1", "2", "name"), one("14", "0", "1", "run")]);
         assert_eq!(of(&What::pool(&v4)), [one("11", "0", "2", "name"), one("14", "0", "1", "run")]);
         assert_eq!(of(&What::contract([0x77; 20])), [one("11", "1", "2", "name"), one("14", "0", "1", "run")]);
+        assert_eq!([&[0, 0, 7][..], &[7, 1], &[0, 0], &[1, 7]].map(|n| stands_in(&[0, 0, 0, 7, 1], n)), [true, true, true, false]);
+        assert!(!stands_in(&[7], &[7, 7]) && !stands_in(&[], &[1]));
         // nothing to tell of
         assert!(tell(&blocks, &BTreeMap::new(), None).is_none() && tell(&blocks[2..3], &fees, None).is_none() && tell(&[], &fees, None).is_none());
     }
@@ -265,16 +275,16 @@ mod tests {
             w
         };
         let held = |a: &Address| *a == [4; 20];
-        let is = |tx: u8| (seen.changed(7, &[tx; 32], &pool), seen.changed(7, &[tx; 32], &manager));
+        let is = |tx: u8| (seen.changed(7, &pool).contains(&[tx; 32]), seen.changed(7, &manager).contains(&[tx; 32]));
         seen.ran(7, [1; 32], &wrote(&[([4; 20], v4.words[0])]), held);
         seen.ran(7, [2; 32], &wrote(&[([4; 20], [9; 32]), ([5; 20], v4.words[0])]), held);
         seen.ran(7, [3; 32], &wrote(&[([5; 20], [9; 32])]), held);
         assert_eq!([is(1), is(2), is(3), is(4)], [(true, true), (false, true), (false, false), (false, false)]);
         seen.ran(7, [1; 32], &wrote(&[]), held);
-        assert_eq!((is(1), seen.changed(8, &[2; 32], &manager)), ((false, false), false));
+        assert_eq!((is(1), seen.changed(8, &manager).len()), ((false, false), 0));
         // as many blocks are remembered as are heard; and a base fee goes with its block when the chain turns
         (8..8 + BLOCKS as u64).for_each(|n| seen.ran(n, [1; 32], &wrote(&[([4; 20], [9; 32])]), held));
-        assert_eq!((is(2), seen.changed(8, &[1; 32], &manager)), ((false, false), true));
+        assert_eq!((is(2), seen.changed(8, &manager)), ((false, false), [[1; 32]].into()));
         for (n, fee) in [(5, 50), (6, 60), (8, 80), (6, 61), (9, 90)] {
             seen.proved(n, fee);
         }

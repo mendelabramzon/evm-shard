@@ -329,7 +329,7 @@ place, and pays twice if the first was taken after all.
 |---|---|
 | its hash | a sequencer took it, or a block has it already. **That it is in a block is told by the signed feed** (`shard_tx`): a sequencer may answer before it has run it |
 | `-32000` | refused for certain, in the sequencer's words. After them, and as JSON in `data`: the number the account's next transaction needs, and its number, its balance and the base fee after it as they were proved last. A transaction whose number is proved to be used is refused here, at once and without a question to the sequencer; everything else is the sequencer's to judge. (One refusal is none: `already known` says that the sequencer has it from before. It goes on counting) |
-| `-32007` | it is not known: no answer, a failure of the sequencer's own or its time that was over, or a refusal of what went twice while the first may have been taken. `shard_tx` tells when a block has it |
+| `-32007` | it is not known: no answer, a failure of the sequencer's own or its time that was over, or a refusal of what went before and may have been taken then. `shard_tx` tells when a block has it. (One whose number is used, and which went from here before and is in no block that was heard, may be in one that was not: its receipt tells) |
 
 **Numbers are counted here.** Asked for `pending`, the sequencers count an account's transactions as for `latest`. So whoever
 sends the second before the first is in a block would have to count for himself; here `eth_getTransactionCount` at `pending`
@@ -423,6 +423,11 @@ conditions, Base's own words for them (`storage`, `balance`, `nonce`, `block_num
 field that is none of theirs, a sign that is none, a mask that says nothing, a value with bits outside its mask, more than 64, no
 last block or one that has been or is more than 60 seconds away are refused here (`-32602`), with the reason. What is passed on is
 written anew from what was read. The answer means what it does for any other: taken, not in a block.
+
+It was tried on Base's test network (`--chain-id 84532 --send-to https://sepolia-sequencer.base.org`) on 2026-12-24, as far as goes
+without money: a transaction of a random key that owns nothing, only while a pool there has its price to 1% and for 50 blocks. The
+sequencer read it with its conditions, recovered its sender and refused it: "insufficient funds for gas * price + value: have 0 want
+336000000000". That a condition is kept to has not been seen.
 
 **Tried as far as is possible without money.** On 2026-12-22 Arbitrum One's and Robinhood's sequencers were given a transaction
 signed by a random key that owns nothing. Both read it, recovered its sender and refused it for want of funds. No transaction that
