@@ -134,6 +134,12 @@ struct Came {
     codes: Vec<(Word, Vec<u8>)>,
 }
 
+impl Came {
+    fn len(&self) -> usize {
+        self.accounts.len() + self.slots.len() + self.codes.len()
+    }
+}
+
 #[derive(Default)]
 struct Slot {
     /// As the block leaves it. None: it is to be fetched again.
@@ -534,7 +540,7 @@ impl State for On<'_> {
 }
 
 /// What `put` sends goes to a session without being waited for; its answers, once all are there.
-fn laid(put: impl Fn(&mut Peer) -> Result<Vec<Pending>, Fail> + Send + 'static) -> Slow<Peer, Vec<Vec<u8>>> {
+pub(crate) fn laid(put: impl Fn(&mut Peer) -> Result<Vec<Pending>, Fail> + Send + 'static) -> Slow<Peer, Vec<Vec<u8>>> {
     let mut sent: Option<Vec<Pending>> = None;
     Box::new(move |p: &mut Peer| match &sent {
         None => match put(p) {
@@ -792,8 +798,8 @@ impl Calls {
     }
 
     /// What is wanted and not known at the block, fetched: a part of it at a time, and what somebody else is fetching waited for.
-    /// `asked` counts what one question asked for.
-    fn fetch(&self, at: &At, want: &Want, asked: &mut usize, until: Instant) -> Result<(), Stop> {
+    /// `had` counts what came for one question. (Not what was asked for: a session may give one thing of many each time.)
+    fn fetch(&self, at: &At, want: &Want, had: &mut usize, until: Instant) -> Result<(), Stop> {
         loop {
             let (keys, roots) = {
                 let mut g = self.store.lock().unwrap();
@@ -803,7 +809,7 @@ impl Calls {
                     }
                     let (mut mine, others) = g.lacks(want);
                     if !mine.is_empty() {
-                        if *asked + mine.len() > OF_A_QUESTION {
+                        if *had + mine.len() > OF_A_QUESTION {
                             return Err(no(-32005, format!("it reads more than {OF_A_QUESTION} accounts and slots that are not held: too much to fetch for one question")));
                         }
                         if g.slots + g.accounts.len() > OF_A_BLOCK.0 || g.code_bytes > OF_A_BLOCK.1 {
@@ -826,7 +832,6 @@ impl Calls {
                     g = self.came.wait_timeout(g, left.min(LOOKS)).unwrap().0;
                 }
             };
-            *asked += keys.len();
             let got = self.ask(at, &keys, &roots, until);
             let mut g = self.store.lock().unwrap();
             if g.at != at.b.hash || self.gone(at) {
@@ -835,7 +840,10 @@ impl Calls {
             for k in &keys {
                 g.under_way.remove(k);
             }
-            let got = got.map(|c| g.take(c));
+            let got = got.map(|c| {
+                *had += c.len();
+                g.take(c)
+            });
             drop(g);
             self.came.notify_all();
             got.map_err(late)?;
@@ -853,10 +861,11 @@ impl Calls {
             let mut question = laid(move |p| put(p, &root, &some));
             Box::new(move |p| question(p).map(|r| r.map(|a| (n, a))))
         };
-        self.crew.aside(until, &|t| t.snap > 0, &|| !self.gone(at), &ask, &mut |(n, answers)| {
+        let mut accept = |(n, answers): (usize, Vec<Vec<u8>>)| {
             self.told.bytes.fetch_add(answers.iter().map(|a| a.len() as u64).sum(), Relaxed);
-            read(&root, &keys[..n], roots, &answers)
-        })
+            read(&root, &keys[..n], roots, &answers).map(|c| (c.len() == n, c))
+        };
+        self.crew.aside_in_part(until, &|t| t.snap > 0, &|| !self.gone(at), &ask, &mut accept, &|c| c.0).map(|c| c.1)
     }
 
     /// The block with its header: asked for by its hash where the node knows the block from its ring alone.
@@ -1015,6 +1024,16 @@ impl Calls {
     /// sent, held or proved against the head's state root. `coded`: with its code.
     pub(crate) fn account(&self, tag: Option<&str>, a: &Address, coded: bool, until: Instant) -> Result<(Block, Acct), Refusal> {
         self.at_head(tag, until, &mut |at| Ok((at.b.clone(), self.account_at(at, a, coded, until)?)))
+    }
+
+    /// The head with its header.
+    pub(crate) fn header(&self, until: Instant) -> Result<Block, Refusal> {
+        self.at_head(None, until, &mut |at| self.headed(at, until))
+    }
+
+    /// Whoever sends something, as the head leaves him: his account with its code, and the head with its header.
+    pub(crate) fn sender(&self, a: &Address, until: Instant) -> Result<(Block, Acct), Refusal> {
+        self.at_head(None, until, &mut |at| Ok((self.headed(at, until)?, self.account_at(at, a, true, until)?)))
     }
 
     /// The questions of state that what is held does not answer.
@@ -1581,6 +1600,28 @@ mod tests {
         assert_eq!(n.asked().iter().filter(|a| **a == Asked::Header).count(), 2);
         assert_eq!(n.call(&BLOCK, &[]), Ok(data(&said)));
         n.nobody_was_asked();
+    }
+
+    /// (Found by a review: what was asked for was counted, and the same node asked for the rest again and again, until the question
+    /// was refused as too large a one.)
+    #[test]
+    fn a_node_that_gives_a_few_things_of_many_is_not_the_one_asked_for_the_rest() {
+        let little = |nodes: usize| {
+            let n = net(nodes, &world(5));
+            *n.nodes[0].lies.lock().unwrap() = Some(Lie::Little);
+            n.nodes[0].away.store(5, Relaxed);
+            n
+        };
+        let n = little(2);
+        assert_eq!(n.call(&MANY, &w(150)), Ok("\"0x\"".into()));
+        let (first, rest) = (n.nodes[0].told().len(), n.nodes[1].told().len());
+        // (it was asked for as many as go together once, besides an account or two and a code)
+        assert!((1..2 * TOGETHER).contains(&first) && rest < 2 * TOGETHER, "{first} and {rest}");
+        assert_eq!(n.calls.crew.counts().1, 0, "an honest node may lack a part of a state");
+        // alone it is asked again and again: what a question may read is counted by what comes, and it comes to its end
+        let n = little(1);
+        assert_eq!(n.call(&MANY, &w(150)), Ok("\"0x\"".into()));
+        assert!(n.nodes[0].told().len() > OF_A_QUESTION, "it gave more of them at a time than this is about");
     }
 
     #[test]
