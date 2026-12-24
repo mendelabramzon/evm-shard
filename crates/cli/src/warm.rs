@@ -336,7 +336,10 @@ impl Write for Overheard<'_> {
         put
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.s.flush()
+        // (TLS keeps a short request until then: that the line has ended shows only here)
+        let put = self.s.flush();
+        self.over |= put.as_ref().is_err_and(|e| !waited(e));
+        put
     }
 }
 impl Conn for Overheard<'_> {
@@ -466,6 +469,43 @@ mod tests {
         let (addr, asked) = serve(&[Keeps, Holds]);
         let p = warm(&addr, 1).post("{}", SOON, 100);
         assert!(p.answer.unwrap_err().ends_with(web::SILENT) && !p.twice && seen(&asked).len() == 2);
+    }
+
+    /// A line of which it shows only when all is to go out that it is over: over TLS a short request is taken, and kept until then.
+    struct Late(Box<dyn Conn>);
+    impl Read for Late {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(b)
+        }
+    }
+    impl Write for Late {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(ErrorKind::ConnectionReset.into())
+        }
+    }
+    impl Conn for Late {
+        fn until(&mut self, t: Instant) {
+            self.0.until(t)
+        }
+        fn bare_close_is_an_end(&self) -> bool {
+            self.0.bare_close_is_an_end()
+        }
+        fn tcp(&self) -> &TcpStream {
+            self.0.tcp()
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_found_to_be_over_only_as_the_last_byte_goes_out_is_no_answer_either() {
+        let (addr, asked) = serve(&[]);
+        let w = warm(&addr, 1);
+        let line = w.lines().idle.pop_back().unwrap();
+        w.lines().back(Box::new(Late(line.conn)));
+        let p = w.post("{}", SOON, 100);
+        assert_eq!((p.answer.is_ok(), p.twice, seen(&asked), count(&w)), (true, true, vec![(0, "hello"), (1, "body")], (1, 1, 1, 1)));
     }
 
     #[test]
