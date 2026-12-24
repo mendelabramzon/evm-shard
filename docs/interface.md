@@ -109,11 +109,27 @@ is said above.
 | `-32000` | the call ended without an answer (out of gas, a bad instruction) or could not begin; or its sender could not pay for it |
 | `-32002`, `-32003` | no block is held whole (a question waits up to four seconds for one); not the head |
 | `-32005` | **not answered here, whatever is asked again**: it reads more than 3,000 accounts and slots that are not held, hands back more than 1 MB, or asks what a blob costs or for the hash of a block that is known nowhere |
-| `-32010` | not to be had with a proof at this moment, or too many questions at once, or the time was over, or the head moved each time: **ask again** |
+| `-32010` | not to be had with a proof at this moment, or too many questions at once, or the time was over, or something was lacking still after 256 runs, or the head moved each time: **ask again** |
 | `-32602` | not such parameters (state and block overrides, access lists and authorizations are refused, not passed over) |
 
 A call that needs what is not to be had is refused even where the contract that asked would have gone on without it: its
 answer would be another than the chain's.
+
+**Measured** (2026-12-24; a machine of two small processors, holding two pools, its nearest session some 25 ms away):
+
+* A quote by Uniswap's QuoterV2 on a held pool: 232 ms the first time, when nothing was known yet; about 1 ms at each of the
+  next blocks (5.5 ms for one that crosses many ticks).
+* Calls taken from the transactions of the newest blocks, contracts of all kinds: eighty on mainnet, 52 ms in the median the
+  first time (90%: 241) and 0.8 ms the second; sixty on Hoodi, 38 ms and 5 (its busiest contract computes for that long). Beside
+  them 23 questions of state, gas and quotes, at three blocks each. Every answer was held against a public JSON-RPC's at the
+  same block, and all were equal, the twelve estimates of gas to the unit. Three calls were refused, by a bound of 24 runs that
+  has been raised since; one of them, put again, took 2.8 s the first time and 1 ms the second.
+* On Hoodi, where blocks come with their lists: thirteen questions put again at each of eight blocks, among them the counts and
+  balances of accounts that had just sent something: 104 answers equal, and nothing asked of the network after the first block.
+* What it costs the blocks: 862 calls in two and a half minutes, each needing a slot nobody had asked for. The twelve blocks
+  meanwhile were applied in 305 ms in the median, the twelve before, without a question, in 303.
+* An account or a slot comes with some 3 KB of proof. Where calls read many slots of contracts that change with every block, the
+  512 that are proved again at each block come to some 1.7 MB a block -- until the blocks bring their lists.
 
 ## The ring (`--ring PATH`)
 
