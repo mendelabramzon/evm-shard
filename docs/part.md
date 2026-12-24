@@ -348,8 +348,8 @@ the chain's blocks, and `shard_ladder` tells it as three rungs:
 | rung | who says that the block is the chain's | how old the newest such block is |
 |---|---|---|
 | `signed` | the sequencer | no older than a block takes |
-| `asserted` | somebody who loses money on Ethereum if it is shown to be wrong | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.8 to 1.7 on Base, 0.3 to 1.5 on OP Mainnet, Unichain and World Chain, up to 12 on Ink |
-| `confirmed` | nobody showed it to be wrong in the time there is for that | 6.4 days on Arbitrum One and Robinhood, 5 on Base, 7 or somewhat more on the others |
+| `asserted` | somebody who loses money on Ethereum if it is shown to be wrong | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.7 to 1.7 on Base, 0.3 to 1.5 on OP Mainnet, Unichain and World Chain, up to 12 on Ink |
+| `confirmed` | nobody showed it to be wrong in the time there is for that | 6.4 to 6.5 days on Arbitrum One and Robinhood, 5 on Base, 7 or somewhat more on the others |
 
 So whoever takes a payment can choose how much of Ethereum he wants behind the block that it is in: that block is as sure
 as the highest rung that is not below it and whose `in_chain` is true.
@@ -400,9 +400,9 @@ chains' own registry names as the last that held.
 
 | | of Ethereum's side: the first look, each one after | of the chain's |
 |---|---|---|
-| Arbitrum One | 22 or 23 calls with 510 to 570 KB, 2 with 30 to 32 KB | 3 with 8 KB, 1 with 6 KB |
-| Robinhood | 28 or 29 with 0.9 to 1 MB, 2 with 28 to 30 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
-| Base | 8 with 48 to 54 KB, 4 to 6 with 20 to 28 KB | 8 or 9 with 28 to 34 KB (three steps), 1 or 2 with 6 to 8 KB |
+| Arbitrum One | 22 to 26 calls with 510 to 570 KB, 2 with 30 to 36 KB | 3 with 8 KB, 1 or 2 with 6 to 7 KB |
+| Robinhood | 28 or 29 with 0.9 to 1 MB, 2 with 28 to 34 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
+| Base | 8 or 9 with 48 to 54 KB, 4 to 6 with 20 to 28 KB | 5 to 9 with 18 to 34 KB (two or three steps), 1 or 2 with 6 to 8 KB |
 | World Chain, Unichain | 8 with 44 to 46 KB | 3 with 8 to 17 KB |
 | Ink | 8 with 49 KB | 11 with 82 KB (five steps) |
 
@@ -419,7 +419,7 @@ that lacked something is made again after a minute, five times at the most, and 
   time. Where none of those that are asked does, or none in time, the newest is told all the same; `disputed` and what
   links the confirmed one stay `null`, `lacks` says what each of them answered, and they are asked again at the next two
   looks and then every ten minutes. (One of three starts on Arbitrum One met that.)
-* **On Base** a claim's block is 50 to 100 minutes old and the chain remembers 27. Its own JSON-RPC proves a state of 27
+* **On Base** a claim's block is 40 to 100 minutes old and the chain remembers 27. Its own JSON-RPC proves a state of 27
   minutes ago, if the block is named by its number, and none of 33: that is two steps, 54 minutes, and seldom enough. So
   after a start the link takes another JSON-RPC, one that has older states (`--far https://base.drpc.org` did on
   2026-12-24), or an hour or two of hearing; then it is `heard`. (That way was tried in the tests alone, not yet on the
@@ -625,6 +625,8 @@ For a measure, on 2026-12-24 about 12:50 UTC, in wei a unit (the base fee was 20
   limit it does not fail at, `limit` its own. If it `fails` it costs all the same. Whether its sender can pay is not looked at.
   On Arbitrum's chains the gas for the bytes is taken off the limit before anything is run: where that is enough for the run and not
   for both, `fails` says so. (Reckoned with the most that the bytes can cost: one whose limit is short by a little may go through.)
+  Where data has its least price (EIP-7623: on Robinhood), that is held against both together. If it is more, it is what they cost,
+  and `used` is what the bytes leave of it.
   (`eth_estimateGas` and `eth_call` run a call as in the block itself, as every node does, and that is not always the same. Of 50
   transactions that were the first of their block, run on the state before it as in the block before, three went otherwise than in
   their own: one traded in a new second with a pool of Uniswap v3, which writes its price down once a second, for some 5,900 units
@@ -723,7 +725,9 @@ could enter a block has been sent: that needs its owner's word.
   left it. On Base that is the millisecond that its contract `BaseTime` tells, and every 12 seconds or so Ethereum's prices.
 * **The forecast leaves some transactions out**: those that give accounts code (EIP-7702's kind, 4), those that make a
   contract, those that name nothing held and went through a contract not met before. The next proof shows what they did.
-  In the first minutes after a start it knows few of the contracts around the pools, and is right less often.
+  In the first minutes after a start it knows few of the contracts around the pools, and is right less often. On Arbitrum's
+  chains it runs each with its whole limit, though the chain takes the gas for the bytes off that first: one whose limit is so
+  tight fails there and not here.
 * **Whole contracts** are not taken this way: about 2 KB a slot on the wire. Fine for a pool's window, wrong for all of
   the PoolManager.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were

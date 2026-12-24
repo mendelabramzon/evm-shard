@@ -611,6 +611,7 @@ impl Node {
             gas_price: price.or(most).unwrap_or(0),
             tip: price.is_none().then(|| tip.unwrap_or(0)),
             unpaid: false,
+            aside: 0,
         })
     }
 

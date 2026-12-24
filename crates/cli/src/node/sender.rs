@@ -400,7 +400,7 @@ impl Node {
                 return refuse(-32005, "it gives accounts code, or says beforehand what it will touch: what that costs is not reckoned here");
             }
             let (view, next) = self.at(r.params.get(1).map(String::as_str))?;
-            let call = Call { from: t.from, to: t.to, data: t.data.clone(), value: t.value, gas: t.gas.min(CALL_GAS), gas_price: t.max_fee, tip: Some(t.tip), unpaid: true };
+            let call = Call { from: t.from, to: t.to, data: t.data.clone(), value: t.value, gas: t.gas.min(CALL_GAS), gas_price: t.max_fee, tip: Some(t.tip), unpaid: true, aside: 0 };
             (Some(s), call, view, next)
         };
         let ahead = next.as_ref().map(|n| n.block);
@@ -424,32 +424,34 @@ impl Node {
             Out::Reverted(b) => Some(format!("execution reverted: 0x{}", hex(&b[..b.len().min(100)]))),
             Out::Halted(why) => Some(why.clone()),
         };
-        let run = |gas: u64| self.call(&view, Some(&after), &Call { gas, ..call.clone() }, until).map(|x| x.0);
-        let least = if matches!(ran.out, Out::Returned(_)) { Some(Self::least_from(&call, ran.gas, &run, &self.codeless(&view))?) } else { None };
         let raw = match &signed {
             Some(s) => s.raw.clone(),
             None => {
                 let nonce = view.account(&call.from).map_or(0, |x| self.counted(&view, &call.from, x.nonce, 0));
-                Unsigned { chain: self.chain, nonce, tip, max_fee: most, gas: limit.or(least).unwrap_or(ran.gas), to: call.to, value: call.value, data: &call.data }.as_if_signed()
+                Unsigned { chain: self.chain, nonce, tip, max_fee: most, gas: limit.unwrap_or(ran.gas), to: call.to, value: call.value, data: &call.data }.as_if_signed()
             }
         };
         // the part for its bytes: wei, how it comes to that, gas of its own that it is paid in; and the operator's fee
-        let (mut fee, mut gas, mut operator) = (0, 0, None);
+        let (mut fee, mut gas, mut operator, mut used) = (0, 0, None, ran.gas);
         let bytes = if self.nitro {
             let (unit, units) = (self.number_at(&view, nitro::ARBOS, nitro::arbos_slot(nitro::BYTES_PRICE), until)?, cost::units_most(raw.len()));
             // (a lower price of gas makes more gas of the same bytes: the limit has room for the least there can be in the next block)
-            gas = u64::try_from(unit * units / base_fee.max(1)).unwrap_or(u64::MAX);
-            let charged = unit * units / price.max(1);
-            fee = charged * price;
-            // (the chain takes them off the limit before it runs anything: so it may have room for the run, and not for both)
-            let left = limit.unwrap_or(u64::MAX).saturating_sub(u64::try_from(charged).unwrap_or(u64::MAX)).min(call.gas);
-            if fails.is_none() && least.is_some_and(|g| g > left) {
-                let goes = match run(left) {
-                    Ok(x) => matches!(x.out, Out::Returned(_)),
-                    Err(Refusal { code: -32000, .. }) => false,
-                    Err(e) => return Err(e),
-                };
-                fails = (!goes).then(|| format!("out of gas: the chain takes up to {charged} of its limit of {} for its bytes before it runs it", or_null(limit)));
+            let gas_at = |price: u128| u64::try_from(unit * units / price.max(1)).unwrap_or(u64::MAX);
+            let charged = gas_at(price);
+            (gas, fee) = (gas_at(base_fee), charged as u128 * price);
+            // the chain takes them off the limit before it runs anything: so it may have room for the run, and not for both. And what
+            // the data costs at the least it holds against both together: where that is more, the bytes add nothing
+            let whole = limit.unwrap_or(u64::MAX).min(call.gas.saturating_add(charged));
+            let goes = match self.call(&view, Some(&after), &Call { gas: whole, aside: charged, ..call.clone() }, until) {
+                Ok((x, _)) => {
+                    used = x.gas.saturating_sub(charged);
+                    matches!(x.out, Out::Returned(_))
+                }
+                Err(Refusal { code: -32000, .. }) => false,
+                Err(e) => return Err(e),
+            };
+            if fails.is_none() && !goes {
+                fails = Some(format!("out of gas: the chain takes up to {charged} of its limit of {} for its bytes before it runs it", or_null(limit)));
             }
             format!("{{\"size\":{},\"units\":{units},\"unit_price\":{unit},\"gas\":{charged},\"fee\":\"{fee}\",\"exact\":{}}}", raw.len(), unit == 0)
         } else if let Some((l1, jovian)) = self.l1(&view, until)? {
@@ -459,14 +461,17 @@ impl Node {
         } else {
             "null".into()
         };
-        let execution = (ran.gas as u128).saturating_mul(price);
+        // (the least that it needs for the run, and what is taken off first beside that)
+        let run = |g: u64| self.call(&view, Some(&after), &Call { gas: g.saturating_add(gas), aside: gas, ..call.clone() }, until).map(|x| x.0);
+        let least = if matches!(ran.out, Out::Returned(_)) { Some(Self::least_from(&call, used, &run, &self.codeless(&view))?) } else { None };
+        let execution = (used as u128).saturating_mul(price);
         Ok(format!(
             "{{\"block\":{},\"ahead\":{},\"tx\":{},\"fails\":{},\"gas\":{{\"used\":{},\"needs\":{},\"limit\":{}}},\"base_fee\":{base_fee},\"base_fee_by\":\"{by}\",\"tip\":{tip},\"price\":{price},\"execution\":\"{execution}\",\"bytes\":{bytes},\"operator_fee\":{},\"all\":\"{}\",\"run_in\":{{\"block\":{},\"time\":{}}},\"base_fee_block\":{}}}",
             view.number(),
             or_null(ahead),
             or_null(signed.map(|s| data(&s.hash))),
             or_null(fails.map(|f| text(&f))),
-            ran.gas,
+            used,
             or_null(least.map(|g| g.saturating_add(gas))),
             or_null(limit),
             or_null(operator.map(|x| format!("\"{x}\""))),
@@ -978,10 +983,10 @@ mod tests {
             assert_eq!(is(&["fails"]), if pays { "null".into() } else { format!("max fee per gas less than block base fee: {max_fee} and {base_fee}") });
             let (used, needs) = (number(&["gas", "used"]), number(&["gas", "needs"]));
             assert_eq!(number(&["execution"]), used * number(&["price"]));
-            // the gas is what `eth_estimateGas` says of the same call, to its 1.5%
+            // the gas is what `eth_estimateGas` says of the same call: each to 1.5%, and that one takes its bytes for some more
             let call = format!("{{\"from\":{},\"to\":\"0x{}\",\"data\":\"0x{}\"}}", data(&me), "09".repeat(20), "01".repeat(40));
             let gas = u128::from_str_radix(of(&ask(&node, "eth_estimateGas", &call), &["result"]).trim_matches('"').trim_start_matches("0x"), 16).unwrap();
-            assert!(used < needs && needs.abs_diff(gas) * 50 < gas, "{used} {needs} {gas}");
+            assert!(used < needs && needs.abs_diff(gas) * 25 < gas, "{used} {needs} {gas}");
             let (fee, operator) = (number(&["bytes", "fee"]), if on_nitro { 0 } else { number(&["operator_fee"]) });
             if on_nitro {
                 let units = 16 * (raw.len() as u128 + 5);
@@ -1000,6 +1005,14 @@ mod tests {
             let cost = ask(&node, "shard_cost", &data(&tight));
             let (fails, needs) = (of(&cost, &["result", "fails"]), of(&cost, &["result", "gas", "needs"]).parse::<u128>().unwrap());
             assert!(!pays || fails.starts_with(if on_nitro { "\"out of gas: the chain takes up to 1" } else { "null" }) && (needs > number(&["gas", "needs"]) - room + 1) == on_nitro, "{cost}");
+            // what its data costs at the least (EIP-7623) is held against the run and the bytes together: a limit of just that is enough
+            let least = 21_000 + 4_000 * 40;
+            let long = keep::Tx { chain: 4663, nonce: 7, tip, max_fee, gas: least as u64, to: [9; 20], value: 0, data: vec![1; 4_000] }.signed(&key()).unwrap().0;
+            let cost = ask(&node, "shard_cost", &data(&long));
+            let is = |k: &[&str]| of(&cost, &[&["result"][..], k].concat()).trim_matches('"').parse::<u128>().unwrap();
+            let bytes = if on_nitro { is(&["bytes", "gas"]) } else { 0 };
+            assert!((!pays || of(&cost, &["result", "fails"]) == "null") && is(&["gas", "used"]) + bytes == least && (least..least * 102 / 100).contains(&is(&["gas", "needs"])), "{cost}");
+            assert!(!on_nitro || bytes > 30_000 && is(&["all"]) == least * number(&["price"]), "{cost}");
             // the same as a call that nobody signed: no price said is the base fee, and its bytes are as many to a few
             let said = ask(&node, "shard_cost", &call);
             let is = |names: &[&str]| of(&said, &[&["result"][..], names].concat()).trim_matches('"').to_string();
