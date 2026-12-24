@@ -914,7 +914,14 @@ pub fn run(a: &Args) {
     let mut tail_at_save: Option<u64> = None;
     // a contract said HELD since then: the ring does not carry it, and the state is written at stop
     let mut held_since_save = false;
+    // the state on its way to the disk
+    let mut saving: Option<Saving> = None;
     'blocks: while !STOP.load(Relaxed) {
+        if let Some(s) = saving.take_if(|s| s.job.is_finished()) {
+            if s.job.join().unwrap_or(false) {
+                (saved_at, tail_at_save, held_since_save) = (s.block, s.tail, s.held);
+            }
+        }
         let found: Vec<Found> = match jump.take() {
             Some(j) => vec![Found { b: j, heard: None, jumped: true, list: None }],
             None if board.is_some() => board.as_ref().and_then(|b| b.next(&head, Duration::from_millis(200))).into_iter().collect(),
@@ -1196,6 +1203,9 @@ pub fn run(a: &Args) {
                     for w in g.contracts.iter().filter(|w| held_now.contains(&w.c.address)) {
                         publish(ring, rec::HELD, now, &rec::Held { number: b.number, address: w.c.address, slots: w.c.storage.len() as u64, storage_root: w.c.account.storage_root }.write());
                         held_since_save = true;
+                        if let Some(s) = &mut saving {
+                            s.held = true;
+                        }
                     }
                     changed.retain(|c| !held_now.contains(&c.address));
                     for c in &changed {
@@ -1280,23 +1290,26 @@ pub fn run(a: &Args) {
             head = b;
 
             // the state on disk, now and then
-            if let (Some(path), true) = (&snapshot, written.elapsed() >= every) {
+            if let (Some(path), true, true) = (&snapshot, saving.is_none(), written.elapsed() >= every) {
                 written = Instant::now();
-                if let Some(n) = save(path, &held, &head) {
-                    (saved_at, tail_at_save, held_since_save) = (n, ring.as_ref().map(|r| r.tail()), false);
-                }
+                saving = save(path, &held, &head).map(|job| Saving { block: head.number, tail: ring.as_ref().map(|r| r.tail()), held: false, job });
             }
         }
     }
     // told to stop: the state (the last block applied whole) is written -- unless a ring holds every block since this
     // run last wrote it (less than half the ring written since): the next run brings the file onto them, so the
     // sessions are let go at once, and the room they leave is still free when the next run knocks
+    if let Some(s) = saving {
+        if s.job.join().unwrap_or(false) {
+            (tail_at_save, held_since_save) = (s.tail, s.held);
+        }
+    }
     let covered = match (ring.as_ref(), tail_at_save) {
         (Some(r), Some(t)) => r.tail().saturating_sub(t) <= r.capacity() / 2 && !held_since_save,
         _ => false,
     };
     if let (Some(path), false, false) = (&snapshot, first, covered && !a.has("--save-at-stop")) {
-        save(path, &held, &head);
+        let _ = save(path, &held, &head).map(|job| job.join());
     }
     println!("stopped at block {} ({}): {followed} blocks followed, {between} passed between ({filled} of them filled in by their lists), {taken_back} taken back, {passed} gossiped and never held, {wrong} walked again; {}", head.number, short(&head.hash), said.lock().unwrap());
 }
@@ -1979,23 +1992,38 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
     false
 }
 
-/// The state written to its file; the block it is of. Only a whole block's state is written.
-fn save(path: &str, held: &Arc<RwLock<Held>>, head: &Block) -> Option<u64> {
+/// A state on its way to its file ([`save`]).
+struct Saving {
+    block: u64,
+    /// Where the ring's tail was when it was copied; whether a contract was said HELD on the ring since.
+    tail: Option<u64>,
+    held: bool,
+    /// Whether it was written.
+    job: std::thread::JoinHandle<bool>,
+}
+
+/// The state copied out, and written to its file by a thread: where blocks come every second, some would be over while the disk is
+/// waited for. Only a whole block's state is written.
+fn save(path: &str, held: &Arc<RwLock<Held>>, head: &Block) -> Option<std::thread::JoinHandle<bool>> {
     let (t, g) = (Instant::now(), held.read().unwrap());
     if g.head.as_ref().map(|h| h.hash) != Some(head.hash) {
         eprintln!("run: {path}: not written: no block is held whole at this moment");
         return None;
     }
-    match store::save(path, g.chain, head, g.contracts.iter().map(|w| &w.c), g.contracts.len()) {
-        Ok(slots) => {
-            println!("{path}: the state of block {} written: {} contracts, {slots} slots [{}]", head.number, g.contracts.len(), ms(t.elapsed()));
-            Some(head.number)
+    let (state, slots) = store::copy(g.chain, head, g.contracts.iter().map(|w| &w.c), g.contracts.len());
+    let (path, number, count, copied) = (path.to_string(), head.number, g.contracts.len(), t.elapsed());
+    drop(g);
+    let job = std::thread::Builder::new().name("state".into()).spawn(move || match store::write(&path, &state) {
+        Ok(()) => {
+            println!("{path}: the state of block {number} written: {count} contracts, {slots} slots [{}, {} of them to copy it]", ms(t.elapsed()), ms(copied));
+            true
         }
         Err(e) => {
             eprintln!("run: {path}: {e}");
-            None
+            false
         }
-    }
+    });
+    job.map_err(|e| eprintln!("run: no thread to write the state: {e}")).ok()
 }
 
 #[cfg(test)]
@@ -2007,6 +2035,31 @@ mod tests {
         let contracts: Vec<Watched> = (0..n).map(|i| Watched::new([0x10 + i; 20], &format!("c{i}"))).collect();
         let by_address = contracts.iter().enumerate().map(|(i, w)| (w.c.address, i)).collect();
         Held { chain: 1, head: None, contracts, by_address, status: String::new(), pools: Default::default(), tokens: Default::default(), attested: None }
+    }
+
+    #[test]
+    fn the_file_has_the_state_as_it_was_copied_whatever_is_applied_while_it_is_written() {
+        let path = std::env::temp_dir().join(format!("evm-shard-saving-test-{}", std::process::id())).to_string_lossy().into_owned();
+        let b = |n: u8| Block { number: n as u64, hash: [n; 32], ..Block::default() };
+        let mut h = held(2);
+        h.contracts[1].c.set_slot(&[1; 32], &[7]);
+        h.contracts[1].c.account.storage_root = h.contracts[1].c.root();
+        h.head = Some(b(5));
+        let held = Arc::new(RwLock::new(h));
+        let job = save(&path, &held, &b(5)).unwrap();
+        // the next block, half applied
+        let mut g = held.write().unwrap();
+        g.contracts[1].c.set_slot(&[1; 32], &[8]);
+        g.head = None;
+        drop(g);
+        assert!(save(&path, &held, &b(5)).is_none() && save(&path, &held, &b(6)).is_none());
+        assert!(job.join().unwrap());
+        let got = store::load(&path, 1).unwrap();
+        assert_eq!((got.number, got.hash, got.contracts.len(), got.broken, got.contracts[1].slot(&[1; 32])), (5, [5; 32], 2, 0, word(&[7])));
+        // a place that is not there: said, and not taken for written
+        held.write().unwrap().head = Some(b(6));
+        assert!(!save(&format!("{path}/no/such"), &held, &b(6)).unwrap().join().unwrap());
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn w(n: u8) -> [u8; 32] {
