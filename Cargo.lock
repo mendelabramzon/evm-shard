@@ -1362,6 +1362,7 @@ dependencies = [
  "sha2 0.10.9",
  "shard-base",
  "shard-beacon",
+ "shard-bsc",
  "shard-evm",
  "shard-net",
  "shard-opp2p",
@@ -3085,6 +3086,15 @@ version = "0.0.1"
 dependencies = [
  "blst",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "shard-bsc"
+version = "0.0.1"
+dependencies = [
+ "secp256k1 0.29.1",
+ "shard-base",
+ "shard-beacon",
 ]
 
 [[package]]
