@@ -500,6 +500,7 @@ fn age(path: &str, block: Option<&Block>) -> Duration {
 
 pub fn run(a: &Args) {
     stop_on_signals();
+    crate::crew::SAY.store(a.has("--verbose"), Relaxed);
     let mut pool = Pool::new(a);
     pool.unbounded();
     pool.stop_on(&STOP);

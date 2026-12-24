@@ -20,7 +20,7 @@ use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
-pub const PACE: Duration = Duration::from_millis(4);
+pub const PACE: Duration = Duration::from_millis(2);
 /// A packet of this side's is good for this long (seconds).
 const EXPIRY: u64 = 20;
 /// After its pong a node is asked for its record once its own ping was answered; if none comes, after this long.
@@ -88,7 +88,7 @@ pub fn walk(boot: &[Node], forks: &[[u8; 4]], time: Duration, stop: &dyn Fn() ->
 
 #[allow(clippy::too_many_arguments)]
 fn walk_on(sock: &UdpSocket, key: &SecretKey, boot: &[Node], forks: &[[u8; 4]], time: Duration, ok: fn(&SocketAddrV4) -> bool, stop: &dyn Fn() -> bool, each: &mut dyn FnMut(Node) -> bool) -> std::io::Result<Roamed> {
-    sock.set_read_timeout(Some(Duration::from_millis(2)))?;
+    sock.set_read_timeout(Some(PACE / 2))?;
     let me = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, sock.local_addr()?.port());
     let now_secs = || shard_base::now_ns() / 1_000_000_000;
     let mut met: HashMap<Id, Met> = HashMap::new();

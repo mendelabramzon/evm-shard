@@ -220,7 +220,7 @@ impl Known {
             for i in 0..firsts {
                 let of: Vec<Header> = run.iter().enumerate().filter(|(j, _)| *j == i || *j >= firsts).filter_map(|(_, h)| Header::read(h.raw)).collect();
                 if light.take(&of).is_ok() {
-                    println!("the validators of the epoch that began with block {} ({}): {}", light.epoch.0, short(&light.epoch.1), light.newest().len());
+                    println!("the epoch that began with block {} ({}) is final: {} validators", light.epoch.0, short(&light.epoch.1), light.newest().len());
                     self.heard.clear();
                     self.asked = None;
                     break;
@@ -260,7 +260,7 @@ impl Parlia {
                     }
                     let kept = if named.from.is_some() { at.0 } else { 0 };
                     let from = named.from.unwrap_or_else(|| written(at));
-                    println!("the validators of the epoch that began with block {} ({}), {} s ago: {}; it all began from {from} ({})", at.0, short(&at.1), old(ms), light.newest().len(), named.by);
+                    println!("trust: the epoch that began with block {} ({}), {} s ago, with {} validators; it all began from {from} ({})", at.0, short(&at.1), old(ms), light.newest().len(), named.by);
                     *k = Known { light: Some(light.clone()), newest: at.0, at: (at.0, ms), from, by: named.by, kept, ..Known::default() };
                     return Ok(light);
                 }
@@ -306,7 +306,7 @@ impl Parlia {
         let Some(began) = Parlia::catch_up(&mut light, head, ask)? else { return Ok(()) };
         let mut k = self.known.lock().unwrap();
         if k.light.as_ref().is_some_and(|l| l.epoch.0 < light.epoch.0) {
-            println!("the validators of the {} epochs since: the last began with block {} ({}): {}", (light.epoch.0 - before) / EPOCH, light.epoch.0, short(&light.epoch.1), light.newest().len());
+            println!("the validators' votes for the epochs since hold ({}): the last began with block {} ({}), with {} validators", (light.epoch.0 - before) / EPOCH, light.epoch.0, short(&light.epoch.1), light.newest().len());
             // (the time in a header that is final: what a node says besides is only its word)
             (k.at, k.newest) = ((light.epoch.0, began), k.newest.max(light.last.0));
             k.heard.clear();

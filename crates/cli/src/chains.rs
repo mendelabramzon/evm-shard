@@ -21,10 +21,15 @@ pub struct Chain {
     /// for its record, and only nodes with one of these are dialled ([`shard_net::roam`]). None: the list names no others, and
     /// nobody is asked. (After a fork that is not known here: `--fork-id`.)
     pub forks: &'static [[u8; 4]],
+    /// For how long the discovery is walked at a time (`--walk`).
+    pub walk: Duration,
     /// A node that was knocked at is let be for so long.
     pub rest: Duration,
     /// Nodes that are asked at once, if `--sessions` says nothing.
     pub sessions: u64,
+    /// So many of them name a block before it is followed, if `--named` says nothing: more than one where its maker's word is all that
+    /// a block brings with it.
+    pub named: u64,
     /// From one block to the next; and how many of the newest blocks' states its nodes have.
     pub block: Duration,
     pub states: u32,
@@ -55,8 +60,10 @@ static CHAINS: [Chain; 3] = [
         tree: None,
         seeds: &[],
         forks: &[],
+        walk: Duration::from_secs(60),
         rest: Duration::from_secs(30),
         sessions: 3,
+        named: 2,
         block: Duration::from_secs(12),
         states: 128,
         behind: 0,
@@ -73,9 +80,11 @@ static CHAINS: [Chain; 3] = [
         tree: Some("enrtree://AKUEZKN7PSKVNR65FZDHECMKOJQSGPARGTPPBI7WS2VUL4EGR6XPC@pos.polygon-peers.io"),
         seeds: &[],
         forks: &[[0xf9, 0x7d, 0xd2, 0x3d]],
+        walk: Duration::from_secs(60),
         // a node that sees the same address again within half a minute closes without a word
         rest: Duration::from_secs(45),
         sessions: 5,
+        named: 2,
         block: Duration::from_millis(1500),
         states: 128,
         behind: 2,
@@ -98,9 +107,13 @@ static CHAINS: [Chain; 3] = [
             "enode://5db798deb67df75d073f8e2953dad283148133acb520625ea804c9c4ad09a35f13592a762d8f89056248f3889f6dcc33490c145774ea4ff2966982294909b37a@107.20.191.97:30311",
         ],
         forks: &[[0x23, 0xd3, 0x5e, 0x07]],
+        // (one in seventy of those who are named is a node of it that serves state, and there is no list to begin with)
+        walk: Duration::from_secs(180),
         // (as Polygon's: a node that sees the same address again sooner closes without a word)
         rest: Duration::from_secs(45),
         sessions: 6,
+        // (a block has the votes of two thirds of the validators for the one before it)
+        named: 1,
         block: Duration::from_millis(450),
         states: 128,
         // (a block is there before the one before it is held: the newest is gone to, and those between are passed over)
@@ -174,6 +187,7 @@ mod tests {
         assert_eq!((of(1).number, of(560_048).number, of(137).number), (1, 1, 137));
         assert!(matches!(of(1).heads, Heads::Ring) && of(1).forks.is_empty() && of(1).tree.is_none() && !of(1).guess);
         assert_eq!((of(137).window(), of(56).window()), (Duration::from_secs(192), Duration::from_millis(57_600)));
+        assert_eq!((of(137).named, of(56).named), (2, 1));
         assert!(of(56).seeds.iter().all(|s| shard_p2p::nodes::from_enode(s).is_some()));
         for c in &CHAINS {
             assert!(crate::hex::unhex::<20>(c.pool_manager).is_some(), "{}", c.name);
