@@ -239,7 +239,7 @@ impl Heads {
         let not = AtomicBool::new(false);
         let (Some(b), Some(judge)) = (self.open.take(), &self.judge) else { return Some(what(&not)) };
         let (done, (is, took), waited) = std::thread::scope(|s| {
-            let look = s.spawn(|| {
+            let look = std::thread::Builder::new().name("whose".into()).spawn_scoped(s, || {
                 let t = Instant::now();
                 let is = judge(&b.ssz);
                 not.store(is == Some(false), Relaxed);
@@ -247,7 +247,8 @@ impl Heads {
             });
             let done = what(&not);
             let t = Instant::now();
-            (done, look.join().unwrap_or((None, Duration::ZERO)), t.elapsed())
+            // (no thread to be had: it is not known whose it is)
+            (done, look.ok().and_then(|l| l.join().ok()).unwrap_or((None, Duration::ZERO)), t.elapsed())
         });
         self.settle(&b, Some(is), took, waited).then_some(done)
     }
@@ -470,19 +471,24 @@ mod tests {
         assert_eq!((number(h.next()), h.judged.refused, h.last), (Some(6), 4, now + 12_000_000_000));
     }
 
-    /// After Glamsterdam: what a false block bids for is no sign that its builder's envelope is the chain's.
+    /// After Glamsterdam: what a false block bids for is no sign that its builder's envelope is the chain's. The last block before the fork
+    /// is looked at beside what is done for it, a bid before it is given; each once.
     #[test]
     fn the_bid_of_a_block_that_is_not_its_proposers_brings_no_envelope() {
         let (block, envelope) = (&include_bytes!("../tests/gloas/hoodi-4606534-block.ssz")[..], &include_bytes!("../tests/gloas/hoodi-4606534-envelope.ssz")[..]);
         let signed = |by: u8| [&block[..4], &[by], &block[5..]].concat();
         let now = shard_base::now_ns();
         let (mut put, mut h) = judged("bid", &[]);
+        put(1, &block_of(&Seen { slot: 4_606_533, number: 4_229_473, hash: [5; 32], parent: [4; 32], state_root: [3; 32], time: 1_797_491_796, heard_ns: 0 }, 1), now);
+        assert!(matches!(h.next(), Some(Heard::Block(s)) if s.number == 4_229_473) && h.judged.signed == 0);
+        assert!(h.beside(|_| ()).is_some() && h.judged.signed == 1);
         put(1, &signed(2), now);
         put(TOPIC_PAYLOAD, envelope, now);
         assert!(h.next().is_none() && !h.payloads_come() && h.bids.is_empty());
         // the proposer's own block, for the same: the envelope that was there before it is given in its place
         put(1, &signed(1), now);
         assert!(matches!(h.next(), Some(Heard::Payload(e, _)) if e.slot == 4_606_534) && h.payloads_come());
-        assert_eq!((h.judged.signed, h.judged.refused), (1, 1));
+        assert!(h.beside(|_| ()).is_some());
+        assert_eq!((h.judged.signed, h.judged.refused), (2, 1));
     }
 }

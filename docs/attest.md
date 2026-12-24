@@ -35,10 +35,15 @@ evm-shard part --chain arbitrum .. --ethereum https://any-rpc --attested     # t
 ## What the node does with it (`run --attest`)
 
 * **A gossiped block that is proved not to be by the validator whose turn it was is not followed.** Whose turn each slot is, and
-  that one's key, are known here minutes before the slot begins. So a block is held to them the moment it is heard, before any node is
-  asked about it: one that names another validator, or whose signature is not his, is as if it had not been heard. It is
-  no sign that the gossip speaks, and after the fork no builder's envelope is taken for its bid. The log says it once for a slot, and
-  `proposers` in the status counts: `signed`, `refused`, `not_known`, and in `check_ms` how long the check took of late.
+  that one's key, are known here minutes before the slot begins, so a block is held to them the moment it is heard. One that names
+  another validator, or whose signature is not his, is as if it had not been heard: it is no sign that the gossip
+  speaks, and after the fork no builder's envelope is taken for its bid. The log says it once for a slot, and `proposers` in the
+  status counts: `signed`, `refused`, `not_known`.
+* **It does not hold a block up.** To hash a block and check its signature is some milliseconds of work (`check_ms`). It is done while
+  the nodes are asked for the block, which takes longer: they have to run it first. How long blocks waited for it after all is
+  `waited_ms`. For an hour after a false block the check comes first, so that no number of them has the nodes asked after blocks
+  that nobody has; a block then waits as long as the check takes. After the fork it is done when the bid comes, a second
+  or more before the execution block.
 * **What it is worth.** Before, anybody who reached the listener could have the node ask after a block that nobody has, for up to eight
   seconds, while the true one waited; and with a serving node of his own he could have it follow one. Now he needs the key of the one
   validator whose turn it is, who loses his stake if he signs two blocks.
@@ -65,7 +70,8 @@ Nothing here is believed; everything is checked against the root that is trusted
 * **How much is checked**: anybody can send false votes and blocks, and a check costs a millisecond or two. At most 100 a
   second go to votes for blocks that were heard, 20 to other votes and 40 to blocks. What is over is not looked at; where
   votes were missed for it the next block still carries them, and a block so passed over is kept, some thousand of a slot,
-  and looked at when two thirds have voted for it.
+  and looked at when two thirds have voted for it. A block that says it has more than 16,384 transactions is not read: no
+  block's gas pays for so many, and to hash them would take long.
 * **The root to begin from**: `--trust-file` if it is there (each final block's root is written to it, so a restart needs
   nobody); else `--trust 0xROOT`; else, on mainnet, what four of five public checkpoint servers call final. A root older
   than two weeks is refused: validators who have left since could sign another history for nothing.
@@ -87,6 +93,24 @@ Nothing here is believed; everything is checked against the root that is trusted
   that has been worth so far.
 
 ## Measured
+
+2026-12-24, whose a gossiped block is:
+
+* **On mainnet** (`run --attest --calls --send`, two pools, eight minutes, on a machine of two small processors to which the
+  listener's blocks were passed on): 35 blocks followed, the first before the turns were known, 34 signed by their proposers. To hash a
+  block and check its signature took 5 ms in the median and 9 at the 90th percentile; for six minutes nobody lied, and nine in ten
+  blocks waited less than a millisecond for it. In the last two minutes three false copies went before every block (another
+  signature, another validator's name, another execution block): 30, all refused, one line a slot. The ten blocks behind them, now
+  looked at first, were followed in 132 ms in the median; the 22 before, with the same nodes, in 128.
+* **On the listener's machine**, beside the live services (five and a half minutes, 89 blocks): from the moment the turns were
+  known all of them, 27, were signed by their proposers. There the same work takes 22 ms in the median and 71 at the 90th
+  percentile: the processor is busy, and has no instructions for SHA-256. (It took 60 before a block's transactions were hashed eight
+  at a time.) That is why it is done while the nodes are asked, and not before.
+* **On Hoodi, after Glamsterdam** (eight minutes; blocks and envelopes polled from a beacon node): 42 blocks followed from their
+  envelopes, two before the turns were known, 40 signed by their proposers; of 63 false copies, three before each of 21 blocks, all
+  were refused. The check took 4 ms in the median and held no block up: the bid is there before its envelope.
+* From a start until the turns and the keys were proved: 8 and 18 seconds on the listener's machine, some 25 on Hoodi, a minute in the
+  first trial above. The public node that cuts the proofs answers one question every few seconds.
 
 2026-12-23, on the box, the program beside the live services and reading the listener's ring:
 

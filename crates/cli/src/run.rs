@@ -2206,6 +2206,18 @@ mod tests {
         stop.store(true, Relaxed);
     }
 
+    /// What the service is started with (`deploy/eth.args`): `run` passes over a flag it does not know, so a word misspelt there would be
+    /// a switch that is off.
+    #[test]
+    fn the_services_flags_are_flags_that_are_read() {
+        let a = Args::of(["run".to_string()].into_iter().chain(Args::words(include_str!("../../../deploy/eth.args"))));
+        let read: Vec<&str> = [include_str!("run.rs"), include_str!("pool.rs"), include_str!("attest.rs")].into_iter().flat_map(crate::args::read_in).collect();
+        a.names().for_each(|n| assert!(read.contains(&n), "{n}"));
+        assert!(["--attest", "--calls", "--send"].iter().all(|n| a.has(n) && !a.valued(n)));
+        let to = a.all("--send-to");
+        assert!(to.len() == 3 && to.iter().all(|url| crate::web::parse(url).is_ok()));
+    }
+
     /// The first false one is given up as soon as it is known for that, though the nodes would be given eight seconds to come to have
     /// it; after it no node is asked for one. The true one, heard behind them, is followed at once.
     #[test]

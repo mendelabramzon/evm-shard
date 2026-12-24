@@ -357,7 +357,8 @@ head had moved; the accounts, slots and codes `asked` of the network, those prov
 the transactions that are `out` now, and since the start those `taken` by somebody, `refused` (at the door, or by everybody), found
 `in_blocks`, and `passed_by` something else that used their number. With `--attest`, at its very end, `proposers`: the gossiped blocks
 that were `signed` by the validator whose turn it was; those `refused` because they were not, and so not followed; those of which it was
-`not_known`; and `check_ms`, how long the check of the last 300 signed ones took (`p50`: half of them no longer; `p90`: nine in ten).
+`not_known`; and of the last 300 signed ones how long the check took (`check_ms`: `p50`, half of them no longer; `p90`, nine in ten) and
+how long they waited for it (`waited_ms`: next to nothing, for it is done while the nodes are asked for the block).
 
 ## Sessions
 
@@ -388,6 +389,18 @@ Nothing is changed by hand. The node follows each block by what its header commi
   hashes to its block hash -- then its list is the header's, and the block is followed with no round trip but the
   proofs. Both layouts are read; which one a block has is told by its bid naming its own slot and parent. With no
   block gossiped for 36 s (a listener that does not know the fork yet) the serving nodes' headers are followed.
+* **`--attest`**: whose turns the first slots after the fork are is said by the state before it, so the first block is checked as the
+  last one was. Both names under which validators sign are tried for every block: a fork that comes sooner or later than the
+  time written in the program has nothing refused. While the listener does not know the fork there is nothing to check,
+  and `shard_attested` stands still.
+* **`--calls` and `--send`** go by Amsterdam's rules from the first header on that has an access list.
+* **What was tried of these three.** The proposer check: with made-up states from before the fork of both networks, and blocks signed
+  after it; and with a real state, key and block of Hoodi's from after it. Calls: on Hoodi, against a public JSON-RPC. Sending: on
+  a private network of three nodes that went over with transactions out. All three at once: on Hoodi (2026-12-24, eight minutes, one
+  contract), 42 blocks followed by the lists in their envelopes, 30 ms each in the median; three false copies before every block
+  of the second half, all refused; 82 questions that needed the network and whose answers were known (the hash of the block before, by
+  the chain's own contract; an account that nobody has), all right, 30 ms each. Nothing was sent there. **Not tried**: all three at
+  the moment of a fork itself; the public networks that have gone over did so before this was written.
 * `evm-shard gloas --dir DIR` checks the readers on blocks and envelopes as a beacon node's API serves them;
   `gloas --ring RING` rebuilds the headers of a listener's pre-fork blocks; `feed` and `tools/beacon-poll.py` stand
   in for a listener where none runs (the Hoodi rehearsal).
@@ -405,7 +418,7 @@ the fork, every contract is proved at the head and those that changed are taken 
 
 Every account, slot and code it holds is proved against the state root of the block it says it holds; so is what a call
 fetched. The state root itself is taken from the consensus layer's gossip (`--heads`). With `--attest` a gossiped block is followed only if
-the validator whose turn it was signed it, as soon as whose turn it is is known here (some seconds after a start; until then, and
+the validator whose turn it was signed it, as soon as whose turn it is is known here (8 to 60 s after a start; until then, and
 without the switch, it is the gossip's word). The two thirds of the committee that sign it some 8 to 9 s into its slot are not waited
 for: `shard_attested` says which blocks have them (`docs/attest.md`). A reader that needs more than the newest should wait for
 that, or a block or two, as it would with any node's head. While the gossip is silent the head is the serving nodes' word
@@ -419,3 +432,9 @@ whoever says so.
 node; a block applied a median 172 ms after it is gossiped with a near node (1.2 s at the 90th percentile; 3-4 s
 with one a quarter of a second away: a block is some fourteen round trips); 180-360 KB a block from the network; a
 snapshot of 140 MB, written in 1.4-1.7 s and read in 3.6-4.4 s.
+
+What the three switches add (`--attest --calls --send`; two pools on a machine of two small processors, 2026-12-24): 5 MB of memory
+after 755 calls (53 against 48), five threads (18 against 13), 2.6% of one processor against 1.7. The blocks took what they took
+without them: 127 ms in the median while the door was asked five times a second, 135 while it was not. What calls remember is
+bounded (above). It was not tried with the 372 contracts; there the service, with `--attest`, stands at 655 MB and 14 threads after
+five and a half hours, and has room to 1,500.
