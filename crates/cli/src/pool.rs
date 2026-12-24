@@ -984,8 +984,10 @@ mod tests {
         let known = |p: &Pool, n: &Node| p.seen.contains_key(&n.key.serialize());
         assert!(!known(&p, &first) && known(&p, &last) && known(&p, &node(1)));
         // what is remembered of a node goes with it, and does not come back if it is knocked at once more
+        let gone = |p: &Pool| p.gone.iter().copied().collect::<Vec<_>>();
+        assert_eq!(gone(&p), [last.key.serialize()]);
         no_answer(&mut p, &first);
-        assert_eq!(p.gone.iter().collect::<Vec<_>>(), [&last.key.serialize()]);
+        assert_eq!(gone(&p), [last.key.serialize()]);
         // it is new when it is named again
         tx.send(first.clone()).unwrap();
         p.take_met(Duration::ZERO);
