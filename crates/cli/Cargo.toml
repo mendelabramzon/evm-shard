@@ -15,6 +15,9 @@ shard-p2p.workspace = true
 shard-trie.workspace = true
 shard-state.workspace = true
 shard-net.workspace = true
+shard-evm.workspace = true
+shard-opp2p.workspace = true
+shard-beacon.workspace = true
 secp256k1.workspace = true
 libc.workspace = true
 snap = "1"
@@ -22,3 +25,5 @@ sha2 = "0.10"
 # HTTPS for a JSON-RPC caller (web.rs: the keeper's reads and sends at public or relay endpoints); ring, no OpenSSL
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
+# compressed answers and feeds (web.rs: gzip; ws.rs: permessage-deflate, which Robinhood Chain's feed requires)
+miniz_oxide = "0.9"

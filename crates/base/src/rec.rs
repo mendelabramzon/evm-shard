@@ -69,6 +69,7 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 /// START   (37) 48+  number u64 | hash [32] | chain u64 | address [20] x n (the contracts the writer holds)
 /// POOL    (38) 176  number u64 | holder [20] | id [32] | flags u32 | sqrt_price [20] | tick i32 | liquidity u128
 ///                   | fee_growth0 [32] | fee_growth1 [32] | lp_fee u32 | protocol_fee u32
+/// GONE    (39)  60  number u64 | address [20] | key [32]
 /// ```
 ///
 /// * A block's ACCOUNT and SLOT records are written BEFORE its BLOCK record: whoever reads a BLOCK record has read
@@ -97,6 +98,9 @@ pub fn gossip_head(net: u64, topic: u16, enc: u8, slot: u64) -> [u8; GOSSIP_HEAD
 ///   changed (bit 0 the price and fees word, 1 the liquidity, 2 and 3 the fee counters), bit 8: every pool is named,
 ///   changed or not (the first block after a START). Read from the held state, so said even of a contract the block
 ///   says HELD.
+/// * GONE: a slot is held no more from this block on, though its contract is: the ring carries no change of it, a reader
+///   forgets it (written by a node that holds chosen slots, `evm-shard part`; the same of a whole contract is its HELD,
+///   of no slots).
 /// * BLOCK `base_fee`: the block's base fee per gas, in wei (0: not known; a record of 168 bytes has none).
 /// * Every record of a block carries the block's number; a SLOT or CODE record has an ACCOUNT record of its contract
 ///   in the same block.
@@ -108,6 +112,7 @@ pub mod shard {
     pub const CODE: u16 = 36;
     pub const START: u16 = 37;
     pub const POOL: u16 = 38;
+    pub const GONE: u16 = 39;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Start {
@@ -266,6 +271,22 @@ pub mod shard {
         pub storage_root: [u8; 32],
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Gone {
+        pub number: u64,
+        pub address: [u8; 20],
+        pub key: [u8; 32],
+    }
+
+    impl Gone {
+        pub fn write(&self) -> Vec<u8> {
+            [&self.number.to_le_bytes()[..], &self.address, &self.key].concat()
+        }
+        pub fn read(b: &[u8]) -> Option<Gone> {
+            Some(Gone { number: u64_at(b, 0)?, address: arr(b, 8)?, key: arr(b, 28)? })
+        }
+    }
+
     fn u64_at(b: &[u8], i: usize) -> Option<u64> {
         Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?))
     }
@@ -386,6 +407,8 @@ pub mod shard {
             assert_eq!((Start::read(&st.write()), Start::read(&st.write()[..47])), (Some(st), None));
             let st = Start { number: 7, hash: [3; 32], chain: 1, held: Some(vec![[1; 20], [2; 20]]) };
             assert_eq!((Start::read(&st.write()), Start::read(&st.write()[..67])), (Some(st), None));
+            let g = Gone { number: 9, address: [4; 20], key: [5; 32] };
+            assert_eq!((g.write().len(), Gone::read(&g.write()), Gone::read(&g.write()[..59])), (60, Some(g), None));
             let c = Code { number: 9, address: [4; 20], code: vec![0x60, 0x80] };
             assert_eq!((Code::read(&c.write()), Code::read(&c.write()[..27])), (Some(c), None));
             assert_eq!(Code::read(&Code { number: 1, address: [1; 20], code: Vec::new() }.write()).unwrap().code, Vec::<u8>::new());

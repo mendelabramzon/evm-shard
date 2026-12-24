@@ -3,8 +3,9 @@
 //!
 //! This is where a state root should come from. The peer that serves the state is then asked only for proofs
 //! against a root it did not choose: to pass a wrong value it would have to break a hash, and to pass a wrong root
-//! it is not asked. (The block's own signature -- its proposer's, and a slot later the sync committee's -- is not
-//! checked yet: what is read here is what the consensus network's peers pass around, heard from two dozen of them.)
+//! it is not asked. (The block's own signature -- its proposer's, and some seconds later the sync committee's -- is not
+//! looked at here: what is read is what the consensus network's peers pass around, heard from two dozen of them.
+//! [`crate::attest`] checks both, beside.)
 //!
 //! A block reaches the gossip a second or two into its slot, before execution nodes have run it: a node asked for a
 //! proof against its state root answers "not held" for the first moments.
@@ -63,7 +64,7 @@ pub fn read(ssz: &[u8], heard_ns: u64) -> Option<Seen> {
 }
 
 /// The gossip's bytes with their compression undone.
-fn plain(g: &rec::Gossip) -> Option<Vec<u8>> {
+pub(crate) fn plain(g: &rec::Gossip) -> Option<Vec<u8>> {
     match g.enc {
         rec::ENC_PLAIN => Some(g.data.to_vec()),
         rec::ENC_NATIVE_SNAPPY if snap::raw::decompress_len(g.data).ok()? <= 16 << 20 => snap::raw::Decoder::new().decompress_vec(g.data).ok(),

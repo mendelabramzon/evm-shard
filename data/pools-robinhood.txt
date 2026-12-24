@@ -1,0 +1,5 @@
+# Robinhood Chain: `evm-shard part --chain robinhood --list data/pools-robinhood.txt --tokens data/tokens-robinhood.txt --manager 0x8366a39cc670b4001a1121b8f6a443a643e40951`
+0x52e65b17fb6e5ba00ed806f37afcd2daa50271ca=v3-WETH-USDG-100
+0x69bfaf19c9f377bb306a89aed9f6b07e2c1a8d9a=v3-WETH-USDG-500
+0x62ab521f71431f78ac374cdbadc6cda3c8916b6c=v3-WETH-NVDA-500
+v4:0xe1ae6a4c6ccc9f037389a8d50a4f577bde1a9fe01d85d88ecbbd39955ce53288=v4-SPY-USDG-100-1

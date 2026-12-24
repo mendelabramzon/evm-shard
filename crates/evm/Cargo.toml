@@ -1,0 +1,11 @@
+[package]
+name = "shard-evm"
+description = "evm-shard: calls and transactions run on the part of the state that is held -- what they read of it, and what they would need that is not there"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shard-base.workspace = true
+# the EVM. No C libraries beyond secp256k1 (built here already): the pairing and KZG precompiles in Rust
+revm = { version = "43", default-features = false, features = ["std", "secp256k1", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_eip7623", "optional_no_base_fee", "optional_priority_fee_check", "optional_fee_charge"] }

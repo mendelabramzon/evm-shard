@@ -1,7 +1,7 @@
 //! `evm-shard tail --ring PATH`: what the node's ring says, a line a record -- as cochain, or anything else, reads it.
 //!
 //! `--from oldest`: from the oldest record the ring still holds (default: what is written from now on). `--slots`:
-//! every account, slot, code and HELD record too; `--pools`: every POOL record.
+//! every account, slot, code, HELD and GONE record too; `--pools`: every POOL record.
 //! `--blocks N`: until N blocks were read. A reader the ring ran over is told how many records it missed. A ring set
 //! aside (another at its path) is left for the new one, read from its start.
 
@@ -87,6 +87,12 @@ pub fn run(a: &Args) {
                     let Some(h) = rec::Held::read(r.data) else { continue };
                     if a.has("--slots") {
                         println!("HELD    {} 0x{} {} slots, storage {}", h.number, hex(&h.address), h.slots, short(&h.storage_root));
+                    }
+                }
+                rec::GONE => {
+                    let Some(g) = rec::Gone::read(r.data) else { continue };
+                    if a.has("--slots") {
+                        println!("GONE    {} 0x{} {}", g.number, hex(&g.address), short(&g.key));
                     }
                 }
                 rec::POOL => {

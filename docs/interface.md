@@ -1,5 +1,9 @@
 # Using evm-shard
 
+(This is `evm-shard run`, for Ethereum. For chosen slots of a rollup there is `evm-shard part`: `docs/part.md`; its ring
+has these records but CODE, and one more, for slots it holds no longer; its door answers more, but neither `shard_pool`
+nor `shard_attested`.)
+
 evm-shard is a process that holds a part of an EVM chain's state -- the contracts it is told to watch, whole -- keeps
 that part true block after block, and gives it to whoever asks. This is what it gives, and how to take it. cochain
 is its first user; nothing here is cochain's alone.
@@ -31,13 +35,16 @@ Being dialled (a port of its own, sprint E7) is what takes the wait away.
 
 ## What is watched
 
-`--contracts FILE`: a line a contract, `0xADDRESS=name` (the name is for people). `--contract` adds one. A line
-`v4:ID=name` names a pool INSIDE a contract (Uniswap v4's PoolManager): it tells a reader which pools to decode
+`--contracts FILE`: a line a contract, `0xADDRESS=name` (the name is for people; one like `v3-A-B-FEE` also says that it is
+a Uniswap v3 pool, which `shard_pools` then lists). `--contract` adds one. A line `v4:ID=name`, named like
+`v4-A-B-FEE-SPACING`, names a pool INSIDE a contract (Uniswap v4's PoolManager): it tells a reader which pools to decode
 and changes nothing of what the node holds. A contract is held whole or not at all.
 
 ## The door (`--rpc ADDR`)
 
-JSON-RPC over HTTP, one request a body, answered as a node answers:
+JSON-RPC over HTTP, one request a body or a batch of up to 100, answered as a node answers (32 connections, a request of 1
+MB; a batch whose answers pass 16 MB has the rest of it refused, `-32010`: ask for it in another). It is for programs: what
+a web page in a browser asks is answered 415.
 
 | method | answer |
 |---|---|
@@ -46,6 +53,7 @@ JSON-RPC over HTTP, one request a body, answered as a node answers:
 | `eth_getStorageAt` (address, slot) | the slot's 32 bytes |
 | `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount` (address) | of a held contract's account |
 | `shard_status` | the status line below |
+| `shard_attested` | with `--attest`: the newest block signed by its proposer, the newest signed by two thirds of the sync committee, each with its slot, root, execution block and how long into the slot that was known; and the final one, its slot and root (`docs/attest.md`); without the switch `null` |
 | `shard_held` | every held contract: address, name, slots, storage root |
 | `shard_pools` | every Uniswap pool of the watch list at the head: what it is and its words (below) |
 | `shard_pool` (pool, ticks) | one pool, the ticks in use that many ticks either side of its price (2,000), and what moving its price 1, 5, 25, 100 bp takes |
@@ -57,8 +65,8 @@ What makes it a node of a PART:
   the contract is held whole.
 * **The state is the head's.** A block tag may be left out, be `latest`, or be the head's own number; any other is
   refused (`-32003`). Nothing older is kept (the ring, kept by an archive, is the history).
-* **What is answered is all of one block.** While a block is being applied, state is refused (`-32002`) rather
-  than answered half-way; applying takes a few milliseconds. Before the first block is applied: the block the ring
+* **Each answer is all of one block** (the answers of one batch may be of two). While a block is being applied, state is
+  refused (`-32002`) rather than answered half-way; applying takes a few milliseconds. Before the first block is applied: the block the ring
   brought the snapshot to (or the snapshot's own block, as the ring told it), if every contract is the snapshot's;
   otherwise refused until the first block.
 
@@ -218,9 +226,9 @@ the fork, every contract is proved at the head and those that changed are taken 
 ## What it proves, and what it takes on trust
 
 Every account, slot and code it holds is proved against the state root of the block it says it holds. The state
-root itself is taken from the consensus layer's gossip (`--heads`) or from the serving node, and is not yet checked
-against the validators' signatures: README, "What is proved". A reader that needs more than that should wait a
-block or two before acting on a value, as it would with any node's head.
+root itself is taken from the consensus layer's gossip (`--heads`) or from the serving node, and the node does not wait
+for the validators' signatures of it: with `--attest`, `shard_attested` says which blocks have them (`docs/attest.md`).
+A reader that needs more than the newest should wait for that, or a block or two, as it would with any node's head.
 
 ## What it costs (mainnet, 372 contracts: 371 Uniswap v3 pools and the v4 PoolManager)
 

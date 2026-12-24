@@ -1,0 +1,12 @@
+[package]
+name = "shard-beacon"
+description = "evm-shard: which block is Ethereum's newest, by its validators' own signatures -- a beacon block hashed whole from its bytes, the sync committee's votes and the proposer's signature checked against keys proven from one root"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+# BLS12-381 signatures, by the library Ethereum's own clients check them with (C and assembly: the compiler that
+# secp256k1 needs already builds it)
+blst = { version = "0.3", features = ["portable"] }

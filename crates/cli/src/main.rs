@@ -5,6 +5,12 @@
 //!               --status FILE --rpc 127.0.0.1:8547
 //!     the node: the contracts held and kept true for as long as it runs; every change on a ring, a door that
 //!     answers as a node does for what is held, its state in a file and read back at the next start
+//! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH]
+//!     a node for chosen slots where no peer hands out state: the sequencer's signed blocks (feed or gossip), any JSON-RPC's proofs held
+//!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on
+//! evm-shard attest --heads RING [--network 1] [--trust 0xROOT | --trust-file FILE] [--status FILE]
+//!     which of Ethereum's newest blocks its validators signed, from the gossip a listener keeps on a ring: the proposer's
+//!     signature at once, two thirds of the sync committee eight seconds into the slot, the final block
 //! evm-shard ask --rpc ADDR --method eth_getStorageAt --param 0xADDRESS --param 0x0     one question at the door
 //! evm-shard tail --ring PATH [--from oldest] [--blocks N] [--slots]                    what the ring says
 //!
@@ -53,19 +59,28 @@
 //! in are written there (give it as `--peers` another time). `--verbose`: every session, to stderr.
 
 mod accounts;
+mod agreed;
+mod ahead;
 mod args;
+mod attest;
 mod bals;
 mod beacon;
 mod chain;
 mod check;
 mod crew;
+mod far;
 mod fees;
 mod gloas;
+mod gossip;
+mod heads;
 mod heal;
 mod history;
 mod hex;
 mod keep;
 mod lp;
+mod nitro;
+mod node;
+mod part;
 mod peers;
 mod pool;
 mod pools;
@@ -78,10 +93,13 @@ mod store;
 mod swaps;
 mod sync;
 mod tail;
+mod turns;
+mod txs;
 mod uni;
 mod v3math;
 mod watch;
 mod web;
+mod ws;
 
 /// What build this is: the commit it was built from (`EVM_SHARD_REV` at build time), or "dev".
 pub const BUILD: &str = match option_env!("EVM_SHARD_REV") {
@@ -104,6 +122,8 @@ fn main() {
         "pools" => pools::run(&a),
         "relay" => relay::run(&a),
         "run" => run::run(&a),
+        "part" => node::run(&a),
+        "attest" => attest::run(&a),
         "ask" => rpc::ask(&a),
         "check-swaps" => check::run(&a),
         "check-fees" => fees::run(&a),

@@ -1,0 +1,982 @@
+//! What a node of a part holds when nobody gives it whole contracts: chosen slots of chosen contracts, each proved
+//! against a block whose maker signed it, and brought from block to block by proofs.
+//!
+//! A [`View`] is the part as it is after one block, all of it of that block, never changed once made: whoever reads
+//! it goes on reading that block while the next is made. The next is made by [`bring`]: the slots that lately
+//! changed are asked for with their proofs, and the hashes in those proofs show of every other slot held that it did
+//! not change -- or that this is not shown, and then its proof is asked for as well. Blocks may be passed over: a
+//! view goes from any block to any later one.
+//!
+//! Where the block's transactions were run here ([`crate::ahead`]) there is a belief of what they wrote ([`Written`]). Of
+//! a contract whose beliefs come true ([`Habit`]) the account alone is asked for, with the slots that were written and
+//! are not held: if the storage root is what the belief makes it, every slot held is proved by that. If not, the slots
+//! are asked for as above.
+//!
+//! What is asked for and not held is fetched with its proof at the view's own block, answered, and held from then on:
+//! the part is what its users read.
+
+use crate::far::{Ask, Far, Head, Miss};
+use crate::heads::Said;
+use shard_base::header::Header;
+use shard_base::keccak::keccak256;
+use shard_evm::{Acct, BlobFee, Env, Keys};
+use shard_state::contract::{slot_rlp, slot_word};
+use shard_state::Account;
+use shard_trie::part::{Change, Cut, Nodes};
+use shard_trie::{Part, EMPTY_ROOT};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+pub type Address = [u8; 20];
+pub type Word = [u8; 32];
+/// Slots by their contract (none: the account alone).
+pub type Wanted = BTreeMap<Address, BTreeSet<Word>>;
+/// What the transactions up to some block are believed to have written since a view: slots by their numbers.
+pub type Written = BTreeMap<Address, BTreeMap<Word, Word>>;
+
+/// A slot that changed within this many views is asked for with the first proofs of the next.
+const HOT: u64 = 200;
+/// Slots asked for at the most in a first and in a further round of one contract.
+const FIRST: usize = 48;
+const FURTHER: usize = 120;
+/// Rounds to bring one view: each shows at least one node more on every way still open.
+const ROUNDS: u32 = 12;
+/// How often one contract is asked for in a view before that is made without it, or not at all.
+const TRIES: u32 = 3;
+/// A belief is relied on alone -- no slot asked for beside it -- while it comes true this often: a wrong one costs all
+/// the view a round.
+const ALONE: f32 = 0.8;
+/// Where the slots that lately changed are not enough this often, one of each branch at the top is asked for beside
+/// them.
+const SHORT: f32 = 0.3;
+
+/// One contract as far as it is held.
+#[derive(Clone)]
+pub struct Piece {
+    pub address: Address,
+    pub account: Account,
+    pub storage: Part,
+    /// None: it has code and it is not held.
+    pub code: Option<Arc<Vec<u8>>>,
+    /// The slots held by their keys in the trie: a proof is asked for by the slot's number.
+    numbers: Arc<BTreeMap<Word, Word>>,
+    /// The view each slot last changed in (those that did since they are held).
+    heat: BTreeMap<Word, u64>,
+    habit: Arc<Mutex<Habit>>,
+}
+
+/// How it lately went with a contract, for asking no more than is needed and no less. (No part of the state: shared by
+/// all views.)
+#[derive(Clone, Debug, PartialEq)]
+struct Habit {
+    /// How often what was believed was all that changed: where writes were told, and where none were.
+    faith: [f32; 2],
+    /// How often the proofs of the slots that lately changed were not enough.
+    short: f32,
+    /// What a view that came to nothing had found to be needed beside the first proofs. The next one asks for that at once: of a
+    /// far side that bears only the first questions of a view, or proves a block only for a moment, none would ever come else.
+    owed: BTreeSet<Word>,
+}
+
+impl Habit {
+    /// These are needed as well: they are remembered until a view is made, the last ones if there are many.
+    fn owes(&mut self, slots: &[Word]) {
+        if self.owed.len() + slots.len() > FURTHER {
+            self.owed.clear();
+        }
+        self.owed.extend(slots);
+    }
+}
+
+fn lately(x: &mut f32, is: bool) {
+    *x = 0.9 * *x + if is { 0.1 } else { 0.0 };
+}
+
+impl Piece {
+    fn new(address: Address) -> Piece {
+        Piece { address, account: Account::default(), storage: Part::default(), code: None, numbers: Arc::default(), heat: BTreeMap::new(), habit: Arc::new(Mutex::new(Habit { faith: [0.5; 2], short: 0.0, owed: BTreeSet::new() })) }
+    }
+
+    /// A slot's value. None: not held.
+    pub fn slot(&self, slot: &Word) -> Option<Word> {
+        if self.account.storage_root == EMPTY_ROOT {
+            return Some([0; 32]);
+        }
+        self.storage.get(&keccak256(slot)).map(value)
+    }
+
+    /// Whether the slot is followed: of a contract that stores nothing at all every slot is known, and none may be.
+    pub fn follows(&self, slot: &Word) -> bool {
+        self.numbers.contains_key(&keccak256(slot))
+    }
+
+    /// The slots held: (number, value).
+    pub fn slots(&self) -> impl Iterator<Item = (Word, Word)> + '_ {
+        self.numbers.iter().filter_map(|(k, n)| Some((*n, value(self.storage.get(k)?))))
+    }
+
+    pub fn len(&self) -> usize {
+        self.numbers.len()
+    }
+
+    /// What its storage is if `told` is all that changed: the nodes on the ways to that, and the slots whose proofs are
+    /// needed beside them.
+    fn after(&self, told: &BTreeMap<Word, Word>) -> (Nodes, Vec<Word>) {
+        let numbers: HashMap<Word, Word> = told.keys().map(|n| (keccak256(n), *n)).collect();
+        let writes = numbers.iter().map(|(k, n)| (*k, told[n].iter().position(|b| *b != 0).map_or(Vec::new(), |i| slot_rlp(&told[n][i..])))).collect();
+        let (nodes, open) = self.storage.after(&writes);
+        (nodes, open.iter().map(|k| numbers[k]).collect())
+    }
+
+    /// The slots most likely changed by the next block, by their keys: those that lately were, the latest first.
+    fn hot(&self, round: u64) -> Vec<Word> {
+        let mut h: Vec<(u64, Word)> = self.heat.iter().filter(|(_, r)| **r + HOT > round).map(|(k, r)| (*r, *k)).collect();
+        h.sort_unstable_by(|a, b| b.cmp(a));
+        h.into_iter().take(FIRST).map(|(_, k)| k).collect()
+    }
+
+    /// The slots to ask for in the first round where no belief is relied on: the hot ones -- and, where these are often
+    /// not enough (what is not held changes too, and moves the nodes above what is), one of each branch at the top.
+    fn first(&self, hot: &[Word]) -> impl Iterator<Item = Word> + '_ {
+        let short = self.habit.lock().unwrap().short > SHORT;
+        let bare = |n: &u8| short && hot.iter().all(|k| k[0] >> 4 != *n);
+        let one = |n: u8| self.numbers.range([n << 4; 32]..).next().map(|(k, _)| *k).filter(|k| k[0] >> 4 == n);
+        let keys: Vec<Word> = hot.iter().copied().chain((0..16).filter(bare).filter_map(one)).collect();
+        keys.into_iter().filter_map(|k| self.numbers.get(&k).copied())
+    }
+}
+
+/// The codes in memory, each by its hash, once, however many views and contracts have it.
+static CODES: OnceLock<Mutex<HashMap<Word, Weak<Vec<u8>>>>> = OnceLock::new();
+
+/// The code of this hash, if anything here holds it: an account's hash names its code, whoever it was fetched for.
+fn kept(hash: &Word) -> Option<Arc<Vec<u8>>> {
+    CODES.get_or_init(Default::default).lock().unwrap().get(hash).and_then(|w| w.upgrade())
+}
+
+/// A code held to its hash, to be found by it from then on.
+fn shared(hash: Word, code: Vec<u8>) -> Result<Arc<Vec<u8>>, Miss> {
+    if keccak256(&code) != hash {
+        return Err(Miss::False("a code that is not the account's"));
+    }
+    if let Some(c) = kept(&hash) {
+        return Ok(c);
+    }
+    let mut g = CODES.get_or_init(Default::default).lock().unwrap();
+    if g.len() > 1024 {
+        g.retain(|_, w| w.strong_count() > 0);
+    }
+    let code = Arc::new(code);
+    g.insert(hash, Arc::downgrade(&code));
+    Ok(code)
+}
+
+pub(crate) fn value(v: &[u8]) -> Word {
+    if v.is_empty() {
+        [0; 32]
+    } else {
+        slot_word(v).unwrap_or([0; 32]) // (held only where it reads: `bring` sees to it)
+    }
+}
+
+/// What was proved of a view's block after the view was made: asked for at the door, and not of the part (yet).
+#[derive(Default)]
+struct Extra {
+    accounts: HashMap<Address, Account>,
+    slots: HashMap<(Address, Word), Word>,
+    codes: HashMap<Word, Arc<Vec<u8>>>,
+}
+
+/// The part after one block.
+pub struct View {
+    pub head: Head,
+    /// When the block was heard and when the view was whole (nanoseconds since 1970).
+    pub heard: u64,
+    pub held: u64,
+    pub round: u64,
+    pub pieces: BTreeMap<Address, Arc<Piece>>,
+    extra: Mutex<Extra>,
+}
+
+/// What bringing a view cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub rounds: u32,
+    /// Slots asked for in the first round, and in those after it.
+    pub first: u32,
+    pub further: u32,
+    /// Contracts held before whose storage changed; of those, the ones that changed just as it was believed.
+    pub moved: u32,
+    pub believed: u32,
+}
+
+/// What a view changed of one contract: its account and the slots that changed, by their trie keys, with their values
+/// after. A slot newly held is told too.
+pub struct Moved {
+    pub address: Address,
+    pub slots: Vec<(Word, Word)>,
+}
+
+struct Job {
+    old: Arc<Piece>,
+    new: Vec<Word>,
+    ask: Vec<Word>,
+    /// The belief is relied on alone (until it was not enough).
+    alone: bool,
+    /// The nodes made of what was told; the keys told of that are proved beside them; and the hot ones.
+    made: HashSet<Word>,
+    open: Vec<Word>,
+    hot: Vec<Word>,
+    nodes: Nodes,
+    account: Account,
+    done: Option<Arc<Piece>>,
+    changes: Vec<Change>,
+    /// Why it was not given the last time, if it was not; and how often it was not: any call may fail for once, so it is asked
+    /// for again in the next rounds, `TRIES` times in all.
+    ill: Option<Miss>,
+    tries: u32,
+}
+
+impl Job {
+    fn fails(&mut self, m: Miss) {
+        (self.ill, self.tries) = (Some(m), self.tries + 1);
+    }
+
+    fn lost(&self) -> bool {
+        self.ill.is_some() && self.tries >= TRIES
+    }
+
+    fn open(&self) -> bool {
+        self.done.is_none() && !self.lost()
+    }
+}
+
+impl View {
+    pub fn number(&self) -> u64 {
+        self.head.block.number
+    }
+
+    pub fn hash(&self) -> Word {
+        self.head.block.hash
+    }
+
+    /// An account as it is after the block. None: not held.
+    pub fn account(&self, a: &Address) -> Option<Account> {
+        self.pieces.get(a).map(|p| p.account.clone()).or_else(|| self.extra.lock().unwrap().accounts.get(a).cloned())
+    }
+
+    pub fn slot(&self, a: &Address, k: &Word) -> Option<Word> {
+        if let Some(v) = self.pieces.get(a).and_then(|p| p.slot(k)) {
+            return Some(v);
+        }
+        let g = self.extra.lock().unwrap();
+        g.slots.get(&(*a, *k)).copied().or_else(|| g.accounts.get(a).filter(|x| x.storage_root == EMPTY_ROOT).map(|_| [0; 32]))
+    }
+
+    /// The code of an account. None: not held. (Nothing, for an account known to have none.)
+    pub fn code(&self, a: &Address) -> Option<Arc<Vec<u8>>> {
+        let acct = self.account(a)?;
+        if !acct.has_code() {
+            return Some(Arc::default());
+        }
+        let here = self.pieces.get(a).and_then(|p| p.code.clone()).or_else(|| self.extra.lock().unwrap().codes.get(&acct.code_hash).cloned());
+        here.or_else(|| kept(&acct.code_hash))
+    }
+
+    pub fn slots(&self) -> usize {
+        self.pieces.values().map(|p| p.len()).sum()
+    }
+
+    /// The same with some slots not held any more: for the next view to be made from.
+    pub fn without(&self, slots: &Wanted) -> View {
+        let mut pieces = self.pieces.clone();
+        for (a, s) in slots {
+            if let Some(p) = pieces.get_mut(a) {
+                let p = Arc::make_mut(p);
+                for k in s.iter().map(|s| keccak256(s)) {
+                    p.storage.forget(&k);
+                    Arc::make_mut(&mut p.numbers).remove(&k);
+                    p.heat.remove(&k);
+                }
+            }
+        }
+        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, pieces, extra: Mutex::default() }
+    }
+
+    /// Fetches what is missing, each piece proved against this view's block, and keeps it beside the view: all that is given,
+    /// and why the first was not that is not. (Another far side is then asked for the rest alone.)
+    pub fn fetch(&self, far: &mut Far, missing: &Keys, wait: Duration) -> Result<(), Miss> {
+        let mut asks: BTreeMap<Address, Vec<Word>> = BTreeMap::new();
+        for (a, s) in missing.slots.iter().flat_map(|(a, s)| s.iter().map(move |s| (a, s))).filter(|(a, s)| self.slot(a, s).is_none()) {
+            asks.entry(*a).or_default().push(*s);
+        }
+        for a in missing.accounts.iter().filter(|a| self.account(a).is_none()).chain(missing.codes.iter().filter(|a| self.code(a).is_none())) {
+            asks.entry(*a).or_default();
+        }
+        let asks: Vec<Ask> = asks.into_iter().map(|(address, slots)| Ask { address, slots }).collect();
+        // (an account not known yet may have code: asked for in the same breath; one of which slots alone are missing is
+        // known to whoever asks)
+        let codes: Vec<Address> = asks.iter().map(|a| a.address).filter(|a| (missing.accounts.contains(a) || missing.codes.contains(a)) && self.code(a).is_none()).collect();
+        if asks.is_empty() {
+            return Ok(());
+        }
+        let (_, got, given) = far.prove(&self.hash(), Some(&self.head), &asks, &codes, wait)?;
+        let mut given: BTreeMap<Address, Result<Vec<u8>, Miss>> = codes.into_iter().zip(given).collect();
+        let (mut g, mut why) = (self.extra.lock().unwrap(), None);
+        for (ask, p) in asks.iter().zip(got) {
+            let one = p.and_then(|p| {
+                let keys: Vec<Word> = ask.slots.iter().map(|s| keccak256(s)).collect();
+                let mut part = Part::default();
+                part.follow(p.account.storage_root, &keys, &p.nodes).map_err(|_| Miss::False("slots' proofs that do not lead to the account's storage root"))?;
+                let is: Vec<&[u8]> = keys.iter().map(|k| part.get(k).unwrap_or(&[])).collect();
+                if is.iter().any(|v| !v.is_empty() && slot_word(v).is_none()) {
+                    return Err(Miss::False("a slot's value that does not read"));
+                }
+                let code = given.remove(&ask.address).transpose()?.map(|c| shared(p.account.code_hash, c)).transpose()?;
+                Ok((ask.slots.iter().zip(is).map(|(s, v)| (*s, value(v))).collect::<Vec<_>>(), code, p.account))
+            });
+            match one {
+                Ok((slots, code, account)) => {
+                    g.slots.extend(slots.into_iter().map(|(s, v)| ((ask.address, s), v)));
+                    g.codes.extend(code.map(|c| (account.code_hash, c)));
+                    g.accounts.insert(ask.address, account);
+                }
+                Err(m) => {
+                    why.get_or_insert(m);
+                }
+            }
+        }
+        why.map_or(Ok(()), Err)
+    }
+
+    /// The header's own fields a call can ask for.
+    pub fn env(&self, chain: u64, nitro: bool) -> Env {
+        let h = Header::read(&self.head.raw).expect("a header that was read");
+        let word = |i: usize| -> Word { h.fields[i].bytes().and_then(|b| b.try_into().ok()).unwrap_or([0; 32]) };
+        let mix = word(13);
+        Env {
+            chain,
+            // on a Nitro chain NUMBER is Ethereum's block, as the header carries it, and PREVRANDAO is 1
+            number: if nitro { crate::nitro::l1_block_of(&mix).0 } else { self.number() },
+            time: self.head.block.time,
+            base_fee: self.head.block.base_fee,
+            coinbase: h.fields[2].body.try_into().unwrap_or([0; 20]),
+            gas_limit: h.fields[9].uint().unwrap_or(u64::MAX),
+            prevrandao: if nitro { shard_state::bal::word(&[1]) } else { mix },
+            // (a header that names the block's access list is one of Amsterdam's; a Nitro chain has none)
+            amsterdam: !nitro && h.fields.len() > 21,
+            slot: h.fields.get(22).and_then(|f| f.uint()).unwrap_or(0),
+            floor: true,
+            tips: true,
+            // (by what rule an excess is priced changes with the chain's forks, and no header says it)
+            blob_fee: match h.fields.get(18).filter(|_| !nitro).map(|f| f.uint()) {
+                None => BlobFee::Not,
+                Some(Some(0)) => BlobFee::Least,
+                Some(_) => BlobFee::Unknown,
+            },
+        }
+    }
+}
+
+/// What a view may be made without.
+pub struct Left<'a> {
+    /// Whether it may be without this contract, if so many are not given, this one among them.
+    pub may: &'a dyn Fn(&Address, usize) -> bool,
+    /// The contracts that were not given, or not truly, each with why: those the view was made without -- or for which it was
+    /// not made, one of them being one it may not be without. None where none at all was given, or the answer was no use as a
+    /// whole: that is about the far side.
+    pub out: BTreeMap<Address, Miss>,
+    /// How many rounds of questions it was, the one that was not answered among them.
+    pub rounds: u32,
+}
+
+impl Left<'_> {
+    /// Nothing is left out.
+    #[cfg(test)]
+    pub fn none() -> Left<'static> {
+        Left { may: &|_, _| false, out: BTreeMap::new(), rounds: 0 }
+    }
+
+    /// Whether the view can be made of those `jobs` that are not lost; or why not.
+    fn of(&mut self, jobs: &[Job]) -> Result<(), Miss> {
+        // (nothing at all came: that is no matter of one contract, and nothing to ask for again. But where one or two are all
+        // there is to ask for, these may have failed for once)
+        let none = jobs.iter().all(|j| j.ill.is_some()) && (jobs.len() > 2 || jobs.iter().all(|j| j.lost()));
+        if let Some(m) = jobs.first().and_then(|j| j.ill.clone()).filter(|_| none) {
+            return Err(m);
+        }
+        let ill: BTreeMap<Address, Miss> = jobs.iter().filter(|j| j.lost()).filter_map(|j| Some((j.old.address, j.ill.clone()?))).collect();
+        let Some(m) = ill.iter().find(|(a, _)| !(self.may)(a, ill.len())).map(|x| x.1.clone()) else { return Ok(()) };
+        self.out = ill;
+        Err(m)
+    }
+}
+
+/// The view after the block `said`, from the view before (`None`: from nothing), with `more` taken in and the
+/// contracts `drop` says let go. `told`: what the blocks between are believed to have written. Everything in the view is
+/// proved against the header that hashes to what `said` names, whatever was believed. A contract that is not given, or not
+/// truly, is left out if it may be (`left`). Or why the view could not be made; nothing is changed by trying.
+#[allow(clippy::too_many_arguments)]
+pub fn bring(far: &mut Far, from: Option<&View>, said: &Said, more: &Wanted, drop: &BTreeSet<Address>, told: Option<&Written>, wait: Duration, left: &mut Left) -> Result<(View, Vec<Moved>, Cost), Miss> {
+    left.out.clear();
+    let round = from.map_or(0, |v| v.round) + 1;
+    let mut jobs: Vec<Job> = Vec::new();
+    let empty = BTreeMap::new();
+    let old = from.map_or(&empty, |v| &v.pieces);
+    let fresh = more.keys().filter(|a| !old.contains_key(*a)).map(|a| Arc::new(Piece::new(*a)));
+    for piece in old.values().filter(|p| !drop.contains(&p.address)).cloned().chain(fresh) {
+        let new: Vec<Word> = more.get(&piece.address).into_iter().flatten().filter(|s| !piece.numbers.contains_key(&keccak256(*s))).copied().collect();
+        // (one that is not told of is believed not to have changed)
+        let (nodes, open) = told.and_then(|t| t.get(&piece.address)).map(|w| piece.after(w)).unwrap_or_default();
+        let quiet = nodes.is_empty() && open.is_empty();
+        let habit = piece.habit.lock().unwrap().clone();
+        let alone = told.is_some() && open.len() <= FIRST && habit.owed.is_empty() && habit.faith[quiet as usize] >= ALONE;
+        let hot = piece.hot(round);
+        let mut ask: BTreeSet<Word> = open.iter().take(FIRST).chain(&new).chain(&habit.owed).copied().collect();
+        if !alone {
+            ask.extend(piece.first(&hot));
+        }
+        let made = nodes.hashes().copied().collect();
+        let open = open.iter().map(|n| keccak256(n)).collect();
+        jobs.push(Job { account: piece.account.clone(), old: piece, new, ask: ask.into_iter().collect(), alone, made, open, hot, nodes, done: None, changes: Vec::new(), ill: None, tries: 0 });
+    }
+    let mut cost = Cost::default();
+    let until = Instant::now() + wait;
+    let mut head: Option<Head> = None;
+    let mut codes: HashMap<Address, Result<Vec<u8>, Miss>> = HashMap::new();
+    let mut long = Duration::ZERO;
+    while head.is_none() || jobs.iter().any(|j| j.open()) {
+        let rest = until.saturating_duration_since(Instant::now());
+        // (what was not given is asked for again only if there is time for one more round like the last)
+        let again = cost.rounds > 0 && jobs.iter().filter(|j| j.open()).all(|j| j.ill.is_some());
+        let late = cost.rounds > 0 && rest < if again { (long * 3 / 2).max(Duration::from_millis(5)) } else { Duration::from_millis(5) };
+        if late && jobs.iter().any(|j| j.open() && j.ill.is_none()) {
+            return Err(Miss::Broken(format!("not proved whole in {} rounds and {} ms", cost.rounds, wait.saturating_sub(rest).as_millis())));
+        }
+        if late || cost.rounds == ROUNDS {
+            for j in jobs.iter_mut().filter(|j| j.open()) {
+                (j.ill, j.tries) = (j.ill.take().or(Some(Miss::Broken(format!("not proved whole in {ROUNDS} rounds")))), TRIES);
+            }
+            left.of(&jobs)?;
+            break;
+        }
+        let open: Vec<usize> = (0..jobs.len()).filter(|i| jobs[*i].open()).collect();
+        let asks: Vec<Ask> = open.iter().map(|i| Ask { address: jobs[*i].old.address, slots: jobs[*i].ask.clone() }).collect();
+        // codes not held yet come with the first proofs
+        let want: Vec<Address> = if cost.rounds == 0 { jobs.iter().filter(|j| j.old.code.is_none()).map(|j| j.old.address).collect() } else { Vec::new() };
+        let slots: usize = asks.iter().map(|a| a.slots.len()).sum();
+        *(if cost.rounds == 0 { &mut cost.first } else { &mut cost.further }) += slots as u32;
+        cost.rounds += 1;
+        left.rounds = cost.rounds;
+        let t = Instant::now();
+        let (h, got, given) = match far.prove(&said.hash, head.as_ref(), &asks, &want, rest) {
+            Ok(got) => got,
+            // (and if that does not come at all, the rest is there all the same)
+            Err(_) if again && open.iter().all(|i| (left.may)(&jobs[*i].old.address, open.len())) => {
+                open.iter().for_each(|i| jobs[*i].tries = TRIES);
+                break;
+            }
+            Err(m) => return Err(m.having(rest, wait)),
+        };
+        long = t.elapsed();
+        if said.state_root.is_some_and(|r| r != h.block.state_root) || h.block.number != said.number {
+            return Err(Miss::False("a header whose number or state root is not what the block's maker signed"));
+        }
+        codes.extend(want.into_iter().zip(given));
+        head = Some(h);
+        for (i, p) in open.into_iter().zip(got) {
+            let j = &mut jobs[i];
+            let p = match p {
+                Ok(p) => p,
+                Err(m) => {
+                    j.fails(m);
+                    continue;
+                }
+            };
+            j.ill = None;
+            j.account = p.account;
+            j.nodes.join(p.nodes);
+            let keys: Vec<Word> = j.new.iter().map(|s| keccak256(s)).collect();
+            let was_held = old.contains_key(&j.old.address);
+            let quiet = j.made.is_empty() && j.open.is_empty();
+            if keys.is_empty() && j.account.storage_root == j.old.storage.root() {
+                // nothing of its storage moved: every slot is as it was
+                if was_held && told.is_some() {
+                    lately(&mut j.old.habit.lock().unwrap().faith[quiet as usize], quiet);
+                }
+                // (its code may have come all the same: a contract made whose constructor stores nothing, an account's delegation)
+                let code = j.old.code.clone().filter(|_| j.account.code_hash == j.old.account.code_hash);
+                j.done = Some(if j.account == j.old.account { j.old.clone() } else { Arc::new(Piece { account: j.account.clone(), code, ..(*j.old).clone() }) });
+                continue;
+            }
+            let mut storage = j.old.storage.clone();
+            match storage.follow(j.account.storage_root, &keys, &j.nodes) {
+                Ok(changes) => {
+                    if was_held && keys.is_empty() {
+                        // what would have been enough: the belief alone; the hot slots beside it
+                        let right = told.is_some() && storage.enough(&j.old.storage, &j.made, &j.open);
+                        let hot = right || storage.enough(&j.old.storage, &j.made, &[&j.open[..], &j.hot[..]].concat());
+                        (cost.moved, cost.believed) = (cost.moved + 1, cost.believed + right as u32);
+                        let mut h = j.old.habit.lock().unwrap();
+                        lately(&mut h.short, !hot);
+                        if told.is_some() {
+                            lately(&mut h.faith[quiet as usize], right);
+                        }
+                    }
+                    if changes.iter().any(|c| !c.new.is_empty() && slot_word(&c.new).is_none()) {
+                        j.fails(Miss::False("a slot's value that does not read"));
+                        continue;
+                    }
+                    let mut p = Piece { account: j.account.clone(), storage, ..(*j.old).clone() };
+                    if !j.new.is_empty() {
+                        Arc::make_mut(&mut p.numbers).extend(keys.iter().copied().zip(j.new.iter().copied()));
+                    }
+                    for c in changes.iter().filter(|c| c.old.is_some()) {
+                        p.heat.insert(c.key, round);
+                    }
+                    if p.account.code_hash != j.old.account.code_hash {
+                        p.code = None;
+                    }
+                    j.changes = changes;
+                    j.done = Some(Arc::new(p));
+                }
+                Err(Cut::Owed(_)) if std::mem::take(&mut j.alone) && !j.hot.is_empty() => j.ask = j.old.first(&j.hot).collect(),
+                Err(Cut::Owed(groups)) => {
+                    // all that is owed, or, of much, some of each group: their nodes may show the rest unmoved
+                    let owed: usize = groups.iter().map(|g| g.len()).sum();
+                    let each = if owed <= FURTHER { usize::MAX } else { (FURTHER / groups.len()).max(1) };
+                    let number = |k: &Word| j.old.numbers.get(k).copied().or_else(|| j.new.iter().find(|s| keccak256(*s) == *k).copied());
+                    j.ask = groups.iter().flat_map(|g| g.iter().step_by((g.len() / each.min(g.len())).max(1)).take(each)).filter_map(number).collect();
+                    j.old.habit.lock().unwrap().owes(&j.ask);
+                }
+                Err(Cut::Bad(_)) => {
+                    j.nodes = Nodes::default();
+                    j.fails(Miss::False("a storage node that does not read"));
+                }
+            }
+        }
+        left.of(&jobs)?;
+    }
+    for j in &mut jobs {
+        let Some(p) = j.done.as_mut().filter(|p| p.code.is_none()) else { continue };
+        let code = match codes.remove(&p.address) {
+            _ if !p.account.has_code() => Arc::default(),
+            // (it changed since, or was not asked for: it comes with the next view)
+            None => continue,
+            Some(c) => match c.and_then(|c| shared(p.account.code_hash, c)) {
+                Ok(c) => c,
+                Err(m) => {
+                    (j.ill, j.tries) = (Some(m), TRIES);
+                    continue;
+                }
+            },
+        };
+        Arc::make_mut(p).code = Some(code);
+    }
+    left.of(&jobs)?;
+    left.out = jobs.iter_mut().filter_map(|j| Some((j.old.address, j.ill.take()?))).collect();
+    let head = head.unwrap();
+    let (mut pieces, mut moved) = (BTreeMap::new(), Vec::new());
+    for j in jobs.into_iter().filter(|j| !left.out.contains_key(&j.old.address)) {
+        let p = j.done.unwrap();
+        p.habit.lock().unwrap().owed.clear();
+        if !j.changes.is_empty() || p.account != j.old.account || p.numbers.is_empty() && !old.contains_key(&p.address) {
+            moved.push(Moved { address: p.address, slots: j.changes.iter().map(|c| (c.key, value(&c.new))).collect() });
+        }
+        pieces.insert(p.address, p);
+    }
+    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, pieces, extra: Mutex::default() }, moved, cost))
+}
+
+/// A view as a call reads it.
+pub struct StateOf<'a> {
+    pub view: &'a View,
+    pub nitro: bool,
+    pub chain: u64,
+    /// The hashes of blocks near the view's: (first number, hashes).
+    pub hashes: &'a dyn Fn(u64) -> Option<Word>,
+    /// What the blocks after the view's wrote (a forecast: [`crate::ahead`]), and the last of them.
+    pub over: Option<&'a crate::ahead::Over>,
+    /// Of that also what was written over values the view does not hold ([`crate::ahead::Over::sure`]).
+    pub leaning: bool,
+    pub number: Option<u64>,
+    /// Set when the call needed what no EVM has: ArbOS's own contracts, a program of another machine.
+    pub foreign: Cell<Option<&'static str>>,
+}
+
+/// Nitro's own contracts: code of the node itself, at addresses of their own (0x64 .. 0x74, 0xff).
+pub fn arbos(a: &Address) -> Option<u8> {
+    (a[..19] == [0; 19] && matches!(a[19], 0x64..=0x74 | 0xff)).then_some(a[19])
+}
+
+/// What Base's nodes answer themselves: its tokens (B20: 0xb2, nine zero bytes, the kind, the rest) whether made yet or not,
+/// their factory (which has no code at all), the registries, and what a transaction's sender is told of itself.
+fn bases_own(a: &Address) -> bool {
+    a[0] == 0xb2 && a[1..10] == [0; 9] || (a[..2] == [0xb2, 0x0f] || a[..2] == [0x84, 0x53] || a[..2] == [0x81, 0x30]) && a[2..18] == [0; 16]
+}
+
+/// ArbSys (0x64) as far as contracts ask it for the chain's own block number and id. Asked for anything else, it reads a slot
+/// of its own: that is how it is seen here ([`StateOf`]) that the call needs what is not here.
+fn arbsys(number: u64, chain: u64) -> Vec<u8> {
+    let mut c = vec![0x5f, 0x35, 0x60, 0xe0, 0x1c]; // the selector
+    for (selector, to) in [([0xa3, 0xb1, 0xb3, 0x1d], 0x1c), ([0xd1, 0x27, 0xf5, 0x4a], 0x2d)] {
+        c.extend([0x80, 0x63]);
+        c.extend(selector);
+        c.extend([0x14, 0x60, to, 0x57]); // is it this one: go
+    }
+    c.extend([0x5f, 0x54, 0xfe]);
+    for (at, answer) in [(0x1c, number), (0x2d, chain)] {
+        debug_assert_eq!(c.len(), at, "where the answer begins");
+        c.extend([0x5b, 0x67]);
+        c.extend(answer.to_be_bytes());
+        c.extend([0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        c.push(0xfe);
+    }
+    c
+}
+
+impl shard_evm::State for StateOf<'_> {
+    fn account(&self, a: &Address) -> Option<Acct> {
+        if let (true, Some(n)) = (self.nitro, arbos(a)) {
+            let code = if n == 0x64 {
+                arbsys(self.number.unwrap_or(self.view.number()), self.chain)
+            } else {
+                self.foreign.set(Some("one of ArbOS's own contracts"));
+                vec![0xfe]
+            };
+            return Some(Acct { nonce: 0, balance: [0; 32], code_hash: keccak256(&code), code: Some(Arc::new(code)) });
+        }
+        if matches!(self.chain, 8453 | 84532) && bases_own(a) {
+            self.foreign.set(Some("one of Base's own contracts"));
+            return Some(Acct { nonce: 1, balance: [0; 32], code_hash: keccak256(&[0xfe]), code: Some(Arc::new(vec![0xfe])) });
+        }
+        let x = self.view.account(a)?;
+        let code = self.view.code(a);
+        // (no contract's code can begin with 0xef: it is a mark, of an account's delegation or of what is run elsewhere)
+        if let Some(c) = code.as_ref().filter(|c| c.first() == Some(&0xef) && !c.starts_with(&[0xef, 0x01, 0x00])) {
+            self.foreign.set(Some(if c.starts_with(&[0xef, 0xf0]) { "a Stylus program (WebAssembly)" } else { "a contract that is the chain's nodes' own code" }));
+        }
+        let after = self.over.and_then(|o| if self.leaning { o.accounts.get(a).copied() } else { o.sure_account(a) });
+        let (nonce, balance) = after.unwrap_or((x.nonce, shard_state::bal::word(&x.balance)));
+        Some(Acct { nonce, balance, code_hash: x.code_hash, code })
+    }
+
+    fn slot(&self, a: &Address, k: &Word) -> Option<Word> {
+        if let (true, Some(n)) = (self.nitro, arbos(a)) {
+            self.foreign.set(Some(if n == 0x64 { "a method of ArbSys that only the chain's own nodes answer" } else { "one of ArbOS's own contracts" }));
+            return Some([0; 32]);
+        }
+        self.over.and_then(|o| if self.leaning { o.slot(a, k) } else { o.sure(a, k) }).or_else(|| self.view.slot(a, k))
+    }
+
+    fn block_hash(&self, n: u64) -> Option<Word> {
+        (self.hashes)(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::far::testing::{serve, Chain, World};
+    use shard_state::bal::word;
+
+    const T: Duration = Duration::from_secs(10);
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    fn n(i: u64) -> Word {
+        word(&i.to_be_bytes())
+    }
+
+    fn said(number: u64, hash: Word) -> Said {
+        Said { number, hash, parent: None, state_root: None, time: 0, l1_block: 0, heard: 1, txs: Vec::new() }
+    }
+
+    /// Some contracts are not given, or not truly -- not at all, not their slots, which are asked for by themselves after the
+    /// accounts came, or not their code. The view is made of the others, if it may be, and says which it is without: but not
+    /// where nothing at all was given.
+    #[test]
+    fn a_view_is_made_of_what_was_given() {
+        let mut w = World::default();
+        for a in 1..=5u8 {
+            w.contracts.insert([a; 20], (Account { nonce: 1, ..Account::default() }, (1..9).map(|i| (n(i), n(i))).collect(), vec![0x60, a]));
+        }
+        let of = |a: std::ops::RangeInclusive<u8>| a.map(|a| [a; 20]).collect::<BTreeSet<Address>>();
+        for (held, failing) in [(4, 1), (4, 3), (4, 4), (1, 1)] {
+            let chain = Arc::new(Mutex::new(Chain::default()));
+            let mut far = Far::new(&serve(chain.clone())).unwrap();
+            let h = chain.lock().unwrap().add(w.clone());
+            let more: Wanted = (1..=held).map(|a| ([a; 20], (1..9).map(n).collect())).collect();
+            let (v, ..) = bring(&mut far, None, &said(100, h), &more, &BTreeSet::new(), None, T, &mut Left::none()).unwrap();
+            let mut later = w.clone();
+            for a in 1..=failing {
+                later.contracts.get_mut(&[a; 20]).unwrap().1.insert(n(5), n(77));
+            }
+            let h = chain.lock().unwrap().add(later);
+            chain.lock().unwrap().twist = Some(|t| if t.contains("storageProof\":[{") { "\"error\":{\"code\":-32000,\"message\":\"no slots\"}".into() } else { t });
+            // the first may not be left out; then all may
+            for (may, made) in [(&(|a: &Address, n: usize| n == failing as usize && *a != [1; 20]) as &dyn Fn(&Address, usize) -> bool, false), (&|_: &Address, n: usize| n == failing as usize, failing < held)] {
+                let mut left = Left { may, out: BTreeMap::from([([9; 20], Miss::Silent)]), rounds: 0 };
+                let got = bring(&mut far, Some(&v), &said(101, h), &Wanted::new(), &BTreeSet::new(), None, T, &mut left);
+                match got {
+                    Ok((v, moved, _)) => assert!(made && moved.is_empty() && v.pieces.keys().copied().eq(of(failing + 1..=held)), "{failing} of {held}"),
+                    Err(m) => assert!(!made && m == Miss::Refused("no slots".into()), "{failing} of {held}: {m}"),
+                }
+                let named = if failing < held { of(1..=failing) } else { BTreeSet::new() };
+                assert!(left.out.keys().copied().eq(named) && left.out.values().all(|m| *m == Miss::Refused("no slots".into())), "{failing} of {held}");
+            }
+        }
+        // one that is refused for once is asked for again, and the view lacks nothing
+        for held in [1, 4] {
+            let chain = Arc::new(Mutex::new(Chain { bad: Some(([1; 20], false)), times: 1, ..Chain::default() }));
+            let mut far = Far::new(&serve(chain.clone())).unwrap();
+            let h = chain.lock().unwrap().add(w.clone());
+            let more: Wanted = (1..=held).map(|a| ([a; 20], (1..9).map(n).collect())).collect();
+            let got = bring(&mut far, None, &said(100, h), &more, &BTreeSet::new(), None, T, &mut Left::none());
+            assert_eq!(got.map(|(v, _, cost)| (v.pieces.len(), v.slots(), cost.rounds)), Ok((held as usize, 8 * held as usize, 2)));
+        }
+        // a new one's code is not its account's: the view is made without it
+        let chain = Arc::new(Mutex::new(Chain { bad: Some(([5; 20], true)), ..Chain::default() }));
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let h = chain.lock().unwrap().add(w.clone());
+        let more: Wanted = (4..=5).map(|a| ([a; 20], BTreeSet::new())).collect();
+        let mut left = Left { may: &|_, _| true, ..Left::none() };
+        let (v, ..) = bring(&mut far, None, &said(100, h), &more, &BTreeSet::new(), None, T, &mut left).unwrap();
+        assert!(v.pieces.keys().copied().eq(of(4..=4)) && matches!(&left.out[&[5; 20]], Miss::False(_)));
+        // what the door lacks comes as far as it is given, and the rest is asked for alone
+        let keys = Keys { accounts: of(1..=3), ..Keys::default() };
+        chain.lock().unwrap().bad = Some(([2; 20], false));
+        assert!(matches!(v.fetch(&mut far, &keys, T), Err(Miss::Refused(_))));
+        assert_eq!([1, 2, 3].map(|a| v.account(&[a; 20]).is_some()), [true, false, true]);
+        (chain.lock().unwrap().bad, chain.lock().unwrap().asked) = (None, Vec::new());
+        assert_eq!(v.fetch(&mut far, &keys, T), Ok(()));
+        assert!(chain.lock().unwrap().asked.iter().all(|c| c.contains("0202020202")) && v.account(&[2; 20]).is_some());
+    }
+
+    /// The whole way against a chain that is known: a part of two contracts out of a world of forty, followed over
+    /// blocks that change much of it and little of it, blocks passed over, slots taken in on the way.
+    #[test]
+    fn a_view_is_brought_from_block_to_block_and_is_always_the_chains() {
+        let mut r = Rng(88172645463325252);
+        let mut w = World::default();
+        for a in 1..=40u8 {
+            let many = if a == 7 { 3000 } else { 30 };
+            let slots = (0..many).map(|i| (n(i), n(r.below(1 << 40) + 1))).collect();
+            w.contracts.insert([a; 20], (Account { nonce: 1, balance: vec![a], ..Account::default() }, slots, vec![0x60, a, 0x50]));
+        }
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let h = chain.lock().unwrap().add(w.clone());
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let held: BTreeSet<Word> = (0..60).chain([5000, 5001]).map(n).collect();
+        let mut more: Wanted = [([7; 20], held), ([8; 20], [n(1)].into()), ([77; 20], BTreeSet::new())].into();
+        let none = BTreeSet::new();
+        let (mut v, moved, cost) = bring(&mut far, None, &said(100, h), &more, &none, None, T, &mut Left::none()).unwrap();
+        assert_eq!((v.number(), v.slots(), v.pieces.len(), cost.rounds, cost.first), (100, 63, 3, 1, 63));
+        assert_eq!(moved.iter().map(|m| m.slots.len()).collect::<Vec<_>>(), [62, 1, 0]);
+        assert_eq!((v.code(&[7; 20]).as_deref(), v.code(&[77; 20]).as_deref(), v.code(&[9; 20])), (Some(&vec![0x60, 7, 0x50]), Some(&vec![]), None));
+        // `calm`: since the last view nothing changed but slots that change often
+        let (mut one_round, mut asked, mut views, mut calm) = (0, 0u32, 0, true);
+        for block in 101..260u64 {
+            // a block: a hot slot most times, a cold one now and then, others of the contract, others of the world
+            let c = w.contracts.get_mut(&[7; 20]).unwrap();
+            if r.below(4) > 0 {
+                c.1.insert(n(3), n(block << 8));
+                c.1.insert(n(4), n(r.below(1 << 30) + 1));
+            }
+            if r.below(10) == 0 {
+                calm = false;
+                c.1.insert(n(r.below(60)), n(r.below(3)));
+            }
+            for _ in 0..r.below(12).saturating_sub(8) {
+                calm = false;
+                c.1.insert(n(100 + r.below(4000)), n(block));
+            }
+            w.contracts.get_mut(&[20; 20]).unwrap().0.nonce = block;
+            let h = chain.lock().unwrap().add(w.clone());
+            if r.below(3) == 0 {
+                continue; // passed over
+            }
+            more.clear();
+            if block % 20 == 0 {
+                more.insert([7; 20], [n(200 + block)].into());
+            }
+            let was = v.slots();
+            let (next, moved, cost) = bring(&mut far, Some(&v), &said(block, h), &more, &none, None, T, &mut Left::none()).unwrap();
+            assert_eq!(next.slots(), was + more.values().map(|s| s.len()).sum::<usize>());
+            for (a, p) in &next.pieces {
+                let truth = w.contracts.get(a);
+                for (k, x) in p.slots() {
+                    assert_eq!(x, truth.and_then(|t| t.1.get(&k)).copied().unwrap_or([0; 32]), "block {block}");
+                    let before = v.slot(a, &k);
+                    let told = moved.iter().find(|m| m.address == *a).and_then(|m| m.slots.iter().find(|s| s.0 == keccak256(&k)));
+                    assert_eq!(told.map(|t| t.1), (before != Some(x)).then_some(x), "a slot told is a slot changed, or new");
+                }
+            }
+            // the proofs of what changes often say of all the rest that it did not move: one round, whatever is held
+            if calm && views > 10 {
+                assert_eq!(cost.rounds, 1, "block {block}: {cost:?}");
+                one_round += 1;
+            }
+            (asked, views, calm) = (asked + cost.first + cost.further, views + 1, true);
+            v = next;
+        }
+        assert!(one_round > 20 && asked / views < 25, "{one_round} calm of {views} views, {asked} slots asked for");
+        // let go: no more in the view, and not known
+        let h = chain.lock().unwrap().blocks.last().unwrap().1;
+        let (last, ..) = bring(&mut far, Some(&v), &said(259, h), &Wanted::new(), &[[8; 20]].into(), None, T, &mut Left::none()).unwrap();
+        assert_eq!((last.pieces.len(), last.slot(&[8; 20], &n(1)), last.account(&[8; 20])), (2, None, None));
+        // what is not held is fetched at the view's block, and is then answered of that view
+        let missing = Keys { accounts: [[9; 20], [99; 20]].into(), slots: [([8; 20], [n(1), n(2), n(999)].into())].into(), ..Keys::default() };
+        last.fetch(&mut far, &missing, T).unwrap();
+        assert_eq!((last.slot(&[8; 20], &n(2)), last.slot(&[8; 20], &n(999)), last.slot(&[8; 20], &n(3))), (w.contracts[&[8; 20]].1.get(&n(2)).copied(), Some([0; 32]), None));
+        assert_eq!((last.account(&[9; 20]).unwrap().balance, last.account(&[99; 20]), last.code(&[9; 20]).unwrap().len(), last.slot(&[99; 20], &n(4))), (vec![9], Some(Account::default()), 3, Some([0; 32])));
+        // a lie leaves the view that was: nothing is made of it
+        chain.lock().unwrap().twist = Some(|t| if t.contains("storageProof\":[{") { t.replacen("a0", "a1", 9) } else { t });
+        let mut more = Wanted::new();
+        more.insert([7; 20], [n(77)].into());
+        assert!(matches!(bring(&mut far, Some(&last), &said(259, h), &more, &none, None, T, &mut Left::none()), Err(Miss::False(_) | Miss::Broken(_))));
+        chain.lock().unwrap().twist = None;
+        assert!(matches!(bring(&mut far, Some(&last), &Said { state_root: Some([1; 32]), ..said(259, h) }, &more, &none, None, T, &mut Left::none()), Err(Miss::False(_))));
+        assert!(matches!(bring(&mut far, Some(&last), &said(258, h), &more, &none, None, T, &mut Left::none()), Err(Miss::False(_))));
+        assert_eq!(bring(&mut far, Some(&last), &said(259, [5; 32]), &more, &none, None, T, &mut Left::none()).err(), Some(Miss::NoBlock));
+    }
+
+    /// A far side that bears no more than the first two questions of a view, and a contract of which slots change that never did
+    /// before: the view that needs a third comes to nothing, and what it had found is asked for at once by the next.
+    #[test]
+    fn what_a_view_that_failed_found_to_be_needed_is_asked_for_at_once_by_the_next() {
+        let mut w = World::default();
+        w.contracts.insert([7; 20], (Account { nonce: 1, ..Account::default() }, (0..3000).map(|i| (n(i), n(i + 1))).collect(), vec![0x60, 7]));
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let h = chain.lock().unwrap().add(w.clone());
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let none = BTreeSet::new();
+        let more: Wanted = [([7; 20], (0..700).map(n).collect())].into();
+        let mut v = bring(&mut far, None, &said(100, h), &more, &none, None, T, &mut Left::none()).unwrap().0;
+        for block in 101..103u64 {
+            // (others each time: nothing says beforehand which)
+            for i in 0..9 {
+                w.contracts.get_mut(&[7; 20]).unwrap().1.insert(n(70 * i + block), n(block << 20 | i));
+            }
+            let h = chain.lock().unwrap().add(w.clone());
+            (chain.lock().unwrap().bears, chain.lock().unwrap().left) = (3.0, None);
+            let mut go = || bring(&mut far, Some(&v), &said(block, h), &Wanted::new(), &none, None, T, &mut Left::none());
+            assert_eq!(go().err(), Some(Miss::Slower), "block {block}: a header and three proofs");
+            (chain.lock().unwrap().bears, chain.lock().unwrap().left) = (3.0, None);
+            let (next, moved, cost) = go().unwrap_or_else(|m| panic!("block {block}: {m}"));
+            assert!(cost.rounds <= 2 && moved[0].slots.len() == 9 && next.pieces[&[7; 20]].slots().all(|(k, x)| w.contracts[&[7; 20]].1.get(&k) == Some(&x)), "block {block}: {cost:?}");
+            assert!(next.pieces[&[7; 20]].habit.lock().unwrap().owed.is_empty(), "it is of use once");
+            chain.lock().unwrap().bears = 0.0;
+            v = next;
+        }
+    }
+
+    /// What is believed of a block is taken only where the chain's root says the same: a belief that is right needs no
+    /// slot's proof; a wrong one costs a round, and changes nothing of what comes out.
+    #[test]
+    fn a_belief_is_held_to_the_root_and_saves_the_proofs_where_it_is_right() {
+        let (mut r, mut w) = (Rng(0x9e37_79b9_7f4a_7c15), World::default());
+        for (a, many) in [(7u8, 2000), (8, 30)] {
+            let slots = (0..many).map(|i| (n(i), n(r.below(1 << 40) + 1))).collect();
+            w.contracts.insert([a; 20], (Account { nonce: 1, ..Account::default() }, slots, vec![0x60, a, 0x50]));
+        }
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let h = chain.lock().unwrap().add(w.clone());
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let more: Wanted = [([7; 20], (0..50).map(n).collect()), ([8; 20], [n(1)].into())].into();
+        let none = BTreeSet::new();
+        let mut v = bring(&mut far, None, &said(100, h), &more, &none, None, T, &mut Left::none()).unwrap().0;
+        for block in 101..220u64 {
+            let writes: BTreeMap<Word, Word> = (0..3).map(|_| (n(r.below(50)), n(block << 8 | r.below(200)))).collect();
+            let mut told: Written = [([7; 20], writes.clone())].into();
+            w.contracts.get_mut(&[7; 20]).unwrap().1.extend(writes);
+            // right; wrong in one value; nothing told; a slot that is not held was written too, and that was not told; or
+            // was told
+            let kind = if block < 140 { 4 * (block % 2) } else { r.below(5) };
+            match kind {
+                1 => *told.get_mut(&[7; 20]).unwrap().values_mut().next().unwrap() = n(1),
+                2 => told.clear(),
+                3 | 4 => drop(w.contracts.get_mut(&[7; 20]).unwrap().1.insert(n(1000 + block), n(block))),
+                _ => {}
+            }
+            if kind == 4 {
+                told.get_mut(&[7; 20]).unwrap().insert(n(1000 + block), n(block));
+            }
+            let h = chain.lock().unwrap().add(w.clone());
+            let (next, moved, cost) = bring(&mut far, Some(&v), &said(block, h), &Wanted::new(), &none, Some(&told), T, &mut Left::none()).unwrap();
+            assert!(next.pieces[&[7; 20]].slots().all(|(k, x)| w.contracts[&[7; 20]].1.get(&k) == Some(&x)), "block {block}");
+            assert_eq!((next.slots(), moved.len(), cost.moved, cost.believed), (51, 1, 1, matches!(kind, 0 | 4) as u32), "block {block}, {kind}: {cost:?}");
+            // once it came true often enough, nothing is asked for beside what was written and is not held
+            assert!(!(120..140).contains(&block) || (cost.rounds, cost.first, cost.further) == (1, (kind == 4) as u32, 0), "block {block}: {cost:?}");
+            v = next;
+        }
+        let habit = |v: &View, a: u8| v.pieces[&[a; 20]].habit.lock().unwrap().clone();
+        assert!(habit(&v, 8).faith[0] == 0.5 && habit(&v, 8).faith[1] > 0.99, "nothing was told of it, and it did not change");
+        // changed without a word for a while: the slots that change are asked for at once again
+        for block in 220..260 {
+            w.contracts.get_mut(&[7; 20]).unwrap().1.insert(n(3), n(block));
+            let h = chain.lock().unwrap().add(w.clone());
+            let alone = habit(&v, 7).faith[1] >= ALONE;
+            let (next, _, cost) = bring(&mut far, Some(&v), &said(block, h), &Wanted::new(), &none, Some(&Written::new()), T, &mut Left::none()).unwrap();
+            assert!(cost.believed == 0 && (cost.first == 0) == alone && (cost.rounds == 1) != alone, "{cost:?}");
+            v = next;
+        }
+        assert!(habit(&v, 7).faith[1] < 0.1 && habit(&v, 7).short < SHORT);
+        // one of which the slots held never change while others do: at first all that are held are owed each time; soon
+        // one of each branch at the top is asked for at once, and then only what these showed to have moved
+        w.contracts.insert([9; 20], (Account { nonce: 1, ..Account::default() }, (0..2000).map(|i| (n(i), n(i + 1))).collect(), vec![0x60, 9]));
+        let h = chain.lock().unwrap().add(w.clone());
+        let more: Wanted = [([9; 20], (0..40).map(n).collect())].into();
+        v = bring(&mut far, Some(&v), &said(260, h), &more, &[[7; 20]].into(), None, T, &mut Left::none()).unwrap().0;
+        let mut costs = Vec::new();
+        for block in 261..300 {
+            for _ in 0..12 {
+                w.contracts.get_mut(&[9; 20]).unwrap().1.insert(n(60 + r.below(1900)), n(block << 16 | r.below(1 << 16)));
+            }
+            let h = chain.lock().unwrap().add(w.clone());
+            let (next, moved, cost) = bring(&mut far, Some(&v), &said(block, h), &Wanted::new(), &none, None, T, &mut Left::none()).unwrap();
+            assert!(moved.len() == 1 && moved[0].slots.is_empty() && next.pieces[&[9; 20]].slots().all(|(k, x)| w.contracts[&[9; 20]].1.get(&k) == Some(&x)));
+            costs.push(cost);
+            v = next;
+        }
+        assert_eq!((costs[0].first, costs[0].further), (0, 40));
+        let further = costs[5..].iter().map(|c| c.further).sum::<u32>();
+        assert!(costs[5..].iter().all(|c| (10..=16).contains(&c.first)) && further < 34 * 8, "{further} in 34: {:?}", habit(&v, 9));
+    }
+
+    #[test]
+    fn arbsys_answers_for_the_block_and_the_chain_and_for_nothing_else() {
+        struct Only(Vec<u8>);
+        impl shard_evm::State for Only {
+            fn account(&self, a: &Address) -> Option<Acct> {
+                let code = if arbos(a).is_some() { self.0.clone() } else { Vec::new() };
+                Some(Acct { nonce: 0, balance: [0; 32], code_hash: keccak256(&code), code: Some(Arc::new(code)) })
+            }
+            fn slot(&self, _: &Address, _: &Word) -> Option<Word> {
+                None
+            }
+            fn block_hash(&self, _: u64) -> Option<Word> {
+                None
+            }
+        }
+        let mut to = [0; 20];
+        to[19] = 0x64;
+        let s = Only(arbsys(535_800_000, 42_161));
+        let env = Env { chain: 42_161, gas_limit: 1 << 50, ..Env::default() };
+        let ask = |signature: &str| shard_evm::run(&s, &env, &shard_evm::Call { to: Some(to), data: keccak256(signature.as_bytes())[..4].to_vec(), gas: 1_000_000, ..Default::default() }).unwrap().out;
+        assert_eq!(ask("arbBlockNumber()"), shard_evm::Out::Returned(n(535_800_000).to_vec()));
+        assert_eq!(ask("arbChainID()"), shard_evm::Out::Returned(n(42_161).to_vec()));
+        assert!(matches!(ask("withdrawEth(address)"), shard_evm::Out::Halted(_)));
+        assert!(arbos(&to).is_some() && arbos(&[0x64; 20]).is_none());
+    }
+}

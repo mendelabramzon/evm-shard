@@ -26,6 +26,15 @@ widths with their moves' gas and swaps, sized by the position's share of the poo
 fees are held against the pools' own Swap events in cochain's verified receipts (`check-fees`): equal to the rounding
 of a swap's steps, block after block. cochain's owner asks it over MCP (`rank_lp_pools`, `get_lp_pool`).
 
+**Heads by the validators' signatures** (2026-12-23): `--attest` says of Ethereum's newest blocks who signed them -- the
+proposer as a block arrives, two thirds of the sync committee some 8 to 9 s into the slot, then finality -- from one
+trusted root on, before and after the fork (`docs/attest.md`).
+
+**Rollups too** (2026-12-22): `evm-shard part` keeps chosen slots of Arbitrum One, Robinhood Chain, Base and other OP
+Stack chains, where no peer hands out state. It hears each block signed by whoever makes it, takes the slots from any
+JSON-RPC with their proofs, runs the blocks' transactions ahead of the proofs, answers `eth_call`, and sends
+(`docs/part.md`). Which chains work by what means, and what is proposed next: `docs/other-chains.md`.
+
 ```sh
 evm-shard run --network 1 --tree all.mainnet.ethdisco.net --contracts data/pools-ethereum.txt \
     --heads /dev/shm/cochain/beacon.ring --ring eth.ring --status eth.status --snapshot eth.snap --rpc 127.0.0.1:8547
@@ -236,25 +245,24 @@ with keys so short that nodes sit inside their parents). A second, independent r
 that passes a wrong value and found none; what it did find was fixed the same day: a node could end the process
 with one oversized Status, two loops had no end, an answer could be far larger than what was asked for.
 
-**Not yet proved: that the root is the chain's.** By default the probes take headers from the peer that serves the
-state; a peer that invented a header could serve a state consistent with it. `watch --heads RING` takes the state
-roots from somewhere else instead: the beacon blocks cochain's listener hears from its two dozen consensus peers
-(`beacon.rs`). The serving peer is then asked for proofs against a root it did not choose. Until signatures are
-checked, a gossiped block is taken as the next only where it fits: the child of the block held, with the next
+**That the root is the chain's** is a proof of its own, beside the first. By default the probes take headers from the
+peer that serves the state; a peer that invented a header could serve a state consistent with it. `--heads RING` takes
+the state roots from somewhere else instead: the beacon blocks cochain's listener hears from its two dozen consensus peers
+(`beacon.rs`). The serving peer is then asked for proofs against a root it did not choose. A gossiped block is taken as
+the next at once, without waiting for signatures, and only where it fits: the child of the block held, with the next
 number -- or, when blocks between were missed or the chain turned, one the serving node knows too by its hash. A
 second block at a height already held is reported and not followed (the next block says which the chain kept); one
-whose state no node comes to hold is passed over. What is still missing is the signature check, and it uses what
-cochain already runs:
+whose state no node comes to hold is passed over. Who signed it is found out beside that, from what cochain's listener
+hears already:
 
-* Ethereum: the beacon chain. A block is signed by its proposer; a slot later the sync committee (512 validators)
-  signs its root, and one BLS check ties an execution block (state root, block hash) to two thirds of them (the
-  light-client protocol). The listener already hears those messages on the box.
-* OP Stack chains (Base, Ink): the sequencer's signature on each block, which cochain's listener already checks.
-* BSC, Polygon: the validator's seal on the header, which cochain's listener already recovers.
-
-A ladder, then: *proposed* (the rightful proposer signed it: at arrival) -> *attested* (two thirds of the sync
-committee: a slot later) -> *final*. A trading reader wants the first rung at once and to be told when it is taken
-back; the copy keeps what it needs to undo a block.
+* Ethereum: `evm-shard attest`, or `run --attest` (`docs/attest.md`), from one trusted root on. *Proposed*: the
+  validator whose turn it was signed the block, known as it arrives. *Attested*: two thirds of the sync committee (512
+  validators) signed its root, known some 8 to 9 s into the slot. *Final*. The node does not wait: it serves the newest
+  state at once, and says at `shard_attested` how far the blocks have come. It does not yet refuse a block for want of
+  a signature.
+* OP Stack chains (Base, Ink), Arbitrum, Robinhood: the sequencer's signature on each block, before anything is taken:
+  `evm-shard part` -- and with `--attested` that the key is the chain's, proved from a block Ethereum's validators signed.
+* BSC, Polygon: the validator's seal on the header, which cochain's listener already recovers. Not built.
 
 What a part-node cannot prove alone, ever: that the block as a whole was executed rightly -- it lacks the rest of the
 state. It trusts the chain's validators for that, as every light client does. (Zero-knowledge proofs of whole blocks
@@ -267,10 +275,15 @@ node" of May 2025.)
 |---|---|---|---|---|
 | Ethereum mainnet | beacon gossip (cochain has it) | `snap` (measured) | trie nodes now (measured); access lists from the fork | works today; sessions are scarce (below) |
 | Hoodi, Sepolia | same | `snap` (measured) | access lists (measured) | works today |
-| Base, Ink, OP Stack | sequencer gossip (cochain has it) | expected: `snap` from op-geth nodes, none from reth nodes | trie nodes while nodes speak `snap/1`; no date found for access lists (World Chain streams them with flashblocks since 2026-08) | not probed yet |
-| BSC | its own gossip (cochain has it) | no `snap` seen in 4 sessions | access lists exist off-consensus (BEP-592); header commitment planned | hard: few nodes can prove state |
-| Polygon | its own gossip | no `snap` seen in 1 session | - | not enough data |
-| Arbitrum, Robinhood, HyperEVM | sequencer feed / the HL node | no peer network: only `eth_getProof` over RPC | - | needs an RPC that gives proofs |
+| Arbitrum, Robinhood | the sequencer's feed, each block's hash signed (measured) | no peer network at all: slots by `eth_getProof` of any JSON-RPC (measured) | the block's transactions run here, then proofs (measured); no access lists, by design | **works: `evm-shard part`** |
+| Base, OP Mainnet, Unichain, Ink, World Chain | the chain's gossip, each block signed whole (measured on Base) | **no `snap` anywhere**: op-geth is ended, op-reth refuses it, none of ~385 nodes offered it; slots as above | as above; Base's peers also give receipts; only World Chain streams access lists | **works: `evm-shard part`**; on Base the forecast is worth little yet, and the first minutes are uneven |
+| BSC | the validators' BLS votes in the headers | `snap/1` with proofs, from about a fifth of the nodes: a pool of 189,394 slots, 10.2 MB, in 4.3 s | trie nodes; a root's state is kept 128 blocks, 58 s | peers alone would do; not built |
+| Polygon | the producer's seal, then milestones of 2/3 of the stake | `snap/1` from all that were asked: 293,481 slots, 16.4 MB, in 7.5 s | trie nodes; kept 128 blocks, 3.2 min | the same, and the easiest |
+| Gnosis | beacon chain, as Ethereum | `snap/1` from 2 of 2 | trie nodes | the same; hardly any trade |
+| HyperEVM, Monad, MegaETH | | no state root in the header / no proofs / the operator's alone | | do not work |
+
+The rows from BSC down are what the research of 2026-12-22 measured with programs of its own
+(`docs/research/2026-12-22/`), not this node.
 
 ## What it costs
 
@@ -311,16 +324,26 @@ node" of May 2025.)
 ```
 crates/base    shard-base    Keccak, RLP, a header's fields, the shared-memory ring and its records (cochain's files, copied)
 crates/p2p     shard-p2p     the RLPx transport, eth's wire, DNS lists and discv4 (cochain's files, copied)
-crates/trie    shard-trie    proofs of one key and of a run of keys; a whole trie in memory whose root follows its changes
+crates/trie    shard-trie    proofs of one key and of a run of keys; a whole trie in memory whose root follows its changes;
+                             a part of one (some keys, and the hashes on their ways) brought from root to root by proofs
 crates/state   shard-state   an account; a block's access list (EIP-7928) read in place; a watched contract
 crates/net     shard-net     a devp2p session that asks: headers, accounts, storage runs, code, trie nodes, access lists
+crates/evm     shard-evm     a call run over state that may have holes: its answer, or what it lacked (revm)
+crates/opp2p   shard-opp2p   an OP Stack network's gossip, as one of its peers (cochain's files, copied)
+crates/beacon  shard-beacon  Ethereum's consensus as far as signatures prove it: the sync committee and its votes, a block's
+                             proposer, the final block; SSZ and the BLS check (blst), before and after Glamsterdam
 crates/cli     evm-shard     the node (run: the follow loop, the door, the ring, the snapshot; ask, tail), the
                              Uniswap pools held (uni: their words, ticks, depth), the LP board (lp) and its checks
-                             (check-swaps, check-fees), and the probes it grew from (peers, watch, pools, relay, bals,
-                             size)
+                             (check-swaps, check-fees), the keeper (keep), the node for a rollup's slots (part), who
+                             signed Ethereum's newest blocks (attest), and the probes it grew from (peers, watch,
+                             pools, relay, bals, size)
 data/                        the stablecoins looked for (a registry's list, with its date), the pools found, the
                              tokens' decimals and pegs
 docs/interface.md            what a user of the node is given: the door, the ring's records, the status, the snapshot
+docs/part.md                 `evm-shard part`: its door, its switches, what it proves, what was measured
+docs/attest.md               which of Ethereum's newest blocks its validators signed: what that proves, what is asked of whom
+docs/other-chains.md         chain by chain: what works, what is proposed, in what order; what is not worth it
+docs/research/2026-12-22/    the research under it: seven reports with their sources, and what two checkers corrected
 docs/lp.md                   the LP board: what it reads, what it says, its files, what it does not say
 docs/full-node-for-a-part.md what each function of a full node takes when a part is kept; how peers are got and kept
 deploy/                      the system services (the node; the LP board): their units, their flags, their folder
@@ -380,17 +403,17 @@ the Swap events, and v4 pools with hooks; (E3) Glamsterdam: blocks by their acce
 changed proved, gaps filled and turns taken back by lists, the consensus layer's new layout and envelopes read.
 `docs/full-node-for-a-part.md` goes through a full node's functions and the ideas; what is next:
 
-1. **Heads proved by consensus**: the roots come from the beacon ring; missing are the signatures (the proposer's
-   at arrival, the sync committee's a slot later). And a source of heads of its own, for running without cochain.
+1. **Heads proved by consensus**: built (`--attest`), and told beside the state. Next: the node itself passing over a block
+   its proposer did not sign. And a source of heads of its own, for running without cochain.
 2. **The fork** (mainnet targeted 2027-01-26): the node is ready (E3). What remains is cochain's beacon listener
    taking the fork's topics -- its new digest, the Gloas beacon block, and the `execution_payload` envelopes as ring
    code 10 (until it does, the node follows the serving nodes' headers after 36 s of silence) -- and a look on the
    day.
 3. **Sessions**: a port others can dial (the nodes near are full more often than not); whole transactions passed
    on.
-4. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (revm) and the slots of big
-   contracts a call needs (a token's balance of a pool).
-5. Base: the same pools where gas is cents (the LP board's narrow widths pay only where a move is cheap).
+4. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (`crates/evm` runs them for `part`)
+   and the slots of big contracts a call needs (a token's balance of a pool), fetched by `snap`.
+5. **Rollups**: `evm-shard part` as a service, and the rest of `docs/other-chains.md`.
 
 ## Sources
 
@@ -405,7 +428,10 @@ changed proved, gaps filled and turns taken back by lists, the consensus layer's
   https://ethresear.ch/t/a-local-node-favoring-delta-to-the-scaling-roadmap/22368
 * World Chain's access lists with flashblocks:
   https://www.theblock.co/news/ecosystems/2026-08-05-world-chain-first-production-l2-block-access-lists-via-flashblocks-410651
-* BSC's access lists (BEP-592): https://www.bnbchain.org/en/blog/boosting-bnb-smart-chain-performance-with-block-access-list
+* BSC's access lists: BEP-592 removed (https://github.com/bnb-chain/bsc/pull/3690), EIP-7928's to come
+  (https://github.com/bnb-chain/bsc/pull/3923)
+* No `snap` on OP Stack chains: https://github.com/ethereum-optimism/optimism/issues/21687
+* All others for the chains beside Ethereum: `docs/other-chains.md`
 
 ## Licence
 

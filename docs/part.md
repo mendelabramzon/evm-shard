@@ -1,0 +1,351 @@
+# `evm-shard part`: chosen slots of a chain whose peers hand out no state
+
+`evm-shard run` takes whole contracts from Ethereum's peers. On Arbitrum, Robinhood Chain and the OP Stack no peer
+gives state to a stranger (`docs/other-chains.md` says how that was found out). What those chains do give in public is
+**blocks signed by whoever makes them**, the moment they are made. So this node takes the two halves from two places:
+
+* **which block is the newest, and its state root**: from the sequencer's signature, heard live;
+* **what the slots hold**: from any JSON-RPC there is, each slot with its proof, checked against that state root.
+
+A JSON-RPC here is a stranger too. It can refuse and it can be late; it cannot make a wrong value pass. So free ones do,
+several at once, and any of them can be replaced by another.
+
+```sh
+evm-shard part --chain robinhood --list data/pools-robinhood.txt --tokens data/tokens-robinhood.txt \
+    --manager 0x8366a39cc670b4001a1121b8f6a443a643e40951 \
+    --far https://robinhood-rpc.publicnode.com --far https://robinhood.rpc.blxrbdn.com \
+    --rpc 127.0.0.1:8557 --ring rh.ring --status rh.status
+```
+
+It is one process, needs no disk and no key, and has been run on a machine of two small cores.
+
+## What it does, block by block
+
+1. **Hears** a block. Arbitrum and Robinhood: the sequencer's feed (a WebSocket; a signature on every message). Base, OP
+   Mainnet, Unichain, Ink, World Chain: the network's own gossip, as one of its peers (discv5, libp2p). A block that the
+   sequencer's key did not sign is not taken; nor one whose own time is a minute behind this machine's clock or 15
+   seconds ahead of it, because an old block is as well signed as the newest and anybody can pass it on again. (So the
+   clock has to be right. A message that came by way of Ethereum does not say when its block was made: it counts as made
+   when the one before it was.) What a feed hands on after a break of more than a minute is no newest block either, but
+   its transactions are in the chain, and `shard_tx` tells where.
+2. **Runs** the block's transactions that may reach what is held, here, on the last proved state (revm). That gives the
+   state after the block about a millisecond after it was heard. It is a forecast and is told as one: `pending`.
+3. **Proves** the block's state as soon as some JSON-RPC has it: the header (its hash must be the signed one), each held
+   contract's account, and the slots that changed. Once a contract's forecasts have mostly come true, its storage root
+   alone is asked for: if it is the foretold one it proves every slot at once. That state is `latest`, and it is kept
+   for `--keep` (64) views (for fewer where more than 15,000 slots are held).
+4. **Answers** at the door from memory. What is asked for and not held is fetched with its proof, answered, and held
+   from one of the next views on, until nobody has asked for it for `--forget` (600) seconds: a slot alone, or the
+   contract. If nobody proves it at that moment it is taken into one of the next views all the same, and a question at
+   `latest` waits up to two seconds for that. At most 150 contracts beside the list's and 50,000 slots are held. Where
+   the JSON-RPCs do not bear a call for each contract with every view, fewer are: half of them are let go, and the room
+   comes back by one doubling in five minutes. What is asked for beyond is answered all the same, fetched each time, if
+   that takes no more than 8 seconds.
+
+A view is all of one block and never changes. Blocks may be passed over: a view goes from any block to any later one.
+
+**`latest` is the newest block that was proved, however long ago.** Where no JSON-RPC answers any more, nothing is heard, or
+the signing key is refused, the door goes on answering from it, and no error tells. Whoever acts on it looks at the block's
+`timestamp`, or at `old_s` in the status: how many seconds old that block is by this machine's clock.
+
+## The door (`--rpc ADDR`; without it there is none)
+
+JSON-RPC over HTTP, single or in batches of up to 100.
+
+| method | answer |
+|---|---|
+| `eth_chainId`, `net_version`, `eth_blockNumber` | the chain; the newest proved block |
+| `eth_getBlockByNumber`, `eth_getBlockByHash` | the header of a block that is kept; `transactions` are the hashes of those that were heard, and `transactionsWhole` says whether that is all (on Arbitrum and Robinhood never: the chain's own first one is not among them). Whole transactions are not told |
+| `eth_getStorageAt`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` | of any address: held, or fetched with its proof. The count at `pending` is the number the account's next transaction needs, by every transaction heard of it; its balance at `pending` knows those that were run here, without what gas they cost it |
+| `eth_call` | run here on proved state; whatever it touches is fetched with proofs, and held as said above |
+| `eth_estimateGas` | the least gas limit the call does not fail at (to 1.5%), found by running it; on Arbitrum and Robinhood with what its bytes cost at the most. With a price and a sender: within what the sender can pay |
+| `eth_gasPrice`, `eth_maxPriorityFeePerGas` | on Arbitrum and Robinhood the NEXT block's base fee, a slot of ArbOS's state; elsewhere the last block's; the tip is 0: choosing one is the sender's |
+| `eth_sendRawTransaction` | the signed bytes to the sequencer (`--send-to` for another place): only a transaction signed for this chain |
+| `shard_tx` (hash, wait in ms) | where a transaction is by the signed feed: its block, its place among the signed transactions, how long after it was sent. It waits 30 seconds at the most. Twelve callers wait at once, for this or for a JSON-RPC; one more is told to ask again. **`"block": null` says only that it is none of those heard since the start**, of which the last 65,536 are remembered (on Robinhood some 19 minutes): before another is sent in its place ask `eth_getTransactionCount` |
+| `shard_status`, `shard_held`, `shard_slots` (address, block) | how it stands; what is held |
+| `shard_pools` (block) | every Uniswap v3 and v4 pool of the list: price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
+| anything else | refused; or, with `--pass URL`, asked of that JSON-RPC and handed on UNPROVED (receipts, logs) |
+
+Block tags: `latest`, `pending`, a kept block's number or hash. At `pending` a slot that is not held is told as the last
+proved block has it: it is held from one of the next views on, and forecast from then.
+
+Calls run by Osaka's rules, and by Amsterdam's where the header names the block's access list (Ethereum's networks after
+Glamsterdam). Arbitrum's chains have two switches of their own, read from their state every five minutes: whether a
+transaction's data has its least price (EIP-7623; on 2026-12-22 off on Arbitrum One and on on Robinhood), and whether
+tips are taken (on on both). Where they are not, a call sees the base fee as its gas price, whatever it offers;
+elsewhere the base fee and its tip, `maxFeePerGas` at the most. `BLOBBASEFEE` answers 1 wei where the header says no
+excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the call is refused.
+
+| refused with | because |
+|---|---|
+| `3` | the call reverted: its data is there |
+| `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction, in its words |
+| `-32001`, `-32004` | `shard_slots` of a contract that is not held; a code that is not held at this moment |
+| `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
+| `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it hands back more than 1 MB; or a block is asked for with its whole transactions |
+| `-32006`, `-32007` | nowhere to send it; sent, and nobody said whether it was taken: it may have been (`shard_tx` tells) |
+| `-32010` | not to be had with a proof at this moment, or too many wait: **ask again**, some seconds later. (It is tried for up to 8 seconds, in smaller parts where a JSON-RPC says "less often", and for two or three where each says that it has not the block, its state or the contract; where all of them are left alone for longer than that -- a single one for 15 seconds, one of several for two minutes at the most -- it is refused at once.) The same where a call took 30 seconds or lacked something still after 24 runs, and for the rest of a batch that took 30 seconds or 16 MB: ask for that in another |
+| `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over); not a request |
+
+In two cases asking again does not help at once. What is not held of a **kept block that no JSON-RPC proves any more** is not
+to be had: ask at `latest`. And a call that reads **more contracts that are not held than the JSON-RPCs bear in 8 seconds**
+(two calls for each) begins with another block each time it is asked at `latest`. What it lacked comes with the next views, as
+far as the JSON-RPCs bear that, so it is answered after some tries: a call of sixty contracts, put every ten seconds beside one
+that bears 25 calls a second, was answered at the third and at six of nine, each after some eight seconds. Better read less in
+one call; or ask at one block's number, with which what was fetched stays for as long as that block is proved.
+
+A call that needs what is not here is refused even where the contract that asked would have gone on without it: its
+answer would be another than the chain's.
+
+The door is for programs on the same machine: 32 connections (one more is answered 503), a request of 1 MB at the most;
+there is no password. What a web page in a browser asks is answered 415: it is known by its `Origin`, and one that sends
+JSON (which a browser asks leave for first) is answered only at an address or `localhost`, not at a name that leads
+here.
+
+## The list (`--list FILE`, `--contract 0x..`)
+
+One a line, and **the name says what it is**: `0xADDRESS=v3-A-B-FEE` is a Uniswap v3 pool (`-SPACING` after it where the fee
+is none of 100, 500, 3000 and 10000), `v4:0xPOOLID=v4-A-B-FEE-SPACING` one inside Uniswap v4's PoolManager (`--manager`): A
+is token0 and B token1 as `--tokens` names them, FEE in hundredths of a basis point. Of such a pool its own words are held,
+and every initialised tick within `--window` (300) ticks of the price; as the price moves the window moves, and what it has
+left for two minutes is let go. Of a v4 pool with hooks (`v4-A-B-FEE-kXXXXXXXX`) the spacing is not known, and its words
+alone are held. A line with any other name, or none, is a contract like any other: its account is held, and of its slots
+those that are asked for. (The log says at the start which lines name no pool.)
+
+`--tokens FILE` names tokens (symbol, decimals), as for `run`. Given: `data/pools-{arbitrum,robinhood,base}.txt`,
+`data/tokens-{arbitrum,robinhood,base}.txt`.
+
+The first view asks for 60 contracts of it at the most. What is too much for the JSON-RPC at once is taken in bit by bit,
+half as many at a time and then more again, before anything the door asks for. Where one more is too much beside what is
+held for the door, that yields; one that is too much beside the list alone is asked for again every 30 seconds. The ticks
+around the pools' prices come in with the next views: 300 slots at first, then as many as come in a second and a half by how
+long the last ones took, 1,500 at the most.
+
+**Which JSON-RPC is asked.** One at a time: the one that would be the first to have a view, by how long after a block is
+heard it proves that one, and how long it takes. None is asked twice within `--every`: so where blocks come sooner than
+that, those that are about as quick take turns and share the load (two of them with `--every 500` give some three views a
+second in all). One that would come later than the first one's next turn stands by: one question in 24 goes to it if it has
+the blocks within a second (nobody else gives a view meanwhile: so the longer it takes the fewer of them), and one that is
+further behind is looked at every 15 seconds. There is no switch that keeps one for bad days only. How it is with one is
+looked at, not guessed: at the start, after a failure, and where it has not the blocks when it should, it is asked which of
+the last ones it proves (up to nine calls of the smallest kind, the proof of an account that nobody has, beside the views,
+which do not wait for that). One that proves none of those heard in the last ten seconds is asked for nothing else until it
+does, even if there is no other: the log says so. One that proves only its newest block (reth does, where its proof window is
+left at 0) is asked between the moment it has a block and the moment it has the next, and what the door asks for that is not
+held comes with the next view. When a block has waited five seconds for a view, all are asked in turn, the quickest first.
+
+Behind one address may be several machines, and one of them late or ill. What one of them has not is asked for again where
+the others had the rest; after a failure the next question goes over a new connection, to another of the name's addresses if
+there is one; and one that has the blocks only every other time is asked for them later.
+
+**What a JSON-RPC does not give.** An answer is taken contract by contract. One that is refused, or of which something is
+said that is not so, is asked for twice more, if there is time; then the view is made without it. (So it is with one of
+which alone it says three times in a row that it has no such block or its state no more, "missing trie node": a damaged
+database.) The same JSON-RPC is asked for it again after five seconds, each time twice as long, to two minutes, and the log
+names it; another, if there is one, is asked for it at once.
+
+What is new does not cost the list two views in a row of one JSON-RPC. After a view that failed for anything but its block
+the next one of that JSON-RPC is asked for with nothing new in it: no contract that the door wants, no slot that a price's
+move brought into a window. (So it is after any that failed, if it asked for nothing but what is new.) A slot that a
+JSON-RPC does not give is a matter of that contract and that JSON-RPC alone: it is asked for no new slot of that contract
+for five seconds, each time twice as long, to two minutes, and the log says so. The other contracts' new slots come all
+the same; and another JSON-RPC is asked for these, if one gives all of the list that is held, even if it has the blocks
+later (once in five seconds at the most, and more seldom the later it has them). Where there were many new slots, a
+quarter of them is tried first. What the door wants, and what fails with nothing said of whose fault it was, is let go
+after three failures in a row: it is fetched each time it is asked for. And what a view that failed had found to be
+needed, the next asks for at once.
+
+But a view comes whole from one JSON-RPC. So while one of the list is held that some JSON-RPC does not give, the views are
+another's that does, even if it has the blocks later (up to five seconds). The views go on without that contract when a
+block has waited five seconds for one, or, where nobody else gives views, when three in a row failed for it. It is held
+again when the other is back, which is looked at every 15 seconds. What only the door asked for is not held where one
+JSON-RPC refuses it, but fetched from another each time it is asked for.
+
+## The other switches
+
+| switch | |
+|---|---|
+| `--far URL` (several) | the JSON-RPCs asked for proofs. They must answer `eth_getProof` for a block named by its hash. None named: the chain's own public one, alone, which on Robinhood and Base bears the fewest calls of all that were tried (Base's 25 a second, Robinhood's at times under 10; with that one alone 81 views came in 150 s, 0.9 s old, the whole list after 50 s): name others. One that is another chain's ends the program, and so does the same one named twice |
+| `--every MS` (500) | the shortest time between two views asked of one of them. The forecast asks up to 64 calls a second of each beside them (a busy list wants some 40 in all); one that said "less often" is asked nothing for it for 15 seconds, then half as many, and all of them again after some minutes (`--no-ahead`: none). 0 with a node of one's own and no public one beside it: the forecast may then ask 1,600 a second of each |
+| `--idle MS` (0) | wait this long for the next proof while no transaction heard may have reached what is held: far fewer questions for a quiet list. Only where transactions are heard and run: not with `--chain-id` or `--no-ahead` |
+| `--ethereum URL` | an Ethereum JSON-RPC: asked at the start and every five minutes whether the signing key is still the chain's. If not, nothing more is taken; no answer at the start ends the program (exit 2), later it changes nothing and is asked for again in a minute. Its word is taken: name one that proves what it says (`evm-shard run`, holding the contract named below) -- or add `--attested` |
+| `--attested` | with `--ethereum`: that JSON-RPC, any at all, is asked for a PROOF, which is held to a block that two thirds of Ethereum's sync committee signed. What is trusted is then one root: `--trust 0xROOT`, `--trust-file FILE` (kept fresh by the program, and taken before `--trust` unless it is older than two weeks), or what four of five public servers call final (`docs/attest.md`; `--beacon URL` for other beacon nodes) |
+| `--ring PATH`, `--status FILE` | every change on a ring, and how the node stands as a line of JSON: below |
+| `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
+| `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
+| `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest`, `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
+| `--feed URL`, `--want N` (8), `--lag MS` (500), `--ring-mb N` (16), `--seconds N` | another relay of the sequencer's feed; how many peers of a gossip to keep (1 to 32); how long after a block is heard a JSON-RPC is taken to have it before it was looked at; the ring's size; the time to run |
+
+A switch that is none of these ends the program, and so does `--attested` without `--ethereum`: what somebody counts on is
+not passed over in silence.
+
+## The ring and the status
+
+The ring's records are those of `run` (`docs/interface.md`), read by the same rules, with these differences:
+
+* **What is held changes here.** A slot is on the ring from the first block that says it (one newly held is said with
+  its value, changed or not); what the door answered before that is true of its own block and is not followed. A slot
+  let go is said with a record of its own, GONE (39): `number u64 | address [20] | key [32]`; a contract let go with
+  HELD, of 0 slots. A reader forgets both, and asks the door if it wants them again.
+* START says block 0: nothing was held before it, and names the contracts of the list that the first view has. The listing
+  of every pool (POOL, bit 8) comes once, with the first block that finds the words of all of them held, some views later;
+  a pool whose contract one JSON-RPC refused three times is not waited for (it is told when it comes).
+* No CODE records; the door has neither `shard_pool` nor `shard_attested`.
+
+The status (`--status FILE`, `shard_status`) beside what its names say: `old_s` is how old the newest proved block is by its
+own time, in seconds (the one number that tells whether `latest` is the present: `behind`, the blocks heard and not proved
+yet, stays small where nothing is heard any more, and `heard_ms_ago` where only the proofs are missing); `age_ms` and
+`apart_ms` are of the last 600 views, the other counts of all; `feed.gaps` counts what never came between the first and the
+newest that were heard (the feed's messages, a gossip's blocks): their transactions are not known here, what they changed
+is, by the next proof. `feed.untimely` counts blocks signed by the right key and of another time, `feed.off_s` how far the
+last one was off (after a break: those that were missed; many of them, and nothing else heard: this machine's clock is
+wrong, or the relay is behind); `feed.odd` blocks whose message is signed and not written as the sequencer writes one (the
+block is taken, its transactions are not); `feed.turned` numbers signed twice. With `--chain-id`, `feed.not_theirs` counts
+how often two of the JSON-RPCs named different blocks at one height, `feed.not_read` how often one named none. `signer` is
+what `--ethereum` last said of the key and how long ago; `far` each JSON-RPC (`names`: with `--chain-id`, the newest block
+it named; `late`: how often it did not have a block yet, `too_old`: how often no more its state, `slower` and `failed`: how
+often it said "less often" to the views, or nothing of use, `ahead_most`: how many calls a second the forecast may ask of it
+now: fewer than 64 where it was told "less often"), `aside` what was asked of them for the door and the forecast.
+
+## What is proved, and what is taken on trust
+
+**Proved**: every account, slot and code answered at `latest`, against the state root of a block whose hash the
+sequencer signed. The tests change one byte of a node, of a header, of a value, and nothing passes.
+
+**Taken on trust**: that the sequencer ran the block honestly, and says one thing to everybody. Ethereum settles that
+later: an assertion with the block's hash is posted about hourly on Arbitrum One and every 30-42 minutes on Robinhood,
+and stands undisputed after 6.4 days. (On Arbitrum One anybody may post and dispute one; on Robinhood two named
+validators.) Two blocks signed for one number are both well signed: the later is followed, the earlier's transactions
+are no more, and the status counts it (`feed.turned`).
+
+**Whose signature counts** is written in the code, and Ethereum's state says the same. Arbitrum and Robinhood: the key
+is a batch poster of the chain's `SequencerInbox` (slot `keccak(key, 3)` holds 1). OP Stack: the key is a word of the
+chain's `SystemConfig` (slot `0x65a7ed54..81c08`). All seven were read on Ethereum on 2026-12-22 and agreed.
+`--ethereum` keeps asking, and with `--attested` nobody's word is taken for it.
+
+| chain | signed by | said by, on Ethereum |
+|---|---|---|
+| Arbitrum One | `0xc1b634853cb333d3ad8663715b08f41a3aec47cc` | `0x1c479675ad559dc151f6ec7ed3fbf8cee79582b6` |
+| Robinhood | `0xdaa526086787d9debe1d7f3ffdb1fe50cf8687f4` | `0xbd0d173eeb87d57a09521c24388a12789f33ba96` |
+| Base | `0xaf6e19be0f9ce7f8afd49a1824851023a8249e8a` | `0x73a79fab69143498ed3712e519a88a918e1f4072` |
+| OP Mainnet | `0xaaaa45d9549eda09e70937013520214382ffc4a2` | `0x229047fed2591dbec1ef1118d64f7af3db9eb290` |
+
+`pending` is a forecast. It is right or wrong as the status says (`ahead`), and nothing proved rests on it.
+
+## Measured
+
+2026-12-24, 08:19 UTC, by the build that stands here: both chains at once for five minutes on one small cloud machine (two
+virtual processors), with three keyless public JSON-RPCs each and `--every 500`. The day before an earlier build ran while the
+machine's host withheld 80% of its processors' time (its credit was used up): that shows what a machine too small does. Watched
+were the pools of `data/pools-arbitrum.txt` (4 contracts of v3 and the PoolManager, some 1,220 slots) and of
+`data/pools-robinhood.txt` (3 and the PoolManager, some 930). Age: from the moment a block was heard to the moment all that is
+held of it was proved.
+
+| | proved views | age: median, 90%, 99% | rounds a view | a view | forecast after | changes foretold |
+|---|---|---|---|---|---|---|
+| Arbitrum One | 474 | 228, 398, 1,364 ms | 1.33 | 72 KB | 1.0 ms (90%: 4.8) | 67 of 139 |
+| Robinhood | 693 | 176, 345, 602 ms | 1.27 | 124 KB | 1.1 ms (90%: 10.3) | 151 of 234 |
+| with a fifth of the processors: Arbitrum One | 433 | 250, 567, 1,215 ms | 1.16 | 39 KB | 1.9 ms (90%: 76) | 33 of 53 |
+| the same: Robinhood | 355 | 326, 641, 1,122 ms | 1.41 | 119 KB | 60 ms (90%: 251) | 76 of 179 |
+
+* **Foretold** is meant strictly: of the held contracts that changed between two views, those of which every changed
+  slot had been said beforehand with its exact value. How many depends on who is trading: in the runs of these three days
+  it was 24 to 88% on Arbitrum One and 34 to 74% on Robinhood. The others were missed (transactions of senders, and
+  through contracts, that were not met before) or, the more so the more blocks lie between two views, said and came
+  otherwise. Of 86 of these that were looked at a third had the price right and a counter of fees not; in the rest the
+  price was off by 0.2 basis points in the median and by 1.4 at the most, where it had moved by 0.6 in the median. The
+  forecast is also the first to go without where a JSON-RPC limits its callers: of two programs behind one address each
+  foretold 30 to 60%, and once none of 16.
+* The age is mostly the JSON-RPC's: how soon it has the block and answers for it. How many views there are is, too: five
+  minutes gave 243 to 528 on Arbitrum One and 355 to 857 on Robinhood, by how many of the three were well.
+* What the forecast's runs lacked, and what the door asked for, came to another 30 and 74 KB a view; all together 161 and
+  457 KB a second.
+* Memory in these five minutes 51 and 75 MB at the most, 4% and 8% of one processor. In 25 minutes (`--every 2000`) it rose
+  to 83 and 112 MB at the most, beside the 13 of the program's own file, and was 81 and 106 at the end: what transactions
+  needed before is remembered. The same by an earlier build for half an hour: 109 and 138 MB at the most, 3% and 6% of one
+  processor.
+* A start: the first view after 1.6 s, the whole list after 2.8 s on Robinhood and 4.2 on Arbitrum One (at other times up to
+  2.1 and 8).
+* **Held against the chain** (08:21 and 08:33 UTC): every slot held at one block, 959 on Robinhood and 1,266 on Arbitrum, read
+  from a public JSON-RPC at the same block, its hash the same (Robinhood's own there): all equal, and so were every account's
+  balance, nonce and code. Eight quotes by Uniswap's QuoterV2 on each: equal, in 1 to 2 ms once what they read is held.
+  `eth_estimateGas` of five calls on each: 1.000 to 1.004 times what those say. Followed by `--chain-id`, seven calls' gas
+  on Ethereum and on Hoodi (Amsterdam's rules) came out as Geth says it, but for one that Geth puts 1.4% above the need.
+* **Base**, by its gossip, with nothing beside it but the chain's own free JSON-RPC (25 calls a second): in five minutes 348
+  views, 500 ms old in the median (90%: 793, 99%: 1,202), the first after 7.2 s, 71 MB. By an earlier build for 25 minutes:
+  1,666 views, one every 0.9 s, the last 600 of them 389 ms old in the median (90%: 562, 99%: 786), 861 slots, 93 MB at
+  the most. In another run all 874 slots held at one block were the chain's. Of 7,469 blocks 303 were not heard, all but
+  a few in the first three minutes, while sessions were being won: in these the longest time without a view was 11 s, in
+  the other run 27 s; in the last, of five minutes, none of 1,475 blocks was missing. The forecast is worth little there:
+  21 of 410 changes came true, in the last run 8 of 147. That JSON-RPC answers no `eth_getLogs`, which tells whose
+  transactions move a pool, and refuses more than 25 calls at once, which these often need (`--no-ahead` spares it the
+  forecast's calls, one in six).
+
+## Sending
+
+`eth_sendRawTransaction` gives the signed bytes to the sequencer, which is the only way in: these chains have no public
+mempool, so there is nobody to broadcast to. The answer says that it was taken; **that it is in a block is told by the
+signed feed** (`shard_tx`), because a sequencer may answer before it has run it. Nonces are counted by whoever signs: the
+state knows only what is in a block.
+
+Order inside a block goes by tip on Arbitrum One (since 2026-09-23) and Robinhood (since 2026-12-17), and the tip is
+paid even when the transaction fails.
+
+**Tried on 2026-12-22 as far as is possible without money**: both sequencers were given a transaction signed by a random
+key that owns nothing. Both read it, recovered its sender and refused it for want of funds. No transaction that could
+enter a block has been sent: that needs its owner's word.
+
+## Known limits
+
+* **One program a machine on Robinhood**, or two: its feed takes two connections from one address and answers a third
+  429 (seen 2026-12-23). Whoever needs more runs one node and lets the others read its ring or its door.
+* **Free JSON-RPCs tire.** They answer 429 ("less often") after some minutes of a view or two a second. They count the
+  calls of a machine, not what each is for, so what matters least yields first (and after it, if it is quiet and that did not
+  help, the next):
+  1. the forecast: nothing for 15 seconds, twice as long each time it is said again, to two minutes; then half as many
+     calls;
+  2. what the door fetches: nothing for 1 to 4 seconds, and at the least until the view that was refused had its turn again.
+     The question waits, and is put again in smaller parts;
+  3. from the second refusal in a row, or when a block has waited five seconds, what the views carry because the door asked for
+     it: half of those contracts are let go, or all (one that is held costs a call with every view, one that is fetched two when
+     it is asked for). Where another JSON-RPC gives the views, that happens once, and not at all if it gives them about as soon;
+  4. the views, last: half as often after the first refusal (once in eight seconds at the least), nothing for 15 seconds after
+     the second in a row. (One that had answered the first questions of that very view is not left alone: it is asked half as
+     often once more.) Where another JSON-RPC gives the views they leave this one alone at once, for 15 seconds, and up to two
+     minutes if it says so again. Where none does, and this one goes on refusing for ten seconds, or the list is more than it
+     ever gave (another brought it, and is gone), the list itself is made smaller: half of it, or a quarter where a block has
+     waited five seconds. The rest comes back in portions, from five seconds after the next view on.
+
+  New contracts that were too much for one view come fewer at a time, and nobody yields for that. What it comes to, with one
+  JSON-RPC and a program that asks the door for contracts not held (2026-12-24, Robinhood; the second line is of two runs):
+
+  | it bears | asked at the door, of what is not held | views | longest without one | answered | half of them within, the last after |
+  |---|---|---|---|---|---|
+  | 25 calls a second | every 30 s a call that reads twelve contracts, then twenty balances | 287 in 200 s | 3.0 s | 126 of 126 | 0.05 s, 2.5 s |
+  | 8 calls a second | the same | 165 and 131 in 200 s | 8.0 s | 229 of 252 | 1.0 s, 8.1 s |
+  | 100 a second, then 30, each refusal held back for 3 s | a balance every second, 69 contracts being held | 151 in the 180 s after | 10.6 s | 172 of 180 | 0.05 s, 8.2 s |
+
+  A view costs one call, and one more for each contract held: of one that takes 25 at once a list has 23 at the most.
+* **PublicNode says "less often" late**: it holds the question for three seconds and answers 429 only then (seen
+  2026-12-23; its limit is published nowhere, and it was reached at 15 to 30 calls a second at times, at others not at
+  100). So a JSON-RPC that always answered and once says nothing at all is taken to mean that: it is asked again after a
+  second or a few (six times what it usually takes), and what matters less yields.
+* For a service: a paid JSON-RPC (PublicNode's refusal itself offers a personal token), or a node of one's own beside
+  them. **Its key stays here**: logs, errors and the status show a URL only up to its host.
+* **Robinhood's terms** (https://docs.robinhood.com/chain/terms-of-service/, read 2026-12-23) give its services for
+  testing and development (2.4), say that its RPC is not meant for production (2.1), and forbid making the services
+  available to others (5.2). The public feed is not named in them. Read them, and ask Robinhood, before a service rests
+  on them.
+* **What runs outside the EVM is not run here**: Stylus programs, ArbOS's precompiles, Base's own contracts. A call that
+  needs one is refused, not guessed.
+* **The forecast leaves some transactions out**: those that give accounts code (EIP-7702's kind, 4), those that make a
+  contract, those that name nothing held and went through a contract not met before. The next proof shows what they did.
+  In the first minutes after a start it knows few of the contracts around the pools, and is right less often.
+* **Whole contracts** are not taken this way: about 2 KB a slot on the wire. Fine for a pool's window, wrong for all of
+  the PoolManager.
+* **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
+  answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
+  fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
+  114 s; and in the first minutes the last session may be lost again (27 and 81 s without a block were seen). After ten
+  minutes four or five were open, and none was lost. `--want` says how many sessions are sought.
+* A gap in the feed is not filled from its archive yet; the next view simply starts from the blocks heard after it.

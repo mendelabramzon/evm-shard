@@ -1,0 +1,6 @@
+# symbol	address	decimals	peg -- the tokens of data/pools-arbitrum.txt (a pool's own code or id proves which two it trades)
+ETH	0x0000000000000000000000000000000000000000	18	ETH
+WETH	0x82af49447d8a07e3bd95bd0d56f35241523fbab1	18	ETH
+USDC	0xaf88d065e77c8cc2239327c5edb3a432268e5831	6	USD
+USDT	0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9	6	USD
+WBTC	0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f	8	BTC

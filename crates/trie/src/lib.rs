@@ -10,17 +10,20 @@
 //!   over a contract's whole storage, a piece at a time, each piece checked alone.
 //! * [`trie`]: a whole trie held in memory (a watched contract's storage), changed slot by slot; its root is
 //!   rehashed only along what changed, and is compared with the root the chain commits to.
+//! * [`part`]: chosen keys of a trie, held without the rest of it, and brought from root to root by proofs.
 //!
 //! Keys of one trie have one length (the state's are 32 bytes: Keccak-256 of an address or of a slot), so no key is
 //! the beginning of another and a branch never holds a value of its own.
 
 pub mod nibbles;
 pub mod node;
+pub mod part;
 pub mod proof;
 pub mod range;
 pub mod trie;
 
 pub use node::{root_of, subtree, Leaf, Link};
+pub use part::Part;
 pub use trie::Trie;
 
 /// The root of a trie that holds nothing: Keccak-256 of the empty string's RLP (0x80).

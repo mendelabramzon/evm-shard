@@ -1,0 +1,7 @@
+# Arbitrum One: `evm-shard part --chain arbitrum --list data/pools-arbitrum.txt --tokens data/tokens-arbitrum.txt --manager 0x360e68faccca8ca495c1b759fd9eee466db9fb32`
+0xc6962004f452be9203591991d15f6b388e09e8d0=v3-WETH-USDC-500
+0x2f5e87c9312fa29aed5c179e456625d79015299c=v3-WBTC-WETH-500
+0x0e4831319a50228b9e450861297ab92dee15b44f=v3-WBTC-USDC-500
+0x5969efdde3cf5c0d9a88ae51e47d721096a97203=v3-WBTC-USDT-500
+v4:0x864abca0a6202dba5b8868772308da953ff125b0f95015adbf89aaf579e903a8=v4-ETH-USDC-500-10
+v4:0xab05003a63d2f34ac7eec4670bca3319f0e3d2f62af5c2b9cbd69d03fd804fd2=v4-USDC-USDT-8-1

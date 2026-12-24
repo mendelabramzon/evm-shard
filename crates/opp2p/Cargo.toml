@@ -1,0 +1,18 @@
+[package]
+name = "shard-opp2p"
+description = "a listen-only peer of an OP Stack chain's network: every block as the sequencer gossips and signs it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shard-base.workspace = true
+secp256k1.workspace = true
+sha2 = "0.10"
+hmac = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+snap = "1"
+aes = "0.8"
+ctr = "0.9"
+aes-gcm = "0.10"

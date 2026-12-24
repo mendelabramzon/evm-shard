@@ -2,6 +2,7 @@
 //! `--args FILE` stands for the words of FILE (`#` to the end of a line is a comment): a service's flags live in a
 //! file, so that changing them needs no change to its unit.
 
+#[derive(Clone)]
 pub struct Args {
     pub cmd: String,
     /// Each flag: its name, its value (empty for a switch), and whether a value was given (an empty one too).
@@ -34,7 +35,7 @@ impl Args {
         let (cmd, mut flags) = (words.next().unwrap_or_default(), Vec::new());
         while let Some(w) = words.next() {
             if !w.starts_with("--") {
-                crate::die(&format!("'{w}': a flag begins with --"));
+                crate::die(&format!("'{}': a flag begins with --", crate::web::shown(&w)));
             }
             let (value, given) = match words.peek() {
                 Some(v) if !v.starts_with("--") => (words.next().unwrap(), true),
@@ -63,6 +64,20 @@ impl Args {
         self.flags.iter().any(|(n, _, given)| n == name && *given)
     }
 
+    /// Every flag one that the command knows: those that take a value given with one, the switches without. (One that is passed
+    /// over in silence is one somebody counts on.)
+    pub fn known(&self, valued: &[&str], switches: &[&str]) -> Result<(), String> {
+        for (name, value, given) in &self.flags {
+            match (valued.contains(&name.as_str()), switches.contains(&name.as_str())) {
+                (_, true) if *given => return Err(format!("{name} takes no value: give it, or leave it out")),
+                (true, _) if value.is_empty() => return Err(format!("{name}: a value is asked for")),
+                (false, false) => return Err(format!("{}: not a flag of {}'s", crate::web::shown(name), self.cmd)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.flags.iter().any(|(n, ..)| n == name)
     }
@@ -70,9 +85,16 @@ impl Args {
     pub fn num(&self, name: &str, default: u64) -> u64 {
         match self.get(name) {
             None => default,
-            Some(v) => v.replace('_', "").parse().unwrap_or_else(|_| crate::die(&format!("{name} {v}: not a number"))),
+            Some(v) => v.replace('_', "").parse().unwrap_or_else(|_| crate::die(&format!("{name} {}: not a number", crate::web::shown(v)))),
         }
     }
+}
+
+/// The flags that a file of this program reads, tests aside.
+#[cfg(test)]
+pub fn read_in(source: &'static str) -> std::collections::BTreeSet<&'static str> {
+    let own = source.split("\nmod tests {").next().unwrap();
+    ["a.get(\"", "a.num(\"", "a.has(\"", "a.all(\""].iter().flat_map(|c| own.split(c).skip(1)).map(|x| x.split('"').next().unwrap()).collect()
 }
 
 #[cfg(test)]

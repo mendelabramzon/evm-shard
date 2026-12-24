@@ -2,7 +2,7 @@
 //!
 //! `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber` (the head: its number, hash, parent, state root, time),
 //! `eth_getStorageAt`, `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount`, and of its own `shard_status` (how
-//! the node stands), `shard_held` (the contracts held), `shard_pools` (every Uniswap pool of the watch list as the
+//! the node stands), `shard_attested` (which blocks the validators signed, `--attest`), `shard_held` (the contracts held), `shard_pools` (every Uniswap pool of the watch list as the
 //! head leaves it) and `shard_pool` (one pool, with the ticks in use around its price and what moving the price
 //! takes, read from its tick tables). The state is the head's: a block tag may be left out, be
 //! `latest`, or be the head's own number; any other is refused (-32003) -- nothing older is kept.
@@ -11,8 +11,14 @@
 //! the rest of the state holds, and says so. While a block is being applied, or before the first one is, there is no
 //! head and every question of state is refused (-32002): what is answered is always all of one block.
 //!
-//! One request a body (no batches); a connection is kept for more. Meant for this machine and its private network:
-//! there is no key and no limit.
+//! One request a body, or a batch of them (100 at the most); a connection is kept for more. Meant for this machine and
+//! its private network: there is no key, and whoever asks may keep it busy. What one body can take is bounded: half a
+//! minute for all its requests together, some 32 MB of answers. A web page gets nothing: a browser would send its question
+//! from this machine, and to a name of the page's own that leads here as well. (Who sends an `Origin` is answered only if
+//! it sends JSON, which a browser asks leave for, and to an address.)
+//!
+//! Who answers is whoever is asked ([`Answers`]): the node that holds whole contracts (above), or one that holds
+//! slots ([`crate::node`]).
 
 use crate::hex::{hex, unhex};
 use crate::run::Held;
@@ -22,14 +28,16 @@ use shard_state::bal::word;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// A request's parts: its id as it was written, its method, its parameters (a string's text, anything else as written).
+/// A request's parts: its id as it was written, its method, its parameters (a string's text, anything else as written),
+/// and these as they were written, one after the other.
 #[derive(Debug, PartialEq, Eq)]
-struct Request {
-    id: String,
-    method: String,
-    params: Vec<String>,
+pub(crate) struct Request {
+    pub(crate) id: String,
+    pub(crate) method: String,
+    pub(crate) params: Vec<String>,
+    pub(crate) written: String,
 }
 
 /// The JSON value at the head of `s` (after spaces): the value as written, and what follows it.
@@ -83,7 +91,7 @@ pub(crate) fn member<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 fn request(body: &str) -> Option<Request> {
     let method = member(body, "method")?.trim_matches('"').to_string();
     let id = member(body, "id").unwrap_or("null").to_string();
-    let mut params = Vec::new();
+    let (mut params, mut written) = (Vec::new(), Vec::new());
     if let Some(list) = member(body, "params") {
         let mut rest = list.strip_prefix('[')?;
         while let Some((v, after)) = value(rest) {
@@ -91,14 +99,15 @@ fn request(body: &str) -> Option<Request> {
                 break;
             }
             params.push(v.trim_matches('"').to_string());
+            written.push(v);
             rest = after.trim_start().strip_prefix(',').unwrap_or(after);
         }
     }
-    Some(Request { id, method, params })
+    Some(Request { id, method, params, written: written.join(",") })
 }
 
 /// A string as JSON writes one.
-fn text(s: &str) -> String {
+pub(crate) fn text(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -114,16 +123,16 @@ fn text(s: &str) -> String {
 }
 
 /// A quantity as nodes write one: hex without leading zeros.
-fn quantity(n: u64) -> String {
+pub(crate) fn quantity(n: u64) -> String {
     format!("\"0x{n:x}\"")
 }
 
-fn data(b: &[u8]) -> String {
+pub(crate) fn data(b: &[u8]) -> String {
     format!("\"0x{}\"", hex(b))
 }
 
 /// A quantity or a word a caller wrote (`0x..`), as 32 bytes.
-fn word_of(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn word_of(s: &str) -> Option<[u8; 32]> {
     let h = s.strip_prefix("0x")?;
     if h.is_empty() || h.len() > 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -141,7 +150,7 @@ fn num(x: f64) -> String {
 }
 
 /// A pool as the door says it: what it is, its tokens, its words, and its price in whole tokens (token1 a token0).
-fn pool_json(d: &Def, c: &Contract, tokens: &Tokens) -> String {
+pub(crate) fn pool_json(d: &Def, c: &Contract, spacing: Option<i32>, tokens: &Tokens) -> String {
     let s = d.state(c);
     let token = |t: Option<[u8; 20]>| match t {
         None => "null".to_string(),
@@ -163,7 +172,7 @@ fn pool_json(d: &Def, c: &Contract, tokens: &Tokens) -> String {
         d.v4,
         data(&d.holder),
         d.fee,
-        d.spacing(c).map_or("null".to_string(), |x| x.to_string()),
+        spacing.map_or("null".to_string(), |x| x.to_string()),
         token(d.token0),
         token(d.token1),
         d.proved,
@@ -181,6 +190,32 @@ fn pool_json(d: &Def, c: &Contract, tokens: &Tokens) -> String {
 const DEPTHS: [f64; 4] = [1.0, 5.0, 25.0, 100.0];
 
 type Answer = Result<String, (i32, String)>;
+
+/// Why a question is not answered: a code, words, and what a caller may read of it (a revert's bytes, as JSON).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) code: i32,
+    pub(crate) why: String,
+    pub(crate) data: Option<String>,
+}
+
+impl From<(i32, String)> for Refusal {
+    fn from((code, why): (i32, String)) -> Refusal {
+        Refusal { code, why, data: None }
+    }
+}
+
+/// Whoever answers at a door.
+pub(crate) trait Answers: Send + Sync + 'static {
+    /// The result as JSON, or why there is none. Nothing is waited for past `until`.
+    fn answer(&self, r: &Request, until: Instant) -> Result<String, Refusal>;
+}
+
+impl Answers for RwLock<Held> {
+    fn answer(&self, r: &Request, _: Instant) -> Result<String, Refusal> {
+        answer(r, self).map_err(Refusal::from)
+    }
+}
 
 fn refuse<T>(code: i32, why: &str) -> Result<T, (i32, String)> {
     Err((code, why.to_string()))
@@ -239,6 +274,7 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
             Ok(quantity(contract(0)?.c.account.nonce))
         }
         "shard_status" => Ok(if g.status.is_empty() { "null".to_string() } else { g.status.clone() }),
+        "shard_attested" => Ok(g.attested.as_ref().map_or("null".to_string(), |a| a())),
         "shard_held" => {
             head()?;
             let all: Vec<String> = g.contracts.iter().map(|w| format!("{{\"address\":{},\"name\":{},\"slots\":{},\"storageRoot\":{}}}", data(&w.c.address), text(&w.name), w.c.storage.len(), data(&w.c.account.storage_root))).collect();
@@ -246,7 +282,7 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
         }
         "shard_pools" => {
             let h = head()?;
-            let all: Vec<String> = g.pools.defs.iter().filter_map(|d| g.by_address.get(&d.holder).map(|i| pool_json(d, &g.contracts[*i].c, &g.tokens))).collect();
+            let all: Vec<String> = g.pools.defs.iter().filter_map(|d| g.by_address.get(&d.holder).map(|i| &g.contracts[*i].c).map(|c| pool_json(d, c, d.spacing(c), &g.tokens))).collect();
             Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{},\"pools\":[{}]}}", h.number, data(&h.hash), h.time, all.join(",")))
         }
         "shard_pool" => {
@@ -271,20 +307,54 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
                 })
                 .collect();
             let listed: Vec<String> = ticks.iter().filter(|(t, _)| t.abs_diff(s.tick) <= width as u32).map(|(t, net)| format!("[{t},\"{net}\"]")).collect();
-            let one = pool_json(d, c, &g.tokens);
+            let one = pool_json(d, c, d.spacing(c), &g.tokens);
             Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{},\"pool\":{one},\"width\":{width},\"ticks\":[{}],\"depth\":[{}]}}", h.number, data(&h.hash), h.time, listed.join(","), depth.join(",")))
         }
         m => refuse(-32601, &format!("{m}: not a method of this node")),
     }
 }
 
-fn reply(body: &str, held: &RwLock<Held>) -> String {
-    match request(body) {
-        None => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a request\"}}".to_string(),
-        Some(r) => match answer(&r, held) {
-            Ok(result) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}", r.id),
-            Err((code, why)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{code},\"message\":{}}}}}", r.id, text(&why)),
-        },
+/// Requests answered in one batch.
+const MAX_BATCH: usize = 100;
+/// What all the requests of a body may take together, waiting and running; the bytes of a batch's answers, after which
+/// the rest of it is refused (as many as there may be connections, each with so many, fit beside what a node holds).
+const LONGEST: Duration = Duration::from_secs(30);
+const MAX_ANSWERS: usize = 16 << 20;
+
+pub(crate) fn reply<A: Answers + ?Sized>(body: &str, who: &A) -> String {
+    reply_until(body, who, Instant::now() + LONGEST, MAX_ANSWERS)
+}
+
+fn reply_until<A: Answers + ?Sized>(body: &str, who: &A, until: Instant, most: usize) -> String {
+    let mut out = String::new();
+    if body.trim_start().starts_with('[') {
+        let all = elements(body);
+        if (1..=MAX_BATCH).contains(&all.len()) {
+            for (i, b) in all.into_iter().enumerate() {
+                out.push(if i == 0 { '[' } else { ',' });
+                let refused = match (out.len() > most, i > 0 && Instant::now() >= until) {
+                    (true, _) => Some("the answers before this one fill the batch: ask for it in another"),
+                    (_, true) => Some("the requests before this one took all the batch's time: ask for it in another"),
+                    _ => None,
+                };
+                reply_one(b, who, until, refused, &mut out);
+            }
+            out.push(']');
+            return out;
+        }
+    }
+    reply_one(body, who, until, None, &mut out);
+    out
+}
+
+fn reply_one<A: Answers + ?Sized>(body: &str, who: &A, until: Instant, refused: Option<&str>, out: &mut String) {
+    let Some(r) = request(body) else {
+        return out.push_str("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a request\"}}");
+    };
+    out.push_str(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{},", r.id));
+    match refused.map_or_else(|| who.answer(&r, until), |why| Err((-32010, why.to_string()).into())) {
+        Ok(result) => ["\"result\":", &result, "}"].iter().for_each(|s| out.push_str(s)),
+        Err(e) => out.push_str(&format!("\"error\":{{\"code\":{},\"message\":{}{}}}}}", e.code, text(&e.why), e.data.map_or(String::new(), |d| format!(",\"data\":{d}")))),
     }
 }
 
@@ -292,11 +362,44 @@ fn reply(body: &str, held: &RwLock<Held>) -> String {
 const MAX_REQUEST: usize = 1 << 20;
 #[cfg(test)]
 const MAX_ANSWER: usize = 256 << 20;
+/// How long a connection may say nothing between two requests, and how long one may take to come, or its answer to go.
+const IDLE: Duration = Duration::from_secs(60);
+const COMING: Duration = Duration::from_secs(30);
+const GOING: Duration = Duration::from_secs(60);
 
-/// One HTTP message off `s` (its body `max` bytes at the most): its body, and whether its sender asked for the
-/// connection to end after it. `None`: the connection is over, or what came is no message with a length.
-fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>, max: usize) -> Option<(String, bool)> {
+/// An HTTP message: its body, whether its sender asked for the connection to end after it, whether it comes from a web
+/// page that could not have asked for leave to send it.
+struct Message {
+    body: String,
+    close: bool,
+    page: bool,
+}
+
+/// Whether a `Host` names an address, or this machine; and no name that anybody could have made.
+fn by_number(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    name == "localhost" || name.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// One HTTP message off `s` (its body `max` bytes at the most). `None`: the connection is over, or what came is no
+/// message with a length, or it did not come in time.
+fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>, max: usize) -> Option<Message> {
     let mut chunk = [0u8; 8192];
+    let mut begun = (!buf.is_empty()).then(Instant::now);
+    let mut more = |buf: &mut Vec<u8>| -> Option<()> {
+        let left = begun.map_or(IDLE, |t| COMING.saturating_sub(t.elapsed()));
+        if left.is_zero() {
+            return None;
+        }
+        s.set_read_timeout(Some(left)).ok()?;
+        let n = s.read(&mut chunk).ok().filter(|n| *n > 0)?;
+        begun.get_or_insert_with(Instant::now);
+        buf.extend_from_slice(&chunk[..n]);
+        Some(())
+    };
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;
@@ -304,10 +407,7 @@ fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>, max: usize) -> Option<(String, 
         if buf.len() > 64 << 10 {
             return None;
         }
-        match s.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
+        more(buf)?;
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
     let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok())?;
@@ -315,39 +415,48 @@ fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>, max: usize) -> Option<(String, 
         return None;
     }
     while buf.len() < head_end + len {
-        match s.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
+        more(buf)?;
     }
     let body = String::from_utf8_lossy(&buf[head_end..head_end + len]).into_owned();
     buf.drain(..head_end + len);
-    Some((body, head.lines().any(|l| l.starts_with("connection:") && l.contains("close"))))
+    let says = |name: &str, what: &str| head.lines().any(|l| l.starts_with(name) && l.contains(what));
+    // (a page may send plain text anywhere without being asked, whatever parameters it gives it; JSON only after a question
+    // this door does not answer -- or where it came from: and whose page it is may have given its own name this address)
+    let field = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim();
+    let json = field("content-type:").split(';').next().is_some_and(|v| v.trim() == "application/json");
+    let page = says("origin:", "") && !(json && by_number(field("host:")));
+    Some(Message { body, close: says("connection:", "close"), page })
 }
 
-/// Connections answered at once: one more is closed at its first word.
+/// Connections answered at once: one more is told so, and closed.
 const MAX_CONNECTIONS: usize = 32;
 
 /// Answers at `addr` (`127.0.0.1:8547`) on threads of its own, for as long as the process lives.
-pub fn serve(addr: &str, held: Arc<RwLock<Held>>) {
-    let listener = TcpListener::bind(addr).unwrap_or_else(|e| crate::die(&format!("--rpc {addr}: {e}")));
+pub(crate) fn serve<A: Answers + ?Sized>(addr: &str, who: Arc<A>) {
+    let listener = TcpListener::bind(addr).unwrap_or_else(|e| crate::die(&format!("--rpc {}: {e}", crate::web::shown(addr))));
     println!("the door: http://{addr}");
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::spawn(move || {
-        for s in listener.incoming().flatten() {
+        for mut s in listener.incoming().flatten() {
             if open.load(std::sync::atomic::Ordering::Relaxed) >= MAX_CONNECTIONS {
-                continue; // dropped: closed
+                // (some bytes on a new connection: they are not waited for)
+                let _ = s.set_nonblocking(true).and_then(|_| s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"));
+                continue;
             }
-            let (held, open_) = (held.clone(), open.clone());
+            let (who, open_) = (who.clone(), open.clone());
             open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let spawned = std::thread::Builder::new().spawn(move || {
                 let (mut s, mut buf) = (s, Vec::new());
-                let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
                 let _ = s.set_nodelay(true);
-                while let Some((body, close)) = body_of(&mut s, &mut buf, MAX_REQUEST) {
-                    let out = reply(&body, &held);
-                    if s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}", out.len()).as_bytes()).is_err() || close {
+                while let Some(m) = body_of(&mut s, &mut buf, MAX_REQUEST) {
+                    let (status, out) = if m.page { ("415 Unsupported Media Type", String::new()) } else { ("200 OK", reply(&m.body, &*who)) };
+                    let mut first = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", out.len()).into_bytes();
+                    // (a short one goes in one piece; a long one is not copied for it)
+                    let (with, after) = out.as_bytes().split_at(if out.len() <= 64 << 10 { out.len() } else { 0 });
+                    first.extend_from_slice(with);
+                    let Ok(to) = s.try_clone() else { break };
+                    let mut to = crate::web::Timed::new(to, Instant::now() + GOING);
+                    if to.write_all(&first).and_then(|_| to.write_all(after)).is_err() || m.close || m.page {
                         break;
                     }
                 }
@@ -385,31 +494,37 @@ pub enum Failure {
 /// what went wrong. The answer is taken only whole: status 200, one JSON object, version 2.0, this call's id, a result
 /// or an error (a code and a message), not both. `params`: each as JSON; `max`: the answer's bytes at the most.
 pub fn call_typed(addr: &str, method: &str, params: &[String], max: usize) -> Result<String, Failure> {
+    call_within(addr, method, params, max, Duration::from_secs(60))
+}
+
+/// [`call_typed`], all of it within `wait`.
+pub fn call_within(addr: &str, method: &str, params: &[String], max: usize, wait: Duration) -> Result<String, Failure> {
     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
-    let a = crate::web::post(addr, &body, Duration::from_secs(60), max).map_err(Failure::Other)?;
+    let a = crate::web::post(addr, &body, wait, max).map_err(Failure::Other)?;
     let text = a.body.trim();
-    let short = || text.chars().take(200).collect::<String>();
+    let short = || crate::web::words(addr, text, 200);
     if a.status != 200 {
-        return Err(Failure::Other(format!("{addr}: HTTP {}: {}", a.status, short())));
+        return Err(Failure::Other(format!("{}: HTTP {}: {}", crate::web::shown(addr), a.status, short())));
     }
     if !crate::lp::json_whole(text) || !crate::keep::one_object(text) {
-        return Err(Failure::Other(format!("{addr}: not one whole JSON answer: {}", short())));
+        return Err(Failure::Other(format!("{}: not one whole JSON answer: {}", crate::web::shown(addr), short())));
     }
     let (version, id) = (member(text, "jsonrpc").map(|v| v.trim_matches('"')), member(text, "id").map(|v| v.trim_matches('"')));
     if version != Some("2.0") || id != Some("1") {
-        return Err(Failure::Other(format!("{addr}: not an answer to this call: {}", short())));
+        return Err(Failure::Other(format!("{}: not an answer to this call: {}", crate::web::shown(addr), short())));
     }
     match (member(text, "result"), member(text, "error")) {
         (Some(r), None) => Ok(r.to_string()),
         (None, Some(e)) if member(e, "code").is_some_and(|c| c.trim().parse::<i64>().is_ok()) && member(e, "message").is_some_and(|m| m.starts_with('"')) => Err(Failure::Rpc(e.to_string())),
-        _ => Err(Failure::Other(format!("{addr}: neither a result nor an error, or both: {}", short()))),
+        _ => Err(Failure::Other(format!("{}: neither a result nor an error, or both: {}", crate::web::shown(addr), short()))),
     }
 }
 
-/// `call_typed`, its failures as words, its answer up to 256 MiB.
+/// `call_typed`, its failures as words (without the path of `addr`, should the server name it), its answer up to 256 MiB.
 pub fn call(addr: &str, method: &str, params: &[String]) -> Result<String, String> {
     call_typed(addr, method, params, 256 << 20).map_err(|f| match f {
-        Failure::Rpc(e) | Failure::Other(e) => e,
+        Failure::Rpc(e) => crate::web::words(addr, &e, usize::MAX),
+        Failure::Other(e) => e,
     })
 }
 
@@ -421,7 +536,7 @@ pub fn ask(a: &crate::args::Args) {
     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{}]}}", params.join(","));
     match crate::web::post(addr, &body, Duration::from_secs(60), 256 << 20) {
         Ok(a) if a.status == 200 => println!("{}", a.body),
-        Ok(a) => crate::die(&format!("{addr}: HTTP {}: {}", a.status, a.body)),
+        Ok(a) => crate::die(&format!("{}: HTTP {}: {}", crate::web::shown(addr), a.status, crate::web::words(addr, &a.body, a.body.len()))),
         Err(e) => crate::die(&e),
     }
 }
@@ -449,14 +564,14 @@ mod tests {
         let tokens = Tokens::read_text("USDC 0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0 6 USD\nWETH 0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0 18 ETH\n").unwrap();
         let code = p.c.code.clone();
         let pools = uni::Pools::of_list("0x7777777777777777777777777777777777777777=v3-USDC-WETH-500\n", [0x44; 20], &tokens, &|a| (*a == [0x77; 20]).then(|| code.clone()));
-        RwLock::new(Held { chain: 1, head: Some(head), by_address: [([0x88; 20], 0), ([0x77; 20], 1)].into_iter().collect(), contracts: vec![w, p], status: "{\"head\":1}".to_string(), pools, tokens })
+        RwLock::new(Held { chain: 1, head: Some(head), by_address: [([0x88; 20], 0), ([0x77; 20], 1)].into_iter().collect(), contracts: vec![w, p], status: "{\"head\":1}".to_string(), pools, tokens, attested: Some(Box::new(|| "{\"attested\":7}".into())) })
     }
 
     #[test]
     fn a_request_is_read_and_answered_for_what_is_held_and_refused_for_what_is_not() {
         let r = request(r#"{"jsonrpc":"2.0","id":7,"method":"eth_getStorageAt","params":["0x8888888888888888888888888888888888888888", "0x0", "latest"]}"#).unwrap();
-        assert_eq!(r, Request { id: "7".into(), method: "eth_getStorageAt".into(), params: vec!["0x8888888888888888888888888888888888888888".into(), "0x0".into(), "latest".into()] });
-        assert_eq!(request(r#"{"method":"eth_blockNumber","id":"a b","params":[]}"#).unwrap(), Request { id: "\"a b\"".into(), method: "eth_blockNumber".into(), params: vec![] });
+        assert_eq!(r, Request { id: "7".into(), method: "eth_getStorageAt".into(), params: vec!["0x8888888888888888888888888888888888888888".into(), "0x0".into(), "latest".into()], written: r#""0x8888888888888888888888888888888888888888","0x0","latest""#.into() });
+        assert_eq!(request(r#"{"method":"eth_blockNumber","id":"a b","params":[]}"#).unwrap(), Request { id: "\"a b\"".into(), method: "eth_blockNumber".into(), params: vec![], written: String::new() });
         assert_eq!(request(r#"{"id":null,"params":[{"x":[1,"]"]},false],"method":"m"}"#).unwrap().params, [r#"{"x":[1,"]"]}"#, "false"]);
         assert!(request("[]").is_none() && request("{\"id\":1}").is_none());
 
@@ -486,7 +601,19 @@ mod tests {
         assert!(ask("eth_getBalance", &["0x9999999999999999999999999999999999999999"]).contains("-32001"));
         assert!(ask("eth_call", &[]).contains("-32601") && ask("eth_getStorageAt", &["nonsense", "0x0"]).contains("-32602"));
         assert!(ask("shard_status", &[]).ends_with("\"result\":{\"head\":1}}") && ask("shard_held", &[]).contains("\"slots\":1"));
+        assert!(ask("shard_attested", &[]).ends_with("\"result\":{\"attested\":7}}"));
         assert!(reply("garbage", &h).contains("-32700"));
+        // a batch: each answered in its place; an empty one is no request
+        let q = |i: u32, m: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"{m}\",\"params\":[]}}");
+        assert_eq!(reply(&format!("[{}, {}]", q(1, "eth_chainId"), q(2, "eth_no")), &h), r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"eth_no: not a method of this node"}}]"#);
+        assert!(reply("[]", &h).contains("-32700") && reply("[1]", &h).starts_with("[{") && reply(&format!("[{}]", vec![q(1, "eth_chainId"); 101].join(",")), &h).contains("-32700"));
+        // what a batch may take: past its size or its time the rest is refused, each in its place; the first is answered
+        let four = format!("[{}]", [1, 2, 3, 4].map(|i| q(i, "eth_chainId")).join(","));
+        let later = Instant::now() + Duration::from_secs(5);
+        let codes = |a: String| elements(&a).iter().map(|x| member(x, "error").and_then(|e| member(e, "code")).unwrap_or("0").to_string()).collect::<Vec<_>>();
+        assert_eq!(codes(reply_until(&four, &h, later, 50)), ["0", "0", "-32010", "-32010"]);
+        assert_eq!(codes(reply_until(&four, &h, Instant::now(), 1 << 20)), ["0", "-32010", "-32010", "-32010"]);
+        assert_eq!(codes(reply_until(&four, &h, later, 1 << 20)), ["0"; 4]);
         // the pools: raw price 1.0 is 10^12 WETH-wei a USDC-unit: 10^-12 whole WETH a USDC
         let pools = ask("shard_pools", &[]);
         assert!(pools.contains("\"name\":\"v3-USDC-WETH-500\"") && pools.contains("\"symbol\":\"USDC\"") && pools.contains("\"liquidity\":\"1000000000000\"") && pools.contains("\"spacing\":10"), "{pools}");
@@ -505,13 +632,33 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let post = |s: &mut TcpStream, body: &str, close: bool| {
             s.write_all(format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n{}\r\n{body}", body.len(), if close { "Connection: close\r\n" } else { "" }).as_bytes()).unwrap();
-            body_of(s, &mut Vec::new(), MAX_ANSWER).map(|(b, _)| b)
+            body_of(s, &mut Vec::new(), MAX_ANSWER).map(|m| m.body)
         };
         let q = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
         assert_eq!(post(&mut s, q, false).as_deref(), Some(r#"{"jsonrpc":"2.0","id":1,"result":"0x1968a33"}"#));
         assert_eq!(post(&mut s, q, true).as_deref(), Some(r#"{"jsonrpc":"2.0","id":1,"result":"0x1968a33"}"#));
         let mut rest = Vec::new();
         assert_eq!(s.read_to_end(&mut rest).ok(), Some(0), "ended as asked");
+        // a web page's plain text is not answered; what a page may send only with leave, and everybody else, is
+        for (heads, is) in [
+            ("Origin: https://a.example\r\nContent-Type: text/plain", false),
+            ("Origin: https://a.example\r\nContent-Type: text/plain; x=application/json", false),
+            ("Origin: https://a.example", false),
+            ("Origin: https://a.example\r\nContent-Type: application/json; charset=utf-8\r\nHost: 127.0.0.1:8547", true),
+            ("Host: LOCALHOST\r\nOrigin: https://a.example\r\nContent-Type: application/json", true),
+            ("Origin: https://a.example\r\nContent-Type: application/json\r\nHost: [::1]:8547", true),
+            // (a page of a name that leads here is of the door's own origin to its browser)
+            ("Origin: http://a.example:8547\r\nContent-Type: application/json\r\nHost: a.example:8547", false),
+            ("Origin: http://a.example\r\nContent-Type: application/json", false),
+            ("Content-Type: text/plain", true),
+            ("Host: evm-shard:8547", true),
+        ] {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.write_all(format!("POST / HTTP/1.1\r\n{heads}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{q}", q.len()).as_bytes()).unwrap();
+            let mut said = String::new();
+            s.read_to_string(&mut said).unwrap();
+            assert!(said.starts_with(if is { "HTTP/1.1 200 OK" } else { "HTTP/1.1 415" }) && said.contains("0x1968a33") == is, "{said}");
+        }
         // while a block is applied there is no head: state is not answered
         h.write().unwrap().head = None;
         assert!(ask("eth_getStorageAt", &[pool, "0x0"]).contains("-32002") && ask("eth_blockNumber", &[]).contains("-32002"));

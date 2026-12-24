@@ -1,0 +1,6 @@
+# symbol	address	decimals	peg -- the tokens of data/pools-robinhood.txt (a pool's own code or id proves which two it trades)
+ETH	0x0000000000000000000000000000000000000000	18	ETH
+WETH	0x0bd7d308f8e1639fab988df18a8011f41eacad73	18	ETH
+USDG	0x5fc5360d0400a0fd4f2af552add042d716f1d168	6	USD
+NVDA	0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec	18	NVDA
+SPY	0x117cc2133c37b721f49de2a7a74833232b3b4c0c	18	SPY

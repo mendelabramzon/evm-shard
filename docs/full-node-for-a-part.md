@@ -7,7 +7,7 @@ evm-shard stands (2026-12-16); and the ideas not yet tried. The measurements are
 
 | A full node ... | ... needs for it | A node of a part needs | evm-shard today |
 |---|---|---|---|
-| knows the head, and that it is the chain's | a consensus client beside it; it runs every block | the consensus layer's gossip, and the signatures on it: the proposer's at once, the sync committee's (512 validators, one BLS check) a slot later, finality after | the roots come from the gossip (`--heads`); the signatures are not checked |
+| knows the head, and that it is the chain's | a consensus client beside it; it runs every block | the consensus layer's gossip, and the signatures on it: the proposer's at once, the sync committee's (512 validators) some 8 to 9 s into the slot, finality after | the roots come from the gossip (`--heads`); the signatures are checked beside it with `--attest` (`docs/attest.md`), and not waited for |
 | holds the state | ~1 TB of disk, 16-32 GB of memory | the watched contracts, whole or by slot | whole contracts: 235 bytes a slot in memory, nothing on disk |
 | follows the state | runs every transaction | the block's access list (after Glamsterdam), or a walk down the trie nodes that changed (before) | both, each block set against the state root |
 | answers reads (`eth_getStorageAt`, `getCode`, `getBalance`) | a database lookup | a lookup in memory | in process; no RPC door yet |

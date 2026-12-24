@@ -832,7 +832,7 @@ fn day_of(t: u64) -> String {
 }
 
 /// A JSON string's text (its escapes undone, a surrogate pair made one character).
-fn text_of(v: &str) -> String {
+pub(crate) fn text_of(v: &str) -> String {
     let s = v.trim();
     let s = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(s);
     let (mut o, mut it) = (String::with_capacity(s.len()), s.chars().peekable());

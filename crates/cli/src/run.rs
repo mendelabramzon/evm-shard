@@ -50,6 +50,15 @@ extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, Relaxed);
 }
 
+/// SIGTERM and SIGINT ask the process to stop ([`STOP`]).
+pub fn stop_on_signals() {
+    // SAFETY: the handler only stores to an atomic
+    unsafe {
+        libc::signal(libc::SIGTERM, on_stop as *const () as usize);
+        libc::signal(libc::SIGINT, on_stop as *const () as usize);
+    }
+}
+
 /// What is held, as whoever reads it sees it: all of one block, or (`head` none) not yet whole.
 pub struct Held {
     pub chain: u64,
@@ -61,6 +70,8 @@ pub struct Held {
     /// The Uniswap pools of the watch list, and their tokens.
     pub pools: crate::uni::Pools,
     pub tokens: crate::uni::Tokens,
+    /// What Ethereum's validators signed of late, as JSON (`--attest`).
+    pub attested: Option<crate::attest::Say>,
 }
 
 /// What a block changed of one held contract: its account after (if that changed) and its slots that changed, each
@@ -398,11 +409,7 @@ fn next_blocks(heads: &mut Option<Heads>, quiet: &mut bool, crew: &Crew<Peer>, h
 }
 
 pub fn run(a: &Args) {
-    // SAFETY: the handler only stores to an atomic
-    unsafe {
-        libc::signal(libc::SIGTERM, on_stop as *const () as usize);
-        libc::signal(libc::SIGINT, on_stop as *const () as usize);
-    }
+    stop_on_signals();
     let mut pool = Pool::new(a);
     pool.unbounded();
     pool.stop_on(&STOP);
@@ -689,9 +696,11 @@ pub fn run(a: &Args) {
             crate::die("the ring took no record: what it says would not be whole");
         }
     };
+    // who of its validators signed the newest blocks: followed beside, on the same ring, and waited for by nothing here
+    let attested = a.has("--attest").then(|| crate::attest::follow(a, chain, a.get("--heads").unwrap_or_else(|| crate::die("--attest: with --heads RING: the votes are read there"))));
     // every contract the file's, brought by the ring to one block: the door answers for that block from now
     let start_head = loaded_block.filter(|_| have.len() == watched.len());
-    let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new(), pools, tokens }));
+    let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new(), pools, tokens, attested }));
     if let Some(addr) = a.get("--rpc") {
         crate::rpc::serve(addr, held.clone());
     }
@@ -1760,7 +1769,7 @@ mod tests {
     fn held(n: u8) -> Held {
         let contracts: Vec<Watched> = (0..n).map(|i| Watched::new([0x10 + i; 20], &format!("c{i}"))).collect();
         let by_address = contracts.iter().enumerate().map(|(i, w)| (w.c.address, i)).collect();
-        Held { chain: 1, head: None, contracts, by_address, status: String::new(), pools: Default::default(), tokens: Default::default() }
+        Held { chain: 1, head: None, contracts, by_address, status: String::new(), pools: Default::default(), tokens: Default::default(), attested: None }
     }
 
     fn w(n: u8) -> [u8; 32] {

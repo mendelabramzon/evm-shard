@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 /// The highest tick there is (and its negative the lowest): 1.0001^887272 is about 2^128.
 pub const MAX_TICK: i32 = 887_272;
 
+#[derive(Clone)]
 pub struct Token {
     pub symbol: String,
     pub address: [u8; 20],
@@ -33,7 +34,7 @@ pub struct Token {
     pub peg: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Tokens {
     pub list: Vec<Token>,
     by_symbol: HashMap<String, Vec<usize>>,
@@ -120,7 +121,7 @@ pub struct State {
     pub protocol_fee: u32,
 }
 
-fn int_word(n: i64) -> [u8; 32] {
+pub(crate) fn int_word(n: i64) -> [u8; 32] {
     let mut w = if n < 0 { [0xff; 32] } else { [0; 32] };
     w[24..].copy_from_slice(&n.to_be_bytes());
     w
@@ -279,6 +280,55 @@ impl Def {
             }
         }
         out
+    }
+}
+
+/// Where a v3 pool keeps its oracle's observations (a fixed array: observation i at slot 8 + i).
+const V3_OBSERVATIONS: u8 = 8;
+/// Of them the newest, and those the next swaps will write: held, so many in all.
+const V3_AHEAD: u64 = 5;
+
+impl Def {
+    /// The slots a holder of slots keeps of the pool: its own words, and `width` ticks either side of the price -- the
+    /// bitmap's words there and every word of the ticks they mark (v3: with the protocol's fees and the oracle's place,
+    /// which a swap writes). `get` says what is held. The price moves, ticks come and go: asked again after every block.
+    pub fn window(&self, get: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>, width: i32) -> Vec<[u8; 32]> {
+        let mut need: Vec<[u8; 32]> = self.words.to_vec();
+        if !self.v4 {
+            need.push(word(&[3]));
+        }
+        if let (Some(w), Some(s)) = (get(&self.words[0]), self.spacing.get().copied().filter(|_| get(&self.words[0]).is_some_and(|w| w != [0; 32]))) {
+            if !self.v4 {
+                // (index, how many there are: 16 bits each above the tick)
+                let (index, many) = (u16::from_be_bytes([w[7], w[8]]) as u64, u16::from_be_bytes([w[5], w[6]]).max(1) as u64);
+                // (a pool writes one a second at the most, where blocks come faster than that)
+                need.extend((index..index + V3_AHEAD).map(|i| word(&(i % many + V3_OBSERVATIONS as u64).to_be_bytes())));
+            }
+            let tick = i24(&w[9..12]);
+            let (lo, hi) = ((tick - width).max(-MAX_TICK).div_euclid(s), (tick + width).min(MAX_TICK).div_euclid(s));
+            for position in (lo >> 8)..=(hi >> 8) {
+                let at = map_slot(&int_word(position as i64), &self.bitmap);
+                need.push(at);
+                for bit in get(&at).map(|m| set_bits(&m)).unwrap_or_default() {
+                    let c = position * 256 + bit as i32;
+                    if (lo..=hi).contains(&c) {
+                        let t = map_slot(&int_word((c * s) as i64), &self.ticks);
+                        need.extend((0..if self.v4 { 3 } else { 4 }).map(|i| after(&t, i)));
+                    }
+                }
+            }
+        }
+        need
+    }
+
+    /// Its tick spacing said by whoever knows it (a v3 pool of a fee outside the first deployment's table).
+    pub fn set_spacing(&self, s: i32) {
+        let _ = self.spacing.set(s);
+    }
+
+    /// The spacing if it is known: it is not looked for (that takes the whole of the pool's ticks).
+    pub fn known_spacing(&self) -> Option<i32> {
+        self.spacing.get().copied()
     }
 }
 
