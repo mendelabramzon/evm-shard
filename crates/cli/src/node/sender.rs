@@ -810,7 +810,7 @@ mod tests {
             for number in (1_001..=1_050).filter(|n| !missing.contains(n)) {
                 let ms = (number - 1_000) * apart;
                 let late = 700 + if number == 1_030 { 400 } else { 0 };
-                heads.say(Said { number, hash: n(number), parent: None, state_root: None, time: began + ms / 1000, l1_block: 0, heard: began * second + (ms + late) * 1_000_000, txs: vec![] });
+                heads.say(Said { number, hash: n(number), parent: None, state_root: None, header: None, time: began + ms / 1000, l1_block: 0, heard: began * second + (ms + late) * 1_000_000, txs: vec![] });
             }
             node(vec![], heads, vec![])
         };

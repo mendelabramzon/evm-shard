@@ -17,7 +17,7 @@
 use crate::agreed;
 use crate::ahead::{self, Book, In, Known, Next, Runner, Went};
 use crate::args::Args;
-use crate::far::{Far, Has, Miss};
+use crate::far::{Far, Has, Head, Miss};
 use crate::few::Few;
 use crate::heads::{Heads, Said};
 use crate::gossip;
@@ -25,8 +25,9 @@ use crate::hex::{hex, short, unhex};
 use crate::ladder::{Climb, Ethereum, Ladder};
 use crate::lp::text_of;
 use crate::nitro;
-use crate::part::{bring, Address, Cost, Left, Moved, Of, StateOf, View, Wanted, Word, Written};
+use crate::part::{bring_known, Address, Cost, Knows, Left, Moved, Of, Piece, StateOf, View, Wanted, Word, Written};
 use crate::rpc::{self, data, quantity, text, word_of, Answers, Refusal, Request};
+use crate::touched::Touched;
 use crate::turns::{For, Manners, Side, Turns, CONTRACTS, LATER, LOOK, PURSE, RIPE, SMALL};
 use crate::uni::{Def, Pools, Tokens};
 use shard_base::header::Header;
@@ -47,6 +48,8 @@ use std::time::{Duration, Instant};
 
 use crate::run::STOP;
 
+mod light;
+mod logs;
 mod sender;
 
 /// What the door and the follower share.
@@ -108,6 +111,8 @@ pub struct Node {
     gossip: Option<Arc<gossip::Net>>,
     /// What Ethereum says of the chain's blocks, where that is looked at.
     ladder: Option<Arc<Ladder>>,
+    /// What the blocks did to the pools, by their logs, where that is looked at.
+    touched: Option<Arc<Touched>>,
 }
 
 /// What a call returned; anything else it came to is a refusal.
@@ -732,12 +737,18 @@ impl Node {
                         }
                     }
                     Some(Errand::Missed(a, from, to)) => {
-                        // whose transaction it was: by the contract's logs (a hint, not a proof: it says what to run, and only
-                        // transactions of these blocks are taken from it, a few)
-                        let p = format!("{{\"address\":\"0x{}\",\"fromBlock\":\"0x{from:x}\",\"toBlock\":\"0x{to:x}\"}}", hex(&a));
-                        let Ok(logs) = node.asked(For::Logs, A_REQUEST + 1, until, |far, wait| far.one("eth_getLogs", p.clone(), wait)) else { continue };
-                        let hashes: BTreeSet<Word> = Val::parse(logs.as_bytes()).into_iter().flat_map(|(v, _)| v.items()).filter_map(|l| word_of(std::str::from_utf8(l.get("transactionHash")?.str()?).ok()?)).collect();
-                        let to = hashes.iter().filter_map(|h| node.heads.tx_in(h, from, to)).filter_map(|t| ahead::to_of(&t)).take(LEADS.0);
+                        // whose transaction it was: by the blocks' receipts, where these are here; else by the contract's logs (a hint,
+                        // not a proof: it says what to run, and only transactions of these blocks are taken from it, a few)
+                        let txs: Vec<Vec<u8>> = match node.touched.as_ref().and_then(|t| t.logged(&a, from, to, &node.heads)) {
+                            Some(places) => places.into_iter().filter_map(|(n, i)| node.heads.of(n)?.txs.get(i).cloned()).collect(),
+                            None => {
+                                let p = format!("{{\"address\":\"0x{}\",\"fromBlock\":\"0x{from:x}\",\"toBlock\":\"0x{to:x}\"}}", hex(&a));
+                                let Ok(logs) = node.asked(For::Logs, A_REQUEST + 1, until, |far, wait| far.one("eth_getLogs", p.clone(), wait)) else { continue };
+                                let hashes: BTreeSet<Word> = Val::parse(logs.as_bytes()).into_iter().flat_map(|(v, _)| v.items()).filter_map(|l| word_of(std::str::from_utf8(l.get("transactionHash")?.str()?).ok()?)).collect();
+                                hashes.iter().filter_map(|h| node.heads.tx_in(h, from, to)).collect()
+                            }
+                        };
+                        let to = txs.iter().filter_map(|t| ahead::to_of(t)).take(LEADS.0);
                         fetched.lock().unwrap().leads.extend(to);
                     }
                     None => {}
@@ -1291,6 +1302,10 @@ impl Node {
             "eth_getTransactionCount" if param(1) == Some("pending") => self.out.sends(),
             _ => {}
         }
+        // (what is not known here goes on to where all goes that is no state)
+        if let Some(logs) = (r.method == "eth_getLogs").then(|| self.logs(r)).flatten() {
+            return Ok(logs);
+        }
         match r.method.as_str() {
             "eth_chainId" => Ok(quantity(self.chain)),
             "net_version" => Ok(format!("\"{}\"", self.chain)),
@@ -1319,8 +1334,14 @@ impl Node {
             }
             "eth_getCode" | "eth_getBalance" | "eth_getTransactionCount" => {
                 let (a, next) = (address(0)?, self.ahead_of(param(1)));
-                let v = next.as_ref().map_or_else(|| self.view(param(1)), |n| Ok(n.on.clone()))?;
-                self.state(&v, a, None, until)?;
+                let mut v = next.as_ref().map_or_else(|| self.view(param(1)), |n| Ok(n.on.clone()))?;
+                if v.since.contains_key(&a) && r.method != "eth_getCode" {
+                    // (nobody was asked for it in this view: what it stores is as it was, but anybody can have sent it money)
+                    v = Arc::new(v.bare());
+                    self.fetch(&v, &Keys { accounts: [a].into(), ..Keys::default() }, until)?;
+                } else {
+                    self.state(&v, a, None, until)?;
+                }
                 let acct = v.account(&a).ok_or(Refusal::from((-32010, "not held".to_string())))?;
                 // `pending`: as the transactions that were run here leave it, and with those heard of it that were not; and its
                 // number with those that went from here and are in no block yet
@@ -1361,7 +1382,8 @@ impl Node {
             "shard_status" => Ok(Some(self.status.read().unwrap().clone()).filter(|s| !s.is_empty()).unwrap_or("null".into())),
             "shard_held" => {
                 let v = self.view(None)?;
-                let all: Vec<String> = v.pieces.values().map(|p| format!("{{\"address\":{},\"slots\":{},\"storageRoot\":{},\"places\":{}}}", data(&p.address), p.len(), data(&p.account.storage_root), p.storage.places())).collect();
+                let proved = |p: &Piece| if self.touched.is_some() { format!(",\"proved\":{}", v.proved_of(&p.address, &p.slots().map(|x| x.0).collect::<Vec<_>>())) } else { String::new() };
+                let all: Vec<String> = v.pieces.values().map(|p| format!("{{\"address\":{},\"slots\":{},\"storageRoot\":{},\"places\":{}{}}}", data(&p.address), p.len(), data(&p.account.storage_root), p.storage.places(), proved(p))).collect();
                 Ok(format!("[{}]", all.join(",")))
             }
             "shard_slots" => {
@@ -1372,15 +1394,26 @@ impl Node {
             "shard_pools" => {
                 let next = self.ahead_of(param(0));
                 let v = next.as_ref().map_or_else(|| self.view(param(0)), |n| Ok(n.on.clone()))?;
+                // (`pending`: what the last swaps after the view left, by the logs of their blocks)
+                let logs = self.touched.as_ref().filter(|_| param(0) == Some("pending") && next.is_none()).and_then(|t| t.swaps(&v.hash(), &self.heads.hash_of(self.heads.newest()?.0)?));
                 let (mut all, mut not) = (Vec::new(), Vec::new());
-                for (d, tokens) in self.pools().iter().flat_map(|x| x.0.defs.iter().map(move |d| (d, &x.1))) {
-                    match self.pool(&v, next.as_deref(), d) {
-                        Some(c) => all.push(rpc::pool_json(d, &c, d.known_spacing(), tokens)),
-                        None => not.push(text(&d.name)),
+                for (i, (d, tokens)) in self.pools().iter().flat_map(|x| x.0.defs.iter().map(move |d| (d, &x.1))).enumerate() {
+                    let Some(mut c) = self.pool(&v, next.as_deref(), d) else {
+                        not.push(text(&d.name));
+                        continue;
+                    };
+                    let swap = logs.iter().flat_map(|l| &l.1).find(|x| x.0 == i);
+                    swap.iter().for_each(|x| x.2.put(d, &mut c));
+                    let mut pool = rpc::pool_json(d, &c, d.known_spacing(), tokens);
+                    if self.touched.is_some() {
+                        let by = swap.map_or(String::new(), |x| format!(",\"swapped\":{}", x.1));
+                        pool.insert_str(pool.len() - 1, &format!(",\"proved\":{}{by}", v.proved_of(&d.holder, &d.words)));
                     }
+                    all.push(pool);
                 }
                 let ahead = next.map_or(String::new(), |n| format!(",\"ahead\":{{\"block\":{},\"time\":{},\"heard\":{},\"made\":{},\"exact\":{},\"guessed\":{},\"unknown\":{}}}", n.block, n.time, n.heard, n.made, n.exact, n.guessed, n.unknown));
-                Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{}{ahead},\"pools\":[{}],\"not_held\":[{}]}}", v.number(), data(&v.hash()), v.head.block.time, all.join(","), not.join(",")))
+                let logs = logs.map_or(String::new(), |l| format!(",\"logs\":{{\"block\":{}}}", l.0));
+                Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{}{ahead}{logs},\"pools\":[{}],\"not_held\":[{}]}}", v.number(), data(&v.hash()), v.head.block.time, all.join(","), not.join(",")))
             }
             m => match &self.pass {
                 // what is not state cannot be proved here: passed on as it is, where that was asked for (and what comes back is
@@ -1486,6 +1519,8 @@ pub struct Follower {
     less: Wanted,
     /// Which contracts lack slots of their pools' windows, in which view (its round).
     short: (u64, BTreeSet<Address>),
+    /// Where it is known what the blocks do to what is held: the views that nobody is asked for.
+    light: Option<light::Light>,
 }
 
 impl Follower {
@@ -1536,7 +1571,11 @@ impl Follower {
         for d in self.node.pools().iter().flat_map(|x| &x.0.defs).filter(|d| v.pieces.contains_key(&d.holder) && of(&d.holder)) {
             let get = |k: &Word| v.pieces.get(&d.holder).and_then(|p| p.slot(k));
             let had = |k: &Word| get(k).is_some() || out.get(&d.holder).is_some_and(|s| s.contains(k));
-            let new: Vec<Word> = d.window(&get, self.node.window).into_iter().filter(|k| !had(k)).take(left).collect();
+            let window = d.window(&get, self.node.window);
+            if let Some(l) = self.light.as_ref().filter(|_| d.v4) {
+                l.touched.whose(d, &window);
+            }
+            let new: Vec<Word> = window.into_iter().filter(|k| !had(k)).take(left).collect();
             left -= new.len();
             if !new.is_empty() {
                 out.entry(d.holder).or_default().extend(new);
@@ -1551,8 +1590,9 @@ impl Follower {
     }
 
     /// What the next view, asked of side `i`, is without: what only the door asked for, not for long now, or beyond the room there
-    /// is for it (those asked for last stay); and what this side does not give. And how much of the door's is in it.
-    fn less(&self, i: usize, view: Option<&View>, more: &Wanted) -> (BTreeSet<Address>, usize) {
+    /// is for it (those asked for last stay); and what this side does not give, but for what nobody needs to be asked for (`still`).
+    /// And how much of the door's is in it.
+    fn less(&self, i: usize, view: Option<&View>, more: &Wanted, still: &BTreeSet<Address>) -> (BTreeSet<Address>, usize) {
         let now = Instant::now();
         let mut used = self.node.used.lock().unwrap();
         used.retain(|_, t| t.elapsed() <= self.forget);
@@ -1562,7 +1602,7 @@ impl Follower {
         let goes = |k: usize, t: &Option<Instant>, a: &Address| (t.is_none() || k >= self.turns.room()) && !more.contains_key(a) || self.turns.refused(a, now);
         let mut drop: BTreeSet<Address> = doors.iter().enumerate().filter(|(k, (t, a))| goes(*k, t, a)).map(|(_, x)| x.1).collect();
         let beside = doors.len() - drop.len();
-        drop.extend(held().filter(|a| self.turns.passes(i, a, now)));
+        drop.extend(held().filter(|a| self.turns.passes(i, a, now) && !still.contains(*a)));
         (drop, beside)
     }
 
@@ -1608,7 +1648,18 @@ impl Follower {
             self.turns.lack(self.short.1.iter().chain(wanted.keys().filter(|a| v.pieces.contains_key(*a))).copied().collect());
         }
         let above = view.as_ref().map_or(0, |v| self.node.above(v));
-        let Some(turn) = self.turns.next(Instant::now(), self.waits(above)) else {
+        // (what is wanted beside what is held has its turn before the views that need none)
+        let mut turn = None;
+        if let Some(v) = view.as_ref().filter(|_| self.light.is_some()) {
+            turn = if self.needs(v) { self.turns.next(Instant::now(), self.waits(above)) } else { self.turns.look(Instant::now()) };
+            if let Some(made) = if turn.is_none() { self.carry(v) } else { None } {
+                return made;
+            }
+        }
+        if turn.is_none() {
+            turn = self.turns.next(Instant::now(), self.waits(above));
+        }
+        let Some(turn) = turn else {
             std::thread::sleep(Duration::from_millis(5));
             return false;
         };
@@ -1629,25 +1680,31 @@ impl Follower {
         // (the newest that it may have; or the next one, where it proves none as old as that any more)
         let Some(said) = ripe(above).and_then(|b| if self.turns.fresh(i, age(&b)) { Some(b) } else { ripe(b.number) }) else { return false };
         // (one that is asked for its newest block: when it has just got it, and while blocks are heard)
-        let Some(moment) = self.turns.beat(i, || self.node.heads.rhythm(), shard_base::now_ns(), Instant::now()) else {
+        let Some(moment) = self.turns.beat(i, above + 1, || self.node.heads.rhythm(), shard_base::now_ns(), Instant::now()) else {
             std::thread::sleep(Duration::from_millis(5));
             return false;
         };
         std::thread::sleep(moment);
         let mut more = self.more(i, view.as_deref());
-        let (drop, beside) = self.less(i, view.as_deref(), &more);
+        let newest = self.turns.sides[i].newest;
+        // (what is known to be as it was nobody is asked for)
+        let plan = self.light.as_ref().zip(view.as_deref()).map(|(l, v)| l.plan(&self.node.heads, v, Some(&said).filter(|_| !newest)));
+        let still = plan.as_ref().map(|p| p.still(&more)).unwrap_or_default();
+        let (drop, beside) = self.less(i, view.as_deref(), &more, &still);
         more.retain(|a, _| !drop.contains(a));
         let held = |a: &Address| view.as_ref().is_some_and(|v| v.pieces.contains_key(a));
         let new: Vec<Address> = more.keys().filter(|a| !held(a)).copied().collect();
-        let jobs = view.as_ref().map_or(0, |v| v.pieces.keys().filter(|a| !drop.contains(*a)).count()) + new.len();
+        let jobs = view.as_ref().map_or(0, |v| v.pieces.keys().filter(|a| !drop.contains(*a) && !still.contains(*a)).count()) + new.len();
         let (t, wants) = (Instant::now(), !self.node.wanted.lock().unwrap().is_empty());
         if jobs == 0 && !self.list.is_empty() {
             // (a view of nothing would push out what is held)
-            self.turns.nothing(i, t);
+            match &mut self.light {
+                Some(l) if !still.is_empty() => l.nothing(),
+                _ => self.turns.nothing(i, t),
+            }
             return false;
         }
         // (of its newest block nothing is believed: which one that is is known only when it has answered)
-        let newest = self.turns.sides[i].newest;
         let told = view.as_ref().filter(|_| !newest).and_then(|v| self.node.beliefs.lock().unwrap().iter().rev().find(|(r, b, _)| (*r, *b) == (v.round, said.number)).map(|x| x.2.clone()));
         let thinner = view.as_ref().filter(|_| !self.less.is_empty()).map(|v| v.without(&self.less));
         let wait = self.turns.patience(turn, more.values().map(|s| s.len()).sum(), t);
@@ -1666,8 +1723,10 @@ impl Follower {
             said
         };
         let of = if newest { Of::Newest(&which) } else { Of::Block(&said) };
-        let got = bring(far, thinner.as_ref().or(view.as_deref()), of, &more, &drop, told.as_deref(), wait, &mut left);
+        let knows = plan.as_ref().map(|p| |to: Option<&Said>| p.knows(to));
+        let got = bring_known(far, thinner.as_ref().or(view.as_deref()), of, &more, &drop, told.as_deref(), wait, &mut left, knows.as_ref().map(|k| k as Knows));
         let but = std::mem::take(&mut far.but);
+        let checked = plan.as_ref().map_or(0, |p| p.check.len());
         let (out, rounds, number, took, now) = (left.out, left.rounds, left.number, t.elapsed().as_secs_f64() * 1e3, Instant::now());
         q.partly = rounds > 1;
         if let (Some(number), Some(rhythm)) = (number, self.node.heads.rhythm()) {
@@ -1676,10 +1735,12 @@ impl Follower {
         match got {
             Ok((v, ..)) if self.node.heads.dead(v.number(), &v.hash()) => self.turns.turned(&q, now),
             Ok((v, moved, cost)) => {
-                self.turns.came(&q, v.pieces.keys().copied().collect(), &out, took, now);
+                self.turns.came(&q, v.pieces.keys().filter(|a| !v.since.contains_key(*a)).copied().collect(), &out, took, now);
+                self.turns.beside(v.since.keys().copied());
                 let s = &self.turns.sides[i];
                 self.node.soon.lock().unwrap().insert(self.node.fars[i].clone(), s.lag + Duration::from_secs_f64(s.took / 1e3));
                 more.retain(|a, _| v.pieces.contains_key(a));
+                self.holds_to(view.as_ref(), &v, &moved, checked);
                 self.made(view, Arc::new(v), moved, cost, &more);
             }
             Err(m) => {
@@ -1708,6 +1769,9 @@ impl Follower {
                     *t = now;
                 }
             }
+        }
+        if let Some(l) = &self.light {
+            l.touched.forget(|s| v.slot(&self.manager, s).is_some());
         }
         let (left, less, mut uses) = (self.left, &mut self.less, self.node.uses.lock().unwrap());
         uses.retain(|_, t| now - *t < self.forget);
@@ -1755,7 +1819,14 @@ impl Follower {
             if std::mem::take(&mut self.ahead) {
                 self.node.run_ahead(&self.list, &self.tokens, self.near, self.explain.take());
             }
-            *self.node.pools.write().unwrap() = Some(Arc::new((pools, self.tokens.clone())));
+            let pools = Arc::new((pools, self.tokens.clone()));
+            if let Some(l) = &self.light {
+                let odd = l.touched.watch(pools.clone(), &|a| v.code(a));
+                if odd > 0 {
+                    println!("{odd} of the contracts that have the list's pools are not of a code that is known here to log all it writes: they are asked for with each view");
+                }
+            }
+            *self.node.pools.write().unwrap() = Some(pools);
         }
         if had.is_some_and(|n| n > has) {
             println!("{has} of the list's {} contracts are held on: nobody gives the rest at present", self.list.len());
@@ -1763,6 +1834,14 @@ impl Follower {
         if self.swept.elapsed() > self.left / 8 {
             self.sweep(&v);
         }
+        self.tell(before.as_deref(), &v, cost);
+        self.publish(before.as_deref(), &v, &moved, &less);
+        self.node.add(v);
+        self.node.heads.nudge();
+    }
+
+    /// One view more: what it cost, how old it is.
+    fn tell(&mut self, before: Option<&View>, v: &View, cost: Cost) {
         let t = &mut self.told;
         t.views += 1;
         t.rounds += cost.rounds as u64;
@@ -1780,9 +1859,6 @@ impl Follower {
                 q.pop_front();
             }
         }
-        self.publish(before.as_deref(), &v, &moved, &less);
-        self.node.add(v);
-        self.node.heads.nudge();
     }
 
     /// The view on the ring: what it changed and what is held no more, then its block, as every reader of a shard's ring
@@ -1842,7 +1918,8 @@ impl Follower {
     /// How the node stands, as a line of JSON.
     pub fn say(&self) -> String {
         let (t, h) = (&self.told, self.node.heads.told());
-        let n = t.views.max(1) as f64;
+        // (what a view cost: of those that somebody was asked for)
+        let n = t.views.saturating_sub(self.light.as_ref().map_or(0, |l| l.touched.told().carried)).max(1) as f64;
         let v = self.node.newest();
         let (heard, at) = self.node.heads.newest().unwrap_or((0, 0));
         let now = shard_base::now_ns();
@@ -1859,8 +1936,9 @@ impl Follower {
         let feeds: Vec<String> = self.node.feeds.iter().map(feed).collect();
         let gossip = self.node.gossip.as_ref().map_or(String::new(), |g| format!(",\"gossip\":{}", g.json()));
         let ladder = self.node.ladder.as_ref().map_or(String::new(), |l| format!(",\"ladder\":{}", l.short()));
+        let receipts = self.light.as_ref().map_or(String::new(), |l| format!(",\"receipts\":{}", l.touched.json()));
         format!(
-            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}]{gossip},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now},\"send\":[{}]{ladder}}}",
+            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}]{gossip},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now},\"send\":[{}]{ladder}{receipts}}}",
             self.node.chain,
             v.as_ref().map_or(0, |v| v.number()),
             v.as_ref().map_or("null".into(), |v| data(&v.hash())),
@@ -1964,7 +2042,7 @@ fn same_chain(fars: &[String], chain: u64) {
 const VALUED: [&str; 35] = [
     "--listen", "--at", "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--warm", "--ring", "--ring-mb", "--status", "--ethereum", "--events", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
 ];
-const SWITCHES: [&str; 3] = ["--attested", "--ladder", "--no-ahead"];
+const SWITCHES: [&str; 4] = ["--attested", "--ladder", "--no-ahead", "--no-receipts"];
 
 /// Whether these flags can stand together: what would check nothing where somebody counts on it is refused, not passed over.
 fn flags_ok(a: &Args) -> Result<(), String> {
@@ -1989,6 +2067,9 @@ fn flags_ok(a: &Args) -> Result<(), String> {
     }
     if let Some(f) = ["--feed", "--archive"].iter().find(|f| a.has(f) && a.get("--chain").and_then(nitro::chain_of).is_none()) {
         return Err(format!("{f}: with a chain whose sequencer has a feed (--chain arbitrum, robinhood)"));
+    }
+    if a.has("--no-receipts") && a.get("--chain").and_then(gossip::chain_of).and_then(|c| crate::receipts::net_of(c.id)).is_none() {
+        return Err("--no-receipts: with a chain whose own nodes are asked for them (--chain base)".into());
     }
     if a.has("--want") && a.get("--chain").and_then(gossip::chain_of).is_none() {
         return Err("--want: with a chain whose blocks are gossiped (--chain base, optimism, unichain, ink, world)".into());
@@ -2046,7 +2127,7 @@ fn watch_signer(mut now: impl FnMut() -> Result<(Word, String), String> + Send +
 }
 
 pub fn run(a: &Args) {
-    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--warm 2] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]] [--ladder [--events URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--listen 0.0.0.0:PORT [--at IP]] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
+    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--warm 2] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]] [--ladder [--events URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--no-receipts] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--listen 0.0.0.0:PORT [--at IP]] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
     flags_ok(a).unwrap_or_else(|e| crate::die(&format!("part: {e} (docs/part.md)")));
     crate::run::stop_on_signals();
     let (feed, op) = (a.get("--chain").and_then(nitro::chain_of), a.get("--chain").and_then(gossip::chain_of));
@@ -2120,7 +2201,7 @@ pub fn run(a: &Args) {
     if known.is_none() && agree >= fars.len() {
         crate::die(&format!("--agree {agree}: that many beside one must have a block, and there are {} JSON-RPCs in all", fars.len()));
     }
-    let (mut feeds, mut net) = (Vec::new(), None);
+    let (mut feeds, mut net, mut touched) = (Vec::new(), None, None);
     match (&feed, &op) {
         (Some(c), _) => {
             let given = a.all("--feed");
@@ -2133,6 +2214,12 @@ pub fn run(a: &Args) {
         (None, Some(c)) => {
             println!("{} (chain {}): heads from its network's gossip, signed by 0x{} (Ethereum's {} says so)", c.name, c.id, hex(&c.signer), c.config);
             net = Some(gossip::listen(c.clone(), a.num("--want", 8).clamp(1, 32) as usize, heads.clone(), opens(a).unwrap_or_else(|e| crate::die(&e)), &STOP));
+            if let Some(n) = crate::receipts::net_of(c.id).filter(|_| !a.has("--no-receipts")) {
+                println!("what its blocks touched is known by their receipts, from nodes of its execution network, and only that is asked for (--no-receipts: all of it with each view)");
+                let t = Touched::new(crate::receipts::listen(n, heads.clone(), &STOP).unwrap_or_else(|e| crate::die(&format!("a socket for the search for those nodes: {e}"))));
+                crate::touched::listen(t.clone(), heads.clone(), &STOP);
+                touched = Some(t);
+            }
         }
         (None, None) => {
             let whose = if fars.len() == 1 { crate::web::shown(&fars[0]) } else { format!("{} of the {} JSON-RPCs", agree + 1, fars.len()) };
@@ -2153,7 +2240,8 @@ pub fn run(a: &Args) {
         nitro,
         heads: heads.clone(),
         views: RwLock::default(),
-        keep: a.num("--keep", 64).max(1) as usize,
+        // (where there is a view of every block, more of them for as long a time)
+        keep: a.num("--keep", if touched.is_some() { 256 } else { 64 }).max(1) as usize,
         wanted: Mutex::default(),
         used: Mutex::default(),
         uses: Mutex::default(),
@@ -2184,6 +2272,7 @@ pub fn run(a: &Args) {
         feeds,
         gossip: net,
         ladder: ladder.clone(),
+        touched: touched.clone(),
         reached: AtomicU64::new(if ahead { 0 } else { u64::MAX }),
     });
     if feed.is_none() && op.is_none() {
@@ -2191,7 +2280,7 @@ pub fn run(a: &Args) {
     }
     let sides = fars.iter().zip(&node.manners).map(|(f, m)| (crate::web::shown(f), m.clone())).collect();
     let mut turns = Turns::new(sides, list.clone(), floor, Duration::from_millis(a.num("--lag", 500)), Instant::now());
-    turns.by_root = op.is_some();
+    (turns.by_root, turns.saves) = (op.is_some(), touched.is_some());
     let ring = a.get("--ring").map(|p| Writer::create(Path::new(p), (a.num("--ring-mb", 16) as usize) << 20).unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))));
     let explain = a.get("--explain").map(|p| std::fs::File::create(p).unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))));
     let mut f = Follower {
@@ -2217,6 +2306,7 @@ pub fn run(a: &Args) {
         left: LEFT,
         less: Wanted::new(),
         short: Default::default(),
+        light: touched.map(light::Light::new),
     };
     if let Some(addr) = a.get("--rpc") {
         rpc::serve(addr, node.clone());
@@ -2283,7 +2373,7 @@ mod tests {
     use shard_state::Account;
 
     pub(super) fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
-        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), runs: Few::new(RUNS), size: Default::default(), ladder: None })
+        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), runs: Few::new(RUNS), size: Default::default(), ladder: None, touched: None })
     }
 
     /// Each far side was seen to have the blocks as soon as they are heard; `floor`: how far apart the views are at the least.
@@ -2291,7 +2381,7 @@ mod tests {
         let sides = node.fars.iter().zip(&node.manners).map(|(f, m)| (crate::web::shown(f), m.clone())).collect();
         let mut turns = Turns::new(sides, list.clone(), floor, Duration::ZERO, Instant::now());
         (0..node.fars.len()).for_each(|i| turns.looked(i, Ok(vec![(Duration::ZERO, Has::It)]), 1.0, Instant::now()));
-        Follower { fars: node.fars.iter().map(|u| Some(Far::new(u).unwrap())).collect(), counted: vec![[0; 6]; node.fars.len()], looks: channel(), turns, node, list, forget: Duration::from_secs(600), ring: None, listed: false, list_text: String::new(), manager: [0; 20], tokens: Tokens::default(), told: Told::default(), ahead: false, explain: None, near: 0, idle: Duration::ZERO, brought: HashMap::new(), swept: Instant::now(), left: LEFT, less: Wanted::new(), short: Default::default() }
+        Follower { fars: node.fars.iter().map(|u| Some(Far::new(u).unwrap())).collect(), counted: vec![[0; 6]; node.fars.len()], looks: channel(), turns, node, list, forget: Duration::from_secs(600), ring: None, listed: false, list_text: String::new(), manager: [0; 20], tokens: Tokens::default(), told: Told::default(), ahead: false, explain: None, near: 0, idle: Duration::ZERO, brought: HashMap::new(), swept: Instant::now(), left: LEFT, less: Wanted::new(), short: Default::default(), light: None }
     }
 
     pub(super) fn follower(node: Arc<Node>, list: Vec<Address>) -> Follower {
@@ -2311,7 +2401,7 @@ mod tests {
     pub(super) fn said(chain: &Mutex<Chain>, txs: Vec<Vec<u8>>) -> Said {
         let g = chain.lock().unwrap();
         let b = g.blocks.last().unwrap();
-        Said { number: b.0, hash: b.1, parent: None, state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs }
+        Said { number: b.0, hash: b.1, parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs }
     }
 
     pub(super) fn n(i: u64) -> Word {
@@ -2348,7 +2438,8 @@ mod tests {
         assert_eq!(of("--chain base --every 500 --no-ahead --far 127.0.0.1:1 --far 127.0.0.1:2 --ethereum URL --attested --trust 0x00"), Ok(()));
         let open = |w: &str| opens(&Args::of(format!("part --chain base {w}").split_whitespace().map(str::to_string))).unwrap().map(|o| (o.bind.to_string(), o.ip.map(|ip| ip.to_string())));
         assert_eq!([open(""), open("--listen 0.0.0.0:9222"), open("--listen 0.0.0.0:9222 --at 9.9.9.9"), open("--listen 9.9.9.9:9222")], [None, Some(("0.0.0.0:9222".into(), None)), Some(("0.0.0.0:9222".into(), Some("9.9.9.9".into()))), Some(("9.9.9.9:9222".into(), Some("9.9.9.9".into())))]);
-        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--chain base --ladder", "with --chain and --ethereum"), ("--chain-id 5 --ethereum URL --ladder", "with --chain and --ethereum"), ("--chain base --ethereum URL --ladder --events URL", "told in Ethereum's events"), ("--chain robinhood --ethereum URL --events URL", "with --ladder"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --archive none", "whose sequencer has a feed"), ("--chain-id 5 --feed URL", "whose sequencer has a feed"), ("--chain robinhood --want 3", "are gossiped"), ("--chain base --at 1.2.3.4", "with --listen"), ("--chain arbitrum --listen 0.0.0.0:9222", "whose blocks are gossiped"), ("--chain base --listen 9222", "an IPv4 address of this machine and a port"), ("--chain base --listen 0.0.0.0:80", "1024 or above"), ("--chain base --listen 0.0.0.0:9222 --at here", "the IPv4 address")] {
+        assert_eq!(of("--chain base --no-receipts --no-ahead"), Ok(()));
+        for (w, why) in [("--chain arbitrum --no-receipts", "whose own nodes are asked"), ("--chain optimism --no-receipts", "whose own nodes are asked"), ("--chain-id 8453 --no-receipts", "whose own nodes are asked"), ("--no-receipts yes", "takes no value"), ("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--chain base --ladder", "with --chain and --ethereum"), ("--chain-id 5 --ethereum URL --ladder", "with --chain and --ethereum"), ("--chain base --ethereum URL --ladder --events URL", "told in Ethereum's events"), ("--chain robinhood --ethereum URL --events URL", "with --ladder"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --archive none", "whose sequencer has a feed"), ("--chain-id 5 --feed URL", "whose sequencer has a feed"), ("--chain robinhood --want 3", "are gossiped"), ("--chain base --at 1.2.3.4", "with --listen"), ("--chain arbitrum --listen 0.0.0.0:9222", "whose blocks are gossiped"), ("--chain base --listen 9222", "an IPv4 address of this machine and a port"), ("--chain base --listen 0.0.0.0:80", "1024 or above"), ("--chain base --listen 0.0.0.0:9222 --at here", "the IPv4 address")] {
             assert!(of(w).is_err_and(|e| e.contains(why)), "{w}");
         }
         assert_eq!((of("--chain arbitrum --feed URL --feed URL --archive none"), of("--chain base --want 3")), (Ok(()), Ok(())));
@@ -2809,7 +2900,7 @@ mod tests {
         // the chain turns before that block is proved: another is at its height, without the transaction, and one after it with
         // another one. What the block that is no more did is told no more
         let number = 102 + i;
-        let branch = |number: u64, tag: u8, txs: Vec<Vec<u8>>| Said { number, hash: [tag; 32], parent: None, state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs };
+        let branch = |number: u64, tag: u8, txs: Vec<Vec<u8>>| Said { number, hash: [tag; 32], parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs };
         heads.say(branch(number, 0xe1, vec![vec![0xc0]]));
         until("the other branch", &mut || at("pending").contains(&hex(&n(1000 + 7 * i))) && ask("shard_pools", "\"pending\"").contains(&format!("\"ahead\":{{\"block\":{number},")));
         heads.say(branch(number + 1, 0xe2, vec![tx(i + 3)]));
@@ -3432,7 +3523,7 @@ mod tests {
         let key = secp256k1::SecretKey::from_slice(&[0x42; 32]).unwrap();
         let block = |number: u64, to: u8| {
             let tx = crate::keep::Tx { chain: 4663, nonce: 0, tip: 0, max_fee: 1 << 40, gas: 100_000, to: [to; 20], value: 0, data: vec![] }.signed(&key).unwrap().0;
-            Said { number, hash: [(number % 251) as u8; 32], parent: None, state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![tx] }
+            Said { number, hash: [(number % 251) as u8; 32], parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![tx] }
         };
         // (nothing in it for what is held)
         heads.say(block(400, 9));
@@ -3741,7 +3832,7 @@ mod tests {
         let mut f = follower(node.clone(), vec![[1; 20]]);
         let now = |k: usize| {
             let g = chain.lock().unwrap();
-            heads.now(Said { number: g.blocks[k].0, hash: g.blocks[k].1, parent: Some(g.blocks[k - 1].1), state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![] });
+            heads.now(Said { number: g.blocks[k].0, hash: g.blocks[k].1, parent: Some(g.blocks[k - 1].1), state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![] });
         };
         now(3);
         assert_eq!(view(&mut f).number(), 103);
@@ -3839,7 +3930,7 @@ mod tests {
         let (t, turned_away) = (Instant::now(), ask("shard_tx", &format!("{hash},300")));
         assert!(turned_away.contains("-32010") && t.elapsed() < Duration::from_millis(200), "{turned_away}");
         assert!(ask("shard_tx", &hash).contains("\"block\":null") && node.waiting.swap(0, Relaxed) == WAITING, "who does not wait is told how it stands");
-        heads.say(Said { number: 55, hash: [1; 32], parent: None, state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![vec![1], ours] });
+        heads.say(Said { number: 55, hash: [1; 32], parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![vec![1], ours] });
         let told = ask("shard_tx", &hash);
         assert!(told.contains("\"block\":55,\"index\":1,\"heard_after_ms\":") && !told.contains("null"), "{told}");
         assert!(ask("eth_getBalance", &format!("\"0x{}\"", "02".repeat(20))).contains("-32002"), "nothing is held yet");

@@ -21,6 +21,8 @@ const EARLIEST: usize = 8;
 const HUNDREDTH: f64 = 1e7;
 /// Where so little of the time between two blocks is left beside a round, no moment is better than another.
 const LITTLE: f64 = 0.1;
+/// No block is waited for longer than so (ms): one that is far off is not the next one.
+const MOST: f64 = 500.0;
 /// So many ms after a block should have been heard nobody brings them, it seems.
 const SILENT: f64 = 1000.0;
 /// What is said of a block so many ms from the present says nothing of when the next one comes.
@@ -80,8 +82,8 @@ pub struct Beat {
 
 impl Beat {
     /// How long to wait with a question: not at all, if a second round after it would be in time; else until the next block is
-    /// there, and a little.
-    pub fn wait(&self, r: &Rhythm, now: u64) -> Duration {
+    /// there, and a little. And in any case until the block `first` is there: those before it are of no use.
+    pub fn wait(&self, r: &Rhythm, now: u64, first: u64) -> Duration {
         let apart = r.apart / 1e6;
         let room = apart - self.round;
         if self.round <= 0.0 || room < LITTLE * apart {
@@ -89,6 +91,10 @@ impl Beat {
         }
         // for how long the block that is found now has been there; and what may differ from one time to the next
         let (there, some) = ((r.age(r.number, now) - self.comes).rem_euclid(apart), room.min(self.round));
+        let early = self.comes + 0.25 * some - r.age(first, now);
+        if early > 0.0 {
+            return Duration::from_secs_f64(early.min(MOST) / 1e3);
+        }
         if there + self.round + 0.3 * some <= apart {
             return Duration::ZERO;
         }
@@ -147,7 +153,7 @@ mod tests {
         let there: Vec<f64> = (0..2000).map(|i| 1000.0 + i as f64 * 200.0 + later(i as f64) + 20.0 * dice.next()).collect();
         let newest = |t: f64| there.iter().rposition(|x| *x <= t).unwrap();
         while t < 390_000.0 {
-            let wait = b.wait(&heard(&here, t), (t * MS) as u64).as_secs_f64() * 1e3;
+            let wait = b.wait(&heard(&here, t), (t * MS) as u64, 0).as_secs_f64() * 1e3;
             assert!(wait < 260.0);
             t += if timed { wait } else { 0.0 };
             let block = newest(t);
@@ -186,7 +192,7 @@ mod tests {
     fn it_is_waited_only_where_that_helps() {
         let of = |apart: f64| Rhythm { number: 1000, at: 1e18, apart: apart * MS };
         let at = |ms: f64| (1e18 + ms * MS) as u64;
-        let wait = |b: &Beat, age: f64, apart: f64| b.wait(&of(apart), at(age)).as_secs_f64() * 1e3;
+        let wait = |b: &Beat, age: f64, apart: f64| b.wait(&of(apart), at(age), 0).as_secs_f64() * 1e3;
         let mut b = Beat::default();
         assert_eq!(wait(&b, 190.0, 200.0), 0.0);
         // (a block is there 30 ms after it was heard here and for 200 ms, and a round takes 100: by two of the answers)
@@ -203,6 +209,9 @@ mod tests {
         assert_eq!([31.0, 700.0, 1700.0, 1890.0].map(|age| wait(&b, age, 2000.0)), [0.0; 4]);
         assert!((1.0..100.0).contains(&wait(&b, 1990.0, 2000.0)));
         assert_eq!([0.0, 50.0, 99.0].map(|age| wait(&b, age, 105.0)), [0.0; 3], "too little is left of the time");
+        // one who wants the next block and none before it waits for that one, if it is not far off
+        let first = |age: f64, first: u64| b.wait(&of(200.0), at(age), first).as_secs_f64() * 1e3;
+        assert!(first(60.0, 1000) == 0.0 && (190.0..200.0).contains(&first(60.0, 1001)) && first(60.0, 1010) == MOST);
         // and a block that does not come for a second is not waited for by asking for it, however far apart they are
         assert_eq!([(1190.0, 200.0), (1210.0, 200.0), (2900.0, 2000.0), (3100.0, 2000.0)].map(|(age, apart)| of(apart).silent(at(age))), [false, true, false, true]);
     }

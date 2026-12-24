@@ -138,7 +138,7 @@ fn u24(b: &[u8]) -> u32 {
 }
 
 /// Three bytes as a signed number.
-fn i24(b: &[u8]) -> i32 {
+pub(crate) fn i24(b: &[u8]) -> i32 {
     (i32::from_be_bytes([b[0], b[1], b[2], 0])) >> 8
 }
 
@@ -303,6 +303,7 @@ fn v3_word(n: u16, pancake: bool) -> [u8; 32] {
 
 /// What the protocol has earned in a v3 pool; and where its oracle's observations are (a fixed array: observation i at slot 8 + i).
 const V3_EARNED: u16 = 3;
+const V3_POSITIONS: u16 = 7;
 const V3_OBSERVATIONS: u16 = 8;
 /// Of them the newest, and those the next swaps will write: held, so many in all.
 const V3_AHEAD: u64 = 5;
@@ -334,13 +335,44 @@ impl Def {
                 for bit in get(&at).map(|m| set_bits(&m)).unwrap_or_default() {
                     let c = position * 256 + bit as i32;
                     if (lo..=hi).contains(&c) {
-                        let t = map_slot(&int_word((c * s) as i64), &self.ticks);
-                        need.extend((0..if self.v4 { 3 } else { 4 }).map(|i| after(&t, i)));
+                        need.extend(self.tick_words(c * s));
                     }
                 }
             }
         }
         need
+    }
+
+    /// The words of a tick. (v3 has one more: what its oracle saw there.)
+    pub fn tick_words(&self, t: i32) -> impl Iterator<Item = [u8; 32]> {
+        let at = map_slot(&int_word(t as i64), &self.ticks);
+        (0..if self.v4 { 3 } else { 4 }).map(move |i| after(&at, i))
+    }
+
+    /// The bitmap's word where a tick is marked if it is in use, and which of its bits that is. None: the spacing is not known.
+    pub fn mark_of(&self, t: i32) -> Option<([u8; 32], u8)> {
+        let c = t.div_euclid(self.known_spacing()?);
+        Some((map_slot(&int_word((c >> 8) as i64), &self.bitmap), (c & 255) as u8))
+    }
+
+    /// The words of what `owner` has between two ticks of a v3 pool.
+    pub fn position_words(&self, owner: &[u8; 20], lower: i32, upper: i32) -> impl Iterator<Item = [u8; 32]> {
+        let key = keccak256(&[&owner[..], &lower.to_be_bytes()[1..], &upper.to_be_bytes()[1..]].concat());
+        let at = map_slot(&key, &v3_word(V3_POSITIONS, self.pancake));
+        (0..4).map(move |i| after(&at, i))
+    }
+
+    /// Where a v3 pool keeps what its protocol has earned; and PancakeSwap's the protocol's share.
+    pub fn earned_word(&self) -> [u8; 32] {
+        v3_word(V3_EARNED, self.pancake)
+    }
+
+    /// The slots that a v3 pool's oracle writes the next `most` times, by the pool's first word as it stands.
+    pub fn observations(&self, first: &[u8; 32], most: u64) -> impl Iterator<Item = [u8; 32]> + '_ {
+        let n = |i: usize| u16::from_be_bytes([first[i], first[i + 1]]) as u64;
+        // (as many as there are to be, from when the last of those there are was written)
+        let (index, many) = (n(7), n(5).max(n(3)).max(1));
+        (1..=most.min(many)).map(move |i| self.observation(((index + i) % many) as u16))
     }
 
     /// The slot of a v3 pool's `i`th observation. (There are no more than 65,535.)

@@ -208,7 +208,7 @@ mod tests {
     }
 
     fn block(number: u64, txs: Vec<Vec<u8>>) -> Said {
-        Said { number, hash: [number as u8; 32], parent: None, state_root: None, time: 0, l1_block: 0, heard: 1, txs }
+        Said { number, hash: [number as u8; 32], parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: 1, txs }
     }
 
     fn part<'a>(told: &'a str, keys: &[&str]) -> &'a str {

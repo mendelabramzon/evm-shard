@@ -12,6 +12,11 @@
 //! are not held: if the storage root is what the belief makes it, every slot held is proved by that. If not, the slots
 //! are asked for as above.
 //!
+//! Where it is known what the blocks between did to a contract ([`crate::touched`]: by its logs), a contract that they left as it was
+//! is not asked for, and of another the slots that they wrote, and no others ([`Known`]). A contract whose storage root says
+//! nothing of what is held, because it moves with every block for the sake of others, is held slot by slot then, each a
+//! value proved at some block and known to be the same since (a loose [`Piece`]).
+//!
 //! What is asked for and not held is fetched with its proof at the view's own block, answered, and held from then on:
 //! the part is what its users read.
 
@@ -62,6 +67,8 @@ pub struct Piece {
     pub code: Option<Arc<Vec<u8>>>,
     /// The slots held by their keys in the trie: a proof is asked for by the slot's number.
     numbers: Arc<BTreeMap<Word, Word>>,
+    /// Of a contract that is held slot by slot: what each has, and the block where that was proved. (Then `storage` has nothing.)
+    loose: Option<Arc<BTreeMap<Word, (Word, u64)>>>,
     /// The view each slot last changed in (those that did since they are held).
     heat: BTreeMap<Word, u64>,
     habit: Arc<Mutex<Habit>>,
@@ -96,7 +103,7 @@ fn lately(x: &mut f32, is: bool) {
 
 impl Piece {
     fn new(address: Address) -> Piece {
-        Piece { address, account: Account::default(), storage: Part::default(), code: None, numbers: Arc::default(), heat: BTreeMap::new(), habit: Arc::new(Mutex::new(Habit { faith: [0.5; 2], short: 0.0, owed: BTreeSet::new() })) }
+        Piece { address, account: Account::default(), storage: Part::default(), code: None, numbers: Arc::default(), loose: None, heat: BTreeMap::new(), habit: Arc::new(Mutex::new(Habit { faith: [0.5; 2], short: 0.0, owed: BTreeSet::new() })) }
     }
 
     /// A slot's value. None: not held.
@@ -104,7 +111,45 @@ impl Piece {
         if self.account.storage_root == EMPTY_ROOT {
             return Some([0; 32]);
         }
-        self.storage.get(&keccak256(slot)).map(value)
+        self.keyed(&keccak256(slot))
+    }
+
+    /// The same by its key.
+    fn keyed(&self, key: &Word) -> Option<Word> {
+        match &self.loose {
+            Some(l) => l.get(key).map(|x| x.0),
+            None => self.storage.get(key).map(value),
+        }
+    }
+
+    /// The same contract, held slot by slot from here on: what is held was proved at the block `number`, or is known to be the
+    /// same there.
+    fn loosened(&self, number: u64) -> Piece {
+        let is = self.numbers.keys().filter_map(|k| Some((*k, (self.keyed(k)?, number)))).collect();
+        Piece { storage: Part::default(), loose: Some(Arc::new(is)), ..self.clone() }
+    }
+
+    /// Of a contract held slot by slot, those whose proofs are needed where these may have changed (none said: any may have), but
+    /// for what was proved already.
+    fn lacks<'a>(&'a self, moves: Option<&'a BTreeSet<Word>>, had: &'a BTreeMap<Word, Word>) -> impl Iterator<Item = Word> + 'a {
+        self.numbers.values().filter(move |n| moves.is_none_or(|m| m.contains(*n)) && !had.contains_key(*n)).copied()
+    }
+
+    /// The number of a slot that is held, by its key.
+    pub fn number_of(&self, key: &Word) -> Option<Word> {
+        self.numbers.get(key).copied()
+    }
+
+    /// Of a contract held slot by slot, so many of those that were not proved after the block `until`, the eldest first.
+    pub fn eldest(&self, until: u64, most: usize) -> Vec<Word> {
+        let mut all: Vec<(u64, &Word)> = self.loose.iter().flat_map(|l| l.iter()).map(|(k, x)| (x.1, k)).filter(|x| x.0 <= until).collect();
+        all.sort_unstable();
+        all.into_iter().take(most).filter_map(|(_, k)| self.numbers.get(k).copied()).collect()
+    }
+
+    /// Whether it is held slot by slot.
+    pub fn is_loose(&self) -> bool {
+        self.loose.is_some()
     }
 
     /// Whether the slot is followed: of a contract that stores nothing at all every slot is known, and none may be.
@@ -114,7 +159,7 @@ impl Piece {
 
     /// The slots held: (number, value).
     pub fn slots(&self) -> impl Iterator<Item = (Word, Word)> + '_ {
-        self.numbers.iter().filter_map(|(k, n)| Some((*n, value(self.storage.get(k)?))))
+        self.numbers.iter().filter_map(|(k, n)| Some((*n, self.keyed(k)?)))
     }
 
     pub fn len(&self) -> usize {
@@ -196,6 +241,12 @@ pub struct View {
     pub heard: u64,
     pub held: u64,
     pub round: u64,
+    /// How many of the views up to this one somebody was asked for.
+    pub asked: u64,
+    /// Contracts that nobody was asked for, because they are known to be as they were: each with the block where it was proved the
+    /// last time. What is held of its storage is as it is after this view's block; what its account has may not be, as money can
+    /// be sent to it without a word of its own.
+    pub since: BTreeMap<Address, u64>,
     pub pieces: BTreeMap<Address, Arc<Piece>>,
     extra: Mutex<Extra>,
 }
@@ -219,8 +270,27 @@ pub struct Moved {
     pub slots: Vec<(Word, Word)>,
 }
 
+/// What is known of the blocks after a view before anybody is asked for the next one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    /// Which slots of a contract that is held may have changed, those that are not held among them where they are known: no other
+    /// did. (None at all: it is as it was.) Of a contract that is not named here anything may have.
+    pub moves: BTreeMap<Address, BTreeSet<Word>>,
+    /// Contracts that are to be proved though they are known to be as they were: the account at the least, and these slots.
+    pub check: BTreeMap<Address, Vec<Word>>,
+    /// Contracts that are held slot by slot.
+    pub loose: BTreeSet<Address>,
+}
+
+/// The same up to this block; or, where it is not known yet which one the next view is of, up to the newest that was heard.
+pub type Knows<'a> = &'a dyn Fn(Option<&Said>) -> Known;
+
 struct Job {
     old: Arc<Piece>,
+    /// Nobody is asked for it: it is as it was, as far as is known.
+    still: bool,
+    /// Of one that is held slot by slot: what was proved of it at the view's block so far.
+    had: BTreeMap<Word, Word>,
     new: Vec<Word>,
     ask: Vec<Word>,
     /// The belief is relied on alone (until it was not enough).
@@ -233,6 +303,8 @@ struct Job {
     account: Account,
     done: Option<Arc<Piece>>,
     changes: Vec<Change>,
+    /// The same of one held slot by slot: their keys, and what they have now.
+    changed: Vec<(Word, Word)>,
     /// Why it was not given the last time, if it was not; and how often it was not: any call may fail for once, so it is asked
     /// for again in the next rounds, `TRIES` times in all.
     ill: Option<Miss>,
@@ -250,6 +322,32 @@ impl Job {
 
     fn open(&self) -> bool {
         self.done.is_none() && !self.lost()
+    }
+
+    /// Of a contract held slot by slot: it as it is after the block `number`, where all that it lacked was proved. Whether
+    /// anything that was held changed.
+    fn take(&mut self, number: u64, asked: u64) -> bool {
+        let mut moved = false;
+        let mut p = Piece { account: self.account.clone(), ..(*self.old).clone() };
+        if p.account.code_hash != self.old.account.code_hash {
+            p.code = None;
+        }
+        let is = Arc::make_mut(p.loose.get_or_insert_default());
+        for (slot, new) in &self.had {
+            let key = keccak256(slot);
+            let old = is.insert(key, (*new, number)).map(|x| x.0);
+            if old != Some(*new) {
+                if old.is_some() {
+                    p.heat.insert(key, asked);
+                    moved = true;
+                } else {
+                    Arc::make_mut(&mut p.numbers).insert(key, *slot);
+                }
+                self.changed.push((key, *new));
+            }
+        }
+        self.done = Some(Arc::new(p));
+        moved
     }
 }
 
@@ -296,13 +394,39 @@ impl View {
             if let Some(p) = pieces.get_mut(a) {
                 let p = Arc::make_mut(p);
                 for k in s.iter().map(|s| keccak256(s)) {
-                    p.storage.forget(&k);
+                    match &mut p.loose {
+                        Some(l) => drop(Arc::make_mut(l).remove(&k)),
+                        None => p.storage.forget(&k),
+                    }
                     Arc::make_mut(&mut p.numbers).remove(&k);
                     p.heat.remove(&k);
                 }
             }
         }
-        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, pieces, extra: Mutex::default() }
+        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, asked: self.asked, since: self.since.clone(), pieces, extra: Mutex::default() }
+    }
+
+    /// The block where a contract was proved the last time.
+    pub fn proved(&self, a: &Address) -> u64 {
+        self.since.get(a).copied().unwrap_or(self.number())
+    }
+
+    /// The same of these slots of it: of the one where that is the longest ago.
+    pub fn proved_of(&self, a: &Address, slots: &[Word]) -> u64 {
+        let loose = self.pieces.get(a).and_then(|p| p.loose.as_ref());
+        let eldest = |l: &Arc<BTreeMap<Word, (Word, u64)>>| slots.iter().filter_map(|s| l.get(&keccak256(s))).map(|x| x.1).min();
+        loose.map_or_else(|| self.proved(a), |l| eldest(l).unwrap_or(self.number()))
+    }
+
+    /// The view after a block that left all that is held as it was, made of this one and the block's header alone.
+    pub fn carried(&self, head: Head, heard: u64) -> View {
+        let since = self.pieces.keys().map(|a| (*a, self.proved(a))).collect();
+        View { head, heard, held: shard_base::now_ns(), round: self.round + 1, asked: self.asked, since, pieces: self.pieces.clone(), extra: Mutex::default() }
+    }
+
+    /// The same view of the same block with nothing held: what is read of it is fetched, with a proof at that block.
+    pub fn bare(&self) -> View {
+        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, asked: self.asked, since: BTreeMap::new(), pieces: BTreeMap::new(), extra: Mutex::default() }
     }
 
     /// Fetches what is missing, each piece proved against this view's block, and keeps it beside the view: all that is given,
@@ -410,8 +534,9 @@ impl Left<'_> {
     fn of(&mut self, jobs: &[Job]) -> Result<(), Miss> {
         // (nothing at all came: that is no matter of one contract, and nothing to ask for again. But where one or two are all
         // there is to ask for, these may have failed for once)
-        let none = jobs.iter().all(|j| j.ill.is_some()) && (jobs.len() > 2 || jobs.iter().all(|j| j.lost()));
-        if let Some(m) = jobs.first().and_then(|j| j.ill.clone()).filter(|_| none) {
+        let asked: Vec<&Job> = jobs.iter().filter(|j| !j.still).collect();
+        let none = asked.iter().all(|j| j.ill.is_some()) && (asked.len() > 2 || asked.iter().all(|j| j.lost()));
+        if let Some(m) = asked.first().and_then(|j| j.ill.clone()).filter(|_| none) {
             return Err(m);
         }
         let ill: BTreeMap<Address, Miss> = jobs.iter().filter(|j| j.lost()).filter_map(|j| Some((j.old.address, j.ill.clone()?))).collect();
@@ -443,40 +568,79 @@ impl<'a> From<&'a Said> for Of<'a> {
 /// is asked for by the hash of the one it turned out to be. That may be too late: then the next view asks at first for what this
 /// one lacked. And so that it is not, the word of that block, which has to come from who makes the blocks, is waited for at the
 /// end only, where it is not here yet. Without it there is no view.
+///
+/// Where it is known what the blocks since the view before did to some of what is held (`knows`) what they left as it was is not
+/// asked for. It is asked again once it is known of which block the view is: it may be a later one than was thought.
 #[allow(clippy::too_many_arguments)]
-pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more: &Wanted, drop: &BTreeSet<Address>, told: Option<&Written>, wait: Duration, left: &mut Left) -> Result<(View, Vec<Moved>, Cost), Miss> {
+pub fn bring_known<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more: &Wanted, drop: &BTreeSet<Address>, told: Option<&Written>, wait: Duration, left: &mut Left, knows: Option<Knows>) -> Result<(View, Vec<Moved>, Cost), Miss> {
     left.out.clear();
     let of: Of = of.into();
-    let round = from.map_or(0, |v| v.round) + 1;
+    let (round, asked, base) = from.map_or((1, 1, 0), |v| (v.round + 1, v.asked + 1, v.number()));
+    let first = knows.map(|k| k(if let Of::Block(said) = of { Some(said) } else { None })).unwrap_or_default();
+    // (the block up to which what is known was asked for, once the view's own block is known)
+    let mut judged: Option<u64> = if let Of::Block(said) = of { Some(said.number) } else { None };
     let mut jobs: Vec<Job> = Vec::new();
     let empty = BTreeMap::new();
     let old = from.map_or(&empty, |v| &v.pieces);
     let fresh = more.keys().filter(|a| !old.contains_key(*a)).map(|a| Arc::new(Piece::new(*a)));
     for piece in old.values().filter(|p| !drop.contains(&p.address)).cloned().chain(fresh) {
         let new: Vec<Word> = more.get(&piece.address).into_iter().flatten().filter(|s| !piece.numbers.contains_key(&keccak256(*s))).copied().collect();
+        let was_held = old.contains_key(&piece.address);
+        let moves = first.moves.get(&piece.address).filter(|_| was_held);
+        let still = was_held && new.is_empty() && piece.code.is_some() && moves.is_some_and(|m| m.is_empty()) && !first.check.contains_key(&piece.address);
+        let piece = if first.loose.contains(&piece.address) && piece.loose.is_none() { Arc::new(piece.loosened(base)) } else { piece };
+        if still || piece.loose.is_some() {
+            let also = first.check.get(&piece.address).into_iter().flatten().filter(|_| !still);
+            let ask: BTreeSet<Word> = if still { BTreeSet::new() } else { piece.lacks(moves, &BTreeMap::new()).chain(new.iter().chain(also).copied()).collect() };
+            let ask = ask.into_iter().collect();
+            jobs.push(Job { account: piece.account.clone(), done: still.then(|| piece.clone()), old: piece, still, had: BTreeMap::new(), new, ask, alone: false, made: HashSet::new(), open: Vec::new(), hot: Vec::new(), nodes: Nodes::default(), changes: Vec::new(), changed: Vec::new(), ill: None, tries: 0 });
+            continue;
+        }
         // (one that is not told of is believed not to have changed)
         let (nodes, open) = told.and_then(|t| t.get(&piece.address)).map(|w| piece.after(w)).unwrap_or_default();
         let quiet = nodes.is_empty() && open.is_empty();
         let habit = piece.habit.lock().unwrap().clone();
-        let alone = told.is_some() && open.len() <= FIRST && habit.owed.is_empty() && habit.faith[quiet as usize] >= ALONE;
-        let hot = piece.hot(round);
+        let alone = moves.is_none() && told.is_some() && open.len() <= FIRST && habit.owed.is_empty() && habit.faith[quiet as usize] >= ALONE;
+        let hot = piece.hot(asked);
         let mut ask: BTreeSet<Word> = open.iter().take(FIRST).chain(&new).chain(&habit.owed).copied().collect();
-        if !alone {
-            ask.extend(piece.first(&hot));
+        match moves {
+            Some(m) => ask.extend(m),
+            None if !alone => ask.extend(piece.first(&hot)),
+            None => {}
         }
         let made = nodes.hashes().copied().collect();
         let open = open.iter().map(|n| keccak256(n)).collect();
-        jobs.push(Job { account: piece.account.clone(), old: piece, new, ask: ask.into_iter().collect(), alone, made, open, hot, nodes, done: None, changes: Vec::new(), ill: None, tries: 0 });
+        jobs.push(Job { account: piece.account.clone(), old: piece, still: false, had: BTreeMap::new(), new, ask: ask.into_iter().collect(), alone, made, open, hot, nodes, done: None, changes: Vec::new(), changed: Vec::new(), ill: None, tries: 0 });
     }
     let mut cost = Cost::default();
     let until = Instant::now() + wait;
     let found: OnceCell<Said> = OnceCell::new();
     let mut known = if let Of::Block(said) = of { Some(said) } else { None };
     let mut hash = known.map(|said| said.hash);
-    let mut head: Option<Head> = None;
+    // (where what its maker signed says all of the header there is nothing to ask for it)
+    let mut head: Option<Head> = known.and_then(Head::of);
     let mut codes: HashMap<Address, Result<Vec<u8>, Miss>> = HashMap::new();
     let mut long = Duration::ZERO;
-    while head.is_none() || jobs.iter().any(|j| j.open()) {
+    let said: &Said = loop {
+        if let Some(h) = head.as_ref().filter(|_| !jobs.iter().any(|j| j.open())) {
+            // (all of it was proved of a block for which nothing speaks yet but its own header)
+            let said = match (known, of) {
+                (Some(said), _) => said,
+                (None, Of::Newest(which)) => match which(&[h.block.state_root], Some(h.block.number), until) {
+                    (Some(said), _) if said.hash == h.block.hash => found.get_or_init(|| said),
+                    (Some(_), _) => return Err(Miss::False("a header that is not the block's")),
+                    (None, unheard) => return Err(if unheard { Miss::Unheard } else { Miss::NoBlock }),
+                },
+                (None, Of::Block(said)) => said,
+            };
+            if let Some(k) = knows.filter(|_| judged != Some(said.number)) {
+                again_by(&mut jobs, &k(Some(said)), asked);
+            }
+            (known, judged) = (Some(said), Some(said.number));
+            if !jobs.iter().any(|j| j.open()) {
+                break said;
+            }
+        }
         let rest = until.saturating_duration_since(Instant::now());
         // (what was not given is asked for again only if there is time for one more round like the last)
         let again = cost.rounds > 0 && head.is_some() && jobs.iter().filter(|j| j.open()).all(|j| j.ill.is_some());
@@ -489,7 +653,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
                 (j.ill, j.tries) = (j.ill.take().or(Some(Miss::Broken(format!("not proved whole in {ROUNDS} rounds")))), TRIES);
             }
             left.of(&jobs)?;
-            break;
+            continue;
         }
         let open: Vec<usize> = (0..jobs.len()).filter(|i| jobs[*i].open()).collect();
         let asks: Vec<Ask> = open.iter().map(|i| Ask { address: jobs[*i].old.address, slots: jobs[*i].ask.clone() }).collect();
@@ -513,7 +677,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
             // (and if that does not come at all, the rest is there all the same)
             Err(_) if again && open.iter().all(|i| (left.may)(&jobs[*i].old.address, open.len())) => {
                 open.iter().for_each(|i| jobs[*i].tries = TRIES);
-                break;
+                continue;
             }
             Err(m) => return Err(m.having(rest, wait)),
         };
@@ -522,7 +686,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
             return Err(Miss::False("a header whose number or state root is not what the block's maker signed"));
         }
         codes.extend(want.into_iter().zip(given));
-        head = h.or(head);
+        head = h.or(head).or_else(|| known.and_then(Head::of));
         for (i, p) in open.into_iter().zip(got) {
             let j = &mut jobs[i];
             // (it was proved of another block: once more, of this one)
@@ -535,6 +699,18 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
                 }
             };
             j.ill = None;
+            if j.old.loose.is_some() {
+                match p.words(&j.ask) {
+                    Ok(is) => j.had.extend(j.ask.iter().copied().zip(is)),
+                    Err(m) => {
+                        j.fails(m);
+                        continue;
+                    }
+                }
+                j.account = p.account;
+                j.done = Some(j.old.clone()); // (what it is after this block is made of all that was proved, at the end)
+                continue;
+            }
             j.account = p.account;
             j.nodes.join(p.nodes);
             let keys: Vec<Word> = j.new.iter().map(|s| keccak256(s)).collect();
@@ -573,7 +749,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
                         Arc::make_mut(&mut p.numbers).extend(keys.iter().copied().zip(j.new.iter().copied()));
                     }
                     for c in changes.iter().filter(|c| c.old.is_some()) {
-                        p.heat.insert(c.key, round);
+                        p.heat.insert(c.key, asked);
                     }
                     if p.account.code_hash != j.old.account.code_hash {
                         p.code = None;
@@ -597,18 +773,15 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
             }
         }
         left.of(&jobs)?;
-    }
-    let head = head.unwrap();
-    // (all of it was proved of a block for which nothing speaks yet but its own header)
-    let said = match (known, of) {
-        (Some(said), _) => said,
-        (None, Of::Newest(which)) => match which(&[head.block.state_root], Some(head.block.number), until) {
-            (Some(said), _) if said.hash == head.block.hash => found.get_or_init(|| said),
-            (Some(_), _) => return Err(Miss::False("a header that is not the block's")),
-            (None, unheard) => return Err(if unheard { Miss::Unheard } else { Miss::NoBlock }),
-        },
-        (None, Of::Block(said)) => said,
+        if let (Some(k), Some(said)) = (knows, known.filter(|s| judged != Some(s.number))) {
+            judged = Some(said.number);
+            again_by(&mut jobs, &k(Some(said)), asked);
+        }
     };
+    let head = head.unwrap();
+    for j in jobs.iter_mut().filter(|j| !j.still && j.old.loose.is_some() && j.done.is_some()) {
+        cost.moved += j.take(head.block.number, asked) as u32;
+    }
     for j in &mut jobs {
         let Some(p) = j.done.as_mut().filter(|p| p.code.is_none()) else { continue };
         let code = match codes.remove(&p.address) {
@@ -627,16 +800,36 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
     }
     left.of(&jobs)?;
     left.out = jobs.iter_mut().filter_map(|j| Some((j.old.address, j.ill.take()?))).collect();
-    let (mut pieces, mut moved) = (BTreeMap::new(), Vec::new());
+    let (mut pieces, mut moved, mut since) = (BTreeMap::new(), Vec::new(), BTreeMap::new());
     for j in jobs.into_iter().filter(|j| !left.out.contains_key(&j.old.address)) {
         let p = j.done.unwrap();
+        if let Some(v) = from.filter(|_| j.still) {
+            since.insert(p.address, v.proved(&p.address));
+        }
         p.habit.lock().unwrap().owed.clear();
-        if !j.changes.is_empty() || p.account != j.old.account || p.numbers.is_empty() && !old.contains_key(&p.address) {
-            moved.push(Moved { address: p.address, slots: j.changes.iter().map(|c| (c.key, value(&c.new))).collect() });
+        if !j.changes.is_empty() || !j.changed.is_empty() || p.account != j.old.account || p.numbers.is_empty() && !old.contains_key(&p.address) {
+            moved.push(Moved { address: p.address, slots: j.changes.iter().map(|c| (c.key, value(&c.new))).chain(j.changed).collect() });
         }
         pieces.insert(p.address, p);
     }
-    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, pieces, extra: Mutex::default() }, moved, cost))
+    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, asked, since, pieces, extra: Mutex::default() }, moved, cost))
+}
+
+/// What is known now of the blocks up to the view's own: what is held as it was and was touched after all is asked for, and so are
+/// slots of one held slot by slot that were not proved at this block.
+fn again_by(jobs: &mut [Job], known: &Known, asked: u64) {
+    for j in jobs.iter_mut().filter(|j| j.done.is_some() && (j.still || j.old.loose.is_some())) {
+        let moves = known.moves.get(&j.old.address);
+        let ask: Vec<Word> = if j.old.loose.is_some() {
+            j.old.lacks(moves, &j.had).collect()
+        } else {
+            moves.map_or_else(|| j.old.first(&j.old.hot(asked)).collect(), |m| m.iter().copied().collect())
+        };
+        if moves.is_some_and(|m| m.is_empty()) || j.old.loose.is_some() && ask.is_empty() {
+            continue;
+        }
+        (j.done, j.still, j.ask) = (None, false, ask);
+    }
 }
 
 /// A view as a call reads it.
@@ -745,6 +938,13 @@ impl shard_evm::State for StateOf<'_> {
     }
 }
 
+/// The same where nothing is known of the blocks between.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more: &Wanted, drop: &BTreeSet<Address>, told: Option<&Written>, wait: Duration, left: &mut Left) -> Result<(View, Vec<Moved>, Cost), Miss> {
+    bring_known(far, from, of, more, drop, told, wait, left, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,7 +968,7 @@ mod tests {
     }
 
     fn said(number: u64, hash: Word) -> Said {
-        Said { number, hash, parent: None, state_root: None, time: 0, l1_block: 0, heard: 1, txs: Vec::new() }
+        Said { number, hash, parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: 1, txs: Vec::new() }
     }
 
     /// Some contracts are not given, or not truly -- not at all, not their slots, which are asked for by themselves after the
@@ -1109,6 +1309,113 @@ mod tests {
         assert_eq!((costs[0].first, costs[0].further), (0, 40));
         let further = costs[5..].iter().map(|c| c.further).sum::<u32>();
         assert!(costs[5..].iter().all(|c| (10..=16).contains(&c.first)) && further < 34 * 8, "{further} in 34: {:?}", habit(&v, 9));
+    }
+
+    /// It is known of some contracts what the blocks wrote, of one nothing, and one is held slot by slot, since its storage moves with
+    /// every block for the sake of others. Whatever was asked for, and of whichever block, each view is as the chain is; and nobody
+    /// was asked for what is known to be as it was.
+    #[test]
+    fn what_is_known_to_be_as_it_was_is_not_asked_for_and_each_view_is_true() {
+        let of = |a: u8| [a; 20];
+        let (known, open, loose) = ([5, 6, 7, 9], of(8), of(9));
+        for newest_only in [false, true] {
+            let (mut r, mut w) = (Rng(88172645463325252), World::default());
+            for a in 5..=9u8 {
+                let slots = (0..200).map(|i| (n(i), n(r.below(1 << 40) + 1))).collect();
+                w.contracts.insert(of(a), (Account { nonce: 1, balance: vec![a], ..Account::default() }, slots, vec![0x60, a]));
+            }
+            let chain = Arc::new(Mutex::new(Chain { newest_only, ..Chain::default() }));
+            chain.lock().unwrap().add(w.clone());
+            let mut far = Far::new(&serve(chain.clone())).unwrap();
+            let mut more: Wanted = (5..=9).map(|a| (of(a), (0..60).map(n).collect())).collect();
+            let none = BTreeSet::new();
+            let (mut worlds, mut wrote): (Vec<World>, BTreeMap<u64, Wanted>) = (vec![w.clone()], BTreeMap::new());
+            let (mut v, mut asked_at) = (None::<View>, BTreeMap::<Address, u64>::new());
+            let (mut views, mut late, mut slots, mut spared) = (0, 0, 0, 0);
+            for block in 101..500u64 {
+                let mut now = Wanted::new();
+                let mut write = |w: &mut World, a: u8, k: u64| {
+                    w.contracts.get_mut(&of(a)).unwrap().1.insert(n(k), n(block << 8 | k));
+                    now.entry(of(a)).or_default().insert(n(k));
+                };
+                (0..r.below(4)).filter(|i| *i < 2).for_each(|_| write(&mut w, 6, r.below(80)));
+                if r.below(6) == 0 {
+                    write(&mut w, 7, r.below(60));
+                }
+                write(&mut w, 8, r.below(90));
+                (0..3).for_each(|_| write(&mut w, 9, 60 + r.below(100)));
+                if r.below(5) == 0 {
+                    write(&mut w, 9, r.below(60));
+                }
+                wrote.insert(block, now);
+                worlds.push(w.clone());
+                if newest_only {
+                    // (it comes in the middle of a question, most times)
+                    chain.lock().unwrap().next.push_back((r.below(5) as usize, w.clone()));
+                } else {
+                    chain.lock().unwrap().add(w.clone());
+                    if r.below(3) == 0 {
+                        continue; // passed over
+                    }
+                }
+                let above = v.as_ref().map_or(0, |v| v.number());
+                let heard = chain.lock().unwrap().blocks.last().unwrap().0;
+                let knows = |to: Option<&Said>| {
+                    let to = to.map_or(heard, |s| s.number);
+                    // (of the one that is held slot by slot, those that are held)
+                    let all = |a: u8| (above + 1..=to).filter_map(|b| wrote[&b].get(&of(a))).flatten().filter(|s| a != 9 || s[31] < 60).copied().collect::<BTreeSet<Word>>();
+                    let moves = if above == 0 { BTreeMap::new() } else { known.iter().map(|a| (of(*a), all(*a))).collect() };
+                    let check = if block % 10 == 0 { [(of(5), vec![]), (loose, vec![n(1), n(2)])].into() } else { BTreeMap::new() };
+                    Known { moves, check, loose: [loose].into() }
+                };
+                let which = |roots: &[Word], _: Option<u64>, _: Instant| told(&chain, roots, above, u64::MAX);
+                let last = said(heard, chain.lock().unwrap().blocks.last().unwrap().1);
+                chain.lock().unwrap().asked.clear();
+                let got = bring_known(&mut far, v.as_ref(), if newest_only { Of::Newest(&which) } else { Of::Block(&last) }, &more, &none, None, T, &mut Left::none(), Some(&knows));
+                let asked = std::mem::take(&mut chain.lock().unwrap().asked);
+                match got {
+                    Ok((next, moved, cost)) => {
+                        let (number, truth) = (next.number(), &worlds[next.number() as usize - 100].contracts);
+                        assert!(number > above && next.pieces.len() == 5 && next.slots() == 300 && next.pieces[&loose].is_loose());
+                        for (a, p) in &next.pieces {
+                            for (k, x) in p.slots() {
+                                assert_eq!(Some(&x), truth[a].1.get(&k), "block {block}, {}: {:?}", a[0], k[31]);
+                                let before = v.as_ref().and_then(|v| v.slot(a, &k));
+                                let told = moved.iter().find(|m| m.address == *a).and_then(|m| m.slots.iter().find(|s| s.0 == keccak256(&k)));
+                                assert_eq!(told.map(|t| t.1), (before != Some(x)).then_some(x), "a slot told is a slot changed, or new");
+                            }
+                            let is_asked = asked.iter().any(|c| c.starts_with("eth_getProof") && c.contains(&crate::hex::hex(a)));
+                            assert_eq!(next.since.contains_key(a), !is_asked, "block {block}, {}: {asked:?}", a[0]);
+                            if is_asked {
+                                asked_at.insert(*a, number);
+                            }
+                            assert!(next.proved(a) == asked_at[a] && next.pieces[a].code.is_some());
+                        }
+                        assert!(!next.since.contains_key(&open), "of this one nothing is known");
+                        if block % 10 == 0 {
+                            assert!(next.proved(&of(5)) == number && next.proved_of(&loose, &[n(1), n(2)]) == number);
+                        }
+                        // each of its slots is as it was where it was proved the last time, and nothing wrote it since
+                        let eldest = next.proved_of(&loose, &(0..60).map(n).collect::<Vec<_>>());
+                        let since = |k: u64| next.proved_of(&loose, &[n(k)]);
+                        assert!((0..60).all(|k| since(k) >= eldest && (since(k) + 1..=number).all(|b| wrote[&b].get(&loose).is_none_or(|s| !s.contains(&n(k))))));
+                        (views, slots, spared) = (views + 1, slots + cost.first + cost.further, spared + next.since.len());
+                        (v, more) = (Some(next), Wanted::new());
+                    }
+                    Err(Miss::NoBlock | Miss::TooOld) if newest_only => late += 1,
+                    Err(m) => panic!("block {block}: {m}"),
+                }
+            }
+            println!("{views} views, {late} too late, {spared} times one was not asked for, {slots} slots");
+            assert!(views > 120 && spared > views && slots as usize / views < 80, "{views} views, {late} too late, {spared} times one was not asked for, {slots} slots");
+            // a block that touched nothing: the view after it is made of the one before and its header; and what is let go is held no more
+            let v = v.unwrap();
+            let same = v.carried(Head { block: crate::chain::Block { number: v.number() + 1, ..v.head.block.clone() }, raw: vec![] }, 5);
+            assert!(same.number() == v.number() + 1 && same.slots() == 300 && same.since.len() == 5 && same.proved(&open) == v.number() && same.asked == v.asked && same.round == v.round + 1);
+            let less = same.without(&[(loose, [n(1)].into()), (open, [n(2)].into())].into());
+            assert_eq!((less.slot(&loose, &n(1)), less.slot(&open, &n(2)), less.slots(), less.slot(&loose, &n(2)).is_some()), (None, None, 298, true));
+            assert!(same.bare().pieces.is_empty() && same.bare().hash() == same.hash());
+        }
     }
 
     #[test]

@@ -626,7 +626,7 @@ mod tests {
         let said = |chain: &Mutex<Chain>| {
             let g = chain.lock().unwrap();
             let b = g.blocks.last().unwrap();
-            Said { number: b.0, hash: b.1, parent: None, state_root: None, time: 0, l1_block: 0, heard: 1, txs: Vec::new() }
+            Said { number: b.0, hash: b.1, parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: 1, txs: Vec::new() }
         };
         chain.lock().unwrap().add(w.clone());
         let more = [(POOL, [n(0), n(9)].into())].into();

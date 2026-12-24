@@ -4,7 +4,7 @@
 use crate::beat::{self, Rhythm};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How many blocks are remembered (a minute and a half of ten a second), and transactions told by their hash.
@@ -35,6 +35,8 @@ pub struct Said {
     /// The root of the state after it, where what was signed says it (an OP Stack payload does; a Nitro message names
     /// the block's hash, and the root is in the header of that hash).
     pub state_root: Option<[u8; 32]>,
+    /// Its header as the hash covers it, where what was signed says all of it (an OP Stack payload does: [`crate::payload`]).
+    pub header: Option<Arc<Vec<u8>>>,
     /// Seconds. 0: not said (a Nitro message that came by way of Ethereum has the time it was sent there).
     pub time: u64,
     /// Ethereum's block as the message has it (Nitro), or 0.
@@ -356,6 +358,13 @@ impl Heads {
         (g.missing.iter().copied().collect(), g.high)
     }
 
+    /// Of those the ones whose hashes are known, the newest first: the block after each came, and says which one it follows.
+    pub fn named(&self) -> Vec<(u64, [u8; 32])> {
+        let g = self.inner.lock().unwrap();
+        let next = |n: u64| g.recent.get(g.at(n + 1)).filter(|b| b.number == n + 1)?.parent;
+        g.missing.iter().rev().filter_map(|n| Some((*n, next(*n)?))).collect()
+    }
+
     /// Nobody has these any more: they stay counted as what did not come, and are looked for no longer.
     pub fn give_up(&self, numbers: impl Iterator<Item = u64>) {
         let mut g = self.inner.lock().unwrap();
@@ -601,7 +610,7 @@ mod tests {
     use super::*;
 
     fn said(number: u64, tag: u8, ago_ms: u64) -> Said {
-        Said { number, hash: [tag; 32], parent: None, state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns() - ago_ms * 1_000_000, txs: vec![vec![tag, number as u8]] }
+        Said { number, hash: [tag; 32], parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns() - ago_ms * 1_000_000, txs: vec![vec![tag, number as u8]] }
     }
 
     fn numbers(h: &Heads) -> Vec<(u64, u8)> {
@@ -801,11 +810,24 @@ mod tests {
         assert_eq!((h.newest().unwrap().0, h.hash_of(107), h.told().turned), (52, None, 7));
     }
 
+    /// A block that did not come is known by its hash where the one after it came.
+    #[test]
+    fn what_did_not_come_is_named_by_the_block_that_follows_it() {
+        let h = Heads::default();
+        let say = |number: u64| h.say(Said { parent: Some([number as u8 - 1; 32]), state_root: Some([1; 32]), ..said(number, number as u8, 0) });
+        [10, 13, 15].into_iter().for_each(say);
+        assert_eq!((h.missing(), h.named()), ((vec![11, 12, 14], 15), vec![(14, [14; 32]), (12, [12; 32])]));
+        [14, 12].into_iter().for_each(say);
+        assert_eq!(h.named(), vec![(11, [11; 32])]);
+        say(11);
+        assert!(h.named().is_empty() && h.told().late == 3);
+    }
+
     #[test]
     fn what_gossip_did_not_bring_is_counted_until_it_comes() {
         let h = Heads::default();
         let gaps = |number: u64, branch: u8, whole: bool| {
-            h.say(Said { number, hash: [number as u8 ^ branch; 32], parent: None, state_root: whole.then_some([1; 32]), time: 100, l1_block: 0, heard: 1, txs: vec![] });
+            h.say(Said { number, hash: [number as u8 ^ branch; 32], parent: None, state_root: whole.then_some([1; 32]), header: None, time: 100, l1_block: 0, heard: 1, txs: vec![] });
             h.told().gaps
         };
         assert_eq!([10, 13, 12, 13].map(|n| gaps(n, 0, true)), [0, 2, 1, 1]);

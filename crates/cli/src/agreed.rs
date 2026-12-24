@@ -351,7 +351,7 @@ pub fn listen(fars: &[String], manners: &[Arc<Mutex<Manners>>], heads: Arc<Heads
                 let rests = g.rests(i, now).map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
                 if let Some(b) = new {
                     let heard = shard_base::now_ns().saturating_sub(now.saturating_duration_since(b.at).as_nanos() as u64);
-                    heads.now(Said { number: b.number, hash: b.hash, parent: b.parent, state_root: None, time: b.time, l1_block: 0, heard, txs: Vec::new() });
+                    heads.now(Said { number: b.number, hash: b.hash, parent: b.parent, state_root: None, header: None, time: b.time, l1_block: 0, heard, txs: Vec::new() });
                 }
                 drop(g);
                 news.notify_all();

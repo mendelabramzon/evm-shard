@@ -187,7 +187,7 @@ impl Seen {
 
 /// The nodes found that no session is with now, and at which addresses there is one.
 #[derive(Default)]
-struct Nodes {
+pub(crate) struct Nodes {
     known: HashSet<[u8; 33]>,
     /// Each with when it may be dialled again, and how often it did not hold.
     queue: VecDeque<(discv5::Record, Instant, u32)>,
@@ -198,7 +198,7 @@ struct Nodes {
 
 impl Nodes {
     /// Those that are new, taken in; how many.
-    fn found(&mut self, all: Vec<discv5::Record>, now: Instant) -> usize {
+    pub(crate) fn found(&mut self, all: Vec<discv5::Record>, now: Instant) -> usize {
         let before = self.known.len();
         for r in all.into_iter().filter(|r| r.ip.is_some() && r.tcp.is_some()) {
             let of_it = self.queue.iter().map(|q| q.0.ip).chain(self.taken.iter().map(|t| Some(*t))).filter(|ip| *ip == r.ip).count();
@@ -216,7 +216,7 @@ impl Nodes {
     /// said: what is counted is who sits there. By turns: who sits at a few and names a hundred keys has no more of them than
     /// others. And one that failed rests the longer for it: were it also put after those that never did, the silent ones,
     /// which fail at nothing, would have all the turns.)
-    fn next(&mut self, now: Instant, quiet: bool) -> Option<(discv5::Record, u32)> {
+    pub(crate) fn next(&mut self, now: Instant, quiet: bool) -> Option<(discv5::Record, u32)> {
         let free = |r: &discv5::Record| r.ip.is_some_and(|ip| self.at(ip) < OF_ONE);
         let last = |r: &discv5::Record| r.ip.and_then(|ip| self.turns.get(&ip)).copied();
         let may = |r: &discv5::Record, t: Instant| t <= now || quiet && last(r).is_none_or(|l| now >= l + HURRY);
@@ -225,6 +225,11 @@ impl Nodes {
         self.taken.extend(r.ip);
         self.turns.extend(r.ip.map(|ip| (ip, now)));
         Some((r, fails))
+    }
+
+    /// How many are known.
+    pub(crate) fn count(&self) -> usize {
+        self.known.len()
     }
 
     /// How many sessions are with peers at this address.
@@ -240,7 +245,7 @@ impl Nodes {
     }
 
     /// Its session is over: it may be dialled again after `rest`, or is forgotten.
-    fn over(&mut self, r: discv5::Record, now: Instant, rest: Duration, fails: u32, quiet: bool) {
+    pub(crate) fn over(&mut self, r: discv5::Record, now: Instant, rest: Duration, fails: u32, quiet: bool) {
         self.left(r.ip);
         if fails < TRIES || quiet && self.known.len() <= ENOUGH {
             self.queue.push_back((r, now + rest, fails));
@@ -473,9 +478,8 @@ pub fn read(topic: &[u8], data: &[u8], chain: &Chain, now: u64, largest: usize) 
     if block::signer(&plain, chain.id) != Some(chain.signer) {
         return Some(None);
     }
-    // (whole seconds, or, on Base since Denim, milliseconds)
-    let time = if b.timestamp > 100_000_000_000 { b.timestamp / 1000 } else { b.timestamp };
-    Some(Some(Said { number: b.number, hash: b.hash, parent: Some(b.parent), state_root: Some(b.state_root), time, l1_block: 0, heard: now, txs: b.txs.iter().map(|t| t.to_vec()).collect() }))
+    let header = crate::payload::header(&plain, &b).map(Arc::new);
+    Some(Some(Said { number: b.number, hash: b.hash, parent: Some(b.parent), state_root: Some(b.state_root), header, time: crate::payload::seconds(&b), l1_block: 0, heard: now, txs: b.txs.iter().map(|t| t.to_vec()).collect() }))
 }
 
 impl Sink for Ear {
@@ -843,6 +847,7 @@ mod tests {
             udp: Some(1),
             opstack: None,
             eth: None,
+            opel: None,
             eth2: None,
             cgc: None,
             seq: 1,
@@ -975,6 +980,7 @@ mod tests {
         let topic = TOPIC;
         let s = read(topic, &pack(&plain), &chain, 9, MAX_MSG).unwrap().unwrap();
         assert_eq!((s.number, s.hash, s.state_root, s.time, s.heard, s.txs), (77, [77; 32], Some([0xaa; 32]), 1_797_900_000, 9, vec![vec![0xc0, 1, 2]]));
+        assert_eq!(s.header, None, "what it says does not hash to the hash it says");
         assert_eq!(read(topic, &pack(&plain), &chain_of("base").unwrap(), 9, MAX_MSG), Some(None), "of the chain's own key: not this");
         assert_eq!(read(topic, &pack(&plain), &chain, 9, 500), None, "larger than what is taken of this one");
         // a peer keeps its place for blocks of the present alone: this one is old

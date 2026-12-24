@@ -894,7 +894,7 @@ mod tests {
     }
 
     fn said(number: u64, hash: Word, parent: Option<Word>) -> Said {
-        Said { number, hash, parent, state_root: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: Vec::new() }
+        Said { number, hash, parent, state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: Vec::new() }
     }
 
     fn head(b: &(u64, Word, World, String)) -> Head {

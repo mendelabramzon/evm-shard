@@ -264,7 +264,7 @@ pub fn read(fm: &Val<'_>, chain: &Chain, now: u64) -> Heard {
         if signer_of(&m.signature_hash(chain.id), &sig) != Some(chain.signer) {
             return Some(Heard::NotTheirs);
         }
-        let said = Said { number: seq + chain.genesis, hash: m.block_hash?, parent: None, state_root: None, time: 0, l1_block: 0, heard: now, txs: Vec::new() };
+        let said = Said { number: seq + chain.genesis, hash: m.block_hash?, parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: now, txs: Vec::new() };
         Some(match m.own() {
             Some(txs) => Heard::Block(Said { time: m.timestamp, l1_block: m.l1_block, txs, ..said }),
             // (its time is when it was sent: long ago. A signed transaction that took this way -- past a sequencer that would
@@ -509,7 +509,7 @@ mod tests {
     fn after_a_break_of_minutes_nothing_that_was_missed_is_passed_over() {
         let (heads, now) = (Heads::default(), shard_base::now_ns() / 1_000_000_000);
         // (signed at the second `time`, heard at the second `at`)
-        let said = |seq: u64, time: i64, at: u64| Said { number: 1000 + seq, hash: [seq as u8; 32], parent: None, state_root: None, time: (now as i64 + time) as u64, l1_block: 0, heard: (now + at) * 1_000_000_000, txs: vec![vec![0xc0, seq as u8]] };
+        let said = |seq: u64, time: i64, at: u64| Said { number: 1000 + seq, hash: [seq as u8; 32], parent: None, state_root: None, header: None, time: (now as i64 + time) as u64, l1_block: 0, heard: (now + at) * 1_000_000_000, txs: vec![vec![0xc0, seq as u8]] };
         // the newest that anything was taken of
         let hear = |seq: u64, time: i64, at: u64| {
             heads.fed(said(seq, time, at), By::Feed, true);
@@ -659,7 +659,7 @@ mod tests {
         };
         let sig = sign(&m);
         let hear = |m: &FeedMessage, sig: &[u8]| read(&Val::parse(written(m, sig).as_bytes()).unwrap().0, &chain, 7);
-        let bare = Said { number: 9 + chain.genesis, hash: [0xab; 32], parent: None, state_root: None, time: 0, l1_block: 0, heard: 7, txs: vec![] };
+        let bare = Said { number: 9 + chain.genesis, hash: [0xab; 32], parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: 7, txs: vec![] };
         assert_eq!(hear(&m, &sig), Heard::Block(Said { time: now, l1_block: 77, txs: vec![own.clone()], ..bare.clone() }));
         // everything that was signed after the hash, cut anew from each byte on: with as much of it called metadata
         let signed = [&m.metadata[..], &900u64.to_be_bytes(), &[3], &SEQUENCER, &77u64.to_be_bytes(), &now.to_be_bytes(), &l2].concat();

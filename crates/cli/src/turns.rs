@@ -62,6 +62,9 @@ const WITHOUT: Duration = secs(5);
 /// How long a side that fails again and again is left alone at the most: while another gives the views; the same where it may give
 /// what the list lacks; and while no other gives any.
 const LONGEST: (Duration, Duration, Duration) = (secs(60), secs(15), secs(4));
+/// Where the views mostly need nobody ([`Turns::saves`]): so many questions that a side was spared may be asked of it at once, this far
+/// apart.
+const SPARED: (u32, Duration) = (2, Duration::from_millis(100));
 /// How long a far side that says "less often" is left alone: the first time, and at the most (it says so again: twice as long).
 pub const REST: (Duration, Duration) = (secs(15), secs(120));
 /// The same for what the door asks: somebody waits for that. So what was too much is put again in smaller parts before the
@@ -299,9 +302,10 @@ pub struct Side {
     spent: f64,
     /// How long a view takes from it, in ms.
     pub took: f64,
-    /// How far apart it is asked, and when it may be next.
+    /// How far apart it is asked, and when it may be next. And how much longer than that it was left alone of late.
     pub pace: Duration,
     ready: Instant,
+    spared: Duration,
     /// Not before this, whoever waits: it was looked at just now, and may count what it is asked by the second.
     hold: Instant,
     /// When it last answered, or was given up; and in whose turn that was.
@@ -391,6 +395,10 @@ pub struct Turns {
     /// Whether one may be asked for its newest block, whichever that is: where the blocks' maker signs the state after each, so
     /// that a proof says by itself which block it is of.
     pub by_root: bool,
+    /// Whether most views need nobody: the blocks for which somebody is to be asked come in twos and threes then, and long after the
+    /// last ones. So one that was asked for little of late may be asked for a few sooner than it is its turn, and all together no
+    /// more often than so.
+    pub saves: bool,
     /// What the newest view holds, and what it lacks of the list.
     held: Option<BTreeSet<Address>>,
     lacks: Vec<Address>,
@@ -447,6 +455,7 @@ impl Turns {
             took: 250.0,
             pace: floor,
             ready: now,
+            spared: Duration::ZERO,
             hold: now,
             asked: now,
             last: 0,
@@ -476,7 +485,7 @@ impl Turns {
             gave: 0,
             list_at: now,
         };
-        Turns { sides: sides.into_iter().map(side).collect(), list: list.iter().copied().collect(), floor, by_root: false, held: None, lacks: list, passed: HashMap::new(), tried: HashMap::new(), turn: 0, last_view: None, since: None, paced: now, portion: A_VIEW, choked: 0, stuck: HashMap::new(), short: BTreeSet::new(), filled: None, slots: SLOTS.0, most: SLOTS.1, room: CONTRACTS, room_at: now, quiet: false }
+        Turns { sides: sides.into_iter().map(side).collect(), list: list.iter().copied().collect(), floor, by_root: false, saves: false, held: None, lacks: list, passed: HashMap::new(), tried: HashMap::new(), turn: 0, last_view: None, since: None, paced: now, portion: A_VIEW, choked: 0, stuck: HashMap::new(), short: BTreeSet::new(), filled: None, slots: SLOTS.0, most: SLOTS.1, room: CONTRACTS, room_at: now, quiet: false }
     }
 
     fn say(&self, i: usize, what: fmt::Arguments<'_>) {
@@ -533,6 +542,18 @@ impl Turns {
 
     pub fn last_view(&self) -> Option<Instant> {
         self.last_view
+    }
+
+    /// A view came without a question: no block waits for one.
+    pub fn carried(&mut self, now: Instant) {
+        (self.last_view, self.since) = (Some(now), None);
+    }
+
+    /// These are in the view that came as well, though nobody was asked for them: they are known to be as they were.
+    pub fn beside(&mut self, more: impl Iterator<Item = Address>) {
+        let held = self.held.get_or_insert_default();
+        held.extend(more);
+        self.lacks.retain(|a| !held.contains(a));
     }
 
     /// Whether a block waits for a view for too long.
@@ -617,6 +638,21 @@ impl Turns {
         self.others(i, now).any(|s| cost(s) <= 2.0 * cost(&self.sides[i]) + 100.0)
     }
 
+    /// Whether it is time to look at side `i`: it is not known how it is with it; or how far it is behind, if it does not say "less often".
+    fn looks(&self, i: usize, now: Instant) -> bool {
+        let s = &self.sides[i];
+        (s.doubt || s.look_at <= now) && (s.doubt || s.none > 0 || s.misses > 2 || s.lag > EARLY && s.word_at.is_none_or(|t| now.saturating_duration_since(t) > 2 * LATER))
+    }
+
+    /// The side that is to be looked at now, if one is, where nobody has to be asked for a view: so none has to wait for that later.
+    pub fn look(&mut self, now: Instant) -> Option<Turn> {
+        let ready = |i: &usize| self.sides[*i].ready <= now && !self.sides[*i].looking && !self.manners(*i).rests(For::Views, now);
+        let side = (0..self.sides.len()).find(|i| self.looks(*i, now) && ready(i) && (!self.gives_none(*i, now) || self.may_add(*i, now)))?;
+        self.sides[side].looking = true;
+        self.turn += 1;
+        Some(Turn { side, look: true, early: false, trial: false })
+    }
+
     /// The side to ask next, if it is ready: the one that would be the first to have a view whole -- one that will be ready in a
     /// moment may be sooner than a slow one that is, unless it is left alone for something. `waits`: when the first block was
     /// heard that no view is of yet, if there is one.
@@ -649,8 +685,6 @@ impl Turns {
         let stands = |i: usize| sides[i].none > 0 && !due(i);
         let ready = |i: usize| sides[i].ready <= now && !rests[i] && !stands(i) && !sides[i].looking;
         let soon = |i: usize| sides[i].fails == 0 && sides[i].ready <= now + sides[i].pace && !rests[i] && !stands(i) && !sides[i].looking;
-        // it is looked at first where it is not known how it is with it: or how far it is behind, if it does not say "less often"
-        let look = |i: usize| due(i) && (sides[i].doubt || sides[i].none > 0 || sides[i].misses > 2 || sides[i].lag > EARLY && sides[i].word_at.is_none_or(|t| now.saturating_duration_since(t) > 2 * LATER));
         // one that does not give all of the list that is held is asked where none does in time, or where a block waits for too long
         let any = late || !n.clone().any(|i| gives[i] && often(i) && sides[i].lag < WITHOUT);
         // (but not for nothing at all: a view of that would push out what is held)
@@ -670,7 +704,7 @@ impl Turns {
         let best = oldest.or_else(|| all.iter().copied().min_by(|a, b| cost(*a).total_cmp(&cost(*b))).filter(|i| ready(*i)));
         let mut turn = best.map(|side| Turn { side, look: false, early: false, trial: oldest.is_some() && !late });
         // who is to be looked at goes before all: the views do not wait for that
-        if let Some(side) = n.clone().find(|i| ready(*i) && look(*i) && some(*i)) {
+        if let Some(side) = n.clone().find(|i| ready(*i) && self.looks(*i, now) && some(*i)) {
             turn = Some(Turn { side, look: true, early: false, trial: false });
         } else if !turn.is_some_and(|t| self.may_add(t.side, now)) {
             // what is lacking of the list and this one does not give another may: that has its turn before it
@@ -833,11 +867,12 @@ impl Turns {
     }
 
     /// How long to wait before side `i` is asked, if it is asked for its newest block. None: nobody says which blocks there are, so
-    /// it is not asked for that now. It had its turn all the same: another may prove the last one that was heard.
-    pub fn beat(&mut self, i: usize, rhythm: impl FnOnce() -> Option<Rhythm>, clock: u64, now: Instant) -> Option<Duration> {
+    /// it is not asked for that now. It had its turn all the same: another may prove the last one that was heard. `first`: the first
+    /// block that a view is wanted of.
+    pub fn beat(&mut self, i: usize, first: u64, rhythm: impl FnOnce() -> Option<Rhythm>, clock: u64, now: Instant) -> Option<Duration> {
         let Some(r) = Some(()).filter(|_| self.sides[i].newest).and_then(|_| rhythm()) else { return Some(Duration::ZERO) };
         if !r.silent(clock) {
-            return Some(self.sides[i].beat.wait(&r, clock));
+            return Some(self.sides[i].beat.wait(&r, clock, first));
         }
         self.turn += 1;
         let rest = if self.another(i, now) { SOON.0 } else { Duration::from_millis(100) };
@@ -1006,8 +1041,12 @@ impl Turns {
     pub fn came(&mut self, q: &Asked, got: BTreeSet<Address>, out: &BTreeMap<Address, Miss>, took: f64, now: Instant) {
         let i = q.turn.side;
         self.not_given(i, out, &q.grown, now);
-        let s = &mut self.sides[i];
-        (s.last, s.asked, s.ready) = (self.turn, now, now + s.pace);
+        let (s, floor) = (&mut self.sides[i], self.floor);
+        // (one that said "less often" was not spared anything)
+        let spared = (s.spared + now.saturating_duration_since(s.asked)).saturating_sub(s.pace).min(SPARED.0 * s.pace);
+        s.spared = if self.saves && s.pace <= floor { spared } else { Duration::ZERO };
+        let sooner = s.spared.min(s.pace.saturating_sub(SPARED.1));
+        (s.last, s.asked, s.ready) = (self.turn, now, now + s.pace - sooner);
         s.views += 1;
         s.gave = s.gave.max(self.list.iter().filter(|a| got.contains(*a)).count());
         // (it had this one: so it may be asked for the next a little sooner. By less at first, or every fifth question would be too
@@ -1854,7 +1893,7 @@ mod tests {
                 (self.now, said) = (self.now.max(self.heard(next) + lag), next);
             }
             let (rhythm, at) = (self.rhythm(), self.at(self.now));
-            let Some(moment) = self.turns.beat(i, || rhythm, ns(self.now), at) else {
+            let Some(moment) = self.turns.beat(i, self.block + 1, || rhythm, ns(self.now), at) else {
                 self.now += 0.005;
                 return;
             };
@@ -2925,5 +2964,60 @@ mod tests {
         assert_eq!((m.less_often(For::Views, at(20), false), who(&m, 21), m.rests(For::Logs, at(21))), (Some(REST.0), [true; 3], true));
         let mut m = Manners::new(PURSE.0);
         assert_eq!((m.less_often(For::Ahead, t, false), m.rests(For::Logs, at(1))), (Some(REST.0), true));
+    }
+
+    /// Where most views need nobody, a side may be asked for a few of them at once after it was left alone; all together it is asked no
+    /// more often than ever, and one that is asked all the time as evenly as ever.
+    #[test]
+    fn one_that_was_spared_many_questions_is_asked_a_few_at_once() {
+        let now = Instant::now();
+        let at = |s: f64| now + Duration::from_secs_f64(s);
+        let asked = |saves: bool, blocks: &dyn Fn(f64) -> bool| -> Vec<f64> {
+            let mut t = Turns::new(vec![("one".into(), Arc::new(Mutex::new(Manners::new(PURSE.0))))], vec![[1; 20]], Duration::from_millis(500), Duration::ZERO, now);
+            t.saves = saves;
+            t.looked(0, Ok(vec![(Duration::ZERO, Has::It)]), 1.0, now);
+            let (mut out, mut s) = (Vec::new(), 1.0);
+            while s < 60.0 {
+                if let Some(turn) = t.next(at(s), Some(at(s))).filter(|turn| !turn.look && blocks(s)) {
+                    let q = t.asks(turn, Duration::ZERO, 1, &[], BTreeMap::new(), 0, false, at(s));
+                    out.push(s);
+                    s += 0.05;
+                    t.came(&q, [[1; 20]].into(), &BTreeMap::new(), 50.0, at(s));
+                }
+                s += 0.01;
+            }
+            out
+        };
+        // all the time; and for one second in ten
+        let (all, some) = (|_: f64| true, |s: f64| s % 10.0 < 1.0);
+        let within = |a: &[f64], from: f64, to: f64| a.iter().filter(|s| (from..to).contains(*s)).count();
+        for saves in [false, true] {
+            // (59 s of twice a second: from one question's end to the next one's, or to its beginning)
+            let a = asked(saves, &all);
+            assert!((105..=121).contains(&a.len()) && within(&a, 30.0, 40.0) <= 21, "{} times in a minute: {saves}", a.len());
+            let a = asked(saves, &some);
+            let (least, most) = if saves { (4, 6) } else { (2, 2) };
+            assert!((1..6).all(|k| (least..=most).contains(&within(&a, 10.0 * k as f64, 10.0 * k as f64 + 1.0))), "{saves}: {a:?}");
+        }
+    }
+
+    /// Where the views need nobody, a side that is behind is looked at all the same when that is due. A view that came without a
+    /// question is one: no block waits any more. And what it holds is not lacking.
+    #[test]
+    fn a_side_is_looked_at_when_that_is_due_though_nobody_is_asked_for_a_view() {
+        let (now, list) = (Instant::now(), vec![[1; 20], [2; 20]]);
+        let one = || Turns::new(vec![("one".into(), Arc::new(Mutex::new(Manners::new(PURSE.0))))], list.clone(), Duration::ZERO, Duration::ZERO, now);
+        let looks = |t: &mut Turns, after: Duration| t.look(now + after).map(|x| (x.side, x.look));
+        let mut t = one();
+        assert_eq!((looks(&mut t, Duration::ZERO), looks(&mut t, Duration::ZERO)), (Some((0, true)), None), "nothing is known of it; and it is being looked at");
+        t.looked(0, Ok(vec![(Duration::ZERO, Has::It)]), 1.0, now);
+        assert_eq!(looks(&mut t, 10 * LOOKS), None, "it has the blocks at once");
+        let mut t = one();
+        t.looked(0, Ok(vec![(secs(8), Has::It), (secs(3), Has::It), (secs(1), Has::Not)]), 1.0, now);
+        assert_eq!((looks(&mut t, Duration::ZERO), looks(&mut t, LOOKS)), (None, Some((0, true))), "it is some seconds behind");
+        t.since = Some(now);
+        t.carried(now + secs(1));
+        t.beside([[1; 20]].into_iter());
+        assert_eq!((t.since, t.last_view(), &t.lacks[..]), (None, Some(now + secs(1)), &[[2; 20]][..]));
     }
 }

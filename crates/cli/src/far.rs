@@ -79,6 +79,14 @@ pub struct Head {
     pub raw: Vec<u8>,
 }
 
+impl Head {
+    /// The header that came with the word of the block itself, if one did.
+    pub fn of(said: &Said) -> Option<Head> {
+        let raw = said.header.as_ref()?;
+        Some(Head { block: chain::read(raw).filter(|b| b.hash == said.hash)?, raw: raw.to_vec() })
+    }
+}
+
 /// What a contract was proved to be at a block: its account, and the nodes that prove its slots (not yet read: the
 /// part they are of reads them).
 pub struct Proved {
@@ -806,6 +814,8 @@ pub mod testing {
         /// The excess of blobs its headers say, if they say one; and their extra data (hex).
         pub excess: Option<u64>,
         pub extra: &'static str,
+        /// The receipts of its newest block, as they travel: its header has their root, and the bloom of their logs.
+        pub receipts: Vec<u8>,
     }
 
     impl World {
@@ -830,10 +840,11 @@ pub mod testing {
 
         fn block(&self, number: u64, parent: [u8; 32]) -> (String, [u8; 32]) {
             let z = |n: usize| format!("\"0x{}\"", "00".repeat(n));
+            let (root, bloom) = if self.receipts.is_empty() { (z(32), z(256)) } else { crate::receipts::testing::sums(&self.receipts).map(|(r, b)| (word(&r), format!("\"0x{}\"", hex(&b)))).unwrap() };
             let later = self.excess.map_or("\"withdrawalsRoot\":null".to_string(), |x| format!("\"withdrawalsRoot\":{0},\"blobGasUsed\":\"0x0\",\"excessBlobGas\":\"0x{x:x}\",\"parentBeaconBlockRoot\":{0}", z(32)));
             let j = format!(
-                "{{\"number\":\"0x{number:x}\",\"parentHash\":{},\"sha3Uncles\":{},\"miner\":{},\"stateRoot\":{},\"transactionsRoot\":{},\"receiptsRoot\":{},\"logsBloom\":{},\"difficulty\":\"0x1\",\"gasLimit\":\"0x4000000000000\",\"gasUsed\":\"0x5208\",\"timestamp\":\"0x{:x}\",\"extraData\":\"0x{}\",\"mixHash\":{},\"nonce\":\"0x0000000000000001\",\"baseFeePerGas\":\"0x1312d00\",{later}",
-                word(&parent), z(32), z(20), word(&self.state().root()), z(32), z(32), z(256), 1_797_000_000 + number, self.extra, z(32)
+                "{{\"number\":\"0x{number:x}\",\"parentHash\":{},\"sha3Uncles\":{},\"miner\":{},\"stateRoot\":{},\"transactionsRoot\":{},\"receiptsRoot\":{root},\"logsBloom\":{bloom},\"difficulty\":\"0x1\",\"gasLimit\":\"0x4000000000000\",\"gasUsed\":\"0x5208\",\"timestamp\":\"0x{:x}\",\"extraData\":\"0x{}\",\"mixHash\":{},\"nonce\":\"0x0000000000000001\",\"baseFeePerGas\":\"0x1312d00\",{later}",
+                word(&parent), z(32), z(20), word(&self.state().root()), z(32), 1_797_000_000 + number, self.extra, z(32)
             );
             let hash = keccak256(&header_rlp(&Val::parse(format!("{j}}}").as_bytes()).unwrap().0).unwrap());
             (format!("{j},\"hash\":{}}}", word(&hash)), hash)
@@ -891,8 +902,15 @@ pub mod testing {
         /// Its blocks as their maker says them, if that one signs the state after each.
         pub fn said(&self) -> Vec<Said> {
             let root = |json: &str| json.find("stateRoot").and_then(|i| crate::hex::unhex(&json[i + 12..i + 78]));
-            let one = |(number, hash, _, json): &(u64, [u8; 32], World, String)| Said { number: *number, hash: *hash, parent: None, state_root: root(json), time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: Vec::new() };
+            let one = |(number, hash, _, json): &(u64, [u8; 32], World, String)| Said { number: *number, hash: *hash, parent: None, state_root: root(json), header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: Vec::new() };
             self.blocks.iter().map(one).collect()
+        }
+
+        /// The last of them as one says it who signs all of its header.
+        pub fn signed(&self) -> Said {
+            let raw = header_rlp(&Val::parse(self.blocks.last().unwrap().3.as_bytes()).unwrap().0).unwrap();
+            let b = crate::chain::read(&raw).unwrap();
+            Said { parent: Some(b.parent), time: b.time, header: Some(Arc::new(raw)), ..self.said().pop().unwrap() }
         }
 
         fn answer(&self, method: &str, params: &str) -> String {
