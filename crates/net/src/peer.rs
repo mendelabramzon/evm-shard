@@ -128,7 +128,8 @@ fn asked_hashes(msg: &[u8]) -> Option<Vec<[u8; 32]>> {
 }
 
 /// The head a Status names: its hash and, since `eth/69`, its number (`eth/68`: `[version, network, difficulty,
-/// head, genesis, fork]`; `eth/69` on: `[version, network, genesis, fork, earliest, latest, latest's hash]`).
+/// head, genesis, fork]`; `eth/69` on: `[version, network, genesis, fork, earliest, latest, latest's hash]` -- Polygon's
+/// nodes say the difficulty before the genesis there too: the fork, the one list in it, is what the rest is counted from).
 pub fn status_head(status: &[u8], eth: u64) -> Option<([u8; 32], Option<u64>)> {
     let (it, _) = rlp::item(status)?;
     let (mut f, mut items) = (it.list.then_some(it.body)?, Vec::new());
@@ -138,9 +139,27 @@ pub fn status_head(status: &[u8], eth: u64) -> Option<([u8; 32], Option<u64>)> {
     if eth <= 68 {
         Some((items.get(3)?.bytes()?.try_into().ok()?, None))
     } else {
-        Some((items.get(6)?.bytes()?.try_into().ok()?, Some(items.get(5)?.uint()?)))
+        let fork = items.iter().position(|x| x.list)?;
+        Some((items.get(fork + 3)?.bytes()?.try_into().ok()?, Some(items.get(fork + 2)?.uint()?)))
     }
 }
+
+/// Whoever hears the blocks that a node tells of, on the networks whose nodes still tell each other of blocks (Polygon, BSC:
+/// the consensus is the client's own). A node tells of each block once: with the whole block, before it has run it, or by its
+/// hash, when it has.
+pub trait Ear: Send {
+    /// The node says that it has these blocks. Returned: those whose headers it is to be asked for ([`Ear::header`] gets them).
+    fn named(&mut self, blocks: &[([u8; 32], u64)]) -> Vec<[u8; 32]>;
+    /// A block's header, as it came. `sent`: with a whole block that nobody asked for.
+    fn header(&mut self, raw: &[u8], sent: bool);
+    /// Whether the node has nothing more to say that is new: the session ends.
+    fn tired(&self) -> bool {
+        false
+    }
+}
+
+/// Headers asked for on an ear's behalf, and not yet come, at the most.
+const EAR_ASKED: usize = 64;
 
 /// Where a run of headers begins.
 #[derive(Clone, Copy, Debug)]
@@ -204,6 +223,28 @@ pub struct Peer {
     pub answered: u64,
     pub waited: Duration,
     pub relay: Relay,
+    ear: Option<Box<dyn Ear>>,
+    /// The requests made for it.
+    ear_asked: VecDeque<u64>,
+}
+
+/// A request for `amount` headers from `from` on, but for its number.
+fn get_headers(from: Start, amount: u64, reverse: bool) -> Vec<u8> {
+    let (mut q, mut rest) = (Vec::new(), Vec::new());
+    match from {
+        Start::Hash(h) => rlp::put_bytes(&h, &mut q),
+        Start::Number(n) => rlp::put_num(n, &mut q),
+    }
+    rlp::put_num(amount, &mut q);
+    rlp::put_num(0, &mut q);
+    rlp::put_num(reverse as u64, &mut q);
+    rlp::put_list(&q, &mut rest);
+    rest
+}
+
+/// Bytes of an answer of `amount` headers, at the most.
+fn headers_size(amount: u64) -> usize {
+    (amount as usize).saturating_mul(2048).saturating_add(SLACK)
 }
 
 impl Peer {
@@ -252,6 +293,8 @@ impl Peer {
             answered: 0,
             waited: Duration::ZERO,
             relay: Relay::default(),
+            ear: None,
+            ear_asked: VecDeque::new(),
         };
         p.greet(key, client, eths, snaps, network)?;
         Ok(p)
@@ -433,6 +476,15 @@ impl Peer {
                 }
                 Ok(())
             }
+            // the blocks it tells of, where somebody listens
+            wire::NEW_BLOCK_HASHES | wire::NEW_BLOCK | wire::BLOCK_HEADERS => match self.ear.take() {
+                Some(mut ear) => {
+                    let heard = self.hear(&mut *ear, id, msg);
+                    self.ear = Some(ear);
+                    heard
+                }
+                None => Ok(()),
+            },
             // what else it asks of this side: nothing is held
             wire::GET_BLOCK_HEADERS | wire::GET_BLOCK_BODIES | wire::GET_RECEIPTS | GET_BLOCK_ACCESS_LISTS | GET_CELLS => match wire::request_id(msg) {
                 Some(r) => self.send(id + 1, &wire::empty_reply(r), true),
@@ -440,6 +492,41 @@ impl Peer {
             },
             _ => Ok(()),
         }
+    }
+
+    /// From now on `ear` hears the blocks that the node tells of.
+    pub fn listen(&mut self, ear: Box<dyn Ear>) {
+        self.ear = Some(ear);
+    }
+
+    /// A block the node tells of, or a header asked for on the ear's behalf.
+    fn hear(&mut self, ear: &mut dyn Ear, id: u64, msg: &[u8]) -> Result<(), Fail> {
+        match id {
+            wire::NEW_BLOCK => {
+                // `[[header, transactions, uncles ..], difficulty]`
+                let block = rlp::item(msg).filter(|(m, _)| m.list).and_then(|(m, _)| rlp::item(m.body));
+                let header = block.filter(|(b, _)| b.list).and_then(|(b, _)| rlp::item(b.body));
+                ear.header(header.ok_or(Fail::Protocol("a block does not read"))?.0.raw, true);
+            }
+            wire::BLOCK_HEADERS => {
+                // (an answer that came too late for whoever asked is nobody's)
+                let Some(i) = self.ear_asked.iter().position(|r| Some(*r) == wire::request_id(msg)) else { return Ok(()) };
+                self.ear_asked.remove(i);
+                let headers = shard_base::header::answer_items(msg).ok_or(Fail::Protocol("headers do not read"))?;
+                headers.into_iter().take(1).for_each(|h| ear.header(h, false));
+            }
+            _ => {
+                let blocks = wire::read_block_hashes(msg, EAR_ASKED).ok_or(Fail::Protocol("the blocks it names do not read"))?;
+                for hash in ear.named(&blocks) {
+                    let asked = self.begin(wire::GET_BLOCK_HEADERS, &get_headers(Start::Hash(hash), 1, false), wire::BLOCK_HEADERS, headers_size(1))?;
+                    self.ear_asked.push_back(asked.request);
+                    if self.ear_asked.len() > EAR_ASKED {
+                        self.ear_asked.pop_front();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Sends the request `id` (`rest`: its items after the request id) and does not wait: what [`Peer::finish`] is
@@ -489,6 +576,10 @@ impl Peer {
         let until = Instant::now() + time;
         while let Some((id, msg)) = self.recv(until)? {
             self.other(id, &msg)?;
+        }
+        if self.ear.as_ref().is_some_and(|e| e.tired()) {
+            let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x08), true);
+            return Err(Fail::Protocol("it tells of no new block"));
         }
         Ok(())
     }
@@ -540,16 +631,7 @@ impl Peer {
 
     /// Up to `amount` headers from `from` on, rising (or, `reverse`, falling), each as it came.
     pub fn headers(&mut self, from: Start, amount: u64, reverse: bool, wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
-        let (mut q, mut rest) = (Vec::new(), Vec::new());
-        match from {
-            Start::Hash(h) => rlp::put_bytes(&h, &mut q),
-            Start::Number(n) => rlp::put_num(n, &mut q),
-        }
-        rlp::put_num(amount, &mut q);
-        rlp::put_num(0, &mut q);
-        rlp::put_num(reverse as u64, &mut q);
-        rlp::put_list(&q, &mut rest);
-        let msg = self.ask(wire::GET_BLOCK_HEADERS, &rest, wire::BLOCK_HEADERS, (amount as usize).saturating_mul(2048).saturating_add(SLACK), wait)?;
+        let msg = self.ask(wire::GET_BLOCK_HEADERS, &get_headers(from, amount, reverse), wire::BLOCK_HEADERS, headers_size(amount), wait)?;
         let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
         Ok(items.into_iter().map(|h| h.to_vec()).collect())
     }
@@ -806,6 +888,74 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// What an ear heard, for whoever looks after it.
+    #[derive(Clone, Default)]
+    struct Heard(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, bool)>>>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Ear for Heard {
+        fn named(&mut self, blocks: &[([u8; 32], u64)]) -> Vec<[u8; 32]> {
+            // of two blocks named, the header of the newer is wanted
+            blocks.iter().max_by_key(|b| b.1).map(|b| b.0).into_iter().collect()
+        }
+        fn header(&mut self, raw: &[u8], sent: bool) {
+            self.0.lock().unwrap().push((raw.to_vec(), sent));
+        }
+        fn tired(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn the_blocks_a_node_tells_of_are_heard_and_their_headers_asked_for_beside_everything_else() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let (node_key, my_key) = (new_key(), new_key());
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let named = |blocks: &[([u8; 32], u64)]| {
+            let mut all = Vec::new();
+            for (h, n) in blocks {
+                let mut b = Vec::new();
+                rlp::put_bytes(h, &mut b);
+                rlp::put_num(*n, &mut b);
+                rlp::put_list(&b, &mut all);
+            }
+            list(&all)
+        };
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 69), ("snap", 1)]));
+            p.hello = true;
+            p.send(wire::STATUS, &status69(137, 9, [7; 32]));
+            p.recv();
+            // a question of the session's own is waited for: two blocks are named meanwhile, and one is sent whole
+            let (_, own) = p.recv();
+            p.send(wire::NEW_BLOCK_HASHES, &named(&[([1; 32], 11), ([2; 32], 12)]));
+            let (id, asked) = p.recv();
+            assert_eq!((id, wire::read_get_headers(&asked).unwrap().1), (wire::GET_BLOCK_HEADERS, wire::Origin::Hash([2; 32])));
+            let block = list(&[list(&[vec![0xc1, 0x0d], vec![0xc0], vec![0xc0]].concat()), vec![0x05]].concat());
+            p.send(wire::NEW_BLOCK, &block);
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&asked).unwrap(), &[vec![0xc1, 0x0c]]));
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&own).unwrap(), &[vec![0xc1, 0x0a]]));
+            // the same answer again, and one to nobody's question
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&asked).unwrap(), &[vec![0xc1, 0x0e]]));
+            p.send(wire::BLOCK_HEADERS, &wire::reply_items(777, &[vec![0xc1, 0x0f]]));
+            p.send(wire::PING, &[0xc0]);
+            assert_eq!(p.recv().0, wire::PONG);
+            assert_eq!(p.recv().0, wire::DISCONNECT);
+        });
+        let mut p = Peer::dial(&node, &my_key, "x", &[1], Some(137)).unwrap();
+        let heard = Heard::default();
+        p.listen(Box::new(heard.clone()));
+        assert_eq!(p.headers(Start::Number(10), 1, false, Duration::from_secs(5)), Ok(vec![vec![0xc1, 0x0a]]));
+        p.idle(Duration::from_millis(200)).unwrap();
+        assert_eq!(*heard.0.lock().unwrap(), [(vec![0xc1, 0x0d], true), (vec![0xc1, 0x0c], false)]);
+        // an ear that has heard nothing new for long ends the session
+        heard.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(p.idle(Duration::from_millis(1)), Err(Fail::Protocol("it tells of no new block")));
+        t.join().unwrap();
+    }
+
     /// Transactions passed on: told of by type, size and hash; handed over when asked for; and what the node tells
     /// this side is counted against what this side told it.
     #[test]
@@ -944,6 +1094,22 @@ mod tests {
         rlp::put_bytes(&[0x22; 32], &mut b);
         assert_eq!(status_head(&list(&b), 68), Some(([0x11; 32], None)));
         assert_eq!(status_head(&list(&b), 69), None);
+        // that of eth/69 is counted from its fork id: as Ethereum's nodes write it, and as Polygon's (the difficulty still in it)
+        for bor in [false, true] {
+            let mut b = Vec::new();
+            rlp::put_num(69, &mut b);
+            rlp::put_num(137, &mut b);
+            if bor {
+                rlp::put_num(99_000_000, &mut b);
+            }
+            rlp::put_bytes(&[0x22; 32], &mut b);
+            b.extend(list(&[0x84, 0xf9, 0x7d, 0xd2, 0x3d, 0x80]));
+            rlp::put_num(5, &mut b);
+            rlp::put_num(99_599_573, &mut b);
+            rlp::put_bytes(&[0x33; 32], &mut b);
+            assert_eq!(status_head(&list(&b), 69), Some(([0x33; 32], Some(99_599_573))), "{bor}");
+            assert_eq!(wire::status_fork(&list(&b)), Some((137, [0xf9, 0x7d, 0xd2, 0x3d], 0)), "{bor}");
+        }
         assert_eq!((eth_ids(68), eth_ids(69), eth_ids(70), eth_ids(71), eth_ids(72)), (17, 18, 18, 20, 22));
     }
 }
