@@ -177,8 +177,9 @@ the one in its header, which has whole seconds only: half of the blocks are half
   (median; nine in ten within 209), two round trips (75) or five to ten (86).
 * A block was known to be final 5.8 s after its time (nine in ten within 7.8, the slowest 9.8): five blocks behind the
   newest that was held. What was held was built on the final block at every look, once a second.
-* Started again from its snapshot, 160 seconds later: the file read in 2.3 s, a session 2.3 s after the first knock, and
-  what 163 blocks had changed (165 slots of 11 contracts) had in 433 ms.
+* Started again thirteen minutes after it was stopped: the snapshot read in 3.4 s, a session 3.4 s after the first
+  knock, and what 521 blocks had changed (364 slots of 9 contracts, 506 KB) had in 475 ms. Of the 200 seconds after that
+  every block was followed (132), and 120 words and 320 slots compared as above: no difference.
 * A take that outlives its state, forced by a build made for it: v4's 439,000 slots from the states of eight blocks; ten
   slots set and six cleared at the end, and the root was the account's.
 * The snapshot (46 MB) is written in 0.4 s; once it took 16, when the machine had swapped the process out.
@@ -194,7 +195,7 @@ the one in its header, which has whole seconds only: half of the blocks are half
   3 --sessions 8` makes both harder.
 * **A sealed block is not run here.** Whether its transactions were run rightly is the producer's word until two thirds
   of the stake have voted for it.
-* **Getting in.** The first session came 1 to 9 seconds after the first knock in seven starts, but that is luck: nine in
+* **Getting in.** The first session came 1 to 9 seconds after the first knock in eight starts, but that is luck: nine in
   ten nodes are full for a stranger, or do not answer.
 * **Pools that change in new places** (a tick crossed for the first time, one of v4's thousands of pools) cost seven to
   nine round trips. With nodes 25 ms away that is a fifth of a second; with nodes 150 ms away it would be more than one.
