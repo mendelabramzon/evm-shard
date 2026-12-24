@@ -1,4 +1,4 @@
-//! A block's walk in two or three round trips, where a level of the tries each would be a dozen: for chains whose blocks come
+//! A block's walk in one to four round trips, where a level of the tries each would be a dozen: for chains whose blocks come
 //! faster than that.
 //!
 //! The walks ([`crate::accounts`], [`crate::heal`]) learn from each level which nodes of the next have moved, and ask for those.
@@ -7,7 +7,11 @@
 //! account below it was changed: the rest of the way to it is asked for at once, and with it the places in its storage that
 //! move when it changes -- the ways to a Uniswap v3 pool's own words and to where its oracle writes next, and to the slots that
 //! change most often. (Ten minutes of Polygon, 2026-12-24: all that a block changed of a v3 pool was so foretold in 72 of 79 cases;
-//! of v4's PoolManager, which holds thousands of pools, in 35 of 89. What is not is found a level at a time.)
+//! of v4's PoolManager, which holds thousands of pools, in 35 of 89.)
+//!
+//! What is not foretold is looked for from the storage's second level down, two levels or more with each question: with a node
+//! that is needed those held below it are asked for ([`below`]), since one of them has moved with it. From nodes 200 ms away
+//! that is what counts: a level at a time it was seven to nine questions, and a second and a half.
 //!
 //! What comes is kept by its hash, and a level that is all there is not asked for. Nothing else is different: the walks take a
 //! node only by the hash that its parent has for it, so a wrong guess costs its bytes and nothing more.
@@ -36,8 +40,11 @@ const LIKELY: usize = 16;
 const OFTEN: f32 = 1.5;
 /// Places guessed in one request, at the most (a node looks up 1,024 for one).
 const MOST: usize = 600;
-/// No node of a contract's storage stands deeper than so many nibbles, as good as always.
+/// Places asked for below one that is needed, at the most: of a full level its sixteen children, of a small tree all of it.
+const BELOW: usize = 16;
+/// No node of a contract's storage stands deeper than so many nibbles, as good as always; and no account's, of a thousand million.
 const DEEP: usize = 20;
+const ACCOUNT: usize = 10;
 /// An answer is waited for no longer than this: there is a newer block by then, and other nodes to ask.
 const WAIT: Duration = Duration::from_secs(2);
 
@@ -71,11 +78,15 @@ impl Moves {
     }
 
     /// The places in the `i`th contract's storage that move when it changes, as far as can be told: the ways, from the root
-    /// down, to its pool's words and next observation, and to the slots that change most often.
+    /// down, to its pool's words and next observation, and to the slots that change most often; and, whatever changed, the root
+    /// and the first level whole.
     pub fn places(&self, i: usize, c: &Contract, pools: &Pools) -> Vec<Vec<u8>> {
         // (a v4 pool is one of thousands in its contract: which of them changes is what the slots that changed say)
         let own = pools.defs.iter().filter(|d| d.holder == c.address && !d.v4).flat_map(|d| d.keys.into_iter().chain(d.next_observation(c)));
-        let mut all = BTreeSet::new();
+        let mut all: BTreeSet<Vec<u8>> = below(c, &[]).into_iter().collect();
+        if !all.is_empty() {
+            all.insert(Vec::new());
+        }
         for key in own.chain(self.0[i].iter().filter(|(_, n)| *n >= OFTEN).map(|(k, _)| *k).take(LIKELY)) {
             all.extend((0..=DEEP).map(|d| span(&key, 0, d)).filter(|at| matches!(c.storage.link_at_ro(at), Link::Hash(_))));
         }
@@ -83,10 +94,23 @@ impl Moves {
     }
 }
 
+/// The places below `at` where a node of the contract's storage stands, as it is held: the nearest first.
+fn below(c: &Contract, at: &[u8]) -> Vec<Vec<u8>> {
+    let (mut all, mut from, mut n) = (Vec::<Vec<u8>>::new(), at.to_vec(), 0);
+    loop {
+        all.extend((0..16).map(|x| [&from[..], &[x]].concat()).filter(|p| matches!(c.storage.link_at_ro(p), Link::Hash(_))));
+        if all.len() >= BELOW || n == all.len() {
+            all.truncate(BELOW);
+            return all;
+        }
+        (from, n) = (all[n].clone(), n + 1);
+    }
+}
+
 /// The questions of one block.
 pub struct Ahead<'a> {
     keys: &'a [[u8; 32]],
-    /// The places on the way to each watched account, as they were a block ago.
+    /// The places on the way to each watched account, as they were a block ago; at the first block all that may be on it.
     ways: Vec<Vec<Vec<u8>>>,
     got: HashMap<[u8; 32], Vec<u8>>,
     /// The accounts' places guessed already, and the contracts whose storage's are.
@@ -98,7 +122,8 @@ pub struct Ahead<'a> {
 
 impl<'a> Ahead<'a> {
     pub fn new(ways: &Ways, keys: &'a [[u8; 32]]) -> Ahead<'a> {
-        Ahead { keys, ways: keys.iter().map(|k| ways.way(k)).collect(), got: HashMap::new(), guessed: HashSet::new(), opened: HashSet::new(), trips: 0 }
+        let way = |k: &[u8; 32]| Some(ways.way(k)).filter(|w| !w.is_empty()).unwrap_or_else(|| (0..=ACCOUNT).map(|d| span(k, 0, d)).collect());
+        Ahead { keys, ways: keys.iter().map(way).collect(), got: HashMap::new(), guessed: HashSet::new(), opened: HashSet::new(), trips: 0 }
     }
 
     /// The nodes of the account trie at `places` whose hashes are `hashes`, for the walk of the accounts. `slots` says which
@@ -133,8 +158,9 @@ impl<'a> Ahead<'a> {
         Ok((hashes.iter().filter_map(|h| self.got.get(h).cloned()).collect(), bytes))
     }
 
-    /// The same for the walk of the contracts' storage: `sets` as it asks for them, `hashes` of all their places in order.
-    pub fn storage(&mut self, sets: Sets, hashes: Vec<[u8; 32]>, ask: Ask) -> Result<Nodes, Miss> {
+    /// The same for the walk of the contracts' storage: `sets` as it asks for them, `hashes` of all their places in order, `held`
+    /// the contracts as they are.
+    pub fn storage(&mut self, sets: Sets, hashes: Vec<[u8; 32]>, held: &[(&Contract, [u8; 32])], ask: Ask) -> Result<Nodes, Miss> {
         let (mut left, mut want, mut n) = (Sets::new(), Vec::new(), 0);
         for s in &sets {
             let mut set = vec![s[0].clone()];
@@ -147,6 +173,20 @@ impl<'a> Ahead<'a> {
             }
             if set.len() > 1 {
                 left.push(set);
+            }
+        }
+        // (after all that is needed: a node that stops short has given that)
+        let mut room = MOST.saturating_sub(want.len());
+        for i in 0..left.len() {
+            let Some((c, _)) = held.iter().find(|(c, _)| c.key[..] == left[i][0][..]) else { continue };
+            let mut more = vec![left[i][0].clone()];
+            for place in &left[i][1..] {
+                let under = from_compact(place).filter(|_| room > 0).map_or(Vec::new(), |(at, _)| below(c, &at));
+                more.extend(under.iter().take(room).map(|p| compact(p, false)));
+                room -= under.len().min(room);
+            }
+            if more.len() > 1 {
+                left.push(more);
             }
         }
         let bytes = self.fetch(left, want, ask)?;
@@ -267,7 +307,7 @@ mod tests {
         bytes += accounts::walk(&root, keys, ways, &mut |places, hashes| ahead.accounts(places, hashes, &|i| moves.places(i, &held[i], &pools), &mut ask)).unwrap().bytes;
         let read: Vec<(&Contract, [u8; 32])> = held.iter().zip(&ways.accounts).map(|(c, a)| (c, a.as_ref().unwrap().storage_root)).collect();
         let roots: Vec<[u8; 32]> = read.iter().map(|r| r.1).collect();
-        let plans = heal::plan_with(&mut |sets, hashes| ahead.storage(sets, hashes, &mut ask), &read).unwrap();
+        let plans = heal::plan_with(&mut |sets, hashes| ahead.storage(sets, hashes, &read, &mut ask), &read).unwrap();
         for (i, ((ops, mut h), want)) in plans.into_iter().zip(roots).enumerate() {
             bytes += h.bytes;
             let changed = heal::apply(&mut held[i], &ops, want, &mut h).unwrap();
@@ -284,12 +324,17 @@ mod tests {
         let (mut ways, mut moves) = (Ways::default(), Moves::new(keys.len()));
         let (first, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
         let same = |s: &mut State, held: &mut Vec<Contract>| (0..10).all(|i| s.contracts[i].storage.root() == held[i].storage.root());
-        assert!(same(&mut s, &mut held) && first > 6, "the first walk is told nothing beforehand: {first}");
+        assert!(same(&mut s, &mut held) && first > 6, "of the storage nothing is held yet: {first}");
+        // begun again with what was held: the ways to the accounts are not known, but the places they can lead by are
+        ways = Ways::default();
+        s.block(9, &[(4, 17)]);
+        let (again, _) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
+        assert!(same(&mut s, &mut held) && again <= 4, "{again}");
         // a block that changes no contract: what moved with it are the first levels, all asked for at once
         s.block(1, &[]);
         let (quiet, few) = follow(&mut s, &mut held, &keys, &mut ways, &mut moves, false);
         assert!(quiet <= 2, "{quiet}");
-        // slots that changed once are found a level at a time; once they did it again they are asked for beforehand
+        // slots that changed once are found on the way down; once they did it again they are asked for beforehand
         // (all of them changed when the contracts were taken: once for each that is remembered)
         let mut trips = Vec::new();
         let mut bytes = 0;
@@ -300,8 +345,8 @@ mod tests {
             bytes = b;
         }
         let (new, known) = (trips[0], trips[2]);
-        assert!(new > 2 && known == 2, "{trips:?}");
-        assert!(bytes < few + 40_000, "{few}, {bytes}");
+        assert!((3..=4).contains(&new) && known == 2, "{trips:?}");
+        assert!(bytes < few + 50_000, "{few}, {bytes}");
         assert!(same(&mut s, &mut held));
         // a node that gives rubbish where nothing was needed: nothing comes of it but round trips
         s.block(5, &[(3, 17), (5, 40)]);
@@ -332,11 +377,37 @@ mod tests {
             c.storage.insert(&key(n), &[1]);
         });
         c.storage.root();
-        assert!(m.places(1, &c, &pools).is_empty());
+        // (the root and the first level are asked for whatever changed)
+        let first: Vec<Vec<u8>> = [vec![]].into_iter().chain((0..16).map(|n| vec![n])).map(|p| compact(&p, false)).collect();
+        assert_eq!(m.places(1, &c, &pools), first);
+        assert!(m.places(1, &Contract::new([2; 20]), &pools).is_empty(), "nor anything of a contract without slots");
         m.note(1, [key(5)].into_iter());
-        let places = m.places(1, &c, &pools);
-        assert!(places.len() >= 3 && places[0] == compact(&[], false), "{places:?}");
-        assert!(places.iter().all(|p| starts_with(&key(5), 0, &from_compact(p).unwrap().0)));
+        let places: Vec<Vec<u8>> = m.places(1, &c, &pools).into_iter().filter(|p| !first.contains(p)).collect();
+        assert!(!places.is_empty() && places.iter().all(|p| starts_with(&key(5), 0, &from_compact(p).unwrap().0)), "{places:?}");
+    }
+
+    #[test]
+    fn below_a_node_stand_its_sixteen_children_or_all_of_a_small_tree() {
+        let mut c = Contract::new([1; 20]);
+        (0..5000).for_each(|n| {
+            c.storage.insert(&key(n), &[1]);
+        });
+        c.storage.root();
+        // two full levels: the children, and none of theirs
+        assert_eq!(below(&c, &[]), (0..16).map(|n| vec![n]).collect::<Vec<_>>());
+        assert_eq!(below(&c, &[7]), (0..16).map(|n| vec![7, n]).collect::<Vec<_>>());
+        // further down, where a node has some leaves under it: the nearest first, no more than so many, and each one is there
+        let mut whole = 0;
+        for at in (0..16).map(|n| vec![3, 9, n]) {
+            let under = below(&c, &at);
+            assert!(under.len() <= BELOW && under.windows(2).all(|w| w[0].len() <= w[1].len()));
+            assert!(under.iter().all(|p| p[..3] == at[..] && matches!(c.storage.link_at_ro(p), Link::Hash(_))));
+            let leaves = (0..5000).filter(|n| starts_with(&key(*n), 0, &at)).count();
+            // (one leaf alone stands at the place itself)
+            whole += (leaves > 1 && under.len() >= leaves) as u32;
+        }
+        assert!(whole >= 2, "{whole}");
+        assert!(below(&c, &[0; 40]).is_empty() && below(&Contract::new([2; 20]), &[]).is_empty());
     }
 
     #[test]

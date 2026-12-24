@@ -1,8 +1,9 @@
 # Using evm-shard
 
-(This is `evm-shard run`, for Ethereum. For chosen slots of a rollup there is `evm-shard part`: `docs/part.md`; its ring
-has these records but CODE, and one more, for slots it holds no longer; its door answers more, but neither `shard_pool`
-nor `shard_attested`.)
+(This is `evm-shard run`, for Ethereum. On Polygon, `--network 137`, all of it holds but for how the newest block is
+known, and `shard_attested` says other things: `docs/peers-only.md`. For chosen slots of a rollup there is `evm-shard
+part`: `docs/part.md`; its ring has these records but CODE, and one more, for slots it holds no longer; its door answers
+more, but neither `shard_pool` nor `shard_attested`.)
 
 evm-shard is a process that holds a part of an EVM chain's state -- the contracts it is told to watch, whole -- keeps
 that part true block after block, and gives it to whoever asks. This is what it gives, and how to take it. cochain
@@ -234,7 +235,7 @@ in by the blocks' lists, not lost); `blocks_filled` (of those, filled in by thei
 `from_payloads` (blocks that came whole from the gossip's envelopes); `gossiped_never_held` (blocks the gossip named
 and no node came to hold); `walked_again` (a contract that came out with another root than the chain's and was taken
 again -- by a walk, or whole: should stay 0 but at a start from an old file); `last_block_ms`, `last_block_bytes`;
-`by` (trie nodes, or access lists: the block's own); `heads` (gossip; node; or "node (the gossip silent)": no block
+`by` (trie nodes, or access lists: the block's own); `heads` (gossip; peers; node; or "node (the gossip silent)": no block
 gossiped for 36 s, the serving nodes' headers followed until it speaks again); `sessions` (each: `node`, `client`, `eth`, `snap`,
 `lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`, `sessions_let_go` (slow
 ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`. With `--calls`, at its end,

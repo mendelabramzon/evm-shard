@@ -56,6 +56,8 @@ pub(crate) mod tests {
 
     /// Three blocks of Polygon's in a row, of 2026-12-24.
     pub const HEADERS: [&[u8]; 3] = [include_bytes!("../tests/data/header-99599573.rlp"), include_bytes!("../tests/data/header-99599574.rlp"), include_bytes!("../tests/data/header-99599575.rlp")];
+    /// The last of one producer's turn, and the first of the next one's.
+    pub const TURN: [&[u8]; 2] = [include_bytes!("../tests/data/header-99605055.rlp"), include_bytes!("../tests/data/header-99605056.rlp")];
     pub const PRODUCER: [u8; 20] = [0x23, 0x3d, 0x59, 0x6e, 0x31, 0xed, 0x17, 0x0d, 0xa6, 0x02, 0x09, 0xfe, 0x57, 0x01, 0x80, 0x0c, 0x6b, 0x08, 0x6c, 0xb7];
 
     #[test]

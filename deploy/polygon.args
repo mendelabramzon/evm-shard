@@ -4,7 +4,7 @@
 --sessions 5
 --peers /var/lib/evm-shard/peers-polygon.txt     # the nodes that let it in before: knocked at first
 --remember /var/lib/evm-shard/peers-polygon.txt
---known /var/lib/evm-shard/known-polygon.txt     # the nodes met before: knocked at next, while the discovery is walked
+--known /var/lib/evm-shard/known-polygon.txt     # the nodes the chain's list named: knocked at next, no walk waited for
 --trust-file /var/lib/evm-shard/heimdall.txt     # Heimdall's last header that was proved: the next start goes on from it
 --contracts /etc/evm-shard/pools-polygon.txt     # data/pools-polygon.txt
 --tokens /etc/evm-shard/tokens-polygon.txt       # data/tokens-polygon.txt
