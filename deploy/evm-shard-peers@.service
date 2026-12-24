@@ -1,0 +1,51 @@
+# evm-shard run on the Tokyo box for a chain other than Ethereum: chosen contracts held whole, by the chain's own peers alone
+# (docs/peers-only.md), an instance a chain. evm-shard-peers@NAME reads its flags from /etc/evm-shard/peers-NAME.args (the
+# repository's deploy/peers-NAME.args).
+# Its user is its own (evm-shard-peers): it speaks with strangers all day, and can write nothing of the Ethereum node's --
+# its state is in /var/lib/evm-shard-peers/NAME, its rings and statuses in /dev/shm/evm-shard-peers (evm-shard-peers.tmpfiles).
+# Installed by tools/box.sh peers-unit NAME; the binary by tools/box.sh install REV (a tested build of a pushed commit).
+# On that box no daemon-reload is done (it puts back the swap of Docker's containers that should have none): the unit
+# is enabled with --no-reload and started by name, and a change to THIS file waits for the next reload the box's
+# owner makes. Flags change in the args files instead.
+[Unit]
+Description=evm-shard peers %i: chosen pools of a chain held whole and followed by its peers alone, every slot proved
+Documentation=https://github.com/mendelabramzon/evm-shard/blob/main/docs/peers-only.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=evm-shard-peers
+Group=evm-shard-peers
+Slice=cochain.slice
+ExecStart=/opt/evm-shard/bin/evm-shard run --args /etc/evm-shard/peers-%i.args
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+MemoryMax=1500M
+TasksMax=256
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StateDirectory=evm-shard-peers/%i
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+# the rings and statuses of the nodes that live by their chain's peers alone (evm-shard-peers@NAME): in memory, readable by all
+d /dev/shm/evm-shard-peers 0755 evm-shard-peers evm-shard-peers -

@@ -13,15 +13,16 @@
 # The service (Ethereum mainnet, deploy/evm-shard-eth.service):
 #   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- built and tested there from its tree alone
 #   tools/box.sh install REV [WHICH]  # that tested binary put in place (/opt/evm-shard/bin), the services that run restarted
-#                                  # (WHICH: one alone -- eth, lp, or a rollup's NAME -- or none; the others take the
+#                                  # (WHICH: one alone -- eth, lp, or another chain's NAME -- or none; the others take the
 #                                  # binary at their next restart)
 #   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
 #   tools/box.sh part-unit NAME .. # a rollup's node (deploy/evm-shard-part@.service, an instance a chain: arbitrum,
 #                                  # robinhood): its unit, flags, lists; enabled (not started)
+#   tools/box.sh peers-unit NAME .. # the same for a chain held by its peers alone (deploy/evm-shard-peers@.service: polygon)
 #   tools/box.sh keep-unit         # the keeper's unit (deploy/evm-shard-keep@.service) and its user put in place:
 #                                  # nothing enabled or started (real money: a person starts it, docs/keep.md)
 #   tools/box.sh seed              # the research node's state and the nodes that let it in -> the service's (stopped)
-#   tools/box.sh svc start|stop|restart [WHICH]   # the node (or lp: the LP board's reader; or a rollup's NAME)
+#   tools/box.sh svc start|stop|restart [WHICH]   # the node (or lp: the LP board's reader; or another chain's NAME)
 #   tools/box.sh status            # what the services say of themselves
 #
 # Everything runs in containers of the research slice (~/bin/rrun there: capped CPU and memory, below the live
@@ -38,9 +39,14 @@ IMAGE=${IMAGE:-rust:1-slim}
 case "$DIR" in "" | *[!A-Za-z0-9._/+-]*) die "DIR: a plain path" ;; esac
 case "$IMAGE" in "" | *[!A-Za-z0-9._/:-]*) die "IMAGE: an image's name" ;; esac
 name() { case "$1" in "" | *[!A-Za-z0-9._-]*) die "'$1': not a name" ;; esac; }
-# the unit that is meant by eth (or nothing), lp, or the name of a rollup's node
+# the unit that is meant by eth (or nothing), lp, or the name of another chain's node
 unit_of() {
-    case "${1:-}" in "" | eth) echo evm-shard-eth ;; lp) echo evm-shard-lp-eth ;; *) [ -f "deploy/part-$1.args" ] || die "'$1': neither eth nor lp nor a rollup's node (deploy/part-NAME.args)"; echo "evm-shard-part@$1" ;; esac
+    case "${1:-}" in "" | eth) echo evm-shard-eth; return ;; lp) echo evm-shard-lp-eth; return ;; esac
+    name "$1"
+    for kind in part peers; do
+        if [ -f "deploy/$kind-$1.args" ]; then echo "evm-shard-$kind@$1"; return; fi
+    done
+    die "'$1': neither eth nor lp nor another chain's node (deploy/part-NAME.args, deploy/peers-NAME.args)"
 }
 # arguments as one line a remote shell reads back as the same arguments
 quoted() { for a in "$@"; do printf " '%s'" "$(printf '%s' "$a" | sed "s/'/'\\\\''/g")"; done; }
@@ -116,10 +122,12 @@ sudo mv -T "/opt/evm-shard/bin/evm-shard.new.$$" /opt/evm-shard/bin/evm-shard
 /opt/evm-shard/bin/evm-shard --version
 rc=0
 units="evm-shard-eth evm-shard-lp-eth"
-for f in /etc/evm-shard/part-*.args; do
-    [ -f "$f" ] || continue
-    n=${f##*/part-}
-    units="$units evm-shard-part@${n%.args}"
+for kind in part peers; do
+    for f in /etc/evm-shard/$kind-*.args; do
+        [ -f "$f" ] || continue
+        n=${f##*/$kind-}
+        units="$units evm-shard-$kind@${n%.args}"
+    done
 done
 for u in $units; do
     [ "$only" = all ] || [ "$only" = "$u" ] || continue
@@ -172,35 +180,38 @@ done
 REMOTE
 }
 
-# rollups' nodes, an instance of one unit each: what is the repository's is put in place (the unit, the flags, the lists);
-# addresses with a key in them are put by hand into /etc/evm-shard/private/part-NAME.args, and left alone here
-part_unit() {
-    [ $# -gt 0 ] || die "part-unit NAME ..: whose flags are deploy/part-NAME.args"
+# other chains' nodes, an instance of one unit each: `part` (a rollup's slots) or `peers` (contracts held whole by a chain's peers).
+# What is the repository's is put in place (the unit, its user and folders, the flags, the lists); addresses with a key in them are
+# put by hand into /etc/evm-shard/private/part-NAME.args, and left alone here
+chain_unit() {
+    kind=$1; shift
+    [ $# -gt 0 ] || die "$kind-unit NAME ..: whose flags are deploy/$kind-NAME.args"
     for n in "$@"; do
         name "$n"
-        for f in "deploy/part-$n.args" "data/pools-$n.txt" "data/tokens-$n.txt"; do [ -f "$f" ] || die "there is no $f"; done
+        for f in "deploy/$kind-$n.args" "data/pools-$n.txt" "data/tokens-$n.txt"; do [ -f "$f" ] || die "there is no $f"; done
     done
     $SSH "$BOX" "mkdir -p $DIR/deploy"
     rsync -a -e "$SSH" deploy/ data/pools-*.txt data/tokens-*.txt "${BOX}:$DIR/deploy/"
-    $SSH "$BOX" "sh -eu -s -- $DIR$(quoted "$@")" <<'REMOTE'
-d="$HOME/$1/deploy"; shift
+    $SSH "$BOX" "sh -eu -s -- $DIR $kind$(quoted "$@")" <<'REMOTE'
+d="$HOME/$1/deploy"; kind=$2; shift 2
 [ -x /opt/evm-shard/bin/evm-shard ] || { echo "box: no binary in place: tools/box.sh install REV" >&2; exit 1; }
-getent passwd evm-shard-part >/dev/null || sudo useradd --system --no-create-home --home-dir /var/lib/evm-shard-part --shell /usr/sbin/nologin evm-shard-part
-sudo install -m 0644 "$d/evm-shard-part.tmpfiles" /etc/tmpfiles.d/evm-shard-part.conf
-sudo systemd-tmpfiles --create /etc/tmpfiles.d/evm-shard-part.conf
-u=/etc/systemd/system/evm-shard-part@.service
-if [ -f "$u" ] && ! cmp -s "$d/evm-shard-part@.service" "$u"; then
-    echo "box: the rollups' unit text changed: an instance already started keeps its old text until the box's next daemon-reload" >&2
+who=evm-shard-$kind
+getent passwd "$who" >/dev/null || sudo useradd --system --no-create-home --home-dir "/var/lib/$who" --shell /usr/sbin/nologin "$who"
+sudo install -m 0644 "$d/$who.tmpfiles" "/etc/tmpfiles.d/$who.conf"
+sudo systemd-tmpfiles --create "/etc/tmpfiles.d/$who.conf"
+u="/etc/systemd/system/$who@.service"
+if [ -f "$u" ] && ! cmp -s "$d/$who@.service" "$u"; then
+    echo "box: the text of $who@.service changed: an instance already started keeps its old text until the box's next daemon-reload" >&2
 fi
-sudo install -m 0644 "$d/evm-shard-part@.service" "$u"
-sudo install -d -m 0750 -o root -g evm-shard-part /etc/evm-shard/private
+cmp -s "$d/$who@.service" "$u" || sudo install -m 0644 "$d/$who@.service" "$u"
+[ "$kind" = part ] && sudo install -d -m 0750 -o root -g "$who" /etc/evm-shard/private
 for n in "$@"; do
-    sudo install -m 0644 "$d/pools-$n.txt" "$d/tokens-$n.txt" "$d/part-$n.args" /etc/evm-shard/
-    sudo systemctl enable --no-reload "evm-shard-part@$n.service"
-    if systemctl is-active -q "evm-shard-part@$n.service"; then
-        echo "box: evm-shard-part@$n runs: its flags and lists are read at start (tools/box.sh svc restart $n)"
+    sudo install -m 0644 "$d/pools-$n.txt" "$d/tokens-$n.txt" "$d/$kind-$n.args" /etc/evm-shard/
+    sudo systemctl enable --no-reload "$who@$n.service"
+    if systemctl is-active -q "$who@$n.service"; then
+        echo "box: $who@$n runs: its flags and lists are read at start (tools/box.sh svc restart $n)"
     else
-        echo "box: evm-shard-part@$n enabled; tools/box.sh svc start $n"
+        echo "box: $who@$n enabled; tools/box.sh svc start $n"
     fi
 done
 REMOTE
@@ -266,7 +277,8 @@ ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Sta
 release) release ;;
 install) install_rev "${1:-}" "${2:-}" ;;
 unit) unit ;;
-part-unit) part_unit "$@" ;;
+part-unit) chain_unit part "$@" ;;
+peers-unit) chain_unit peers "$@" ;;
 keep-unit) keep_unit ;;
 seed) seed ;;
 svc)
@@ -277,10 +289,12 @@ status)
 say() { systemctl status "$1.service" --no-pager -n 0 2>/dev/null | head -5; cat "/dev/shm/$2.status" 2>/dev/null; echo; }
 say evm-shard-eth evm-shard/eth
 say evm-shard-lp-eth evm-shard/eth-lp
-for f in /etc/evm-shard/part-*.args; do
-    [ -f "$f" ] || continue
-    n=${f##*/part-}; n=${n%.args}
-    say "evm-shard-part@$n" "evm-shard-part/$n"
+for kind in part peers; do
+    for f in /etc/evm-shard/$kind-*.args; do
+        [ -f "$f" ] || continue
+        n=${f##*/$kind-}; n=${n%.args}
+        say "evm-shard-$kind@$n" "evm-shard-$kind/$n"
+    done
 done
 REMOTE
     ;;
