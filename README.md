@@ -413,7 +413,7 @@ changed proved, gaps filled and turns taken back by lists, the consensus layer's
    on.
 4. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (`crates/evm` runs them for `part`)
    and the slots of big contracts a call needs (a token's balance of a pool), fetched by `snap`.
-5. **Rollups**: `evm-shard part` as a service, and the rest of `docs/other-chains.md`.
+5. **Rollups**: `evm-shard part` is a service (`docs/part.md`); next is the rest of `docs/other-chains.md`.
 
 ## Sources
 
