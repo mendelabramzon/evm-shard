@@ -2965,7 +2965,7 @@ mod tests {
         little(5.0);
         node.manners(&node.fars[1]).rest[For::Ahead as usize] = Some((Instant::now() + REST.0, REST.0));
         assert_eq!((ask(12), ask(40), asked()), (true, false, [1, 0]));
-        node.manners(&node.fars[1]).rest = [None; 4];
+        node.manners(&node.fars[1]).rest = [None; 5];
         // the second fails: how much is asked goes by the first, and by the second only while the first is left alone
         little(5.0);
         node.failed.lock().unwrap().insert(node.fars[1].clone(), Instant::now());
@@ -3378,7 +3378,7 @@ mod tests {
         let most = node.size.lock().unwrap().contracts.most;
         for (busy, asked) in [(6, 206..210), (3, 204..206)] {
             chain.lock().unwrap().busy = busy;
-            node.manners(&node.fars[0]).rest = [None; 4];
+            node.manners(&node.fars[0]).rest = [None; 5];
             let (before, calls) = (chain.lock().unwrap().asked.len(), 2 * asked.len());
             assert!(node.fetch(&v, &keys(asked), Instant::now() + WAIT).is_ok());
             assert_eq!((chain.lock().unwrap().asked.len() - before, node.size.lock().unwrap().contracts.most), (2 * calls, most), "once whole, then in two halves");
@@ -3410,7 +3410,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_millis(600));
         // (both failed of late: they are asked all the same)
         node.failed.lock().unwrap().insert(node.fars[0].clone(), Instant::now());
-        node.manners(&node.fars[0]).rest = [None; 4];
+        node.manners(&node.fars[0]).rest = [None; 5];
         chain.lock().unwrap().too_often = false;
         assert!(node.fetch(&v, &keys(60..61), t + WAIT).is_ok());
     }
