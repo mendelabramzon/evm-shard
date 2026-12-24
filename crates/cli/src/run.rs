@@ -1024,7 +1024,7 @@ pub fn run(a: &Args) {
             trips = ahead.map_or(0, |x| x.trips);
             recent.clear();
             all_due = false;
-            for c in &changed {
+            for c in changed.iter().filter(|_| of.guess) {
                 moves.note(held.read().unwrap().by_address[&c.address], c.slots.iter().map(|(k, _)| *k));
             }
             changed
