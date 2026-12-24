@@ -3,7 +3,9 @@
 // at every step, one deadline for the handshake and one for every write, pings of a ping's size, news looked for at every
 // frame (a peer that never stops talking is left for telling nothing, too), `Sink::news` and
 // `Sink::enough`; and for peers that call: `serve`'s `who` may send one away, `Sink::came`, `mesh`, `grafted`, `pruned`,
-// `announce`, and the peer's window on our gossip stream.
+// `announce`, and the peer's window on our gossip stream. And: messages of topics that nobody subscribed to are passed over,
+// `Sink::enough` is asked after each message, `Sink::idle`, small answers go together, no room is kept for what has gone, a
+// peer's own words are cut short, and one that was told no is not asked for its mesh itself before the time that it was given.
 //! One connection to one peer of an OP Stack chain's network, from the TCP connection to its end: multistream-select
 //! (`/noise`), the Noise handshake (our libp2p identity signed over the Noise key; the peer's checked against the key
 //! its node record names), multistream-select again (`/yamux/1.0.0`), and then yamux's streams. Both ways: `run`
@@ -102,8 +104,13 @@ pub trait Sink {
     fn seen(&mut self, id: &[u8; 20]) -> bool;
     /// A message: its id, its topic and its data (as it travelled: compressed). Called once an id.
     fn message(&mut self, id: &[u8; 20], topic: &[u8], data: &[u8]);
-    /// Whether to be told of this message now (known by then, whoever brought it) is news worth a peer's place.
-    fn news(&mut self, _id: &[u8; 20]) -> bool {
+    /// Whether to be told of this message now (known by then, whoever brought it) is news worth a peer's place; `whole`: the
+    /// message came, and not its id alone.
+    fn news(&mut self, _id: &[u8; 20], _whole: bool) -> bool {
+        true
+    }
+    /// It told no news for `Me::no_news`: whether it is to be left for that. (No: it is given as long again.)
+    fn idle(&mut self) -> bool {
         true
     }
     /// Why this peer is to be left, if it is: it has told enough of what is nobody's, say.
@@ -177,6 +184,14 @@ pub enum End {
     Deadline,
 }
 
+/// Why one is left whose address another node answers at than its record names.
+pub const ANOTHER: &str = "another identity than its record's";
+
+/// A peer's own words, short, and nothing in them that a terminal would take for an order: they are counted and printed.
+fn words(line: &str) -> String {
+    line.chars().take(40).map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
+}
+
 fn io_end(e: io::Error) -> End {
     // (what this side has to say of it, where it does; else the kind: there are few of both, and they are counted by name. That it
     // "would block" is how a socket says that its time is up)
@@ -200,6 +215,13 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 /// that asked to have us in its mesh and was told no is to wait (gossipsub's minute).
 const AT_ONCE: usize = 1 << 20;
 const NOT_NOW: u64 = 60;
+/// Of what waits for the peer's window so much goes at once, if that is not all (it may open it by a byte at a time); after a read
+/// that brought less than so many bytes the next one waits a moment; and what is read is given no more room than this, or twice what
+/// it is.
+const PIECE: usize = 16 << 10;
+const LITTLE: usize = 256;
+const MOMENT: Duration = Duration::from_millis(1);
+const ROOM: usize = 64 << 10;
 
 /// The encrypted channel after the handshake: Noise messages of two bytes of length each.
 struct Chan {
@@ -210,12 +232,29 @@ struct Chan {
     /// Bytes decrypted, and how many of them are taken (they go when more is read).
     plain: Vec<u8>,
     taken: usize,
-    /// Bytes read since the last time that was asked.
+    /// Bytes read since the last time that was asked; and whether the last read brought hardly any.
     came: usize,
+    little: bool,
+    /// What is to go: together, before more is read. (To a thousand small questions there are a thousand small answers, and each on
+    /// its own would cost more than it cost the peer to ask.)
+    held: Vec<u8>,
 }
 
 impl Chan {
+    fn new(s: TcpStream, send: Cipher, recv: Cipher) -> Chan {
+        Chan { s, send, recv, raw: Vec::new(), plain: Vec::new(), taken: 0, came: 0, little: false, held: Vec::new() }
+    }
+
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.held.extend_from_slice(data);
+        if self.held.len() < MAX_PLAIN { Ok(()) } else { self.send() }
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::take(&mut self.held);
         let mut out = Vec::with_capacity(data.len() + 32);
         for chunk in data.chunks(MAX_PLAIN) {
             let c = self.send.encrypt(&[], chunk);
@@ -226,10 +265,16 @@ impl Chan {
         Until(&mut self.s, until).write_all(&out)
     }
 
-    /// Reads what there is (one read, waiting at most until `until`) and decrypts every whole message. Ok(false): the
-    /// wait ended with nothing new.
+    /// Reads what there is (one read, waiting at most until `until`), once all that was written has gone, and decrypts every whole
+    /// message. Ok(false): the wait ended with nothing new.
     fn fill(&mut self, until: Instant) -> io::Result<bool> {
+        self.send()?;
+        // (who sends a byte at a time does not make this side go round for each)
+        if std::mem::take(&mut self.little) {
+            std::thread::sleep(MOMENT);
+        }
         self.plain.drain(..std::mem::take(&mut self.taken));
+        spare(&mut self.plain);
         let wait = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(5));
         self.s.set_read_timeout(Some(wait))?;
         let mut chunk = [0u8; 64 << 10];
@@ -239,7 +284,7 @@ impl Chan {
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(false),
             Err(e) => return Err(e),
         };
-        self.came += n;
+        (self.came, self.little) = (self.came + n, n < LITTLE);
         self.raw.extend_from_slice(&chunk[..n]);
         let mut at = 0;
         while self.raw.len() - at >= 2 {
@@ -253,6 +298,13 @@ impl Chan {
         }
         self.raw.drain(..at);
         Ok(true)
+    }
+}
+
+/// The room of what has gone is given back: else a peer could have a whole message's room kept for it in each of its streams.
+fn spare(b: &mut Vec<u8>) {
+    if b.capacity() > ROOM && b.len() < b.capacity() / 2 {
+        b.shrink_to(b.len().max(ROOM / 4));
     }
 }
 
@@ -460,6 +512,21 @@ impl Session<'_> {
         if self.mux == Mux::Yamux {
             let _ = self.frame(Y_GOAWAY, 0, 0, 0, &[]);
         }
+        let _ = self.c.send();
+    }
+
+    /// Whether it told no news for so long that it is left for that: a slot held by a peer that tells nothing is a slot another
+    /// peer could fill.
+    fn idle(&mut self, sink: &mut dyn Sink) -> bool {
+        if self.news.elapsed() <= self.me.no_news {
+            return false;
+        }
+        if sink.idle() {
+            self.goaway();
+            return true;
+        }
+        self.news = Instant::now();
+        false
     }
 
     /// The next whole frame already read, in either multiplexer's format (None: not whole yet).
@@ -533,10 +600,10 @@ impl Session<'_> {
         self.flush()
     }
 
-    /// What waits on our gossipsub stream goes, as far as the peer's window is open (mplex has none).
+    /// What waits on our gossipsub stream goes, as far as the peer's window is open (mplex has none), and not by the crumb.
     fn flush(&mut self) -> io::Result<()> {
         let n = if self.mux == Mux::Yamux { self.out.len().min(self.room as usize) } else { self.out.len() };
-        if n == 0 {
+        if n == 0 || n < self.out.len().min(PIECE) {
             return Ok(());
         }
         let rest = self.out.split_off(n);
@@ -580,7 +647,7 @@ impl Session<'_> {
                 self.ours_try += 1;
                 self.propose_ours().map_err(io_end)?;
             } else {
-                return Err(End::Refused(format!("gossipsub ({line})")));
+                return Err(End::Refused(format!("gossipsub ({})", words(&line))));
             }
         }
         self.ours_buf.clear(); // (a peer says nothing on a stream it reads)
@@ -738,15 +805,21 @@ impl Session<'_> {
                             sink.subscribed(topic, on);
                         }
                         for (topic, data) in r.publish {
-                            if data.len() > self.me.max_msg {
+                            // (one of a topic that nobody here subscribed to is nobody's, whatever it carries)
+                            if data.len() > self.me.max_msg || !self.me.topics.iter().chain(self.me.lazy).any(|x| x.as_bytes() == topic) {
                                 continue;
                             }
                             let mid = (self.me.msg_id)(topic, data, self.me.max_msg);
                             if !sink.seen(&mid) {
                                 sink.message(&mid, topic, data);
+                                // (at each: some thousand of them go into one RPC)
+                                if let Some(why) = sink.enough() {
+                                    self.goaway();
+                                    return Err(End::Protocol(why));
+                                }
                             }
                             // (whether or not another peer brought it first)
-                            if sink.news(&mid) {
+                            if sink.news(&mid, true) {
                                 self.news = Instant::now();
                             }
                         }
@@ -759,16 +832,20 @@ impl Session<'_> {
                         for topic in r.graft.into_iter().filter(|t| self.me.topics.iter().any(|x| x.as_bytes() == *t)) {
                             if sink.grafted(topic) {
                                 self.meshed = true;
-                            } else if !self.refused.iter().any(|x| x == topic) {
+                                continue;
+                            }
+                            if !self.refused.iter().any(|x| x == topic) {
                                 self.refused.push(topic.to_vec());
                             }
+                            // (whoever tells another to wait waits as long himself, says gossipsub: a GRAFT before that counts against him)
+                            self.regraft_at = self.regraft_at.max(Some(Instant::now() + regraft_after(NOT_NOW)));
                         }
                         for mid in r.ihave {
                             let Ok(mid) = <[u8; 20]>::try_from(mid) else { continue };
                             if sink.announced(&mid) {
                                 // it is as far as we are: news. (An id not held is news only when its message comes:
                                 // a peer that announces and never answers is not kept for it.)
-                                if sink.news(&mid) {
+                                if sink.news(&mid, false) {
                                     self.news = Instant::now();
                                 }
                             } else if self.iwant.len() < 256 && !self.wanted.contains(&mid) && sink.ask(&mid) {
@@ -834,7 +911,7 @@ pub fn run(addr: SocketAddr, remote: Option<&PublicKey>, me: &Me, deadline: Opti
     }
     match mss_read_plain(&mut Until(&mut s, until), 2) {
         Ok(l) if l[0] == MSS && l[1] == "/noise" => {}
-        Ok(l) => return End::Refused(format!("noise ({})", l.join(" "))),
+        Ok(l) => return End::Refused(format!("noise ({})", words(&l.join(" ")))),
         Err(e) => return io_end(e),
     }
     // the handshake
@@ -851,13 +928,13 @@ pub fn run(addr: SocketAddr, remote: Option<&PublicKey>, me: &Me, deadline: Opti
     let Some((m3, keys)) = hs.write_3(&payload) else { return End::Protocol("the handshake") };
     match check_identity(&their_payload, &keys.remote_static) {
         None => return End::Refused("its identity does not prove itself".into()),
-        Some(k) if remote.is_some_and(|r| r.serialize() != k) => return End::Refused("another identity than its record's".into()),
+        Some(k) if remote.is_some_and(|r| r.serialize() != k) => return End::Refused(ANOTHER.into()),
         Some(_) => {}
     }
     if let Err(e) = write_frame(&mut s, &m3) {
         return io_end(e);
     }
-    let mut c = Chan { s, send: keys.send, recv: keys.recv, raw: Vec::new(), plain: Vec::new(), taken: 0, came: 0 };
+    let mut c = Chan::new(s, keys.send, keys.recv);
     // multistream-select again, inside: our multiplexers in our order, until the peer takes one
     let mut chosen = None;
     for (i, m) in me.muxers.iter().enumerate() {
@@ -964,7 +1041,7 @@ pub fn serve(mut s: TcpStream, me: &Me, deadline: Option<Instant>, sink: &mut dy
     if !who(&key) {
         return End::Refused("not one to stay".into());
     }
-    let mut c = Chan { s, send: keys.send, recv: keys.recv, raw: Vec::new(), plain: Vec::new(), taken: 0, came: 0 };
+    let mut c = Chan::new(s, keys.send, keys.recv);
     // multistream-select again, inside: it proposes, we take a multiplexer of ours
     let (mut said_header, mut tries) = (false, 0);
     let mux = loop {
@@ -989,6 +1066,7 @@ pub fn serve(mut s: TcpStream, me: &Me, deadline: Option<Instant>, sink: &mut dy
                 }
                 tries += 1;
                 if tries >= 4 {
+                    let _ = c.send();
                     return End::Refused("no multiplexer of ours among its proposals".into());
                 }
             }
@@ -1117,6 +1195,9 @@ fn session(c: Chan, mux: Mux, server: bool, identity: Vec<u8>, me: &Me, deadline
                     // (a request of ours, or of the peer's, waits for its answer: it was closed by on_stream)
                     ss.streams.remove(&fr.stream);
                 }
+                if let Some(st) = ss.streams.get_mut(&fr.stream) {
+                    spare(&mut st.buf);
+                }
                 Ok(())
             })();
             if let Err(e) = step {
@@ -1127,8 +1208,7 @@ fn session(c: Chan, mux: Mux, server: bool, identity: Vec<u8>, me: &Me, deadline
                 return End::Protocol(why);
             }
             // (here too: what came at once may be some thousand frames that each want an answer, read as slowly as it likes)
-            if ss.news.elapsed() > me.no_news {
-                ss.goaway();
+            if ss.idle(sink) {
                 return End::Idle;
             }
         }
@@ -1181,9 +1261,7 @@ fn session(c: Chan, mux: Mux, server: bool, identity: Vec<u8>, me: &Me, deadline
             ss.goaway();
             return End::Protocol("it does not read what it asked for");
         }
-        // a slot held by a peer that tells nothing is a slot another peer could fill
-        if ss.news.elapsed() > me.no_news {
-            ss.goaway();
+        if ss.idle(sink) {
             return End::Idle;
         }
         match ss.c.fill(Instant::now() + me.tick) {
@@ -1417,7 +1495,7 @@ mod tests {
         let me = Me::op(&me_key, "a/test", &[], 1 << 20, Duration::from_secs(30));
         let end = run(addr, Some(&other), &me, None, &mut Got::default());
         let _ = t.join();
-        assert_eq!(end, End::Refused("another identity than its record's".into()));
+        assert_eq!(end, End::Refused(ANOTHER.into()));
     }
 
     /// The peer's side up to yamux, and an answer to our stream's proposal: `take` it, or say nothing at all.
@@ -2008,7 +2086,8 @@ mod tests {
                 self.0.grafted(topic)
             }
         }
-        for asks in [false, true] {
+        // (but one that asked and was told to wait a minute is not asked itself before that is over)
+        for (asks, takes) in [(false, true), (true, true), (true, false)] {
             let t2 = topic.clone();
             let (addr, public, t) = peer(SecretKey::from_slice(&[0x77; 32]).unwrap(), move |s, send, recv| {
                 let mut far = Far { s, send, recv, plain: Vec::new() };
@@ -2026,17 +2105,155 @@ mod tests {
                         let (h, d) = far.yframe();
                         if h.stream == 1 && !d.is_empty() {
                             let (_, n) = varint(&d).unwrap();
-                            grafts += rpc_read(&d[n..]).unwrap().graft.len();
-                            assert!(t0.elapsed() > Duration::from_millis(150));
+                            let r = rpc_read(&d[n..]).unwrap();
+                            grafts += r.graft.len();
+                            assert!(r.graft.is_empty() || t0.elapsed() > Duration::from_millis(150));
+                            assert_eq!(r.prune.len(), !takes as usize);
                         }
                     }
                 }
                 assert_eq!(grafts, !asks as usize);
             });
-            let mut sink = Later(giver(), Instant::now());
+            let mut sink = Later(Giver { takes, ..giver() }, Instant::now());
             assert!(matches!(run(addr, Some(&public), &me, None, &mut sink), End::Io(_)));
             t.join().unwrap();
         }
+    }
+
+    /// What nobody here subscribed to is passed over, and some thousand messages go into one RPC: it is asked after each whether that
+    /// is enough.
+    #[test]
+    fn what_one_rpc_holds_is_counted_one_by_one() {
+        #[derive(Default)]
+        struct Few(Vec<Vec<u8>>);
+        impl Sink for Few {
+            fn seen(&mut self, _: &[u8; 20]) -> bool {
+                false
+            }
+            fn message(&mut self, _: &[u8; 20], topic: &[u8], _: &[u8]) {
+                self.0.push(topic.to_vec());
+            }
+            fn enough(&self) -> Option<&'static str> {
+                (self.0.len() > 3).then_some("enough of it")
+            }
+        }
+        let topic = "/optimism/8453/3/blocks".to_string();
+        let t2 = topic.clone();
+        let (addr, public, t) = peer(SecretKey::from_slice(&[0x78; 32]).unwrap(), move |s, send, recv| {
+            let mut far = Far { s, send, recv, plain: Vec::new() };
+            open_yamux(&mut far, true);
+            open_gossip(&mut far);
+            let mut rpc = Vec::new();
+            for i in 0..400u32 {
+                let mut m = Vec::new();
+                put_bytes(&mut m, 2, &i.to_be_bytes());
+                put_bytes(&mut m, 4, if i < 200 { format!("{t2}/{i}") } else { t2.clone() }.as_bytes());
+                put_bytes(&mut rpc, 2, &m);
+            }
+            say_rpc(&mut far, &rpc);
+            only_pings(&mut far);
+        });
+        let me_key = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let topics = vec![topic.clone()];
+        let me = Me::op(&me_key, "a/test", &topics, 1 << 20, Duration::from_secs(30));
+        let mut sink = Few::default();
+        assert_eq!(run(addr, Some(&public), &me, None, &mut sink), End::Protocol("enough of it"));
+        t.join().unwrap();
+        assert_eq!(sink.0, vec![topic.into_bytes(); 4]);
+    }
+
+    /// A question of twelve bytes costs little to send: so the answers to thousands of them go together, and what waits for the
+    /// peer's window does not go by the byte however he opens it.
+    #[test]
+    fn thousands_of_small_questions_are_answered_in_a_few_pieces() {
+        let topic = "/optimism/8453/3/blocks".to_string();
+        let (addr, public, t) = peer(SecretKey::from_slice(&[0x79; 32]).unwrap(), move |s, send, recv| {
+            let mut far = Far { s, send, recv, plain: Vec::new() };
+            open_yamux(&mut far, true);
+            let mut all = 0;
+            while all + PIECE < WINDOW as usize {
+                all += far.data_of(1).len();
+            }
+            let many = |ty: u8, flags: u16, stream: u32| {
+                let mut o = Vec::new();
+                (0..5000).for_each(|_| y_frame(&mut o, ty, flags, stream, 1, &[]));
+                o
+            };
+            let t0 = Instant::now();
+            let (mut pieces, mut left) = (0, 20_000);
+            (0..4).for_each(|_| far.write(&many(Y_PING, SYN, 0)));
+            while left > 0 {
+                while far.plain.len() >= 12 {
+                    left -= (far.yframe().0.ty == Y_PING) as usize;
+                }
+                if left > 0 {
+                    far.more();
+                    pieces += 1;
+                }
+            }
+            assert!(pieces <= 12, "{pieces} pieces for the answers to four");
+            // his window by a byte at a time, two hundred thousand times: three quarters of a megabyte wait
+            (0..40).for_each(|_| far.write(&many(Y_WINDOW, 0, 1)));
+            let mut got = Vec::new();
+            while got.iter().sum::<usize>() + PIECE < 200_000 {
+                got.push(far.data_of(1).len());
+            }
+            assert!(got.len() <= 200_000 / PIECE && t0.elapsed() < Duration::from_secs(4), "{got:?} in {:?}", t0.elapsed());
+            let mut fr = Vec::new();
+            y_frame(&mut fr, Y_GOAWAY, 0, 0, 0, &[]);
+            far.write(&fr);
+        });
+        let me_key = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let topics = vec![topic.clone()];
+        let me = Me { tick: Duration::from_millis(20), ..Me::op(&me_key, "a/test", &topics, 1 << 20, Duration::from_secs(30)) };
+        let mut sink = Giver { give: vec![(topic.into_bytes(), vec![7; 1_000_000])], ..giver() };
+        assert_eq!(run(addr, Some(&public), &me, None, &mut sink), End::GoAway);
+        t.join().unwrap();
+    }
+
+    /// Who tells nothing new is left only if his owner says so, and is given as long again if not.
+    #[test]
+    fn one_that_tells_no_news_may_stay_all_the_same() {
+        struct Patient(Vec<Instant>);
+        impl Sink for Patient {
+            fn seen(&mut self, _: &[u8; 20]) -> bool {
+                false
+            }
+            fn message(&mut self, _: &[u8; 20], _: &[u8], _: &[u8]) {}
+            fn idle(&mut self) -> bool {
+                self.0.push(Instant::now());
+                self.0.len() > 3
+            }
+        }
+        let (addr, public, t) = peer(SecretKey::from_slice(&[0x7a; 32]).unwrap(), move |s, send, recv| {
+            let mut far = Far { s, send, recv, plain: Vec::new() };
+            open_yamux(&mut far, true);
+            only_pings(&mut far);
+        });
+        let me_key = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let topics = vec!["/optimism/8453/3/blocks".to_string()];
+        let me = Me { tick: Duration::from_millis(20), ..Me::op(&me_key, "a/test", &topics, 1 << 20, Duration::from_millis(400)) };
+        let mut sink = Patient(Vec::new());
+        assert_eq!(run(addr, Some(&public), &me, None, &mut sink), End::Idle);
+        t.join().unwrap();
+        assert!(sink.0.len() == 4 && sink.0.windows(2).all(|w| w[1] - w[0] >= Duration::from_millis(400)), "{:?}", sink.0);
+    }
+
+    /// What a stranger says of himself is printed and counted: a short word of it, and no order to a terminal. And no room is kept for
+    /// what he once sent.
+    #[test]
+    fn a_strangers_words_are_cut_short_and_his_bytes_not_kept() {
+        assert_eq!((words("\u{1b}[2Jna \"\u{e4}\"\n"), words(&"ab".repeat(500))), ("?[2Jna \"?\"?".into(), "ab".repeat(20)));
+        let mut b = vec![1; 4 << 20];
+        spare(&mut b);
+        assert_eq!(b.len(), 4 << 20, "nothing of what is there goes");
+        b.truncate(1000);
+        spare(&mut b);
+        assert!(b.len() == 1000 && b.capacity() < ROOM, "{}", b.capacity());
+        let mut little = Vec::with_capacity(ROOM);
+        little.push(1);
+        spare(&mut little);
+        assert!(little.capacity() >= ROOM, "and it is not made anew for each small message");
     }
 
     /// A sink that answers one protocol, asks one request, passes one message on, and records the rest.

@@ -130,13 +130,15 @@ contracts from them and proves every slot (**run**, 2026-12-24):
 | with nodes far away | 200 ms: 0.85 s, and three at the most | 163 ms: 0.57 s, and one at the most |
 | against public JSON-RPCs at the same blocks | 270 words of the pools, 720 slots at random: the same | 480 words, 880 slots: the same |
 
-**Polygon**: a block is followed if two nodes named it and the producer whose turn it is sealed it. Whose turn it is, and
+**Polygon**: a block is followed if two nodes named it, the producer whose turn it is sealed it, and it is built on the last
+final one. Whose turn it is, and
 which blocks are final, the chain's own state does not say (any more). Polygon's second chain, Heimdall, does; it is asked
 over HTTPS and proved from one trusted header of it on, by the signatures of two thirds of the stake. The milestones' 99
 votes need not be fetched and counted: Heimdall's state says the same with one proof.
 
-**BSC**: a block is followed if one of the validators sealed it. The votes of two thirds of them for the block before stand
-in each header (BLS), so a block is known to be final two blocks later, 0.9 s, by nothing but the headers that go round.
+**BSC**: a block is followed if one of the validators sealed it and it is built on the last final one. The votes of two thirds
+of them for the block before stand in each header (BLS), so a block is known to be final two blocks later, 0.9 s, by nothing
+but the headers that go round.
 Who the validators are is proved from one trusted header on, an epoch of a thousand blocks at a time. BSC trades $702M a
 day, Polygon $97M.
 
