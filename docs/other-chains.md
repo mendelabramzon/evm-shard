@@ -18,7 +18,7 @@ A node of a part needs five things. No chain gives all five the same way.
 
 | | what it is | Ethereum | Arbitrum, Robinhood | Base, OP, Unichain, Ink | BSC, Polygon, Gnosis |
 |---|---|---|---|---|---|
-| HEAD | the newest block, and proof that it is the chain's | beacon gossip; validators' signatures | the sequencer's feed: every block's hash, signed | gossip: every block, signed | block gossip; validators' votes (Polygon: its producer's seal, then the stake's milestones) |
+| HEAD | the newest block, and proof that it is the chain's | beacon gossip; validators' signatures | the sequencer's feed: every block's hash, signed | gossip: every block, signed | block gossip; a validator's seal, then the votes of two thirds (BSC: in the next headers; Polygon: the stake's milestones) |
 | TAKE | the slots, with proof | peers (`snap`) | **no peers**: `eth_getProof` of any JSON-RPC | **no peers**: the same | peers (`snap`) |
 | FOLLOW | what each block changed | peers' trie nodes; from 2027-01-26 each block's access list | run the transactions, and prove what came of it | the same | peers' trie nodes |
 | RUN | `eth_call`, gas | an EVM here | an EVM here | an EVM here | an EVM here |
@@ -115,29 +115,33 @@ sessions are being won: only one call in 25 to 60 finds a peer with room (run).
   (run). None has been in a block yet: that takes money, if only a test network's.
 * Its access lists will not come: the change that would bring them was closed unmerged (found). Not worth waiting for.
 
-### 4. Polygon by its peers alone: built. BSC the same way: next
+### 4. Polygon and BSC by their peers alone: built
 
-This is the closest thing to the idea as asked: every value comes from peers. `evm-shard run --network 137`
-(`docs/peers-only.md`) is one process that joins Polygon's network, hears its blocks from its nodes, takes whole
+This is the closest thing to the idea as asked: every value comes from peers. `evm-shard run --network 137` and `--network
+56` (`docs/peers-only.md`) is one process that joins the chain's network, hears its blocks from its nodes, takes whole
 contracts from them and proves every slot (**run**, 2026-12-24):
 
-* 857,000 slots -- eight v3 pools and all of Uniswap v4 -- held whole 5.9 s after the first question;
-* 400 of 400 blocks followed in ten minutes, each block's state held half a second after the time in its header (median
-  0.49 s, the slowest 0.74 s) with nodes 25 ms away; 0.85 s, and three at the most, with nodes 200 ms away;
-* the same as two public JSON-RPCs at the same blocks, in 270 words of the pools and 720 slots at random.
+| | Polygon | BSC |
+|---|---|---|
+| held | 857,000 slots: eight v3 pools and all of Uniswap v4 | 860,000 slots: ten v3 pools, eight of them PancakeSwap's |
+| whole after the first question | 5.9 s | 27 s, by a node 134 ms away |
+| followed in ten minutes | 400 of 400 blocks | 1,238 of 1,241 blocks |
+| a block's state held, after its time | 0.49 s (median), the slowest 0.74 | 0.18 s, the slowest 0.65 |
+| with nodes far away | 200 ms: 0.85 s, and three at the most | 163 ms: 0.57 s, and one at the most |
+| against public JSON-RPCs at the same blocks | 270 words of the pools, 720 slots at random: the same | 480 words, 880 slots: the same |
 
-A block is followed if two nodes named it and the producer whose turn it is sealed it. Whose turn it is, and which
-blocks are final, the chain's own state does not say (any more). Polygon's second chain, Heimdall, does; it is asked
-over HTTPS and proved from one trusted header of it on, by the signatures of two thirds of the stake.
+**Polygon**: a block is followed if two nodes named it and the producer whose turn it is sealed it. Whose turn it is, and
+which blocks are final, the chain's own state does not say (any more). Polygon's second chain, Heimdall, does; it is asked
+over HTTPS and proved from one trusted header of it on, by the signatures of two thirds of the stake. The milestones' 99
+votes need not be fetched and counted: Heimdall's state says the same with one proof.
 
-What it took was less than thought: the Ethereum node's code carried over, and what differs by chain is now in one place
-(`crates/cli/src/chains.rs`). The milestones' 99 votes need not be fetched and counted: Heimdall's state says the same
-with one proof.
+**BSC**: a block is followed if one of the validators sealed it. The votes of two thirds of them for the block before stand
+in each header (BLS), so a block is known to be final two blocks later, 0.9 s, by nothing but the headers that go round.
+Who the validators are is proved from one trusted header on, an epoch of a thousand blocks at a time. BSC trades $702M a
+day, Polygon $97M.
 
-**BSC** lets strangers in too, and gave a large v3 pool whole: 189,394 slots (10.2 MB) in 4.3 s (found, and measured
-again by a checker). To do: its rule for the head -- the validators' BLS votes in each header, which make a block final
-two blocks later, 0.9 s -- and the pace: a block every 450 ms, and a state is served for 128 of them, 58 s. BSC trades
-$702M a day, Polygon $97M.
+What it took was less than thought: the Ethereum node's code carried over, and what differs by chain is in one place
+(`crates/cli/src/chains.rs`).
 
 ### 5. What a transaction's sender needs, on every chain
 
@@ -190,6 +194,7 @@ matter (`shard_pool`'s depth), not for the PoolManager (19 million slots on Robi
 | `part`, 4 to 6 pools of one rollup | 30-105 MB after five minutes, 80-140 MB after half an hour | 125-505 KB/s of proofs, a third to a half of it for the forecast; the feed beside | none |
 | `run`, Ethereum, 372 contracts whole | 0.6 GB | 260 KB a block | a snapshot file |
 | `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 40 KB a block; 85 KB/s with the gossip | a snapshot file |
+| `run`, BSC, ten v3 pools whole | 0.24 GB | 50 KB a block; 280 KB/s with the gossip | a snapshot file |
 | a full node: Ethereum | 16-32 GB | | about 1 TB |
 | a full node: Arbitrum / Robinhood / Base | 64 GB | | 2.9 / 1.3 / 1.5 TB |
 
