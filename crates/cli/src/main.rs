@@ -104,6 +104,7 @@ mod sync;
 mod tail;
 mod turns;
 mod txs;
+mod trust;
 mod uni;
 mod v3math;
 mod watch;

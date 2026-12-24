@@ -410,10 +410,13 @@ mod tests {
             spans.add(Span::read(&l.holds("bor", &span_key(id), val(answer)).unwrap()).unwrap());
         }
         assert_eq!(spans.missing(15_811, 99_599_573), None);
+        // (it is the turn of the last, two hours from now: the ones before it are not needed for that)
+        assert_eq!(spans.missing(15_811, 99_605_056), None);
         // the block that the last milestone ends with is the one we have, sealed by the one whose turn it was
         let m = Milestone::read(&l.holds("milestone", &milestone_key(18_054_082), val(MILESTONE)).unwrap()).unwrap();
         let h = shard_base::header::Header::read(crate::seal::tests::HEADERS[0]).unwrap();
         assert_eq!((m.last, m.hash), (h.number().unwrap(), h.hash()));
+        assert!((0..10).contains(&(m.time as i64 - h.time().unwrap() as i64).abs()), "{} {}", m.time, h.time().unwrap());
         assert_eq!(spans.of(m.last).unwrap().producers, [sealer(&h).unwrap()]);
         // in the next span it is somebody else's: the same seal is refused there. (The two blocks on both sides of that change were
         // made more than two hours after the proof that foretells it)
