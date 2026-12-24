@@ -45,6 +45,8 @@ pub(crate) struct Sent {
     /// When it last went, and until when it is counted.
     last: u64,
     until: u64,
+    /// A block has it ([`Book::in_blocks`]): what came of the authorizations in it, the blocks say.
+    there: bool,
 }
 
 impl Sent {
@@ -55,6 +57,11 @@ impl Sent {
 
     pub fn sender(&self) -> Option<Address> {
         self.uses.first().map(|x| x.0)
+    }
+
+    /// When it last went.
+    pub fn last(&self) -> u64 {
+        self.last
     }
 }
 
@@ -67,7 +74,7 @@ impl Book {
         if self.0.len() >= MANY {
             self.0.retain(|_, s| s.at + HOUR.as_nanos() as u64 > now);
         }
-        let new = Sent { at: now, took_ms: None, uses, last: now, until: now + lasts.as_nanos() as u64 };
+        let new = Sent { at: now, took_ms: None, uses, last: now, until: now + lasts.as_nanos() as u64, there: false };
         let before = self.0.get(&hash).cloned();
         let (at, took_ms) = before.as_ref().map_or((now, None), |b| (b.at, b.took_ms));
         self.0.insert(hash, Sent { at, took_ms, ..new });
@@ -89,6 +96,11 @@ impl Book {
         };
     }
 
+    /// Marks those that bring authorizations and are in a block by now.
+    pub fn in_blocks(&mut self, now: u64, has: impl Fn(&Word) -> bool) {
+        self.0.iter_mut().filter(|(_, s)| s.uses.len() > 1 && s.counts(now)).for_each(|(h, s)| s.there = has(h));
+    }
+
     pub fn of(&self, hash: &Word) -> Option<Sent> {
         self.0.get(hash).cloned()
     }
@@ -103,7 +115,7 @@ impl Book {
                 if n + 1 == next {
                     // (the one before went from here as well: it came when it went, however late its block was heard)
                     came = came.min(s.last);
-                } else if *n >= next && s.counts(now) {
+                } else if *n >= next && s.counts(now) && !s.there {
                     // (nobody holds an authorization: nothing comes of it if its number is not the next as its transaction runs)
                     let it = (s.last, if i == 0 { held } else { Some(Duration::ZERO) });
                     // (two of the same number: the later one took the other's place, or was refused)
@@ -124,7 +136,7 @@ impl Book {
     /// Whether this one is among those that [`Book::next`] counts for its sender, asked the same.
     pub fn among(&self, hash: &Word, next: u64, came: u64, held: Option<Duration>, now: u64) -> bool {
         let Some((s, its)) = self.0.get(hash).filter(|s| s.counts(now)).and_then(|s| Some((s, *s.uses.first()?))) else { return false };
-        let later = |o: &Sent| o.last > s.last && o.counts(now) && o.uses.contains(&its);
+        let later = |o: &Sent| o.last > s.last && o.counts(now) && !o.there && o.uses.contains(&its);
         (next..self.next(&its.0, next, came, held, now)).contains(&its.1) && !self.0.values().any(later)
     }
 }
@@ -240,6 +252,21 @@ mod tests {
             b.goes([9; 32], uses, lasts, 101 * S);
             assert_eq!(b.next(&me, 5, 0, held, 102 * S), says);
         }
+    }
+
+    /// Nothing came of it, for its number was not the next as its transaction ran: the blocks are past that, and say no more of it.
+    #[test]
+    fn an_authorization_that_is_in_a_block_counts_no_more() {
+        let (me, other, (lasts, held)) = ([1; 20], [2; 20], times(false));
+        let mut b = Book::default();
+        b.goes([7; 32], vec![(other, 70), (me, 6)], lasts, 100 * S);
+        b.goes([5; 32], vec![(me, 5)], lasts, 110 * S);
+        assert_eq!(b.next(&me, 6, 0, held, 112 * S), 7);
+        b.in_blocks(112 * S, |h| *h == [7; 32]);
+        assert_eq!(b.next(&me, 6, 0, held, 112 * S), 6);
+        // (it goes once more: then it may come into another)
+        b.goes([7; 32], vec![(other, 70), (me, 6)], lasts, 113 * S);
+        assert_eq!(b.next(&me, 6, 0, held, 114 * S), 7);
     }
 
     #[test]

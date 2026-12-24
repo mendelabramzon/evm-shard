@@ -1339,8 +1339,9 @@ impl Node {
                 let after = next.as_ref().and_then(|n| n.over.sure_account(&a));
                 match r.method.as_str() {
                     "eth_getTransactionCount" => {
-                        let next = acct.nonce.max(after.map_or(0, |x| x.0));
-                        Ok(quantity(if pending { self.counted(&v, &a, next) } else { next }))
+                        // (from the view's own number: what the blocks after it authorized is judged from there)
+                        let ran = after.map_or(0, |x| x.0);
+                        Ok(quantity(if pending { self.counted(&v, &a, acct.nonce, ran) } else { acct.nonce.max(ran) }))
                     }
                     "eth_getBalance" => {
                         let has = after.map_or_else(|| word(&acct.balance), |x| x.1);
