@@ -142,19 +142,23 @@ held comes with the next view. When a block has waited five seconds for a view, 
 **The newest block as such.** On Base a block is the newest for 200 ms, so a question that names one often comes too late to
 a JSON-RPC that proves no other. On the OP Stack such a one is asked for its newest block, whichever that is: every proof, and
 the header last, in one batch at `latest`. A proof begins with the root it leads to, so it says itself which block it is of,
-and it is taken if the sequencer signed a block with that root. (If the JSON-RPC had the block before the gossip brought it,
-the word of it is waited for, a second at the most. While no block is heard it is asked for nothing: what it proved could be
-held to nothing.) If a new block came in the middle of the answer, what was proved of the older one is asked for once more, by
-the newer one's hash. So is what the first proofs show to be needed beside, in every other
-view or so. That has to come while the block is the newest there still, so the first question is put when the JSON-RPC has just
-got a block: when that is, its answers tell (which block it had, and when that one was heard here). If it is too late all the
-same there is no view this time, and the next asks at once for all that this one was found to need.
+and it is taken if the sequencer signed a block with that root. If a new block came in the middle of the answer, what was
+proved of the older one is asked for once more, by the newer one's hash. So is what the first proofs show to be needed beside,
+in most views on Base. That has to come while the block is the newest there still, so the first question is put when the
+JSON-RPC has just got a block: when that is, its answers tell (which block it had, and when that one was heard here). If it is
+too late all the same there is no view this time, and the next asks at once for all that this one was found to need. After two
+in a row that came to nothing the other JSON-RPCs, if there are any, have their turns before it.
+
+The JSON-RPC may have a block before the gossip brings it here. Then the rest is asked for all the same, by the header that came
+with the first proofs, and the sequencer's word of that block is waited for at the end: until a later one is heard, or for a
+second. A block that nobody told of is no view, for nothing says that the state proved is the chain's; and while no block is
+heard such a JSON-RPC is asked for nothing.
 
 This is no switch. It is learned of each JSON-RPC: one is asked so once it has said twice in a row that it has a block's state
 no more (or once, of a block as young as those it had not yet), or was looked at and proved none of the last ones for that
 reason; and by a block's hash again, after some seconds, when that gave nothing six times in a row, or as soon as it is seen to
-prove older blocks too. `newest` in the status says of which it is so. (On Arbitrum's chains and with
-`--chain-id` nothing of this is done: there no signature names the state's root.)
+prove older blocks too. `newest` in the status says of which it is so. (On Arbitrum's chains and with `--chain-id` nothing of
+this is done: there no signature names the state's root.)
 
 Behind one address may be several machines, and one of them late or ill. What one of them has not is asked for again where
 the others had the rest; after a failure the next question goes over a new connection, to another of the name's addresses if
@@ -216,8 +220,9 @@ who calls and brings signed blocks is a session as good as one that was won. Wit
   two of one address, and 120 calls let in in a minute; the handshake may take ten seconds. He is left when he has brought no
   block of the present for 20 seconds, at the fourth message that is not the sequencer's, and when he has sent 4 MB more than
   three times what all blocks weighed since he came. A message of his has 2 MB at the most, packed and unpacked. After a call
-  that came to nothing his address rests for a minute, each time twice as long, to an hour. Of the discovery's packets 50 a
-  second are read of one address, and 2,000 of all.
+  that came to nothing his address rests for a minute, each time twice as long, to an hour. (Only for ten seconds if he hung up
+  at once: then he is full himself, and may have a place the next time.) Of the discovery's packets 50 a second are read of one
+  address, and 2,000 of all.
 * **Who calls does not decide what is heard.** Three sessions are always of this node's own choosing (all, if fewer are
   wanted), however many call. Nobody more is dialled once there are `--want` sessions and three of its own among them. A
   peer that has this node in its mesh sends it every block whole and at once: with callers it is in the mesh only while there
@@ -257,7 +262,8 @@ what `--ethereum` last said of the key and how long ago; `far` each JSON-RPC (`n
 it named; `late`: how often it did not have a block yet, `too_old`: how often no more its state, `slower` and `failed`: how
 often it said "less often" to the views, or nothing of use, `ahead_most`: how many calls a second the forecast may ask of it
 now: fewer than 64 where it was told "less often"; `newest`: whether it is asked for whichever block is its newest, how often
-it was, and how often all of the answer was of one block), `aside` what was asked of them for the door and the forecast.
+it was, how often all of the answer was of one block, and how often of one that nobody had told of here), `aside` what was
+asked of them for the door and the forecast.
 `gossip`, on the OP Stack: the `sessions` whose peers bring blocks and how many of these are `callers`; where others reach this
 node (`at`; null: not known, or no `--listen`); how many calls were let in (`called`), how many `turned_away`, and how many of
 the callers `stayed` to bring a block; the bytes `received`; the ids `announced` by peers, how many of them were `known` already

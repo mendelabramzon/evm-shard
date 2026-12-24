@@ -388,15 +388,17 @@ pub struct Left<'a> {
     /// not made, one of them being one it may not be without. None where none at all was given, or the answer was no use as a
     /// whole: that is about the far side.
     pub out: BTreeMap<Address, Miss>,
-    /// How many rounds of questions it was, the one that was not answered among them.
+    /// How many rounds of questions it was, the one that was not answered among them; and of which block, where that was
+    /// whichever is the far side's newest, as far as it said.
     pub rounds: u32,
+    pub number: Option<u64>,
 }
 
 impl Left<'_> {
     /// Nothing is left out.
     #[cfg(test)]
     pub fn none() -> Left<'static> {
-        Left { may: &|_, _| false, out: BTreeMap::new(), rounds: 0 }
+        Left { may: &|_, _| false, out: BTreeMap::new(), rounds: 0, number: None }
     }
 
     /// Whether the view can be made of those `jobs` that are not lost; or why not.
@@ -434,7 +436,8 @@ impl<'a> From<&'a Said> for Of<'a> {
 ///
 /// Of the far side's newest block (`Of::Newest`) all is asked at once; what came of another block, and what is owed after that,
 /// is asked for by the hash of the one it turned out to be. That may be too late: then the next view asks at first for what this
-/// one lacked.
+/// one lacked. And so that it is not, the word of that block, which has to come from who makes the blocks, is waited for at the
+/// end only, where it is not here yet. Without it there is no view.
 #[allow(clippy::too_many_arguments)]
 pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more: &Wanted, drop: &BTreeSet<Address>, told: Option<&Written>, wait: Duration, left: &mut Left) -> Result<(View, Vec<Moved>, Cost), Miss> {
     left.out.clear();
@@ -464,6 +467,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
     let until = Instant::now() + wait;
     let found: OnceCell<Said> = OnceCell::new();
     let mut known = if let Of::Block(said) = of { Some(said) } else { None };
+    let mut hash = known.map(|said| said.hash);
     let mut head: Option<Head> = None;
     let mut codes: HashMap<Address, Result<Vec<u8>, Miss>> = HashMap::new();
     let mut long = Duration::ZERO;
@@ -491,12 +495,13 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
         cost.rounds += 1;
         left.rounds = cost.rounds;
         let t = Instant::now();
-        let came = match (known, of) {
+        let came = match (hash, of) {
             (None, Of::Newest(which)) => far.newest(&asks, &want, rest, which).map(|n| {
-                known = Some(found.get_or_init(|| n.said));
+                (left.number, hash) = (Some(n.of.0), Some(n.of.1));
+                known = n.said.map(|said| found.get_or_init(|| said));
                 (n.head, n.got, n.codes)
             }),
-            _ => far.prove(&known.unwrap().hash, head.as_ref(), &asks, &want, rest).map(|(h, got, codes)| (Some(h), got.into_iter().map(Some).collect(), codes)),
+            _ => far.prove(&hash.unwrap(), head.as_ref(), &asks, &want, rest).map(|(h, got, codes)| (Some(h), got.into_iter().map(Some).collect(), codes)),
         };
         let (h, got, given) = match came {
             Ok(got) => got,
@@ -508,8 +513,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
             Err(m) => return Err(m.having(rest, wait)),
         };
         long = t.elapsed();
-        let said = known.unwrap();
-        if h.as_ref().is_some_and(|h| said.state_root.is_some_and(|r| r != h.block.state_root) || h.block.number != said.number) {
+        if h.as_ref().zip(known).is_some_and(|(h, said)| said.state_root.is_some_and(|r| r != h.block.state_root) || h.block.number != said.number) {
             return Err(Miss::False("a header whose number or state root is not what the block's maker signed"));
         }
         codes.extend(want.into_iter().zip(given));
@@ -589,6 +593,17 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
         }
         left.of(&jobs)?;
     }
+    let head = head.unwrap();
+    // (all of it was proved of a block for which nothing speaks yet but its own header)
+    let said = match (known, of) {
+        (Some(said), _) => said,
+        (None, Of::Newest(which)) => match which(&[head.block.state_root], Some(head.block.number), until) {
+            (Some(said), _) if said.hash == head.block.hash => found.get_or_init(|| said),
+            (Some(_), _) => return Err(Miss::False("a header that is not the block's")),
+            (None, unheard) => return Err(if unheard { Miss::Unheard } else { Miss::NoBlock }),
+        },
+        (None, Of::Block(said)) => said,
+    };
     for j in &mut jobs {
         let Some(p) = j.done.as_mut().filter(|p| p.code.is_none()) else { continue };
         let code = match codes.remove(&p.address) {
@@ -607,7 +622,6 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
     }
     left.of(&jobs)?;
     left.out = jobs.iter_mut().filter_map(|j| Some((j.old.address, j.ill.take()?))).collect();
-    let head = head.unwrap();
     let (mut pieces, mut moved) = (BTreeMap::new(), Vec::new());
     for j in jobs.into_iter().filter(|j| !left.out.contains_key(&j.old.address)) {
         let p = j.done.unwrap();
@@ -617,7 +631,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
         }
         pieces.insert(p.address, p);
     }
-    Ok((View { head, heard: known.unwrap().heard, held: shard_base::now_ns(), round, pieces, extra: Mutex::default() }, moved, cost))
+    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, pieces, extra: Mutex::default() }, moved, cost))
 }
 
 /// A view as a call reads it.
@@ -709,7 +723,7 @@ impl shard_evm::State for StateOf<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::far::testing::{serve, Chain, World};
+    use crate::far::testing::{serve, told, Chain, World};
     use shard_state::bal::word;
 
     const T: Duration = Duration::from_secs(10);
@@ -756,7 +770,7 @@ mod tests {
             chain.lock().unwrap().twist = Some(|t| if t.contains("storageProof\":[{") { "\"error\":{\"code\":-32000,\"message\":\"no slots\"}".into() } else { t });
             // the first may not be left out; then all may
             for (may, made) in [(&(|a: &Address, n: usize| n == failing as usize && *a != [1; 20]) as &dyn Fn(&Address, usize) -> bool, false), (&|_: &Address, n: usize| n == failing as usize, failing < held)] {
-                let mut left = Left { may, out: BTreeMap::from([([9; 20], Miss::Silent)]), rounds: 0 };
+                let mut left = Left { may, out: BTreeMap::from([([9; 20], Miss::Silent)]), ..Left::none() };
                 let got = bring(&mut far, Some(&v), &said(101, h), &Wanted::new(), &BTreeSet::new(), None, T, &mut left);
                 match got {
                     Ok((v, moved, _)) => assert!(made && moved.is_empty() && v.pieces.keys().copied().eq(of(failing + 1..=held)), "{failing} of {held}"),
@@ -903,7 +917,7 @@ mod tests {
             worlds.push(w.clone());
             chain.lock().unwrap().next.push_back((r.below(9) as usize, w.clone()));
             let above = v.as_ref().map_or(0, |v| v.number());
-            let which = |roots: &[Word], _: Option<u64>, _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| b.number > above && roots.contains(&b.state_root.unwrap()));
+            let which = |roots: &[Word], _: Option<u64>, _: Instant| told(&chain, roots, above, u64::MAX);
             match bring(&mut far, v.as_ref(), Of::Newest(&which), &more, &none, None, T, &mut Left::none()) {
                 Ok((next, ..)) => {
                     let truth = &worlds[next.number() as usize - 100].contracts;
@@ -921,6 +935,52 @@ mod tests {
         let (asked, of_one) = far.latest;
         println!("{views} views, {late} too late, {none_new} with nothing new; of {asked} answers {of_one} were of one block");
         assert!(views > 100 && late > 5 && (5..1000).contains(&none_new) && of_one > 50 && asked - of_one > 50);
+    }
+
+    /// The word of a block comes here when the far side has the next one already, each time: what a view needs in a second round is
+    /// asked for all the same while the block is the newest there, and the view is made when the word has come. Without the word
+    /// there is none, nor where it is of another block with such a root.
+    #[test]
+    fn what_else_a_view_needs_is_asked_for_before_the_word_of_its_block_comes() {
+        let mut w = World::default();
+        w.contracts.insert([7; 20], (Account { nonce: 1, ..Account::default() }, (0..3000).map(|i| (n(i), n(i + 1))).collect(), vec![0x60, 7]));
+        let chain = Arc::new(Mutex::new(Chain { newest_only: true, ..Chain::default() }));
+        let h = chain.lock().unwrap().add(w.clone());
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let (more, none) = (Wanted::from([([7; 20], (0..60).map(n).collect())]), BTreeSet::new());
+        let mut v = bring(&mut far, None, &said(100, h), &more, &none, None, T, &mut Left::none()).unwrap().0;
+        let mut further = 0;
+        for k in 0..20u64 {
+            // (a slot that never changed before: the first proofs show that one of a few did, and not which)
+            let (block, slot) = (101 + 2 * k, (7 * k) % 60);
+            w.contracts.get_mut(&[7; 20]).unwrap().1.insert(n(slot), n(block << 8));
+            chain.lock().unwrap().add(w.clone());
+            w.contracts.get_mut(&[7; 20]).unwrap().0.nonce += 1;
+            let (asks, before) = (Cell::new(0), v.number());
+            // at first nobody told of it; and when somebody does, in one word or another, the next one is there
+            let which = |roots: &[Word], upto: Option<u64>, _: Instant| {
+                asks.set(asks.get() + 1);
+                assert_eq!((upto, roots.len()), (Some(block), 1));
+                if asks.get() == 1 {
+                    return told(&chain, roots, before, block - 1);
+                }
+                chain.lock().unwrap().add(w.clone());
+                let (known, unheard) = told(&chain, roots, before, block - (k % 5 == 3) as u64);
+                (known.map(|b| Said { hash: if k % 5 == 4 { [1; 32] } else { b.hash }, ..b }), unheard)
+            };
+            let mut left = Left::none();
+            let got = bring(&mut far, Some(&v), Of::Newest(&which), &Wanted::new(), &none, None, T, &mut left);
+            assert_eq!((asks.get(), left.number), (2, Some(block)));
+            match (k % 5, got) {
+                (3, Err(Miss::Unheard)) | (4, Err(Miss::False(_))) => {}
+                (0..3, Ok((next, ..))) => {
+                    assert_eq!((next.number(), next.slot(&[7; 20], &n(slot))), (block, Some(n(block << 8))));
+                    (v, further) = (next, further + (left.rounds > 1) as u32);
+                }
+                (_, got) => panic!("{block}: {:?}", got.map(|x| x.0.number())),
+            }
+        }
+        assert!(further >= 6, "{further} of 12 views went on");
     }
 
     /// A far side that bears no more than the first two questions of a view, and a contract of which slots change that never did

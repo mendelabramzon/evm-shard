@@ -18,6 +18,8 @@ const PHASE: usize = 30;
 const LITTLE: f64 = 0.1;
 /// So many ms after a block should have been heard nobody brings them, it seems.
 const SILENT: f64 = 1000.0;
+/// What is said of a block so many ms from the present says nothing of when the next one comes.
+const FAR: f64 = 60_000.0;
 
 /// When the blocks come here.
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +89,9 @@ impl Beat {
     /// last of them it had the next one.
     pub fn met(&mut self, r: &Rhythm, number: u64, asked: u64, rounds: u32, took: f64, gone: bool) {
         let (round, apart, age) = (took / f64::from(rounds.max(1)), r.apart / 1e6, r.age(number, asked));
+        if age.abs() > FAR {
+            return;
+        }
         self.round = if self.round <= 0.0 { round } else { 0.8 * self.round + 0.2 * round };
         // the block was there when the first question came, and not yet the next one; nor when the last came, or by then it was
         let mut comes = self.comes.max(age - apart).min(age);
