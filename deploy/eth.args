@@ -9,6 +9,9 @@
 --contracts /etc/evm-shard/pools-eth.txt
 --tokens /etc/evm-shard/tokens-eth.txt          # the pools' tokens: decimals and pegs (the door's prices in whole tokens)
 --heads /dev/shm/cochain/beacon.ring            # cochain's consensus gossip, read only
+--attest                                        # who signed the newest blocks, by the votes on that ring (docs/attest.md):
+                                                # told at the door (shard_attested), waited for by nothing
+--trust-file /var/lib/evm-shard/trust-eth       # the root that begins from: the last final block's, written once an epoch
 --ring /dev/shm/evm-shard/eth.ring
 --ring-mb 64
 --status /dev/shm/evm-shard/eth.status
