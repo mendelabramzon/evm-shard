@@ -107,9 +107,12 @@ pub struct Pool {
     /// `--remember FILE`: the nodes that let this side in are written there, to be knocked at first another time
     /// (`--peers FILE`). (Where they are asked something first, `greet`, that is for whoever asks: to let this side in proves nothing.)
     remember: Option<String>,
-    /// `--known FILE`: the nodes the lists named (where there is none, those met in the discovery that can be reached), written after
-    /// each walk and read at the start -- knocked at after the favourites, while the list is walked again (a walk takes seconds).
+    /// `--known FILE`: the nodes the lists named, written after each walk (where there is no list, those met in the discovery that can
+    /// be reached: written when a session was found, or is no more looked for) and read at the start -- knocked at after the
+    /// favourites, while the list is walked again (a walk takes seconds).
     known: Option<String>,
+    /// How many nodes met were known when those were last written.
+    written: usize,
     last_dial: Instant,
     max_dials: u32,
     pub dials: u32,
@@ -171,6 +174,7 @@ impl Pool {
             dry: 0,
             remember: a.get("--remember").map(str::to_string),
             known: a.get("--known").map(str::to_string),
+            written: 0,
             last_dial: Instant::now() - DIAL_EVERY,
             max_dials: a.num("--dials", 400) as u32,
             dials: 0,
@@ -310,12 +314,7 @@ impl Pool {
                     self.roam = Some(rx);
                     return true;
                 }
-                Err(TryRecvError::Disconnected) => {
-                    if self.tree.is_none() {
-                        self.write_known();
-                    }
-                    return false;
-                }
+                Err(TryRecvError::Disconnected) => return false,
             }
             got = rx.try_recv();
         }
@@ -496,6 +495,17 @@ impl Pool {
     /// `AT_ONCE` nodes are knocked at together; one that lets this side in while another session was already given is
     /// kept for the next call.
     pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        let got = self.seek(good);
+        // (nobody looks at what the walk brings until another is wanted, which may be never)
+        self.take_met(Duration::ZERO);
+        if self.tree.is_none() && self.met.len() != self.written {
+            self.written = self.met.len();
+            self.write_known();
+        }
+        got
+    }
+
+    fn seek(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
         let mut said = Instant::now();
         loop {
             *self.wanted.lock().unwrap() = Instant::now();
@@ -749,6 +759,7 @@ mod tests {
 
     #[test]
     fn where_there_is_no_list_the_nodes_met_that_can_be_reached_are_written_down_for_another_time() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         let file = std::env::temp_dir().join(format!("evm-shard-known-{}", std::process::id())).to_string_lossy().into_owned();
         let ends = |p: &mut Pool, n: u8, f: Fail| {
             let now = Instant::now();
@@ -765,8 +776,9 @@ mod tests {
         ends(&mut p, 2, Fail::Timeout);
         ends(&mut p, 3, Fail::Io("refused".into()));
         ends(&mut p, 3, Fail::Disconnected(4));
-        drop(tx);
-        assert!(!p.take_met(Duration::ZERO));
+        // no session is looked for any more (the program ends), while the discovery is still walked
+        p.stop_on(&STOP);
+        assert!(p.session(&|_| true).is_none() && p.roam.is_some());
         let kept = find::from_text(&std::fs::read_to_string(&file).unwrap());
         // they are what the next run begins with
         let again = pool(&format!("--network 56 --known {file}"));

@@ -25,7 +25,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Public JSON-RPCs, each of another house (2026-12-24): so many of them have to say the same hash.
-const SERVERS: [&str; 5] = ["https://bsc-dataseed.bnbchain.org", "https://bsc-rpc.publicnode.com", "https://bsc.meowrpc.com", "https://bsc-mainnet.public.blastapi.io", "https://api.zan.top/bsc-mainnet"];
+const SERVERS: [&str; 5] = [
+    "https://bsc-dataseed.bnbchain.org",
+    "https://bsc-rpc.publicnode.com",
+    "https://bsc.meowrpc.com",
+    "https://bsc-mainnet.public.blastapi.io",
+    "https://api.zan.top/bsc-mainnet",
+];
 const ENOUGH: usize = 3;
 const WAIT: Duration = Duration::from_secs(5);
 /// The epoch that they are asked for is the last one that began at least so many blocks before the newest: it is final, and its
@@ -96,7 +102,8 @@ struct Parlia {
 /// `--trust 0xHASH` (or `NUMBER:0xHASH`), `--trust-file FILE`, `--trust-by URL` (a JSON-RPC asked for the hash of an epoch's first
 /// block, once or more; else public ones).
 pub fn rule(a: &Args) -> Result<Box<dyn Rule>, String> {
-    let given = a.get("--trust").map(|s| unhex(s).or_else(|| point(s).map(|p| p.1)).ok_or("--trust: the hash of an epoch's first block is 0x.. of 32 bytes")).transpose()?;
+    let hash = |s: &str| unhex(s).or_else(|| point(s).map(|p| p.1)).ok_or("--trust: the hash of an epoch's first block is 0x.. of 32 bytes");
+    let given = a.get("--trust").map(hash).transpose()?;
     let file = a.get("--trust-file").map(str::to_string);
     // (what was proved from another beginning than the one that is given now is of no use)
     let kept = file.as_deref().and_then(trust::Kept::of).filter(|k| given.is_none_or(|g| point(&k.from).is_some_and(|p| p.1 == g)));
@@ -161,7 +168,8 @@ impl Begin {
                 asked.into_iter().map(|t| t.join().ok().flatten()).collect()
             })
         };
-        let mut heads: Vec<u64> = all("eth_blockNumber", String::new()).into_iter().flatten().filter_map(|h| u64::from_str_radix(h.strip_prefix("0x")?, 16).ok()).collect();
+        let number = |h: String| u64::from_str_radix(h.strip_prefix("0x")?, 16).ok();
+        let mut heads: Vec<u64> = all("eth_blockNumber", String::new()).into_iter().flatten().filter_map(number).collect();
         heads.sort_unstable();
         // (the block that enough of them have come to: one that is behind, or says a number of its own, does not count)
         let Some(head) = heads.len().checked_sub(self.enough()).and_then(|i| heads.get(i)) else {
@@ -169,7 +177,8 @@ impl Begin {
             return;
         };
         let epoch = head.saturating_sub(SETTLED) / EPOCH * EPOCH;
-        let said: Vec<(&str, Option<[u8; 32]>)> = all("eth_getBlockByNumber", format!("\"0x{epoch:x}\",false")).into_iter().map(|h| ("", h.and_then(|h| unhex(&h)))).collect();
+        let blocks = all("eth_getBlockByNumber", format!("\"0x{epoch:x}\",false"));
+        let said: Vec<(&str, Option<[u8; 32]>)> = blocks.into_iter().map(|h| ("", h.and_then(|h| unhex(&h)))).collect();
         match agreed(&said, self.enough()) {
             // (of a block as old as that there is one hash)
             Some(hash) if said.iter().all(|s| s.1.is_none_or(|h| h == hash)) => {
@@ -183,7 +192,8 @@ impl Begin {
 
 /// A question to a server: the answer if it is a string, or the `hash` in it.
 fn ask(server: &str, method: &str, params: &str) -> Option<String> {
-    let a = crate::web::post(server, &format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{params}]}}"), WAIT, 1 << 20).ok().filter(|a| a.status == 200)?;
+    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{params}]}}");
+    let a = crate::web::post(server, &body, WAIT, 1 << 20).ok().filter(|a| a.status == 200)?;
     let r = Val::parse(a.body.as_bytes())?.0.get("result")?;
     Some(std::str::from_utf8(r.str().or_else(|| r.get("hash")?.str())?).ok()?.to_string())
 }
@@ -260,11 +270,21 @@ impl Parlia {
                     }
                     let kept = if named.from.is_some() { at.0 } else { 0 };
                     let from = named.from.unwrap_or_else(|| written(at));
-                    println!("trust: the epoch that began with block {} ({}), {} s ago, with {} validators; it all began from {from} ({})", at.0, short(&at.1), old(ms), light.newest().len(), named.by);
+                    let of = light.newest().len();
+                    println!(
+                        "trust: the epoch that began with block {} ({}), {} s ago, with {of} validators; it all began from {from} ({})",
+                        at.0,
+                        short(&at.1),
+                        old(ms),
+                        named.by
+                    );
                     *k = Known { light: Some(light.clone()), newest: at.0, at: (at.0, ms), from, by: named.by, kept, ..Known::default() };
                     return Ok(light);
                 }
-                Ok(_) => format!("trust: {what} is {} hours old: whoever signed after it may lose nothing by it any more, so it is no beginning", old(ms) / 3600),
+                Ok(_) => {
+                    let hours = old(ms) / 3600;
+                    format!("trust: {what} is {hours} hours old: whoever signed after it may lose nothing by it any more, so it is no beginning")
+                }
                 Err(e) => format!("trust: {what} is none to begin from: {e} (an epoch's first block is one whose number {EPOCH} divides)"),
             };
             if named.from.is_none() && self.begin.lock().unwrap().given == Some(at.1) {
@@ -306,7 +326,8 @@ impl Parlia {
         let Some(began) = Parlia::catch_up(&mut light, head, ask)? else { return Ok(()) };
         let mut k = self.known.lock().unwrap();
         if k.light.as_ref().is_some_and(|l| l.epoch.0 < light.epoch.0) {
-            println!("the validators' votes for the epochs since hold ({}): the last began with block {} ({}), with {} validators", (light.epoch.0 - before) / EPOCH, light.epoch.0, short(&light.epoch.1), light.newest().len());
+            let (n, at, of) = ((light.epoch.0 - before) / EPOCH, light.epoch, light.newest().len());
+            println!("the validators' votes for the epochs since hold ({n}): the last began with block {} ({}), with {of} validators", at.0, short(&at.1));
             // (the time in a header that is final: what a node says besides is only its word)
             (k.at, k.newest) = ((light.epoch.0, began), k.newest.max(light.last.0));
             k.heard.clear();
@@ -373,7 +394,10 @@ impl Rule for Shared {
         let Ok(votes) = Votes::of(h) else { return };
         let mut k = self.0.known.lock().unwrap();
         // (only of the next epoch's first blocks is anything to be learnt before the block itself is judged)
-        let due = k.light.as_ref().is_some_and(|l| h.number().is_some_and(|n| (l.next()..l.next() + 2 * RUN).contains(&n) && l.set(n).is_ok_and(|s| sealer(h).is_ok_and(|w| s.may(&w, h).is_ok()))));
+        let due = k.light.as_ref().is_some_and(|l| {
+            let sealed = |n| l.set(n).is_ok_and(|s| sealer(h).is_ok_and(|w| s.may(&w, h).is_ok()));
+            h.number().is_some_and(|n| (l.next()..l.next() + 2 * RUN).contains(&n) && sealed(n))
+        });
         if due {
             if let Err(e) = k.hear(h, votes.as_ref()) {
                 k.why = format!("a header of block {}: {e}", h.number().unwrap_or(0));
@@ -397,7 +421,8 @@ impl Rule for Shared {
         let clean = |s: &str| s.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').take(200).collect::<String>();
         let why = if k.why.is_empty() { String::new() } else { format!(",\"trouble\":\"{}\"", clean(&k.why)) };
         format!(
-            "\"turn\":{turn},\"validators\":{{\"epoch\":{},\"number\":{}{why}}},\"justified\":{{\"block\":{},\"hash\":\"0x{}\",\"votes\":{},\"of\":{}}},\"trusted\":\"{}\",\"trusted_by\":\"{}\"",
+            "\"turn\":{turn},\"validators\":{{\"epoch\":{},\"number\":{}{why}}},\
+             \"justified\":{{\"block\":{},\"hash\":\"0x{}\",\"votes\":{},\"of\":{}}},\"trusted\":\"{}\",\"trusted_by\":\"{}\"",
             l.epoch.0,
             l.newest().len(),
             l.justified.0,
@@ -421,8 +446,18 @@ mod tests {
     }
 
     /// The first headers of two epochs, and those at which their validators begin to judge.
-    const ALL: [&[u8]; 10] =
-        [header!(141227000), header!(141227001), header!(141227002), header!(141227087), header!(141227088), header!(141228000), header!(141228001), header!(141228002), header!(141228087), header!(141228088)];
+    const ALL: [&[u8]; 10] = [
+        header!(141227000),
+        header!(141227001),
+        header!(141227002),
+        header!(141227087),
+        header!(141227088),
+        header!(141228000),
+        header!(141228001),
+        header!(141228002),
+        header!(141228087),
+        header!(141228088),
+    ];
 
     fn read(n: u64) -> Header<'static> {
         ALL.iter().filter_map(|r| Header::read(r)).find(|h| h.number() == Some(n)).unwrap()
@@ -482,7 +517,9 @@ mod tests {
     fn the_validators_of_the_next_epoch_are_learnt_from_the_blocks_that_are_heard() {
         let r = begun();
         for n in [141_228_000, 141_228_001, 141_228_002] {
-            assert_eq!((r.judge(&read(n), seconds(n) + 1), r.0.known.lock().unwrap().light.as_ref().unwrap().epoch.0), (Ok(()), if n == 141_228_002 { 141_228_000 } else { 141_227_000 }), "{n}");
+            assert_eq!(r.judge(&read(n), seconds(n) + 1), Ok(()), "{n}");
+            let epoch = r.0.known.lock().unwrap().light.as_ref().unwrap().epoch.0;
+            assert_eq!(epoch, if n == 141_228_002 { 141_228_000 } else { 141_227_000 }, "{n}");
         }
         assert!(r.wants().is_none(), "nothing is missing");
         assert_eq!(r.judge(&read(141_228_088), seconds(141_228_088)), Ok(()));
@@ -587,7 +624,9 @@ mod tests {
         r.0.known.lock().unwrap().why = "a \"word\"\n of a server".into();
         let s = format!("{{{}}}", r.say());
         assert!(shard_base::json::valid(s.as_bytes()), "{s}");
-        assert!(s.contains("\"justified\":{\"block\":141228086,") && s.contains("\"votes\":21,\"of\":21") && s.contains("\"from\":141228080,\"to\":141228087") && s.contains("a word of a server"), "{s}");
+        for part in ["\"justified\":{\"block\":141228086,", "\"votes\":21,\"of\":21", "\"from\":141228080,\"to\":141228087", "a word of a server"] {
+            assert!(s.contains(part), "{part} in {s}");
+        }
         assert!(shard_base::json::valid(format!("{{{}}}", Shared(Arc::new(parlia(None))).say()).as_bytes()));
     }
 }
