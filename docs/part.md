@@ -408,11 +408,14 @@ that lacked something is made again after a minute, five times at the most, and 
   here; `lacks` says that.
 * On Robinhood two named validators may assert and dispute, and nobody else. That nobody disputes says less there.
 * **Old events**: the last confirmed assertion is a week old, and most who are asked for nothing give no events of that
-  time. Where none of those that are asked does, the newest is told all the same; `disputed` and what links the confirmed
-  one stay `null`.
-* **On Base** a claim's block is 50 to 100 minutes old and the chain remembers 27. After a start its link so takes a
-  JSON-RPC that has older states (`--far https://base.drpc.org` did on 2026-12-24), or an hour or two of hearing; then it
-  is `heard`. (That way was tried in the tests alone, not yet on the live chain.)
+  time. Where none of those that are asked does, or none in time, the newest is told all the same; `disputed` and what
+  links the confirmed one stay `null`, `lacks` says what each of them answered, and they are asked again at the next two
+  looks and then every ten minutes. (One of two starts on Arbitrum One met that.)
+* **On Base** a claim's block is 50 to 100 minutes old and the chain remembers 27. Its own JSON-RPC proves a state of 27
+  minutes ago, if the block is named by its number, and none of 33: that is two steps, 54 minutes, and seldom enough. So
+  after a start the link takes another JSON-RPC, one that has older states (`--far https://base.drpc.org` did on
+  2026-12-24), or an hour or two of hearing; then it is `heard`. (That way was tried in the tests alone, not yet on the
+  live chain.)
 * **On the OP Stack** the link of the confirmed one is `null` until the node has run for as long as a claim takes to be
   confirmed: it knows what it linked itself while it was the newest. And one of the `--far` has to prove a block that is
   some seconds old: each chain's own does, PublicNode's do not.

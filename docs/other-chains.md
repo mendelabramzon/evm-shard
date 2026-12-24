@@ -167,8 +167,9 @@ block that two thirds of Ethereum's sync committee signed (2026-12-24; `docs/par
 * It costs an Ethereum JSON-RPC two to four calls every five minutes, and one of the chain's a single one.
 * What was thought to be missing is not: the claims of OP Mainnet, Unichain and Ink, which are for several chains at
   once, are read too (their code holds the list of the roots; run).
-* Not had: old states of Base from more than one free JSON-RPC. So on Base what links a claim to the chain is, after
-  an hour, that its block's signature was heard, and before that hour that one.
+* Not had: old states of Base from more than one free JSON-RPC (the chain's own has half an hour of them). So where
+  only that one is asked, what links a claim to the chain is that its block's signature was heard, and that takes an
+  hour or two after a start.
 
 ### 7. Contracts held whole on a rollup
 

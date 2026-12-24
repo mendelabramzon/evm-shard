@@ -783,6 +783,17 @@ impl Far {
         if head.block.number == number { Ok(head) } else { Err(Miss::False("a block of another height than was asked for")) }
     }
 
+    /// A contract's slots after a block of some time ago. It is named by its number: there are those who prove it so, and say
+    /// nothing at all where they are given its hash (mainnet.base.org on 2026-12-24). What comes is held to its header.
+    pub fn long_ago(&mut self, head: &Head, ask: &Ask, wait: Duration) -> Result<Proved, Miss> {
+        let (method, params) = part_of(std::slice::from_ref(ask), &(0, 0..ask.slots.len()), &format!("\"0x{:x}\"", head.block.number));
+        let (text, mut nodes) = (self.one(method, params, wait)?, Nodes::default());
+        match Val::parse(text.as_bytes()).ok_or_else(bad)?.0 {
+            v if v.is_null() => Err(Miss::NoBlock),
+            v => Ok(Proved { account: proof(&v, &ask.address, &head.block.state_root, ask.slots.len(), &mut nodes)?, nodes }),
+        }
+    }
+
     fn named(&mut self, which: String, wait: Duration) -> Result<Head, Miss> {
         let text = self.one("eth_getBlockByNumber", format!("{which},false"), wait)?;
         own_header(&Val::parse(text.as_bytes()).ok_or_else(bad)?.0)
@@ -898,7 +909,7 @@ pub mod testing {
         fn answer(&self, method: &str, params: &str) -> String {
             let all = format!("[{params}]");
             let list: Vec<&str> = crate::rpc::elements(&all);
-            let find = |s: &str| if s == "\"latest\"" { self.blocks.last() } else { self.blocks.iter().find(|b| s.contains(&hex(&b.1))) };
+            let find = |s: &str| if s == "\"latest\"" { self.blocks.last() } else { self.blocks.iter().find(|b| s.contains(&hex(&b.1)) || s == format!("\"0x{:x}\"", b.0)) };
             let addr = |s: &str| -> [u8; 20] { crate::hex::unhex(s.trim_matches('"')).unwrap() };
             let bad = |a: &[u8; 20], lies: bool| self.bad.is_some_and(|b| b.1 == lies && (b.0 == *a || b.0[1..] == [0; 19] && b.0[0] == a[0]));
             let lines = |p: Vec<Vec<u8>>| p.iter().map(|n| format!("\"0x{}\"", hex(n))).collect::<Vec<_>>().join(",");
