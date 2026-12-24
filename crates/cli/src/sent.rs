@@ -9,6 +9,9 @@
 //! * once the sequencer refused it for certain. (An answer that did not come refuses nothing: such a one is counted);
 //! * once its time is over ([`QUEUE`], [`POOL`]): it may still be in no block, and will not come into one as it is;
 //! * and where the one before it is wanting: a number that is missing is the one to be signed next, whatever went after it.
+//!
+//! All this is remembered for as long as the process runs, and of very many the last hour's. So that one is not known here says
+//! nothing of whether it went.
 
 use crate::part::{Address, Word};
 use crate::warm::Warm;
@@ -30,14 +33,15 @@ const MANY: usize = 10_000;
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// A transaction that went from here.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Sent {
     /// When it first went (nanoseconds since 1970); how long after it last went somebody said that it is taken (None: nobody
     /// has).
     pub at: u64,
     pub took_ms: Option<f64>,
-    /// Whose it is, and its number. None: its signature does not read.
-    whose: Option<(Address, u64)>,
+    /// The numbers that it uses, and whose: its sender's first, then those of the accounts that take on code by it (EIP-7702), one
+    /// after the other. None: its signature does not read.
+    uses: Vec<(Address, u64)>,
     /// When it last went, and until when it is counted.
     last: u64,
     until: u64,
@@ -48,6 +52,10 @@ impl Sent {
     pub fn counts(&self, now: u64) -> bool {
         self.until > now
     }
+
+    pub fn sender(&self) -> Option<Address> {
+        self.uses.first().map(|x| x.0)
+    }
 }
 
 #[derive(Default)]
@@ -55,13 +63,14 @@ pub(crate) struct Book(HashMap<Word, Sent>);
 
 impl Book {
     /// It goes now, and is counted for so long. What was known of it is returned, if it went before.
-    pub fn goes(&mut self, hash: Word, whose: Option<(Address, u64)>, lasts: Duration, now: u64) -> Option<Sent> {
+    pub fn goes(&mut self, hash: Word, uses: Vec<(Address, u64)>, lasts: Duration, now: u64) -> Option<Sent> {
         if self.0.len() >= MANY {
             self.0.retain(|_, s| s.at + HOUR.as_nanos() as u64 > now);
         }
-        let new = Sent { at: now, took_ms: None, whose, last: now, until: now + lasts.as_nanos() as u64 };
-        let before = self.0.get(&hash).copied();
-        self.0.insert(hash, before.map_or(new, |b| Sent { at: b.at, took_ms: b.took_ms, ..new }));
+        let new = Sent { at: now, took_ms: None, uses, last: now, until: now + lasts.as_nanos() as u64 };
+        let before = self.0.get(&hash).cloned();
+        let (at, took_ms) = before.as_ref().map_or((now, None), |b| (b.at, b.took_ms));
+        self.0.insert(hash, Sent { at, took_ms, ..new });
         before
     }
 
@@ -81,32 +90,42 @@ impl Book {
     }
 
     pub fn of(&self, hash: &Word) -> Option<Sent> {
-        self.0.get(hash).copied()
+        self.0.get(hash).cloned()
     }
 
     /// The number of an account's next transaction: `next` by the blocks, or more by those that went from here, one after the
     /// other. `came`: when the one before `next` was heard in a block, if it is known. `held`: how long one waits for the ones
     /// before it, if that is not for as long as any.
     pub fn next(&self, of: &Address, mut next: u64, mut came: u64, held: Option<Duration>, now: u64) -> u64 {
-        // (two of the same number: the later one took the other's place, or was refused)
         let mut mine = BTreeMap::new();
         for s in self.0.values() {
-            let Some((_, n)) = s.whose.filter(|(a, n)| a == of && *n < u64::MAX) else { continue };
-            if n + 1 == next {
-                // (the one before went from here as well: it came when it went, however late its block was heard)
-                came = came.min(s.last);
-            } else if n >= next && s.counts(now) {
-                let last = mine.entry(n).or_insert(s.last);
-                *last = s.last.max(*last);
+            for (i, (_, n)) in s.uses.iter().enumerate().filter(|(_, (a, n))| a == of && *n < u64::MAX) {
+                if n + 1 == next {
+                    // (the one before went from here as well: it came when it went, however late its block was heard)
+                    came = came.min(s.last);
+                } else if *n >= next && s.counts(now) {
+                    // (nobody holds an authorization: nothing comes of it if its number is not the next as its transaction runs)
+                    let it = (s.last, if i == 0 { held } else { Some(Duration::ZERO) });
+                    // (two of the same number: the later one took the other's place, or was refused)
+                    let last = mine.entry(*n).or_insert(it);
+                    *last = it.max(*last);
+                }
             }
         }
-        while let Some(went) = mine.get(&next) {
+        while let Some((went, held)) = mine.get(&next) {
             if held.is_some_and(|h| went + (h.as_nanos() as u64) < came) {
                 break;
             }
             (next, came) = (next + 1, came.max(*went));
         }
         next
+    }
+
+    /// Whether this one is among those that [`Book::next`] counts for its sender, asked the same.
+    pub fn among(&self, hash: &Word, next: u64, came: u64, held: Option<Duration>, now: u64) -> bool {
+        let Some((s, its)) = self.0.get(hash).filter(|s| s.counts(now)).and_then(|s| Some((s, *s.uses.first()?))) else { return false };
+        let later = |o: &Sent| o.last > s.last && o.counts(now) && o.uses.contains(&its);
+        (next..self.next(&its.0, next, came, held, now)).contains(&its.1) && !self.0.values().any(later)
     }
 }
 
@@ -147,15 +166,18 @@ mod tests {
         let (me, other, (lasts, held)) = ([1; 20], [2; 20], times(true));
         let mut b = Book::default();
         assert_eq!(b.next(&me, 5, 0, held, 0), 5);
-        for (tag, whose, now) in [(1, Some((me, 5)), 100), (2, Some((me, 6)), 100), (3, Some((other, 7)), 100), (4, None, 100), (5, Some((me, 8)), 100)] {
-            assert_eq!(b.goes([tag; 32], whose, lasts, now * S), None);
+        for (tag, uses, now) in [(1, vec![(me, 5)], 100), (2, vec![(me, 6)], 100), (3, vec![(other, 7)], 100), (4, vec![], 100), (5, vec![(me, 8)], 100)] {
+            assert_eq!(b.goes([tag; 32], uses, lasts, now * S), None);
         }
         // 7 is wanting: 8 waits for it; what is in a block already does not count twice
         let next = |b: &Book, by_blocks: u64, now: u64| b.next(&me, by_blocks, 0, held, now * S);
         assert_eq!([next(&b, 5, 101), next(&b, 6, 101), next(&b, 7, 101), next(&b, 4, 101), next(&b, 9, 101)], [7, 7, 7, 4, 9]);
         assert_eq!(b.next(&other, 7, 0, held, 101 * S), 8);
-        b.goes([6; 32], Some((me, 7)), lasts, 101 * S);
-        assert_eq!(next(&b, 5, 101), 9);
+        let among = |b: &Book, tag: u8, by_blocks: u64, now: u64| b.among(&[tag; 32], by_blocks, 0, held, now * S);
+        assert_eq!([1, 2, 3, 4, 5, 9].map(|tag| among(&b, tag, 5, 101)), [true, true, false, false, false, false], "8 is not among them, nor one that is not known");
+        assert!(!among(&b, 1, 6, 101) && among(&b, 5, 8, 101) && b.among(&[3; 32], 7, 0, held, 101 * S));
+        b.goes([6; 32], vec![(me, 7)], lasts, 101 * S);
+        assert!(next(&b, 5, 101) == 9 && among(&b, 5, 5, 101));
         // one is refused for certain: its number is the next again
         b.refused(&[2; 32], None);
         assert_eq!((next(&b, 5, 101), b.of(&[2; 32])), (6, None));
@@ -164,7 +186,8 @@ mod tests {
         assert_eq!(b.of(&[1; 32]).map(|s| (s.at, s.counts(113 * S), s.counts(114 * S))), Some((100 * S, true, false)));
         // sent again: counted anew, and remembered as of the first time; if it is refused then, it is as it was
         b.taken(&[1; 32], 100 * S + S / 5);
-        let before = b.goes([1; 32], Some((me, 5)), lasts, 120 * S);
+        assert!(!among(&b, 1, 5, 114));
+        let before = b.goes([1; 32], vec![(me, 5)], lasts, 120 * S);
         let now = b.of(&[1; 32]).unwrap();
         assert_eq!((now.at, now.took_ms, now.counts(121 * S), next(&b, 5, 121)), (100 * S, Some(200.0), true, 6));
         b.refused(&[1; 32], before);
@@ -179,22 +202,44 @@ mod tests {
         for (nitro, late, says) in [(true, 1, 7), (true, 3, 6), (false, 3, 7)] {
             let (lasts, held) = times(nitro);
             let mut b = Book::default();
-            b.goes([6; 32], Some((me, 6)), lasts, 100 * S);
+            b.goes([6; 32], vec![(me, 6)], lasts, 100 * S);
             // the one before it went from here, or was heard in a block
             assert_eq!(b.next(&me, 6, (100 + late) * S, held, 104 * S), says, "{nitro} {late}");
-            b.goes([5; 32], Some((me, 5)), lasts, (100 + late) * S);
+            assert_eq!(b.among(&[6; 32], 6, (100 + late) * S, held, 104 * S), says == 7);
+            b.goes([5; 32], vec![(me, 5)], lasts, (100 + late) * S);
             assert_eq!(b.next(&me, 5, 0, held, 104 * S), says, "{nitro} {late}");
         }
         // both went from here at once, and the first one's block was heard late: the second was not waiting for that
         let (mut b, (lasts, held)) = (Book::default(), times(true));
-        b.goes([5; 32], Some((me, 5)), lasts, 100 * S);
-        b.goes([6; 32], Some((me, 6)), lasts, 100 * S);
+        b.goes([5; 32], vec![(me, 5)], lasts, 100 * S);
+        b.goes([6; 32], vec![(me, 6)], lasts, 100 * S);
         assert_eq!(b.next(&me, 6, 103 * S, held, 104 * S), 7);
         // (two of one number: it is the last that counts)
         let (mut b, (lasts, held)) = (Book::default(), times(true));
-        b.goes([6; 32], Some((me, 6)), lasts, 100 * S);
-        b.goes([7; 32], Some((me, 6)), lasts, 103 * S);
+        b.goes([6; 32], vec![(me, 6)], lasts, 100 * S);
+        b.goes([7; 32], vec![(me, 6)], lasts, 103 * S);
         assert_eq!(b.next(&me, 6, 104 * S, held, 105 * S), 7);
+        assert_eq!([6, 7].map(|tag| b.among(&[tag; 32], 6, 104 * S, held, 105 * S)), [false, true]);
+    }
+
+    /// Whoever takes on code uses a number of his by that, in whoever's transaction: his next is one more.
+    #[test]
+    fn an_authorization_uses_a_number_as_a_transaction_does() {
+        let (me, other, (lasts, held)) = ([1; 20], [2; 20], times(true));
+        let mut b = Book::default();
+        // his own transaction brings one, and somebody else's the next
+        b.goes([5; 32], vec![(me, 5), (me, 6), (other, 9)], lasts, 100 * S);
+        assert_eq!((b.next(&me, 5, 0, held, 101 * S), b.next(&other, 9, 0, held, 101 * S), b.next(&other, 8, 0, held, 101 * S)), (7, 10, 8));
+        b.goes([7; 32], vec![(other, 10), (me, 7)], lasts, 101 * S);
+        assert_eq!((b.next(&me, 5, 0, held, 102 * S), b.next(&other, 9, 0, held, 102 * S)), (8, 11));
+        assert!(b.among(&[7; 32], 9, 0, held, 102 * S) && b.of(&[7; 32]).unwrap().sender() == Some(other));
+        // it is not held until its number is the next: the one before it came a little later, and nothing comes of it (a transaction
+        // of that number would have been)
+        b.goes([8; 32], vec![(me, 8)], lasts, 101 * S + S / 2);
+        for (uses, says) in [(vec![(other, 11), (me, 9)], 9), (vec![(me, 9)], 10)] {
+            b.goes([9; 32], uses, lasts, 101 * S);
+            assert_eq!(b.next(&me, 5, 0, held, 102 * S), says);
+        }
     }
 
     #[test]
@@ -203,9 +248,9 @@ mod tests {
         for i in 0..MANY as u64 {
             let mut hash = [0; 32];
             hash[..8].copy_from_slice(&i.to_be_bytes());
-            b.goes(hash, None, QUEUE, if i < 10 { S } else { 100 * S });
+            b.goes(hash, vec![], QUEUE, if i < 10 { S } else { 100 * S });
         }
-        b.goes([9; 32], None, QUEUE, 3602 * S);
+        b.goes([9; 32], vec![], QUEUE, 3602 * S);
         assert_eq!(b.0.len(), MANY - 10 + 1);
     }
 }

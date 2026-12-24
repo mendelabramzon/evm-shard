@@ -52,6 +52,57 @@ pub fn nonce_of(raw: &[u8]) -> Option<u64> {
     rlp::take(&mut f)?.uint()
 }
 
+/// An authorization that a transaction of type 4 brings with it (EIP-7702): whoever signed it takes on code by that, whoever's
+/// transaction it is, and his number goes up as by a transaction of his own -- if it is `number` just then. Else nothing comes of it.
+pub struct Authorization<'a> {
+    pub number: u64,
+    /// The chain, the code's address and the number: what is signed.
+    fields: &'a [u8],
+    sig: [u8; 65],
+}
+
+impl Authorization<'_> {
+    /// Whose it is. (That takes a signature's check.)
+    pub fn by(&self) -> Option<[u8; 20]> {
+        let mut whole = vec![5];
+        rlp::put_list(self.fields, &mut whole);
+        signer_of(&keccak256(&whole), &self.sig)
+    }
+}
+
+/// Half the order of the curve: a signature above it says what another below it says, and the chain takes only that one.
+const HALF: [u8; 32] = [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0];
+
+/// Those of a signed transaction that something can come of on this chain, in their order.
+pub fn authorizations(raw: &[u8], chain: u64) -> Vec<Authorization<'_>> {
+    let list = || {
+        let mut f = rlp::item(raw.strip_prefix(&[4])?)?.0.body;
+        for _ in 0..9 {
+            rlp::take(&mut f)?; // the chain, the number, three of gas, to whom, how much, the data, the access list
+        }
+        rlp::take(&mut f).filter(|l| l.list)
+    };
+    let one = |fields: &rlp::Item<'_>| {
+        let mut f = fields.body;
+        let (on, _, number) = (rlp::take(&mut f)?.num(32)?, rlp::take(&mut f)?, rlp::take(&mut f)?.uint().filter(|n| *n < u64::MAX)?);
+        let signed = fields.body.len() - f.len();
+        let mut sig = [0; 65];
+        sig[64] = rlp::take(&mut f)?.uint().filter(|y| *y < 2)? as u8;
+        for i in [32, 64] {
+            let n = rlp::take(&mut f)?.num(32)?;
+            sig[i - n.len()..i].copy_from_slice(n);
+        }
+        // (one for no chain is for every chain)
+        let here = on.is_empty() || on.iter().fold(Some(0u64), |n, b| n?.checked_mul(256)?.checked_add(*b as u64)) == Some(chain);
+        (here && sig[32..64] <= HALF[..]).then_some((number, signed, sig))
+    };
+    let (mut rest, mut all) = (list().map_or(&[][..], |l| l.body), Vec::new());
+    while let Some(a) = rlp::take(&mut rest) {
+        all.extend(one(&a).map(|(number, signed, sig)| Authorization { number, fields: &a.body[..signed], sig }));
+    }
+    all
+}
+
 /// What a signed transaction offers and whom it names, read without a look at whose it is (that takes a signature's check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Light<'a> {
@@ -147,37 +198,65 @@ pub fn read(raw: &[u8], chain: u64) -> Option<Tx> {
     Some(Tx { hash: keccak256(raw), from, to, nonce, gas, max_fee, tip, value, data, sets_code })
 }
 
+/// Transactions of type 4 for tests: `keep` signs none.
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use super::*;
-    use crate::keep;
     use secp256k1::{Message, Secp256k1, SecretKey};
 
-    fn be(n: u128) -> Vec<u8> {
+    pub fn be(n: u128) -> Vec<u8> {
         let b = n.to_be_bytes();
         b[b.iter().take_while(|x| **x == 0).count()..].to_vec()
     }
+
+    pub fn list(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut o = Vec::new();
+        rlp::put_list(&items.concat(), &mut o);
+        o
+    }
+
+    pub fn b(x: &[u8]) -> Vec<u8> {
+        let mut o = Vec::new();
+        rlp::put_bytes(x, &mut o);
+        o
+    }
+
+    /// The parity, r and s, as they are written.
+    pub fn sign(m: &[u8], key: &SecretKey) -> (u64, Vec<u8>, Vec<u8>) {
+        let (rec, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(keccak256(m)), key).serialize_compact();
+        let short = |s: &[u8]| s[s.iter().take_while(|x| **x == 0).count()..].to_vec();
+        (rec.to_i32() as u64, short(&sig[..32]), short(&sig[32..]))
+    }
+
+    /// An authorization by this key's account for this chain, with this number.
+    pub fn authorizes(key: &SecretKey, chain: u64, number: u64) -> Vec<u8> {
+        let mut f = vec![b(&be(chain as u128)), b(&[0xc0; 20]), b(&be(number as u128))];
+        let (y, r, s) = sign(&[vec![5], list(&f)].concat(), key);
+        f.extend([b(&be(y as u128)), b(&r), b(&s)]);
+        list(&f)
+    }
+
+    /// A transaction that brings these with it.
+    pub fn bringing(key: &SecretKey, chain: u64, nonce: u64, all: &[Vec<u8>]) -> Vec<u8> {
+        let mut f = vec![b(&be(chain as u128)), b(&be(nonce as u128)), b(&be(3)), b(&be(1 << 40)), b(&be(300_000)), b(&[9; 20]), b(&[]), b(&[]), list(&[]), list(all)];
+        let (y, r, s) = sign(&[vec![4], list(&f)].concat(), key);
+        f.extend([b(&be(y as u128)), b(&r), b(&s)]);
+        [vec![4], list(&f)].concat()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use crate::keep;
+    use secp256k1::SecretKey;
 
     /// A transaction of each kind, signed here, read back: the sender is the key's own address.
     #[test]
     fn each_kind_reads_with_its_sender() {
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
         let me = keep::address_of(&key);
-        let list = |items: &[Vec<u8>]| {
-            let mut o = Vec::new();
-            rlp::put_list(&items.concat(), &mut o);
-            o
-        };
-        let b = |x: &[u8]| {
-            let mut o = Vec::new();
-            rlp::put_bytes(x, &mut o);
-            o
-        };
-        let sign = |m: &[u8]| {
-            let (rec, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(keccak256(m)), &key).serialize_compact();
-            let short = |s: &[u8]| s[s.iter().take_while(|x| **x == 0).count()..].to_vec();
-            (rec.to_i32() as u64, short(&sig[..32]), short(&sig[32..]))
-        };
         let (to, data) = ([7u8; 20], vec![1u8; 70]);
         for kind in [0u8, 1, 2, 4] {
             let mut f: Vec<Vec<u8>> = if kind > 0 { vec![b(&be(4663))] } else { vec![] };
@@ -195,11 +274,11 @@ mod tests {
             let raw = if kind == 0 {
                 let mut s = f.clone();
                 s.extend([b(&be(4663)), b(&[]), b(&[])]);
-                let (y, r, x) = sign(&list(&s));
+                let (y, r, x) = sign(&list(&s), &key);
                 f.extend([b(&be((4663 * 2 + 35 + y) as u128)), b(&r), b(&x)]);
                 list(&f)
             } else {
-                let (y, r, x) = sign(&[vec![kind], list(&f)].concat());
+                let (y, r, x) = sign(&[vec![kind], list(&f)].concat(), &key);
                 f.extend([b(&be(y as u128)), b(&r), b(&x)]);
                 [vec![kind], list(&f)].concat()
             };
@@ -222,5 +301,40 @@ mod tests {
         let listed = |l: Vec<u8>| [vec![1], list(&[vec![b(&[1]), b(&[]), b(&[9]), b(&[9]), b(&to), b(&[]), b(&[])], vec![l]].concat())].concat();
         assert_eq!([listed(list(&[])), listed(list(&[list(&[b(&to), list(&[])])]))].map(|raw| light(&raw).map(|l| l.names)), [Some(false), Some(true)]);
         assert_eq!([&[0x7e, 0xc0][..], &[3, 0xc0], &[0], &[], &[2, 0xc0]].map(light), [None; 5]);
+    }
+
+    /// Whose they are and what number each is for; and those that the chain passes over are none.
+    #[test]
+    fn who_takes_on_code_by_a_transaction_and_with_which_number_is_read_from_it() {
+        let [key, other] = [[0x42; 32], [0x43; 32]].map(|k| SecretKey::from_slice(&k).unwrap());
+        let read = |raw: &[u8]| authorizations(raw, 4663).iter().map(|a| (a.number, a.by())).collect::<Vec<_>>();
+        let (me, it) = (Some(keep::address_of(&key)), Some(keep::address_of(&other)));
+        let all = [authorizes(&key, 4663, 6), authorizes(&other, 0, 0), authorizes(&other, 1, 1), authorizes(&key, 4663, u64::MAX), authorizes(&key, 4663, 300)];
+        let raw = bringing(&key, 4663, 5, &all);
+        assert_eq!(read(&raw), [(6, me), (0, it), (300, me)], "one is for another chain, one has the last number there is");
+        assert!(super::read(&raw, 4663).is_some_and(|t| t.sets_code && Some(t.from) == me && t.nonce == 5));
+        // the same signature written the other way (s taken from the curve's order, the other parity) is that of the same key, and
+        // the chain does not take it; nor one with a parity that is none
+        let mut f = vec![b(&be(4663)), b(&[0xc0; 20]), b(&be(6))];
+        let (y, r, s) = sign(&[vec![5], list(&f)].concat(), &key);
+        let order = secp256k1::constants::CURVE_ORDER;
+        let (mut high, mut borrow) = ([0u8; 32], 0i32);
+        let s = [vec![0; 32 - s.len()], s].concat();
+        for i in (0..32).rev() {
+            let d = order[i] as i32 - s[i] as i32 - borrow;
+            (high[i], borrow) = (d as u8, (d < 0) as i32);
+        }
+        for (y, s, says) in [(y, s.clone(), vec![(6, me)]), (1 - y, high.to_vec(), vec![]), (y + 2, s, vec![])] {
+            f.truncate(3);
+            f.extend([b(&be(y as u128)), b(&r), b(&be_short(&s))]);
+            assert_eq!(read(&bringing(&other, 4663, 0, &[list(&f)])), says);
+        }
+        // nothing in one of another kind, in one that is cut, in a list that is none
+        let plain = keep::Tx { chain: 4663, nonce: 5, tip: 3, max_fee: 9, gas: 9, to: [9; 20], value: 0, data: vec![] }.signed(&key).unwrap().0;
+        assert!([&plain[..], &raw[..raw.len() - 1], &[4], &[], &bringing(&key, 4663, 5, &[b(&[1; 70])])].iter().all(|raw| read(raw).is_empty()));
+    }
+
+    fn be_short(x: &[u8]) -> Vec<u8> {
+        x[x.iter().take_while(|b| **b == 0).count()..].to_vec()
     }
 }

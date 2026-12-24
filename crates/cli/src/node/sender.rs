@@ -4,8 +4,9 @@
 //!
 //! What is told of a transaction has to be true as far as it goes: whoever is told that one was refused signs another in its
 //! place, and pays twice if the first was taken all the same. So "refused" (-32000) is said only where every sequencer that got it
-//! said so of its first coming, and everything else that is no yes is told as not known (-32007). And whatever anybody said, if a
-//! block has it by the feed, it was taken.
+//! said so of its first coming, in words that are known to say it, or where a block has another one of its sender's with its number.
+//! Everything else that is no yes is told as not known (-32007). And whatever anybody said, if a block has it by the feed, it was
+//! taken.
 
 use super::*;
 use crate::cost::{self, Unsigned, L1, L1_BLOCK, L1_SLOTS};
@@ -14,7 +15,6 @@ use crate::tips::{self, What};
 use crate::txs::{self, Tx};
 use crate::uni::small;
 use crate::validity;
-use crate::warm::Posted;
 use crate::web;
 use std::sync::mpsc::RecvTimeoutError;
 
@@ -48,22 +48,75 @@ enum Verdict {
     Unsure(String),
 }
 
-fn verdict(to: &str, posted: Posted) -> Verdict {
-    let e = match posted.answer.map_err(rpc::Failure::Other).and_then(|a| rpc::read_answer(to, &a, true)) {
-        Ok(_) => return Verdict::Taken,
-        Err(rpc::Failure::Other(e)) => return Verdict::Unsure(e),
-        Err(rpc::Failure::Rpc(e)) => e,
+/// The words by which Nitro, Geth and Reth say that they looked at a transaction and do not take it; and that they take none now, or
+/// none of this sender's. No others are believed to say that: with the same code (-32000) Nitro tells that it reached none of those
+/// to whom it passes transactions on, that one of them ended the connection, that it broke, and that one should try again.
+const REFUSALS: [&str; 39] = [
+    // its number, its price, its sender's money
+    "nonce too low",
+    "nonce too high",
+    "nonce has max value",
+    "less than block base fee",
+    "underpriced",
+    "gas price below minimum",
+    "priority fee below minimum",
+    "higher than max fee per gas",
+    "higher than 2^256-1",
+    "exceeds the configured cap",
+    "insufficient funds",
+    // its gas and its size
+    "intrinsic gas too low",
+    "floor data gas",
+    "gas uint64 overflow",
+    "gas limit too high",
+    "gas limit reached",
+    "exceeds block gas limit",
+    "exceeds block's gas limit",
+    "oversized data",
+    "exceeds max_input_bytes",
+    "max initcode size",
+    // how it is made, and by whom
+    "type not supported",
+    "typed transaction too short",
+    "rlp:",
+    "replay-protected",
+    "invalid chain id",
+    "invalid sender",
+    "not an eoa",
+    "negative value",
+    "predicates are not allowed",
+    // it was run, and is not kept because it failed
+    "execution reverted",
+    // there is no place for it
+    "txpool is full",
+    "queue is full",
+    "already reserved",
+    "in-flight transaction limit",
+    "account limit exceeded",
+    "not on the whitelist",
+    "expected surplus being below threshold",
+    "not supported by this endpoint",
+];
+
+fn verdict(to: &str, answer: Result<web::Answer, String>) -> Verdict {
+    let (status, e) = match answer.map(|a| (a.status, rpc::read_answer(to, &a, true))) {
+        Ok((_, Ok(_))) => return Verdict::Taken,
+        Err(e) | Ok((_, Err(rpc::Failure::Other(e)))) => return Verdict::Unsure(e),
+        Ok((status, Err(rpc::Failure::Rpc(e)))) => (status, e),
     };
     let said = text_of(rpc::member(&e, "message").unwrap_or(&e));
-    let (why, low) = (format!("{}: {}", web::shown(to), web::words(to, &said, usize::MAX)), said.to_ascii_lowercase());
+    // (an "unknown transaction type" is no known transaction)
+    let (why, low) = (format!("{}: {}", web::shown(to), web::words(to, &said, usize::MAX)), said.to_ascii_lowercase().replace("unknown", ""));
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-    if has(&["already known", "known transaction"]) {
-        // (what came first over a line that ended is what it knows)
-        return if posted.twice { Verdict::Taken } else { Verdict::Known(why) };
+    if has(&["already known", "known transaction", "already imported"]) {
+        return Verdict::Known(why);
     }
+    let code = rpc::member(&e, "code").map_or("", str::trim);
     // its own failure, or its own time that was over: where the transaction was by then it does not say
-    let not_said = rpc::member(&e, "code").is_some_and(|c| c.trim() == "-32603") || has(&["deadline exceeded", "timeout", "timed out", "canceled", "cancelled"]);
-    if not_said { Verdict::Unsure(why) } else { Verdict::Refused(why) }
+    let not_said = code == "-32603" || has(&["deadline exceeded", "timeout", "timed out", "canceled", "cancelled"]);
+    // (that the question does not read, or was one too many, is said before anything is done with it)
+    let not_read = status == 429 || ["-32700", "-32600", "-32601", "-32602"].contains(&code);
+    if !not_said && (not_read || has(&REFUSALS)) { Verdict::Refused(why) } else { Verdict::Unsure(why) }
 }
 
 /// An amount of wei, as the door's own answers write one: digits, as text (it may be more than others' numbers hold).
@@ -103,6 +156,20 @@ impl Node {
         self.pass_on(&s, "eth_sendRawTransaction", &[text(raw_hex)], sent::times(self.nitro).0, until)
     }
 
+    /// The numbers that a transaction uses if it runs, and whose: its sender's, and those of whoever takes on code by it.
+    fn uses(&self, s: &Signed) -> Vec<(Address, u64)> {
+        let Some(t) = &s.tx else { return Vec::new() };
+        let mut all = vec![(t.from, t.nonce)];
+        for x in txs::authorizations(&s.raw, self.chain).iter().take(AUTHORIZED) {
+            let Some(by) = x.by() else { continue };
+            // (of the sender, or of one who authorized before, nothing comes of any but the number after that)
+            if all.iter().rev().find(|u| u.0 == by).is_none_or(|u| u.1.checked_add(1) == Some(x.number)) {
+                all.push((by, x.number));
+            }
+        }
+        all
+    }
+
     /// `lasts`: for how long it may still come into a block, and is counted.
     fn pass_on(&self, s: &Signed, method: &str, params: &[String], lasts: Duration, until: Instant) -> Result<String, Refusal> {
         if self.out.to.is_empty() {
@@ -113,11 +180,11 @@ impl Node {
             return Ok(data(&s.hash));
         }
         if let Some(t) = &s.tx {
-            self.not_used(t, &s.hash)?;
+            self.not_used(t)?;
         }
         // (known from before it goes: a block may have it before anybody answers)
-        let now = shard_base::now_ns();
-        let before = self.out.book().goes(s.hash, s.tx.as_ref().map(|t| (t.from, t.nonce)), lasts, now);
+        let uses = self.uses(s);
+        let before = self.out.book().goes(s.hash, uses, lasts, shard_base::now_ns());
         let body: Arc<str> = rpc::call_body(method, params).into();
         let (tell, told) = channel();
         for to in &self.out.to {
@@ -134,9 +201,10 @@ impl Node {
             let fee = self.nitro.then(|| (nitro::ARBOS, [nitro::arbos_slot(nitro::NEXT_BASE_FEE)].into()));
             self.keep(&v, &Keys { accounts: [t.from].into(), slots: fee.into_iter().collect(), ..Keys::default() });
         }
-        // it went before, and nobody refused it for certain: what is said against its second coming is not said of the first
-        let mut doubt = before.is_some_and(|b| b.counts(now));
-        let (mut why, mut known, mut unsure) = (Vec::new(), false, false);
+        // it went before, and nobody refused it for certain: what is said against its second coming is not said of the first, however
+        // long ago that was. (Nor is that its price is too low now: they look at that before they look at its number)
+        let mut doubt = before.is_some();
+        let (mut why, mut unsure) = (Vec::new(), false);
         loop {
             let (to, posted) = match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(x) => x,
@@ -148,37 +216,41 @@ impl Node {
                 }
             };
             doubt |= posted.twice;
-            match verdict(&to.addr, posted) {
-                Verdict::Taken => {
-                    self.out.book().taken(&s.hash, shard_base::now_ns());
-                    return Ok(data(&s.hash));
-                }
+            match verdict(&to.addr, posted.answer) {
                 Verdict::Refused(e) => {
-                    // (its number is used: if it went before, however long ago, then perhaps by itself, in a block not heard)
-                    doubt |= before.is_some() && e.to_ascii_lowercase().contains("nonce too low");
-                    why.push(e);
-                }
-                Verdict::Known(e) => {
-                    known = true;
+                    // (its number is used: perhaps by itself, whoever sent it and however long ago)
+                    doubt |= e.to_ascii_lowercase().contains("nonce too low");
                     why.push(e);
                 }
                 Verdict::Unsure(e) => {
                     unsure = true;
                     why.push(e);
                 }
+                // (conditions go with it: it has it with those that it came with first, and nothing is said of these)
+                Verdict::Known(e) if params.len() > 1 && (before.is_some() || !posted.twice) => {
+                    unsure = true;
+                    why.push(e);
+                }
+                // (that it has it is no refusal, though it is written as one: programs take it for a used number, and sign another)
+                Verdict::Taken | Verdict::Known(_) => {
+                    self.out.book().taken(&s.hash, shard_base::now_ns());
+                    return Ok(data(&s.hash));
+                }
             }
         }
-        let refused = !known && !unsure;
-        let shown = if refused && doubt { until.min(Instant::now() + SHOWS) } else { Instant::now() };
+        let passed = || s.tx.as_ref().filter(|t| self.passed_by(t));
+        let shown = if doubt && !unsure && passed().is_none() { until.min(Instant::now() + SHOWS) } else { Instant::now() };
         if in_a_block(shown) {
             return Ok(data(&s.hash));
         }
-        let why = why.join("; ");
-        if known {
-            return refuse(-32000, why);
-        }
+        let mut why = why.join("; ");
         if unsure || doubt {
-            return refuse(-32007, format!("it may have been taken all the same, shard_tx tells when a block has {}: {why}", data(&s.hash)));
+            let Some(t) = passed() else {
+                // (what they said stands apart: programs look for words in an error's message, and sign another where they find some)
+                let said = format!("{{\"hash\":{},\"said\":{}}}", data(&s.hash), text(&why));
+                return Err(Refusal { code: -32007, why: format!("it may have been taken all the same: shard_tx tells when a block has {}", data(&s.hash)), data: Some(said) });
+            };
+            why = format!("nonce too low: a block has another transaction of its sender's with number {} ({why})", t.nonce);
         }
         self.out.book().refused(&s.hash, before);
         match s.tx.as_ref().and_then(|t| self.known(&t.from, until)) {
@@ -187,17 +259,27 @@ impl Node {
         }
     }
 
-    /// Refuses one whose number is proved to be used: for certain, unless it went from here before and may have used it itself.
-    /// (Whatever is not proved is the sequencer's to judge.)
-    fn not_used(&self, t: &Tx, hash: &Word) -> Result<(), Refusal> {
+    /// Whether a block that was heard has another transaction of this one's sender with its number: then this one is in none, and
+    /// never will be.
+    fn passed_by(&self, t: &Tx) -> bool {
+        self.heads.numbered(t.nonce).iter().filter_map(|raw| txs::read(raw, self.chain)).any(|o| o.from == t.from && o.hash != t.hash)
+    }
+
+    /// Does not pass on one whose number is proved to be used. It is refused for certain only where another one is known to have used
+    /// it. Else it may have been itself: whoever signed it may have sent it another way, or from here before this process began, or
+    /// so long ago that it is remembered no more. (Whatever is not proved is the sequencer's to judge.)
+    fn not_used(&self, t: &Tx) -> Result<(), Refusal> {
         let Some(v) = self.newest().filter(|v| !self.heads.dead(v.number(), &v.hash())) else { return Ok(()) };
         if v.account(&t.from).is_none_or(|x| x.nonce <= t.nonce) {
             return Ok(());
         }
         let (here, json) = self.known_at(&v, &t.from, Instant::now()).unwrap_or_default();
-        let why = format!("nonce too low: it has number {}, which is used ({here})", t.nonce);
-        let went = self.out.book().of(hash).is_some();
-        let (code, why) = if went { (-32007, format!("it went from here before and may have been taken, in a block that was not heard: its receipt tells: {why}")) } else { (-32000, why) };
+        let (code, why) = if self.passed_by(t) {
+            (-32000, format!("nonce too low: it has number {}, which another transaction of its sender's has used ({here})", t.nonce))
+        } else {
+            // (in no words that programs know: by those they would sign another)
+            (-32007, format!("its number, {}, is used, and whether by this very one is not known here: the receipt of {} tells ({here})", t.nonce, data(&t.hash)))
+        };
         Err(Refusal { code, why, data: Some(json) })
     }
 
@@ -217,8 +299,8 @@ impl Node {
         Some((words, format!("{{\"next_nonce\":{next},\"block\":{},\"nonce\":{},\"balance\":{has},\"base_fee\":{fee}}}", v.number(), x.nonce)))
     }
 
-    /// Where a transaction stands by the feed: the block the sequencer put it in, and how long after it was sent; and whether it
-    /// is counted as being on its way.
+    /// Where a transaction stands by the feed: the block the sequencer put it in, and how long after it was sent; and whether it is
+    /// one of those by which its sender's next number is counted at `pending`.
     pub(super) fn tx(&self, hash: Word, wait_ms: u64, until: Instant) -> Result<String, Refusal> {
         let may = self.waiting.fetch_add(1, Relaxed) < WAITING;
         let place = self.heads.wait_for(&hash, until.min(Instant::now() + Duration::from_millis(if may { wait_ms.min(30_000) } else { 0 })));
@@ -228,17 +310,31 @@ impl Node {
             return refuse(-32010, format!("no block has it yet, and {WAITING} others wait for theirs: ask again"));
         }
         let sent = self.out.book().of(&hash);
+        let counted = place.is_none() && sent.as_ref().is_some_and(|s| self.is_counted(&hash, s));
+        let sent = sent.map(|s| (s.at, s.took_ms));
         let ms = |a: u64, b: u64| format!("{:.1}", (a as f64 - b as f64) / 1e6);
         Ok(format!(
             "{{\"hash\":{},\"sent\":{},\"taken_after_ms\":{},\"block\":{},\"index\":{},\"heard_after_ms\":{},\"counted\":{}}}",
             data(&hash),
-            or_null(sent.map(|s| s.at)),
-            or_null(sent.and_then(|s| s.took_ms).map(|t| format!("{t:.1}"))),
+            or_null(sent.map(|s| s.0)),
+            or_null(sent.and_then(|s| s.1).map(|t| format!("{t:.1}"))),
             or_null(place.map(|p| p.block)),
             or_null(place.map(|p| p.index)),
-            or_null(place.and_then(|p| sent.map(|s| ms(p.heard, s.at)))),
-            place.is_none() && sent.is_some_and(|s| s.counts(shard_base::now_ns()))
+            or_null(place.and_then(|p| sent.map(|s| ms(p.heard, s.0)))),
+            counted
         ))
+    }
+
+    /// Whether one that went from here, and is in no block, is among those that the count at `pending` goes by: not where one before
+    /// it is missing, or came too late for it to be waited for, nor where another went after it with the same number. (Where its
+    /// sender is not held nobody was counted yet: then whether its time is not over.)
+    fn is_counted(&self, hash: &Word, s: &sent::Sent) -> bool {
+        let (now, next) = (shard_base::now_ns(), self.ahead_of(Some("pending")));
+        let view = next.as_ref().map(|n| n.on.clone()).or_else(|| self.newest());
+        let Some((v, a, number)) = view.zip(s.sender()).and_then(|(v, a)| v.account(&a).map(|x| x.nonce).map(|n| (v, a, n))) else { return s.counts(now) };
+        let run = next.and_then(|n| n.over.sure_account(&a)).map_or(0, |x| x.0);
+        let (next, came) = self.next_nonce(&v, &a, number.max(run));
+        self.out.book().among(hash, next, came, sent::times(self.nitro).1, now)
     }
 
     /// What an OP Stack chain's state says of the price of a transaction's bytes, and whether its operator's fee is by Jovian's
@@ -289,7 +385,7 @@ impl Node {
             call.gas_price = call.gas_price.max(base_fee);
         }
         let ran = self.call(&view, Some(&after), &call, until)?.0;
-        let fails = match &ran.out {
+        let mut fails = match &ran.out {
             _ if most < base_fee => Some(format!("max fee per gas less than block base fee: {most} and {base_fee}")),
             Out::Returned(_) => None,
             Out::Reverted(b) => Some(format!("execution reverted: 0x{}", hex(&b[..b.len().min(100)]))),
@@ -312,6 +408,16 @@ impl Node {
             gas = u64::try_from(unit * units / base_fee.max(1)).unwrap_or(u64::MAX);
             let charged = unit * units / price.max(1);
             fee = charged * price;
+            // (the chain takes them off the limit before it runs anything: so it may have room for the run, and not for both)
+            let left = limit.unwrap_or(u64::MAX).saturating_sub(u64::try_from(charged).unwrap_or(u64::MAX)).min(call.gas);
+            if fails.is_none() && least.is_some_and(|g| g > left) {
+                let goes = match run(left) {
+                    Ok(x) => matches!(x.out, Out::Returned(_)),
+                    Err(Refusal { code: -32000, .. }) => false,
+                    Err(e) => return Err(e),
+                };
+                fails = (!goes).then(|| format!("out of gas: the chain takes up to {charged} of its limit of {} for its bytes before it runs it", or_null(limit)));
+            }
             format!("{{\"size\":{},\"units\":{units},\"unit_price\":{unit},\"gas\":{charged},\"fee\":\"{fee}\",\"exact\":{}}}", raw.len(), unit == 0)
         } else if let Some((l1, jovian)) = self.l1(&view, until)? {
             let pressed = cost::pressed(&raw);
@@ -322,7 +428,7 @@ impl Node {
         };
         let execution = (ran.gas as u128).saturating_mul(price);
         Ok(format!(
-            "{{\"block\":{},\"ahead\":{},\"tx\":{},\"fails\":{},\"gas\":{{\"used\":{},\"needs\":{},\"limit\":{}}},\"base_fee\":{base_fee},\"base_fee_by\":\"{by}\",\"tip\":{tip},\"price\":{price},\"execution\":\"{execution}\",\"bytes\":{bytes},\"operator_fee\":{},\"all\":\"{}\",\"run_in\":{{\"block\":{},\"time\":{}}}}}",
+            "{{\"block\":{},\"ahead\":{},\"tx\":{},\"fails\":{},\"gas\":{{\"used\":{},\"needs\":{},\"limit\":{}}},\"base_fee\":{base_fee},\"base_fee_by\":\"{by}\",\"tip\":{tip},\"price\":{price},\"execution\":\"{execution}\",\"bytes\":{bytes},\"operator_fee\":{},\"all\":\"{}\",\"run_in\":{{\"block\":{},\"time\":{}}},\"base_fee_block\":{}}}",
             view.number(),
             or_null(ahead),
             or_null(signed.map(|s| data(&s.hash))),
@@ -333,7 +439,9 @@ impl Node {
             or_null(operator.map(|x| format!("\"{x}\""))),
             execution.saturating_add(fee).saturating_add(operator.unwrap_or(0)),
             after.block,
-            after.time
+            after.time,
+            // (the state and the header say that of the block after theirs, and of none further on, whichever it is run in)
+            view.number() + (by != "last block") as u64
         ))
     }
 
@@ -567,6 +675,20 @@ mod tests {
         heads.say(Said { number, hash: n(number), txs, ..said(chain, vec![]) });
     }
 
+    /// Another transaction with that number.
+    fn other(nonce: u64) -> Vec<u8> {
+        keep::Tx { chain: 4663, nonce, tip: 4, max_fee: 1 << 40, gas: 100_000, to: [9; 20], value: 0, data: vec![] }.signed(&key()).unwrap().0
+    }
+
+    /// What it says of whether it was taken: the code. The message of one that is not certain has none of the words by which programs
+    /// (ethers, viem) find a reason to sign another in its place, nor anything that somebody else wrote.
+    fn code(said: &str) -> &str {
+        let (code, why) = (of(said, &["error", "code"]), of(said, &["error", "message"]).to_ascii_lowercase());
+        let words = ["nonce", "too low", "already", "insufficient", "underpriced", "base fee less", "less than", "replay", "http"];
+        assert!(code != "-32007" || !words.iter().any(|w| why.contains(w)), "{why}");
+        code
+    }
+
     #[test]
     fn what_went_from_here_counts_until_a_block_has_it_or_it_is_refused() {
         let poor = refuses(-32000, "insufficient funds for gas * price + value: have 77");
@@ -586,49 +708,90 @@ mod tests {
         assert!(why.contains(": insufficient funds for gas * price + value: have 77 (here: its account's next number is 7; proved at block 100: number 5, balance 77 wei, base fee after it 20016000 wei)"), "{why}");
         assert_eq!(of(&said, &["error", "data"]), "{\"next_nonce\":7,\"block\":100,\"nonce\":5,\"balance\":\"77\",\"base_fee\":20016000}");
         assert_eq!((count(&node, "pending"), of(&ask(&node, "shard_tx", &hash(7)), &["result", "sent"])), ("\"0x7\"".into(), "null"));
-        // one whose number is proved to be used does not go; what the next one is, is told
+        // one whose number is proved to be used does not go; what the next one is, is told. Whether it used it itself is not known here
+        // (it never went from here, or that was before a start), and that is what is said, until another one is heard that did
         let said = sends(&node, &tx(4663, 4));
-        assert!(of(&said, &["error", "message"]).starts_with("\"nonce too low: it has number 4, which is used (its account's next number is 7; proved at block 100: number 5, "), "{said}");
-        assert_eq!((of(&said, &["error", "code"]), of(&said, &["error", "data", "next_nonce"]), asked.lock().unwrap().len()), ("-32000", "7", 3));
+        assert!(of(&said, &["error", "message"]).starts_with(&format!("\"its number, 4, is used, and whether by this very one is not known here: the receipt of {} tells (its account's next number is 7; proved at block 100: number 5, ", hash(4).replace('"', "\\\""))), "{said}");
+        assert_eq!((code(&said), of(&said, &["error", "data", "next_nonce"])), ("-32007", "7"));
+        heard(&heads, &chain, 101, vec![other(4)]);
+        let said = sends(&node, &tx(4663, 4));
+        assert!(of(&said, &["error", "message"]).starts_with("\"nonce too low: it has number 4, which another transaction of its sender's has used (its account's next number is 7; "), "{said}");
+        assert_eq!((code(&said), of(&said, &["error", "data", "next_nonce"]), asked.lock().unwrap().len()), ("-32000", "7", 3));
         // nobody knows whether it was taken: it counts
         let said = sends(&node, &tx(4663, 7));
-        assert!(of(&said, &["error", "code"]) == "-32007" && said.contains("it broke") && count(&node, "pending") == "\"0x8\"", "{said}");
-        // it is sent again: they have it; and once more: what is said against that is not said of the first
-        assert!(of(&sends(&node, &tx(4663, 7)), &["error", "message"]).ends_with(": already known\"") && count(&node, "pending") == "\"0x8\"");
+        assert!(code(&said) == "-32007" && of(&said, &["error", "data", "said"]).contains("it broke") && of(&said, &["error", "data", "hash"]) == hash(7) && count(&node, "pending") == "\"0x8\"", "{said}");
+        // it is sent again, and they have it: that is a yes; and once more: what is said against that is not said of the first
+        assert!(of(&sends(&node, &tx(4663, 7)), &["result"]) == hash(7) && count(&node, "pending") == "\"0x8\"");
         let (t, said) = (Instant::now(), sends(&node, &tx(4663, 7)));
-        assert!(of(&said, &["error", "code"]) == "-32007" && said.contains("nonce too low: next 8") && t.elapsed() >= SHOWS && count(&node, "pending") == "\"0x8\"", "{said}");
+        assert!(code(&said) == "-32007" && of(&said, &["error", "data", "said"]).contains("nonce too low: next 8") && t.elapsed() >= SHOWS && count(&node, "pending") == "\"0x8\"", "{said}");
         // a block has them: the count goes by that, and who sends one of them again is told that it was taken
-        heard(&heads, &chain, 101, vec![tx(4663, 5), tx(4663, 6)]);
+        heard(&heads, &chain, 102, vec![tx(4663, 5), tx(4663, 6)]);
         assert_eq!(count(&node, "pending"), "\"0x8\"");
         assert_eq!(of(&sends(&node, &tx(4663, 6)), &["result"]), hash(6));
         let told = ask(&node, "shard_tx", &hash(6));
-        assert_eq!((of(&told, &["result", "block"]), of(&told, &["result", "index"]), of(&told, &["result", "counted"])), ("101", "1", "false"));
+        assert_eq!((of(&told, &["result", "block"]), of(&told, &["result", "index"]), of(&told, &["result", "counted"])), ("102", "1", "false"));
         assert_eq!(asked.lock().unwrap().len(), 6);
         assert!(asked.lock().unwrap()[0].ends_with(&format!("\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(&tx(4663, 5)))));
         // (the account is asked for with the next views, though it is not of the list; and what tells the next base fee)
         assert!(node.wanted.lock().unwrap().contains_key(&nitro::ARBOS));
     }
 
-    /// One that went and was in no block that was heard may be in one that was not: whoever sends it again is not told that it is
-    /// refused because its number is used. (For any other reason it is: were it in a block, that would be the reason.)
+    /// One that went and was in no block that was heard may be in one that was not, and one that is not known here may have gone all
+    /// the same: whoever sends it again is not told that it is refused, whatever is said against it now -- its price is looked at
+    /// before its number --, unless a block has another one in its place.
     #[test]
-    fn what_went_long_ago_and_was_not_heard_of_may_have_used_its_number_itself() {
-        let (to, asked) = sequencer(&[(200, &refuses(-32000, "nonce too low: next 9")), (200, &refuses(-32000, "insufficient funds")), (200, &refuses(-32000, "nonce too low: next 9"))]);
-        let (node, ..) = sending(to);
-        let went = |nonce: u64| node.out.book().goes(keccak256(&tx(4663, nonce)), Some((keep::address_of(&key()), nonce)), Duration::ZERO, shard_base::now_ns());
+    fn what_may_have_used_its_number_itself_is_not_told_as_refused() {
+        let low = refuses(-32000, "nonce too low: next 9");
+        let (to, asked) = sequencer(&[(200, &low), (200, &refuses(-32000, "max fee per gas less than block base fee: address 0x..")), (200, &low), (200, &refuses(-32000, "insufficient funds")), (200, &low), (200, &refuses(-32000, "please retry transaction"))]);
+        let (node, heads, chain) = sending(to);
+        let went = |nonce: u64| node.out.book().goes(keccak256(&tx(4663, nonce)), vec![(keep::address_of(&key()), nonce)], Duration::ZERO, shard_base::now_ns());
         // by the proof 4 is used, and it is not asked again
-        went(4);
-        let said = sends(&node, &tx(4663, 4));
-        assert!(of(&said, &["error", "code"]) == "-32007" && said.contains("its receipt tells: nonce too low: it has number 4") && of(&said, &["error", "data", "next_nonce"]) == "5", "{said}");
-        // by the sequencer's word; one that is refused for want of money is refused; one that never went from here too
-        for (nonce, before, code) in [(8, true, "-32007"), (8, true, "-32000"), (7, false, "-32000")] {
+        for before in [false, true] {
+            if before {
+                went(4);
+            }
+            let said = sends(&node, &tx(4663, 4));
+            assert!(code(&said) == "-32007" && said.contains("its number, 4, is used") && of(&said, &["error", "data", "next_nonce"]) == "5", "{said}");
+        }
+        // by the sequencer's word: of one that went, of one that nothing is known of (this process may have begun since); and one that
+        // never went and is refused for another reason is refused
+        for (nonce, before, says) in [(8, true, "-32007"), (8, true, "-32007"), (7, false, "-32007"), (6, false, "-32000")] {
             if before {
                 went(nonce);
             }
             let said = sends(&node, &tx(4663, nonce));
-            assert_eq!(of(&said, &["error", "code"]), code, "{nonce}: {said}");
+            assert_eq!(code(&said), says, "{nonce}: {said}");
         }
-        assert_eq!(asked.lock().unwrap().len(), 3);
+        assert_eq!(asked.lock().unwrap().len(), 4);
+        // a block has another one with its number: that is certain, whether it went before or not, and whatever is said of it now
+        heard(&heads, &chain, 101, vec![other(8)]);
+        for why in ["nonce too low: next 9", "please retry transaction"] {
+            let said = sends(&node, &tx(4663, 8));
+            assert!(code(&said) == "-32000" && of(&said, &["error", "message"]).starts_with("\"nonce too low: a block has another transaction of its sender's with number 8 (") && said.contains(why), "{said}");
+        }
+    }
+
+    /// `counted` is what the count at `pending` goes by, and no more than that.
+    #[test]
+    fn what_is_told_to_be_counted_is_counted() {
+        let (to, _) = sequencer(&[(200, TAKES); 5]);
+        let (node, heads, chain) = sending(to);
+        let counted = |raw: &[u8]| of(&ask(&node, "shard_tx", &data(&keccak256(raw))), &["result", "counted"]).to_string() == "true";
+        // 5 is missing: 6 waits for it
+        sends(&node, &tx(4663, 6));
+        assert!(!counted(&tx(4663, 6)) && count(&node, "pending") == "\"0x5\"");
+        sends(&node, &tx(4663, 5));
+        assert!(counted(&tx(4663, 6)) && counted(&tx(4663, 5)) && count(&node, "pending") == "\"0x7\"");
+        // another in the place of the last: it is that one that counts
+        sends(&node, &other(6));
+        assert!(!counted(&tx(4663, 6)) && counted(&other(6)) && count(&node, "pending") == "\"0x7\"");
+        // the block has it; one that never went is not counted
+        heard(&heads, &chain, 101, vec![tx(4663, 5), other(6)]);
+        assert!(!counted(&tx(4663, 6)) && !counted(&other(6)) && !counted(&tx(4663, 7)) && count(&node, "pending") == "\"0x7\"");
+        // his own transaction lets him take on code, and uses two of his numbers by that
+        let raw = txs::testing::bringing(&key(), 4663, 7, &[txs::testing::authorizes(&key(), 4663, 8), txs::testing::authorizes(&key(), 4663, 11)]);
+        assert_eq!(of(&sends(&node, &raw), &["result"]), data(&keccak256(&raw)));
+        assert!(counted(&raw) && count(&node, "pending") == "\"0x9\"");
     }
 
     /// A line that ends without a word may have brought it all the same: a refusal of the second coming is not believed at once,
@@ -636,7 +799,7 @@ mod tests {
     #[test]
     fn what_went_twice_is_not_told_as_refused() {
         let low = refuses(-32000, "nonce too low");
-        for (second, block, says) in [((200, TAKES), false, "\"result\":"), ((200, &refuses(-32000, "already known")[..]), false, "\"result\":"), ((200, &low[..]), true, "\"result\":"), ((200, &low[..]), false, "-32007")] {
+        for (second, block, says) in [((200, TAKES), false, "\"result\":"), ((200, &refuses(-32000, "already known")[..]), false, "\"result\":"), ((200, &low[..]), true, "\"result\":"), ((200, &low[..]), false, "\"code\":-32007")] {
             let (to, asked) = sequencer(&[(0, ""), second]);
             let (node, heads, chain) = sending(to);
             node.out.to[0].keep(1, &STOP);
@@ -663,23 +826,58 @@ mod tests {
 
     #[test]
     fn a_sequencers_words_are_told_apart() {
-        let says = |status: u16, body: &str, twice: bool| verdict("https://a.b/0123456789abcdef", Posted { answer: Ok(web::Answer { status, body: body.into() }), twice });
-        let of = |code: i32, why: &str| says(200, &refuses(code, why), false);
-        assert_eq!(says(200, TAKES, true), Verdict::Taken);
+        let says = |status: u16, body: &str| verdict("https://a.b/0123456789abcdef", Ok(web::Answer { status, body: body.into() }));
+        let of = |code: i32, why: &str| says(200, &refuses(code, why));
+        assert_eq!(says(200, TAKES), Verdict::Taken);
         assert_eq!(of(-32000, "insufficient funds at /0123456789abcdef"), Verdict::Refused("https://a.b/..: insufficient funds at ..".into()));
-        for (code, why) in [(-32000, "nonce too high: tx: 9 state: 7"), (-32003, "txpool is full"), (-32000, "max fee per gas less than block base fee")] {
+        // (as Nitro v3.13.0 and Base's sequencer say it)
+        for (code, why) in [
+            (-32000, "nonce too high: address 0x01, tx: 9 state: 7"),
+            (-32000, "nonce too low: address 0x01, tx: 6 state: 7"),
+            (-32000, "max fee per gas less than block base fee: address 0x01, maxFeePerGas: 1 baseFee: 2"),
+            (-32000, "intrinsic gas too low"),
+            (-32000, "transaction type not supported"),
+            (-32000, "unknown transaction type: transaction type not supported"),
+            (-32000, "currently not accepting transactions due to expected surplus being below threshold"),
+            (-32000, "transaction sender is not on the whitelist"),
+            (-32011, "sequencer transaction queue is full"),
+            (3, "execution reverted: STF"),
+            (-32003, "txpool is full: minimum priority fee per gas to admit is 1000000001 wei"),
+            (-32000, "replacement transaction underpriced"),
+            (-32000, "validity predicates are not allowed on EIP-7702 transactions or delegated senders"),
+            (-32602, "whatever it is"),
+            (-32601, "the method does not exist"),
+        ] {
             assert!(matches!(of(code, why), Verdict::Refused(_)), "{why}");
         }
-        for (code, why) in [(-32603, "nonce too low"), (-32000, "context deadline exceeded"), (-32000, "context canceled"), (-32002, "request timed out")] {
+        // it broke, its time was over, it knows not what became of it; and words that nobody knows here
+        for (code, why) in [
+            (-32603, "nonce too low"),
+            (-32000, "context deadline exceeded"),
+            (-32000, "context canceled"),
+            (-32002, "request timed out"),
+            (-32000, "failed to publish transaction to any of the forwarding targets"),
+            (-32000, "Post \\\"http://10.0.0.1:8547\\\": EOF"),
+            (-32000, "502 Bad Gateway: <html>"),
+            (-32000, "sequencer internal error"),
+            (-32000, "internal error"),
+            (-32000, "please retry transaction"),
+            (-32010, "sequencer temporarily not available"),
+            (-32000, "unknown transaction"),
+            (-32000, "what is this?"),
+        ] {
             assert!(matches!(of(code, why), Verdict::Unsure(_)), "{why}");
         }
-        assert!(matches!(of(-32000, "Already known"), Verdict::Known(_)) && says(200, &refuses(-32000, "already known"), true) == Verdict::Taken);
-        // a refusal that comes with a status of its own; a server that broke, or waited too long, with whatever it says; no answer
-        assert!(matches!(says(400, &refuses(-32602, "no"), false), Verdict::Refused(_)) && matches!(says(429, &refuses(-32005, "too often"), false), Verdict::Refused(_)));
-        for (status, body) in [(400, "<html>".to_string()), (502, refuses(-32000, "no")), (408, refuses(-32000, "no")), (499, refuses(-32000, "no")), (200, "{}".to_string())] {
-            assert!(matches!(says(status, &body, false), Verdict::Unsure(_)), "{status} {body}");
+        assert!(["Already known", "known transaction: 0x01", "transaction already imported"].iter().all(|why| matches!(of(-32000, why), Verdict::Known(_))));
+        // a refusal that comes with a status of its own, and one of a question too many; a server that broke, or waited too long, with
+        // whatever it says; no answer
+        assert!(matches!(says(400, &refuses(-32602, "no")), Verdict::Refused(_)) && matches!(says(429, &refuses(-32005, "too often")), Verdict::Refused(_)));
+        let low = refuses(-32000, "nonce too low");
+        assert!(matches!(says(403, &low), Verdict::Refused(_)) && matches!(says(403, &refuses(-32000, "no")), Verdict::Unsure(_)));
+        for (status, body) in [(400, "<html>"), (429, "<html>"), (502, &low[..]), (408, &low), (499, &low), (200, "{}")] {
+            assert!(matches!(says(status, body), Verdict::Unsure(_)), "{status} {body}");
         }
-        assert!(matches!(verdict("a:1", Posted { answer: Err("a:1: cut off".into()), twice: true }), Verdict::Unsure(_)));
+        assert!(matches!(verdict("a:1", Err("a:1: cut off".into())), Verdict::Unsure(_)));
     }
 
     /// An account that is not held is no reason to wait: its first transaction goes at once, and it is held from then on.
@@ -699,7 +897,7 @@ mod tests {
         chain.lock().unwrap().add(world());
         heads.say(said(&chain, vec![]));
         assert_eq!(view(&mut f).account(&me).map(|x| x.nonce), Some(5));
-        assert!(sends(&node, &tx(4663, 3)).contains("nonce too low") && asked.lock().unwrap().len() == 1);
+        assert!(sends(&node, &tx(4663, 3)).contains("its number, 3, is used") && asked.lock().unwrap().len() == 1);
     }
 
     /// Clears its slot 9: more gas is needed than is used, for some is given back at the end.
@@ -749,6 +947,13 @@ mod tests {
                 assert_eq!((fee, operator), (100_000_000 * (16 * 2269 * 50_000_000 + 1_055_762 * 9_000_000) / 1_000_000_000_000, used * 7 * 100 + 11));
             }
             assert_eq!(number(&["all"]), number(&["execution"]) + fee + operator);
+            assert_eq!((is(&["run_in", "block"]), is(&["base_fee_block"])), ("101".into(), "101".into()));
+            // a limit that is enough for the run: where the chain takes the gas for the bytes off it first it is not, and that is told
+            let room = if on_nitro { 10_000_000 * number(&["bytes", "units"]) / base_fee } else { 0 };
+            let tight = keep::Tx { chain: 4663, nonce: 7, tip, max_fee, gas: (needs - room) as u64 + 1, to: [9; 20], value: 0, data: vec![1; 40] }.signed(&key()).unwrap().0;
+            let cost = ask(&node, "shard_cost", &data(&tight));
+            let (fails, needs) = (of(&cost, &["result", "fails"]), of(&cost, &["result", "gas", "needs"]).parse::<u128>().unwrap());
+            assert!(!pays || fails.starts_with(if on_nitro { "\"out of gas: the chain takes up to 1" } else { "null" }) && (needs > number(&["gas", "needs"]) - room + 1) == on_nitro, "{cost}");
             // the same as a call that nobody signed: no price said is the base fee, and its bytes are as many to a few
             let said = ask(&node, "shard_cost", &call);
             let is = |names: &[&str]| of(&said, &[&["result"][..], names].concat()).trim_matches('"').to_string();
@@ -834,7 +1039,8 @@ mod tests {
         // (`sending` leaves no other holder of it)
         Arc::get_mut(&mut node).unwrap().nitro = false;
         let said = ask(&node, "shard_cost", &data(&tx(4663, 5)));
-        assert_eq!((of(&said, &["result", "bytes"]), of(&said, &["result", "operator_fee"]), of(&said, &["result", "base_fee_by"])), ("null", "null", "\"last block\""));
+        assert_eq!((of(&said, &["result", "bytes"]), of(&said, &["result", "operator_fee"])), ("null", "null"));
+        assert_eq!((of(&said, &["result", "base_fee_by"]), of(&said, &["result", "base_fee_block"])), ("\"last block\"", "100"));
         assert_eq!((of(&said, &["result", "gas", "used"]), of(&said, &["result", "gas", "needs"]), of(&said, &["result", "all"])), ("21000", "21000", &*format!("\"{}\"", 21_000u128 * 20_000_003)));
         for (what, why) in [("\"0x\"", "-32602"), ("{}, \"0x1\"", "-32003"), ("\"0x01c0\"", "not a signed transaction")] {
             assert!(ask(&node, "shard_cost", what).contains(why), "{what}: {}", ask(&node, "shard_cost", what));
@@ -864,7 +1070,8 @@ mod tests {
 
     #[test]
     fn conditions_go_to_bases_sequencer_as_they_were_read_and_nowhere_else() {
-        let (to, asked) = sequencer(&[(200, TAKES), (400, &refuses(-32602, "at most 64"))]);
+        let known = refuses(-32000, "already known");
+        let (to, asked) = sequencer(&[(200, TAKES), (400, &refuses(-32602, "at most 64")), (200, &known), (200, &known)]);
         let (mut node, heads, chain) = sending(to);
         let raw = data(&tx(84532, 5));
         let until = |last: u64| format!("{{\"validity\":[{{\"type\":\"block_number\",\"params\":{{\"value\":\"0x{last:x}\",\"op\":\"<=\"}}}}]}}");
@@ -887,6 +1094,10 @@ mod tests {
         // refused: told as any other
         let said = ask(&node, "shard_sendIf", &format!("{},{}", data(&tx(84532, 6)), until(110)));
         assert!(of(&said, &["error", "code"]) == "-32000" && said.contains("at most 64 (here: its account's next number is 5;"), "{said}");
+        // one that they have from before may have come without conditions: they say nothing of these
+        let said = ask(&node, "shard_sendIf", &format!("{},{}", data(&tx(84532, 6)), until(110)));
+        assert!(code(&said) == "-32007" && of(&said, &["error", "data", "said"]).contains("already known"), "{said}");
+        assert_eq!(of(&sends(&node, &tx(84532, 6)), &["result"]), data(&keccak256(&tx(84532, 6))));
         // the usual one is written here: of a pool of the list, by a price in whole tokens or as the pool has it
         let tokens = Tokens::read_text("A 0x0101010101010101010101010101010101010101 6 USD\nB 0x0202020202020202020202020202020202020202 18 ETH").unwrap();
         let code = [word(&[1; 20]), word(&[2; 20])].concat();
