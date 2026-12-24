@@ -28,6 +28,9 @@ pub struct Chain {
     /// From one block to the next; and how many of the newest blocks' states its nodes have.
     pub block: Duration,
     pub states: u32,
+    /// Where its nodes tell each other of blocks: so many behind the newest, one after the other is followed all the same; further
+    /// behind the newest is gone to. (Nought: always the newest.)
+    pub behind: u64,
     /// Whether every block changes the state: one that names the state root of the block before it is then no block.
     pub always_changes: bool,
     /// Whether a block's walk asks for more than it knows to be needed, to be done in fewer round trips ([`crate::guess`]).
@@ -56,6 +59,7 @@ static CHAINS: [Chain; 2] = [
         sessions: 3,
         block: Duration::from_secs(12),
         states: 128,
+        behind: 0,
         always_changes: true, // each writes the beacon roots' contract
         guess: false,
         pool_manager: crate::pools::V4_POOL_MANAGER,
@@ -74,6 +78,7 @@ static CHAINS: [Chain; 2] = [
         sessions: 5,
         block: Duration::from_millis(1500),
         states: 128,
+        behind: 2,
         always_changes: false, // one without transactions writes nothing
         guess: true,
         pool_manager: "67366782805870060151383f4bbff9dab53e5cd6",

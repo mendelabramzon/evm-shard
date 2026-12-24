@@ -2,11 +2,15 @@
 //!
 //! On every session an [`Ear`] hears the blocks that its node names: each once, by its hash when the node has run it, or whole
 //! before that. All of them write on one [`Board`] -- which block, named by whom, since when -- and ask the first two who name a
-//! block for its header. A header is held to the chain's [`Rule`]: who may make a block, by which signature. What is followed
-//! is the highest block that several sessions named and that the rule lets stand.
+//! block for its header; if it does not come, by the clock, the next who named it. A header is held to the chain's [`Rule`]: who
+//! may make a block, by which signature. What is followed is the highest block that several sessions named and that the rule lets
+//! stand.
 //!
 //! What this is worth. The rule proves who made a block. That the network took it is the word of the nodes heard, and that it
-//! stays is known only of a block that is final ([`Rule::last`]): no block is followed that has another one in the final one's place.
+//! stays is known only of a block that is final ([`Rule::last`]): no block is followed that has another one in the final one's
+//! place, and if the one that is held turns out to have, the highest that is built on the final one is gone to, higher or lower.
+//!
+//! What a session may take of the place here is its share: whoever names more that nobody can follow is let go.
 
 use crate::args::Args;
 use crate::chain::{self, Block};
@@ -16,6 +20,7 @@ use crate::run::Found;
 use shard_base::header::Header;
 use shard_net::peer::Start;
 use shard_net::{Ear, Peer};
+use shard_p2p::nodes::Node;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,8 +33,8 @@ pub enum Not {
     Ever(String),
 }
 
-/// What a chain's blocks are held to. (Every header that is heard comes by, so that a rule can learn from one what it needs for
-/// the next: where a header has the votes for the one before it, say.)
+/// What a chain's blocks are held to. (The header of every block that enough sessions named comes by, so that a rule can learn from
+/// one what it needs for the next: where a header has the votes for the one before it, say.)
 pub trait Rule: Send + Sync {
     /// A node of the chain that let this side in, before it counts as a session: whatever the rule has to ask of the chain's own
     /// nodes is asked here, on the dial's thread (BSC's: the header that is trusted, by its hash, and those of the epochs since).
@@ -41,25 +46,40 @@ pub trait Rule: Send + Sync {
     fn judge(&self, h: &Header, now: u64) -> Result<(), Not>;
     /// The newest block that is known to be final, by its number and hash.
     fn last(&self) -> Option<(u64, [u8; 32])>;
+    /// Another number than before if something came to be known by which a block that stood may stand no more (a turn that was
+    /// taken over from below): those above the final one are then judged again.
+    fn version(&self) -> u64 {
+        0
+    }
+    /// Headers that it lacks, by where a run of them begins and how many there are: whichever session is free next is asked. (It
+    /// says so once, and again when they have not come after a while.)
+    fn wants(&self) -> Option<(Start, u64)> {
+        None
+    }
+    /// A header that a node was asked for: because the rule wanted it, or for a block that was named.
+    fn learn(&self, _h: &Header) {}
+    /// When a block was made, in ms since 1970.
+    fn time(&self, h: &Header) -> u64 {
+        h.time().unwrap_or(0).saturating_mul(1000)
+    }
     /// What there is to say of it all, as members of a JSON object (`"a":1,"b":2`).
     fn say(&self) -> String;
 }
 
-/// A header is asked of the first so many who name its block, and of those who do later as long as it has not come after a while.
-const ASKS: u32 = 2;
+/// A header is asked of the first so many who name its block; and, as long as it has not come, of the next who did each time that
+/// so much time went by; of all of them again after so much.
+const ASKS: usize = 2;
 const ASK_AGAIN: Duration = Duration::from_millis(250);
-/// Blocks remembered; of those that do not stand (yet), how many that one session alone has named, and for how long.
+const ASK_ANEW: Duration = Duration::from_secs(2);
+/// Blocks remembered; of those that do not stand (yet), how many that a session named, whoever else did; and for how many of the
+/// chain's blocks one of them is kept (a minute at the most). A session that names only what there is never has as many.
 const KEPT: usize = 512;
-const LOOSE: usize = 32;
-const LOOSE_FOR: Duration = Duration::from_secs(60);
+const LOOSE: usize = 64;
+const LOOSE_FOR: u32 = 40;
 /// What the rule could not say yet it is asked again after so long, then after twice that, to the second at the most.
 const SOON: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(1));
-/// This many blocks behind the newest they are followed one after the other; further behind, on to the newest.
-const BEHIND: u64 = 2;
 /// A block is tried this many times.
 const TRIES: u32 = 3;
-/// A node is of no use whose head is older than this when it lets this side in, or that named no block for as long while others did.
-const OLD: Duration = Duration::from_secs(60);
 /// So many blocks' times are kept, to say how soon they are heard.
 const TIMES: usize = 400;
 /// No block to follow for so long: said, once.
@@ -67,6 +87,8 @@ const SILENT: Duration = Duration::from_secs(20);
 /// Blocks that are refused are said no more often than this (their number is in the status): after a change of the chain's rules
 /// that is not known here it would be every one.
 const REFUSED: Duration = Duration::from_secs(10);
+/// How often a session's ear looks at the board: which headers its node is to be asked for, and whether it is of any use.
+const LOOK: Duration = Duration::from_millis(50);
 
 struct Told {
     number: u64,
@@ -76,8 +98,9 @@ struct Told {
     first: u64,
     sure: Option<u64>,
     header: Option<(Block, Vec<u8>)>,
-    asks: u32,
-    asked: Instant,
+    /// The sessions that were asked for its header, and when the last was.
+    asked: Vec<u64>,
+    asked_at: Instant,
     /// What the rule said, once it said it for good; what it said last, and when it is asked again.
     stands: Option<bool>,
     why: String,
@@ -89,12 +112,23 @@ struct Told {
 #[derive(Default)]
 struct Inner {
     told: HashMap<[u8; 32], Told>,
+    /// The block that is held, by its number and hash.
+    held: (u64, [u8; 32]),
+    /// What the rule knew when it was last asked ([`Rule::version`]).
+    version: u64,
     /// The highest block that stands; and how long after their time blocks were first heard, and heard of enough (ms).
     best: u64,
     times: VecDeque<(f64, f64)>,
-    /// When a block was last given to follow (or first asked for), and whether it was said that none comes.
-    given: Option<Instant>,
+    /// Since when a block to follow is waited for, when that was last asked, and whether it was said that none comes.
+    waits: Option<Instant>,
+    asked: Option<Instant>,
     said: bool,
+    /// Nothing to follow came for long, whoever is listened to: all who had their time are let go for others.
+    deaf: bool,
+    /// How many blocks each session named beyond its share.
+    over: HashMap<u64, usize>,
+    /// The nodes behind the sessions, until a block that one of them named is held: then it is written down ([`Board::held`]).
+    nodes: HashMap<u64, String>,
     /// Blocks refused, and when one was last said.
     refused: u64,
     refused_said: Option<Instant>,
@@ -106,19 +140,41 @@ pub struct Board {
     forks: Vec<[u8; 4]>,
     rule: Box<dyn Rule>,
     enough: usize,
+    /// `--remember FILE`: the nodes whose blocks were followed, to be knocked at first another time.
+    remember: Option<String>,
     inner: Mutex<Inner>,
     news: Condvar,
     sessions: AtomicU64,
 }
 
 impl Board {
-    /// `--named N` (2): so many sessions name a block before it is followed.
+    /// `--named N` (2): so many sessions name a block before it is followed. `--remember FILE`.
     pub fn new(a: &Args, chain: &'static Chain, rule: Box<dyn Rule>) -> Arc<Board> {
-        Arc::new(Board { chain, forks: chain.fork_ids(a), rule, enough: a.num("--named", 2).max(1) as usize, inner: Mutex::default(), news: Condvar::new(), sessions: AtomicU64::new(0) })
+        Arc::new(Board {
+            chain,
+            forks: chain.fork_ids(a),
+            rule,
+            enough: a.num("--named", 2).max(1) as usize,
+            remember: a.get("--remember").map(str::to_string),
+            inner: Mutex::default(),
+            news: Condvar::new(),
+            sessions: AtomicU64::new(0),
+        })
+    }
+
+    /// How long a block that does not stand is remembered.
+    fn loose(&self) -> Duration {
+        (LOOSE_FOR * self.chain.block).min(Duration::from_secs(60))
+    }
+
+    /// A node is of no use whose head is older than this when it lets this side in, or that is so far behind what is held; nor are
+    /// all of them if for so long none named a block to follow.
+    fn old(&self) -> Duration {
+        self.loose().max(Duration::from_secs(20))
     }
 
     /// A node that let this side in: whether it is of this chain and has its head. If so its blocks are heard from now on.
-    pub fn greet(self: &Arc<Self>, p: &mut Peer) -> Result<(), &'static str> {
+    pub fn greet(self: &Arc<Self>, p: &mut Peer, node: &Node) -> Result<(), &'static str> {
         if p.snap == 0 {
             return Err("it serves no state");
         }
@@ -130,7 +186,9 @@ impl Board {
         let raw = p.headers(Start::Hash(hash), 1, false, Duration::from_secs(4)).map_err(|_| "it does not give the header of its head")?;
         let b = raw.first().and_then(|r| chain::read(r)).filter(|b| b.hash == hash).ok_or("it does not have its own head")?;
         let now = shard_base::now_ns();
-        if b.time.saturating_add(OLD.as_secs()) < now / 1_000_000_000 {
+        // (where the chain itself stands still there are no newer ones)
+        let best = self.inner.lock().unwrap().best;
+        if b.time.saturating_add(self.old().as_secs()) < now / 1_000_000_000 && (best == 0 || b.number < best) {
             return Err("its head is old");
         }
         self.rule.meet(p)?;
@@ -138,23 +196,28 @@ impl Board {
             return Err("its head is nobody's block");
         }
         let id = self.sessions.fetch_add(1, Relaxed) + 1;
+        self.inner.lock().unwrap().nodes.insert(id, node.enode());
         self.header(id, &raw[0], true, now);
-        p.listen(Box::new(Listener { board: self.clone(), id, newest: b.number, since: Instant::now() }));
+        p.listen(Box::new(self.ear(id, b.number)));
         Ok(())
+    }
+
+    /// The ear of session `id`, whose node's head is block `newest`.
+    fn ear(self: &Arc<Self>, id: u64, newest: u64) -> Listener {
+        Listener { board: self.clone(), id, newest, since: Instant::now(), looked: Instant::now(), spent: false }
     }
 
     /// Session `id` names blocks: those whose headers it is to be asked for.
     fn named(&self, id: u64, blocks: &[([u8; 32], u64)], now: u64) -> Vec<[u8; 32]> {
         let (mut g, mut ask) = (self.inner.lock().unwrap(), Vec::new());
-        g.forget(now);
+        g.forget(now, self.loose());
         for (hash, number) in blocks {
             if !g.room(hash, id) {
                 continue;
             }
             let t = g.told.entry(*hash).or_insert_with(|| Told::new(*number, now));
             t.name(id, now, self.enough);
-            if t.header.is_none() && (t.asks < ASKS || t.asked.elapsed() >= ASK_AGAIN) {
-                (t.asks, t.asked) = (t.asks + 1, Instant::now());
+            if t.ask(id) {
                 ask.push(*hash);
             }
         }
@@ -163,17 +226,21 @@ impl Board {
         ask
     }
 
-    /// A header, by session `id`. `sent`: it names the block by it; else it is the answer to being asked, and taken only of a
-    /// block that was named.
+    /// A header, by session `id`. `sent`: it names the block by it; else it is the answer to being asked, which is shown to the
+    /// rule and taken here only of a block that was named.
     fn header(&self, id: u64, raw: &[u8], sent: bool, now: u64) {
         let Some(b) = chain::read(raw) else { return };
+        if let (false, Some(h)) = (sent, Header::read(raw)) {
+            self.rule.learn(&h);
+        }
         let mut g = self.inner.lock().unwrap();
-        g.forget(now);
-        if !if sent { g.room(&b.hash, id) } else { g.told.contains_key(&b.hash) } {
+        g.forget(now, self.loose());
+        let room = sent && g.room(&b.hash, id);
+        if !room && !g.told.contains_key(&b.hash) {
             return;
         }
         let t = g.told.entry(b.hash).or_insert_with(|| Told::new(b.number, now));
-        if sent {
+        if room {
             t.name(id, now, self.enough);
         }
         if t.header.is_none() {
@@ -184,15 +251,19 @@ impl Board {
         self.news.notify_all();
     }
 
-    /// The next block to follow after `head`, waited for up to `wait`: the highest that stands -- or, if there are few between,
-    /// the first of those that lead to it, so that one after the other is followed.
+    /// The next block to follow after `head`, waited for up to `wait`: the highest that stands -- or, if there are few between
+    /// ([`Chain::behind`]), the first of those that lead to it, so that one after the other is followed.
     pub fn next(&self, head: &Block, wait: Duration) -> Option<Found> {
         let until = Instant::now() + wait;
         let mut g = self.inner.lock().unwrap();
-        g.given.get_or_insert_with(Instant::now);
+        g.held = (head.number, head.hash);
+        // (whoever asks was busy with a block for a while: only from now on does it wait)
+        if g.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            g.waits = Some(Instant::now());
+        }
         loop {
-            if let Some(hash) = self.choose(&mut g, head) {
-                (g.given, g.said) = (Some(Instant::now()), false);
+            if let Some(hash) = self.choose(&mut g) {
+                (g.waits, g.said, g.deaf) = (Some(Instant::now()), false, false);
                 let t = g.told.get_mut(&hash).unwrap();
                 t.tried += 1;
                 let b = t.header.as_ref().unwrap().0.clone();
@@ -200,9 +271,14 @@ impl Board {
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                if g.given.is_some_and(|t| t.elapsed() >= SILENT) && !std::mem::replace(&mut g.said, true) {
+                let quiet = g.waits.map_or(Duration::ZERO, |t| t.elapsed());
+                g.asked = Some(Instant::now());
+                if quiet >= SILENT && !std::mem::replace(&mut g.said, true) {
                     println!("no block to follow after {} for {} s: {}", head.number, SILENT.as_secs(), g.why(self.enough));
                 }
+                // (a final block that is above the held one, and nobody named it: that is no chain that stands still)
+                let missed = self.rule.last().is_some_and(|l| l.0 > head.number);
+                g.deaf = quiet >= if missed { self.old() / 2 } else { self.old() };
                 return None;
             }
             // (what does not stand yet is looked at again in a moment)
@@ -210,16 +286,20 @@ impl Board {
         }
     }
 
-    fn choose(&self, g: &mut Inner, head: &Block) -> Option<[u8; 32]> {
+    fn choose(&self, g: &mut Inner) -> Option<[u8; 32]> {
         self.look(g);
-        let good = g.told.iter().filter(|(_, t)| t.stands == Some(true) && t.number > head.number && t.by.len() >= self.enough && t.tried < TRIES);
+        let (held, last) = (g.held, self.rule.last());
+        // (one that left the chain, or that its rule lets stand no more: then a lower one is better if it is known to be on it)
+        let left = last.is_some_and(|l| g.on(held, l) == Some(false)) || g.told.get(&held.1).is_some_and(|t| t.header.is_some() && !t.why.is_empty());
+        let better = |h: &[u8; 32], t: &Told| t.number > held.0 || (left && *h != held.1 && last.is_some_and(|l| g.on((t.number, *h), l) == Some(true)));
+        let good = g.told.iter().filter(|(h, t)| t.stands == Some(true) && t.by.len() >= self.enough && t.tried < TRIES && better(h, t));
         // (of two at one height the one heard first)
         let (hash, number) = good.max_by_key(|(_, t)| (t.number, u64::MAX - t.first)).map(|(h, t)| (*h, t.number))?;
         if number > g.best {
             // a new highest block: how soon it was heard, once
             let t = &g.told[&hash];
-            let after = |ns: u64| (ns as i64 - t.header.as_ref().unwrap().0.time as i64 * 1_000_000_000) as f64 / 1e6;
-            let times = (after(t.first), after(t.sure.unwrap_or(t.first)));
+            let born = t.header.as_ref().and_then(|(_, raw)| Header::read(raw)).map_or(0, |h| self.rule.time(&h)) as f64;
+            let times = (t.first as f64 / 1e6 - born, t.sure.unwrap_or(t.first) as f64 / 1e6 - born);
             // (the first is the head of a node that just let this side in)
             if g.best > 0 {
                 g.times.push_back(times);
@@ -230,24 +310,30 @@ impl Board {
             g.best = number;
         }
         // (its forebears stand by it: whoever made it made it on them)
-        let first = if number <= head.number + BEHIND { g.above(&hash, head.number + 1) } else { None };
+        let first = if number <= held.0 + self.chain.behind { g.above(&hash, held.0 + 1) } else { None };
         Some(first.filter(|h| g.told.get(h).is_some_and(|t| t.header.is_some() && t.tried < TRIES)).unwrap_or(hash))
     }
 
-    /// Every block that it is time for is held to the rule, and those above the final block to that.
+    /// Every block that it is time for is held to the rule, once enough sessions named it, and those above the final block to that.
     fn look(&self, g: &mut Inner) {
-        let now = shard_base::now_ns() / 1_000_000_000;
-        let refused: Vec<(u64, [u8; 32], String)> = g.told.iter_mut().filter_map(|(h, t)| t.judge(&*self.rule, now).then(|| (t.number, *h, t.why.clone()))).collect();
+        let (now, last, version) = (shard_base::now_ns() / 1_000_000_000, self.rule.last(), self.rule.version());
+        if std::mem::replace(&mut g.version, version) != version {
+            g.told.values_mut().filter(|t| t.stands == Some(true) && last.is_none_or(|l| t.number > l.0)).for_each(Told::anew);
+        }
+        let judged = g.told.iter_mut().filter(|(_, t)| t.by.len() >= self.enough);
+        let refused: Vec<(u64, [u8; 32], String)> = judged.filter_map(|(h, t)| t.judge(&*self.rule, now).then(|| (t.number, *h, t.why.clone()))).collect();
         for (number, hash, why) in refused {
             g.refuse(|| format!("#{number} ({}): refused: {why}", short(&hash)));
         }
-        let Some((n, of)) = self.rule.last() else { return };
-        let against: Vec<[u8; 32]> = g.told.iter().filter(|(h, t)| t.stands == Some(true) && t.number > n && g.above(h, n).is_some_and(|x| x != of)).map(|(h, _)| *h).collect();
+        // (by now it may have learnt of a later one from these)
+        let Some(last) = self.rule.last() else { return };
+        let against: Vec<[u8; 32]> = g.told.iter().filter(|(h, t)| t.stands == Some(true) && t.number >= last.0 && g.on((t.number, **h), last) == Some(false)).map(|(h, _)| *h).collect();
         for h in against {
             let t = g.told.get_mut(&h).unwrap();
             t.stands = Some(false);
-            let number = t.number;
-            g.refuse(|| format!("#{number} ({}): not followed: it is not built on the final block {n} ({})", short(&h), short(&of)));
+            t.why = format!("it is not built on the final block {} ({})", last.0, short(&last.1));
+            let (number, why) = (t.number, t.why.clone());
+            g.refuse(|| format!("#{number} ({}): not followed: {why}", short(&h)));
         }
     }
 
@@ -259,15 +345,35 @@ impl Board {
         best.header.as_ref().map(|(b, _)| b.clone())
     }
 
-    /// As the status and the door have it: the newest block by its maker's seal, the newest that is final, how soon they are
-    /// heard, and what the rule adds.
+    /// Block `b` is what is held now. Who named it is a node of the chain, and is written down as one to begin with another time:
+    /// that a node lets this side in is no sign of that.
+    pub fn held(&self, b: &Block) {
+        let known: Vec<String> = {
+            let mut g = self.inner.lock().unwrap();
+            g.held = (b.number, b.hash);
+            let by = g.told.get(&b.hash).map_or(Vec::new(), |t| t.by.clone());
+            by.iter().filter_map(|id| g.nodes.remove(id)).collect()
+        };
+        for node in known {
+            self.remember.iter().for_each(|file| crate::pool::remember(file, &node));
+        }
+    }
+
+    /// When a block was made, in seconds since 1970, as closely as its header says it.
+    pub fn time(&self, b: &Block) -> f64 {
+        let g = self.inner.lock().unwrap();
+        let h = g.told.get(&b.hash).and_then(|t| Header::read(&t.header.as_ref()?.1));
+        h.map_or(b.time as f64, |h| self.rule.time(&h) as f64 / 1e3)
+    }
+
+    /// As the status and the door have it: the newest block by its maker's seal, the newest that is final and whether what is held is
+    /// on one chain with it, how soon blocks are heard, and what the rule adds.
     pub fn say(&self) -> String {
         let (g, last) = (self.inner.lock().unwrap(), self.rule.last());
         let top = g.told.iter().filter(|(_, t)| t.stands == Some(true)).max_by_key(|(_, t)| t.number);
         let proposed = top.map_or("null".into(), |(h, t)| format!("{{\"block\":{},\"hash\":\"0x{}\",\"named_by\":{}}}", t.number, hex(h), t.by.len()));
-        // whether what is followed is built on the final block: known where every header between was heard
-        let on = |n: u64, h: [u8; 32]| top.and_then(|(t, _)| g.above(t, n)).map_or("null".into(), |x| (x == h).to_string());
-        let last = last.map_or("null".into(), |(n, h)| format!("{{\"block\":{n},\"hash\":\"0x{}\",\"ours\":{}}}", hex(&h), on(n, h)));
+        // (known where every header between was heard)
+        let last = last.map_or("null".into(), |l| format!("{{\"block\":{},\"hash\":\"0x{}\",\"ours\":{}}}", l.0, hex(&l.1), g.on(g.held, l).map_or("null".into(), |x| x.to_string())));
         let p = |of: fn(&(f64, f64)) -> f64, x: f64| {
             let mut all: Vec<f64> = g.times.iter().map(of).collect();
             all.sort_by(f64::total_cmp);
@@ -288,7 +394,7 @@ impl Board {
 
 impl Told {
     fn new(number: u64, now: u64) -> Told {
-        Told { number, by: Vec::new(), first: now, sure: None, header: None, asks: 0, asked: Instant::now(), stands: None, why: String::new(), again: Instant::now(), wait: SOON.0 / 2, tried: 0 }
+        Told { number, by: Vec::new(), first: now, sure: None, header: None, asked: Vec::new(), asked_at: Instant::now(), stands: None, why: String::new(), again: Instant::now(), wait: SOON.0 / 2, tried: 0 }
     }
 
     fn name(&mut self, id: u64, now: u64, enough: usize) {
@@ -298,6 +404,28 @@ impl Told {
                 self.sure = Some(now);
             }
         }
+    }
+
+    /// Whether session `id`, which named it, is to be asked for its header now: noted as asked.
+    fn ask(&mut self, id: u64) -> bool {
+        if self.header.is_some() {
+            return false;
+        }
+        let since = self.asked_at.elapsed();
+        if since >= ASK_ANEW {
+            self.asked.clear();
+        }
+        let now = !self.asked.contains(&id) && (self.asked.len() < ASKS || since >= ASK_AGAIN);
+        if now {
+            self.asked.push(id);
+            self.asked_at = Instant::now();
+        }
+        now
+    }
+
+    /// To be judged again, now.
+    fn anew(&mut self) {
+        (self.stands, self.again, self.wait) = (None, Instant::now(), SOON.0 / 2);
     }
 
     /// Held to the rule, if it was not yet, or if it is time to ask again. True: refused by it, now.
@@ -319,10 +447,15 @@ impl Told {
 }
 
 impl Inner {
-    /// Whether session `id` may name a block: whoever names what nobody else does, and what does not stand, has its share of
-    /// what is remembered and no more.
-    fn room(&self, hash: &[u8; 32], id: u64) -> bool {
-        self.told.contains_key(hash) || self.told.values().filter(|t| t.stands != Some(true) && t.by == [id]).count() < LOOSE
+    /// Whether session `id` may name a block. What stands it may; of what does not, or not yet, it has its share and no more,
+    /// whoever names the same: two who are one party would else have no bound together. Whoever goes beyond it is counted.
+    fn room(&mut self, hash: &[u8; 32], id: u64) -> bool {
+        let known = self.told.get(hash).is_some_and(|t| t.stands == Some(true) || t.by.contains(&id));
+        let room = known || self.told.values().filter(|t| t.stands != Some(true) && t.by.contains(&id)).count() < LOOSE;
+        if !room {
+            *self.over.entry(id).or_default() += 1;
+        }
+        room
     }
 
     /// The block at the height `number` on which `hash` is built (itself, at its own), as far as every header between was heard.
@@ -337,6 +470,15 @@ impl Inner {
                 std::cmp::Ordering::Greater => at = b.parent,
             }
         }
+    }
+
+    /// Whether two blocks are of one chain, the one built on the other, as far as every header between was heard.
+    fn on(&self, a: (u64, [u8; 32]), b: (u64, [u8; 32])) -> Option<bool> {
+        let (high, low) = if a.0 >= b.0 { (a, b) } else { (b, a) };
+        if high.0 == low.0 {
+            return Some(high.1 == low.1);
+        }
+        self.above(&high.1, low.0).map(|x| x == low.1)
     }
 
     /// A block is refused: counted, and said if none was for a while.
@@ -354,21 +496,23 @@ impl Inner {
         let how = match (t.stands, &t.header) {
             _ if t.tried >= TRIES => "no node gave its state".to_string(),
             (_, None) => "its header did not come".to_string(),
-            (Some(true), _) if t.by.len() < enough => format!("{enough} are to name it"),
+            _ if t.by.len() < enough => format!("{enough} are to name it"),
             (Some(true), _) => "it stands".to_string(),
             _ => t.why.clone(),
         };
-        format!("the newest is #{}, named by {} nodes: {how}", t.number, t.by.len())
+        format!("the newest is #{}, named by {} sessions: {how}", t.number, t.by.len())
     }
 
-    /// What does not stand is let go of after a while, and the oldest if there are too many.
-    fn forget(&mut self, now: u64) {
-        self.told.retain(|_, t| t.stands == Some(true) || now.saturating_sub(t.first) < LOOSE_FOR.as_nanos() as u64);
+    /// What does not stand is let go of after a while (`loose`); and if there are too many, first what has no header, then what does
+    /// not stand, and the blocks that do last, of each the oldest first.
+    fn forget(&mut self, now: u64, loose: Duration) {
+        self.told.retain(|_, t| t.stands == Some(true) || now.saturating_sub(t.first) < loose.as_nanos() as u64);
         if self.told.len() > KEPT {
-            let mut all: Vec<u64> = self.told.values().map(|t| t.first).collect();
+            let mut all: Vec<(bool, bool, u64, [u8; 32])> = self.told.iter().map(|(h, t)| (t.stands == Some(true), t.header.is_some(), t.first, *h)).collect();
             all.sort_unstable();
-            let from = all[all.len() - KEPT * 3 / 4];
-            self.told.retain(|_, t| t.first >= from);
+            for (.., h) in &all[..all.len() - KEPT * 3 / 4] {
+                self.told.remove(h);
+            }
         }
     }
 }
@@ -380,6 +524,19 @@ struct Listener {
     /// The highest block that its node named, and since when it is listened to.
     newest: u64,
     since: Instant,
+    /// When it last looked at the board, and whether the session was of no use then.
+    looked: Instant,
+    spent: bool,
+}
+
+impl Listener {
+    /// Of no use: it names more than its share, again and again; or it had its time, and its node is far behind what is held, or
+    /// nobody who is listened to has a block to follow.
+    fn spent(&self, g: &Inner) -> bool {
+        let (b, old) = (&self.board, self.board.old());
+        let behind = (old.as_millis() / b.chain.block.as_millis()) as u64;
+        g.over.get(&self.id).is_some_and(|n| *n > LOOSE) || (self.since.elapsed() > old && (g.deaf || g.held.0 > self.newest.saturating_add(behind)))
+    }
 }
 
 impl Ear for Listener {
@@ -395,10 +552,32 @@ impl Ear for Listener {
         self.board.header(self.id, raw, sent, shard_base::now_ns());
     }
 
-    fn tired(&self) -> bool {
+    fn wants(&mut self) -> Vec<(Start, u64)> {
         // (a look at the board costs a lock: now and then is enough)
-        let behind = (OLD.as_millis() / self.board.chain.block.as_millis()) as u64;
-        self.since.elapsed() > OLD && self.board.inner.try_lock().is_ok_and(|g| g.best > self.newest + behind)
+        if self.looked.elapsed() < LOOK {
+            return Vec::new();
+        }
+        let board = self.board.clone();
+        let Ok(mut g) = board.inner.try_lock() else { return Vec::new() };
+        (self.looked, self.spent) = (Instant::now(), self.spent(&g));
+        let id = self.id;
+        let mut all: Vec<(Start, u64)> = g.told.iter_mut().filter(|(_, t)| t.header.is_none() && t.by.contains(&id)).filter_map(|(h, t)| t.ask(id).then_some((Start::Hash(*h), 1))).collect();
+        drop(g);
+        all.extend(board.rule.wants());
+        all
+    }
+
+    fn tired(&self) -> bool {
+        self.spent
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.board.inner.lock() {
+            g.over.remove(&self.id);
+            g.nodes.remove(&self.id);
+        }
     }
 }
 
@@ -408,17 +587,21 @@ mod tests {
     use shard_base::rlp;
     use std::sync::atomic::AtomicBool;
 
-    /// Who may make a block here is said by the first byte of its `extraData`: 1 may, 2 not yet, 3 never.
+    /// Who may make a block here is said by the first byte of its `extraData`: 1 may, 2 not yet, 3 never. `turned`: from now on 1
+    /// may no more (not yet), and 4 may.
     #[derive(Default)]
     struct Made {
         known: Arc<AtomicBool>,
+        turned: Arc<AtomicU64>,
         last: Arc<Mutex<Option<(u64, [u8; 32])>>>,
     }
 
     impl Rule for Made {
         fn judge(&self, h: &Header, _: u64) -> Result<(), Not> {
             match h.fields[12].body {
-                [1] => Ok(()),
+                [1] if self.turned.load(Relaxed) == 0 => Ok(()),
+                [4] if self.turned.load(Relaxed) > 0 => Ok(()),
+                [1 | 4] => Err(Not::Yet("it is another's turn".into())),
                 [2] if self.known.load(Relaxed) => Ok(()),
                 [2] => Err(Not::Yet("whose turn it is is not known".into())),
                 _ => Err(Not::Ever("sealed by nobody".into())),
@@ -426,6 +609,9 @@ mod tests {
         }
         fn last(&self) -> Option<(u64, [u8; 32])> {
             *self.last.lock().unwrap()
+        }
+        fn version(&self) -> u64 {
+            self.turned.load(Relaxed)
         }
         fn say(&self) -> String {
             "\"rule\":1".into()
@@ -450,10 +636,21 @@ mod tests {
     }
 
     fn board(enough: usize) -> (Arc<Board>, Arc<AtomicBool>, Arc<Mutex<Option<(u64, [u8; 32])>>>) {
+        let (b, known, _, last) = board_of(enough, None);
+        (b, known, last)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn board_of(enough: usize, remember: Option<String>) -> (Arc<Board>, Arc<AtomicBool>, Arc<AtomicU64>, Arc<Mutex<Option<(u64, [u8; 32])>>>) {
         let rule = Made::default();
-        let (known, last) = (rule.known.clone(), rule.last.clone());
-        let b = Board { chain: crate::chains::of(137), forks: Vec::new(), rule: Box::new(rule), enough, inner: Mutex::default(), news: Condvar::new(), sessions: AtomicU64::new(0) };
-        (Arc::new(b), known, last)
+        let (known, turned, last) = (rule.known.clone(), rule.turned.clone(), rule.last.clone());
+        let b = Board { chain: crate::chains::of(137), forks: Vec::new(), rule: Box::new(rule), enough, remember, inner: Mutex::default(), news: Condvar::new(), sessions: AtomicU64::new(0) };
+        (Arc::new(b), known, turned, last)
+    }
+
+    /// An instant so long ago.
+    fn ago(secs: u64) -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(secs)).unwrap()
     }
 
     /// A chain of headers, from `from` on.
@@ -593,10 +790,10 @@ mod tests {
         }
         assert_eq!(held(&b), 2 * LOOSE);
         b.newest(0);
-        assert!(b.say().contains(&format!("\"refused\":{LOOSE},")), "{}", b.say());
+        assert!(b.say().contains("\"refused\":0,"), "what one session names is not even looked at: {}", b.say());
         // others are heard all the same; and after a while it is forgotten
         let c = chain_of(6000, 2, [9; 32], 0);
-        let later = 5000 + LOOSE_FOR.as_nanos() as u64;
+        let later = 5000 + b.loose().as_nanos() as u64;
         b.header(3, &c[1].0, true, 5000);
         b.header(4, &c[1].0, true, 5000);
         assert_eq!(b.next(&c[0].1, NOW).unwrap().b.number, 6001);
@@ -609,5 +806,172 @@ mod tests {
             b.newest(0);
         }
         assert!(held(&b) <= KEPT + 1, "and the one that came last");
+    }
+
+    #[test]
+    fn two_who_name_the_same_rubbish_crowd_nobody_out_either_and_are_let_go() {
+        let (b, ..) = board(2);
+        let c = chain_of(100, 40, [9; 32], 0);
+        let mut liars = [b.ear(1, 100), b.ear(2, 100)];
+        let mut honest = [b.ear(3, 100), b.ear(4, 100)];
+        let (mut head, mut n) = (c[0].1.clone(), 0u64);
+        for (raw, x) in &c[1..] {
+            honest.iter_mut().for_each(|e| {
+                Ear::named(e, &[(x.hash, x.number)]);
+            });
+            // before the header is there: six hundred names more, by both
+            for _ in 0..600 {
+                n += 1;
+                liars.iter_mut().for_each(|e| {
+                    Ear::named(e, &[(shard_base::keccak::keccak256(&n.to_be_bytes()), x.number)]);
+                });
+            }
+            Ear::header(&mut honest[0], raw, false);
+            assert_eq!(b.next(&head, NOW).map(|f| f.b.number), Some(x.number));
+            head = x.clone();
+        }
+        assert!(liars.iter_mut().all(gone) && !honest.iter_mut().any(gone));
+        // what was counted of a session goes with it
+        drop(liars);
+        assert!(b.inner.lock().unwrap().over.is_empty());
+    }
+
+    #[test]
+    fn a_header_that_does_not_come_is_asked_of_the_next_who_named_the_block_by_the_clock() {
+        let (b, ..) = board(2);
+        let c = chain_of(100, 2, [9; 32], 0);
+        let hash = c[1].1.hash;
+        let mut ears = [b.ear(1, 100), b.ear(2, 100), b.ear(3, 100), b.ear(4, 100)];
+        // the first two are asked, and keep silent; the others name it at the same moment, and once only
+        let asked: Vec<usize> = ears.iter_mut().map(|e| Ear::named(e, &[(hash, 101)]).len()).collect();
+        assert_eq!(asked, [1, 1, 0, 0]);
+        let look = |e: &mut Listener| {
+            e.looked = ago(1);
+            e.wants().iter().map(|(from, n)| matches!(from, Start::Hash(h) if *h == hash) as u64 * n).sum::<u64>()
+        };
+        assert_eq!(ears.iter_mut().map(look).sum::<u64>(), 0, "it may be on its way");
+        std::thread::sleep(ASK_AGAIN);
+        assert_eq!(ears.iter_mut().map(look).collect::<Vec<_>>(), [0, 0, 1, 0], "one more, and no other at the same time");
+        std::thread::sleep(ASK_AGAIN);
+        assert_eq!(ears.iter_mut().map(look).collect::<Vec<_>>(), [0, 0, 0, 1]);
+        std::thread::sleep(ASK_ANEW);
+        assert_eq!(ears.iter_mut().map(look).collect::<Vec<_>>(), [1, 1, 0, 0], "and all of them again");
+        ears[3].header(&c[1].0, false);
+        assert_eq!(ears.iter_mut().map(look).sum::<u64>(), 0);
+        assert_eq!(b.next(&c[0].1, NOW).unwrap().b.number, 101);
+    }
+
+    #[test]
+    fn a_held_block_that_left_the_chain_is_left_for_a_lower_one_that_is_on_it() {
+        let (b, _, last) = board(1);
+        let c = chain_of(100, 8, [9; 32], 0);
+        let other = chain_of(103, 2, c[2].1.hash, 0x80);
+        for (raw, _) in c.iter().chain(&other) {
+            b.header(1, raw, true, 5);
+        }
+        let held = &c[7].1;
+        assert!(b.next(held, NOW).is_none(), "#107 is held, and the other branch ends at #104");
+        *last.lock().unwrap() = Some((103, other[0].1.hash));
+        assert!(b.say().contains("\"ours\":false"), "it is the held block that is spoken of: {}", b.say());
+        let f = b.next(held, NOW).unwrap();
+        assert_eq!((f.b.number, f.b.hash, f.jumped), (104, other[1].1.hash, true));
+        b.held(&f.b);
+        assert!(b.say().contains("\"ours\":true"), "{}", b.say());
+        assert!(b.next(&f.b, NOW).is_none(), "nor is there a way back");
+        // held below the final block: on one chain with it, or not
+        for (at, ours) in [(&c[1].1, "true"), (&c[3].1, "false"), (&c[7].1, "false")] {
+            b.held(at);
+            assert!(b.say().contains(&format!("\"ours\":{ours}")), "#{}: {}", at.number, b.say());
+        }
+        *last.lock().unwrap() = Some((110, [7; 32]));
+        assert!(b.say().contains("\"ours\":null"), "{}", b.say());
+    }
+
+    #[test]
+    fn blocks_that_stood_are_judged_again_when_a_turn_is_taken_over_from_below() {
+        let (b, _, turned, last) = board_of(1, None);
+        let c = chain_of(100, 6, [9; 32], 0);
+        for (raw, _) in &c {
+            b.header(1, raw, true, 5);
+        }
+        *last.lock().unwrap() = Some((102, c[2].1.hash));
+        assert_eq!(b.newest(0).unwrap().number, 105);
+        // another makes the blocks from #103 on: those of the one before stand no more, but the final one does
+        turned.store(1, Relaxed);
+        assert_eq!(b.newest(0).unwrap().number, 102);
+        let new = chain::read(&header(103, c[2].1.hash, 4, 0)).unwrap();
+        b.header(1, &header(103, c[2].1.hash, 4, 0), true, 6);
+        assert_eq!(b.next(&c[5].1, NOW).unwrap().b.hash, new.hash, "and it is lower than what is held");
+    }
+
+    /// Whether an ear finds its session to be of no use, when it looks at the board now.
+    fn gone(e: &mut Listener) -> bool {
+        e.looked = ago(1);
+        e.wants();
+        e.tired()
+    }
+
+    #[test]
+    fn a_session_is_let_go_whose_node_is_far_behind_what_is_held() {
+        let (b, ..) = board(1);
+        let mut e = b.ear(1, 101);
+        e.since = ago(61);
+        // a block thousands ahead is chosen, and nobody has its state: that makes nobody late
+        let head = chain::read(&header(101, [9; 32], 1, 0)).unwrap();
+        b.header(9, &header(6000, [8; 32], 1, 0), true, 5);
+        assert_eq!(b.next(&head, NOW).unwrap().b.number, 6000);
+        assert!(!gone(&mut e));
+        b.held(&chain::read(&header(142, [8; 32], 1, 0)).unwrap());
+        assert!(gone(&mut e));
+        e.since = ago(1);
+        assert!(!gone(&mut e), "though not before it had its time");
+    }
+
+    #[test]
+    fn all_are_let_go_when_none_has_a_block_to_follow_for_long() {
+        let head = chain::read(&header(101, [9; 32], 1, 0)).unwrap();
+        // for a minute; for half of one if there is a final block that nobody named
+        for (last_, secs, deaf) in [(None, 59, false), (None, 61, true), (Some(101), 31, false), (Some(130), 29, false), (Some(130), 31, true)] {
+            let (b, _, last) = board(1);
+            *last.lock().unwrap() = last_.map(|n| (n, [7; 32]));
+            let mut e = b.ear(1, 101);
+            e.since = ago(65);
+            let waited = |waits, asked| {
+                (b.inner.lock().unwrap().waits, b.inner.lock().unwrap().asked) = (Some(waits), Some(asked));
+                assert!(b.next(&head, NOW).is_none());
+            };
+            waited(ago(secs), Instant::now());
+            assert_eq!(gone(&mut e), deaf, "{last_:?}, {secs} s");
+            // whoever asks was busy with something else all the while: that is no silence
+            waited(ago(100), ago(90));
+            assert!(!gone(&mut e));
+            // and a block ends it
+            waited(ago(100), Instant::now());
+            b.header(9, &header(131, [7; 32], 1, 0), true, 5);
+            assert!(b.next(&head, NOW).is_some() && !gone(&mut e));
+        }
+    }
+
+    #[test]
+    fn a_node_is_written_down_once_a_block_that_it_named_is_held() {
+        let file = std::env::temp_dir().join(format!("evm-shard-board-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let (b, ..) = board_of(1, Some(file.to_string_lossy().into_owned()));
+        let c = chain_of(100, 3, [9; 32], 0);
+        for (id, name) in [(1, "enode://one"), (2, "enode://two"), (3, "enode://three")] {
+            b.inner.lock().unwrap().nodes.insert(id, name.into());
+        }
+        b.header(1, &c[1].0, true, 5);
+        b.header(2, &header(4_000_000_000, [1; 32], 1, 0), true, 5);
+        b.header(3, &c[1].0, true, 5);
+        assert!(b.next(&c[0].1, NOW).is_some() && !file.exists(), "chosen is not held");
+        b.held(&c[1].1);
+        let mut said: Vec<String> = std::fs::read_to_string(&file).unwrap().lines().map(str::to_string).collect();
+        said.sort_unstable();
+        assert_eq!(said, ["enode://one", "enode://three"]);
+        std::fs::remove_file(&file).unwrap();
+        // once: it is not written again with every block
+        b.held(&c[1].1);
+        assert!(!file.exists());
     }
 }

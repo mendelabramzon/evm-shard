@@ -114,6 +114,7 @@ mod tail;
 mod tips;
 mod turns;
 mod txs;
+mod trust;
 mod uni;
 mod v3math;
 mod validity;
