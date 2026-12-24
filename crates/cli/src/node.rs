@@ -1646,8 +1646,9 @@ impl Follower {
             self.turns.nothing(i, t);
             return false;
         }
-        // (of its newest block nothing is believed: which one that is is known only when it has answered)
-        let newest = self.turns.sides[i].newest;
+        // (of its newest block nothing is believed: which one that is is known only when it has answered. And what tells it is a proof:
+        // where there is nothing to prove, no list and nothing asked for yet, the last block heard is asked for by its hash)
+        let newest = self.turns.sides[i].newest && jobs > 0;
         let told = view.as_ref().filter(|_| !newest).and_then(|v| self.node.beliefs.lock().unwrap().iter().rev().find(|(r, b, _)| (*r, *b) == (v.round, said.number)).map(|x| x.2.clone()));
         let thinner = view.as_ref().filter(|_| !self.less.is_empty()).map(|v| v.without(&self.less));
         let wait = self.turns.patience(turn, more.values().map(|s| s.len()).sum(), t);
@@ -3523,6 +3524,34 @@ mod tests {
         let (v, s, said) = (node.newest().expect("a view"), &f.turns.sides[0], f.say());
         assert_eq!(v.slot(&[1; 20], &n(7)), Some(n(v.number() + 7)), "{said}");
         assert!(s.newest && s.old > 0 && s.failed == 0 && said.contains("\"newest\":{\"is\":true,\"asked\":"), "{said}");
+    }
+
+    /// With no list, and nothing asked for at the door yet, there is no proof that would say which block its newest is. The views come
+    /// all the same; what is asked for then comes with the next; and when that is let go they still come.
+    #[test]
+    fn without_a_list_one_that_proves_only_its_newest_block_gives_views_too() {
+        let (chain, w, heads) = (Arc::new(Mutex::new(Chain { newest_only: true, ..Chain::default() })), world(), Arc::new(Heads::default()));
+        let node = node(vec![serve(chain.clone())], heads.clone(), vec![]);
+        let mut f = follower(node.clone(), vec![]);
+        (f.turns.by_root, f.turns.sides[0].newest) = (true, true);
+        let mut had = Vec::new();
+        for wants in [false, true, false] {
+            let (t, before) = (Instant::now(), f.told.views);
+            if wants {
+                node.wanted.lock().unwrap().insert([1; 20], [n(7)].into());
+            }
+            while f.told.views < before + 3 {
+                assert!(t.elapsed() < Duration::from_secs(20), "{wants}: {}", f.say());
+                chain.lock().unwrap().add(w.clone());
+                let said = chain.lock().unwrap().said().pop();
+                heads.say(said.unwrap());
+                std::thread::sleep(Duration::from_millis(20));
+                f.step();
+                had.extend(node.newest().and_then(|v| v.slot(&[1; 20], &n(7))));
+            }
+            assert_eq!(had.is_empty(), !wants && before == 0, "{}", f.say());
+        }
+        assert!(had.iter().all(|x| *x == n(107)) && f.turns.sides[0].newest, "{}", f.say());
     }
 
     /// What a call sees of prices: of the most that is offered the base fee and the tip, and on a Nitro chain that takes no
