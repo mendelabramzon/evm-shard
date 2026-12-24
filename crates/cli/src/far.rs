@@ -562,7 +562,8 @@ impl Far {
                 self.loses(a);
             }
             for i in all.filter(|i| !header(i)) {
-                if let Some(m) = got[i].as_ref().err().filter(|_| of_block(&got[i]) && self.lost[whose(i)] >= LOST) {
+                // (looked up, never indexed: what was counted may just have been cleared, and its name comes from outside)
+                if let Some(m) = got[i].as_ref().err().filter(|_| of_block(&got[i]) && self.lost.get(whose(i)).is_some_and(|n| *n >= LOST)) {
                     got[i] = Err(Miss::Refused(m.to_string()));
                 }
             }
@@ -1348,6 +1349,26 @@ mod tests {
         assert_eq!([ask(&[1, 2, 3, 4]), ask(&[1, 2, 3, 4])], [(Err(Miss::NoBlock), vec![2], 7), (Err(Miss::NoBlock), vec![2], 7)]);
         assert_eq!(ask(&[1, 2, 3, 4]), (Ok(vec![Ok(1), gone, Ok(3), Err(Miss::Refused("not this one".into()))]), vec![2], 7));
         assert_eq!(ask(&[2, 4]), (Err(Miss::NoBlock), vec![], 3), "nothing at all was given at that block");
+    }
+
+    /// How often each was lost is counted for a thousand of them, and then anew: be it in the middle of an answer.
+    #[test]
+    fn the_count_of_what_was_lost_may_start_anew_in_the_middle_of_an_answer() {
+        let mut w = World::default();
+        w.contracts.extend((1..=5u8).map(|a| ([a; 20], (Account { nonce: a as u64, ..Account::default() }, BTreeMap::new(), Vec::new()))));
+        let mut c = Chain::default();
+        let hash = c.add(w);
+        let chain = Arc::new(Mutex::new(c));
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let asks: Vec<Ask> = (1..=5u8).map(|a| Ask { address: [a; 20], slots: Vec::new() }).collect();
+        for others in 995..=1001 {
+            far.lost = (0..others).map(|i| (format!("{i}"), 1)).collect();
+            // (three of the five proofs by a machine that has not the block: too many for a second try)
+            chain.lock().unwrap().blind = vec![1, 2, 3];
+            assert_eq!(far.prove(&hash, None, &asks, &[], T).err(), Some(Miss::NoBlock), "{others}");
+            assert_eq!(far.but.len(), 3);
+        }
+        assert!(far.prove(&hash, None, &asks, &[], T).is_ok());
     }
 
     /// A node that proves the state after its newest block and after no other, and gets the next one in the middle of an answer:
