@@ -86,7 +86,7 @@ pub fn read_block(root: &[u8; 32], keys: &[[u8; 32]], list: Option<([u8; 32], [u
     let raw = match &list {
         None => None,
         Some((_, want)) => {
-            let lists = shard_net::snap::read_access_lists(&answers.next().unwrap()).ok_or(Miss::Bad("access lists that do not read"))?;
+            let lists = shard_net::snap::read_access_lists(&answers.next().unwrap(), 1).ok_or(Miss::Bad("access lists that do not read"))?;
             match lists.into_iter().next().flatten() {
                 Some(raw) if keccak256(&raw) == *want => Some(raw),
                 Some(_) => return Err(Miss::Bad("an access list that is not the header's")),

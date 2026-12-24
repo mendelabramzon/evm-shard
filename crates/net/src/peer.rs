@@ -227,6 +227,10 @@ pub struct Relay {
 /// Announced transactions are kept, to be handed over when asked for, up to this many.
 const RELAY_HELD: usize = 32_768;
 
+/// Transactions sent whole in one message that are looked at for a [`Lookout`]: the nodes send some hundred kilobytes at a time,
+/// a thousand transactions or so. Somebody else may put sixteen million of one byte into a message.
+const LOOKED_AT: usize = 4096;
+
 /// Transactions that somebody looks out for, in all his sessions at once ([`Peer::look_out`]): a node that tells of one of them
 /// -- names it, or sends it whole unasked -- is written down here, with the time. A node does not tell whoever gave it one, so
 /// one that was not given a transaction and tells of it has it from the network.
@@ -256,6 +260,7 @@ impl Lookout {
         self.told.lock().unwrap().get(hash).cloned().unwrap_or_default()
     }
 
+    /// (Whoever holds what is told here waits for this: so no more hashes come at a time than a message of the nodes' has.)
     fn heard(&self, by: SocketAddr, hashes: impl Iterator<Item = [u8; 32]>) {
         let (mut g, now) = (self.told.lock().unwrap(), Instant::now());
         for h in hashes {
@@ -601,7 +606,11 @@ impl Peer {
             wire::TRANSACTIONS => {
                 if let Some(l) = self.lookout.as_ref().filter(|l| l.some.load(Relaxed) > 0) {
                     let mut hashes = Vec::new();
-                    wire::read_txs(msg, false, |raw| hashes.push(keccak256(raw)));
+                    wire::read_txs(msg, false, |raw| {
+                        if hashes.len() < LOOKED_AT {
+                            hashes.push(keccak256(raw));
+                        }
+                    });
                     l.heard(self.addr, hashes.into_iter());
                 }
                 Ok(())
@@ -641,15 +650,15 @@ impl Peer {
             wire::BLOCK_HEADERS => {
                 if let Some(i) = self.ear_wanted.iter().position(|(r, _)| Some(*r) == wire::request_id(msg)) {
                     let (_, amount) = self.ear_wanted.remove(i).unwrap();
-                    let headers = shard_base::header::answer_items(msg).ok_or(Fail::Protocol("headers do not read"))?;
-                    headers.into_iter().take(amount as usize).for_each(|h| ear.header(h, false));
+                    let headers = shard_base::header::first_items(msg, amount as usize).ok_or(Fail::Protocol("headers do not read"))?;
+                    headers.into_iter().for_each(|h| ear.header(h, false));
                     return Ok(());
                 }
                 // (an answer that came too late for whoever asked is nobody's)
                 let Some(i) = self.ear_asked.iter().position(|r| Some(*r) == wire::request_id(msg)) else { return Ok(()) };
                 self.ear_asked.remove(i);
-                let headers = shard_base::header::answer_items(msg).ok_or(Fail::Protocol("headers do not read"))?;
-                headers.into_iter().take(1).for_each(|h| ear.header(h, false));
+                let headers = shard_base::header::first_items(msg, 1).ok_or(Fail::Protocol("headers do not read"))?;
+                headers.into_iter().for_each(|h| ear.header(h, false));
             }
             _ => {
                 let blocks = wire::read_block_hashes(msg, EAR_ASKED).ok_or(Fail::Protocol("the blocks it names do not read"))?;
@@ -856,8 +865,8 @@ impl Peer {
         self.begin(wire::GET_BLOCK_HEADERS, &get_headers(from, amount, reverse), wire::BLOCK_HEADERS, headers_size(amount))
     }
 
-    /// The bodies of blocks by their hashes, asked for and not waited for: read by [`shard_base::header::answer_items`], those the
-    /// node has, in the order asked: `[transactions, uncles, withdrawals]` each.
+    /// The bodies of blocks by their hashes, asked for and not waited for: read by [`shard_base::header::first_items`] (as many as
+    /// were asked for), those the node has, in the order asked: `[transactions, uncles, withdrawals]` each.
     pub fn begin_bodies(&mut self, blocks: &[[u8; 32]]) -> Result<Pending, Fail> {
         self.begin(wire::GET_BLOCK_BODIES, &snap::eth_get_access_lists(blocks), wire::BLOCK_BODIES, MAX_MESSAGE)
     }
@@ -883,10 +892,7 @@ impl Peer {
         // (the nodes go a tenth past the bytes asked, and add the proof)
         let max = (bytes as usize).saturating_mul(2).saturating_add(SLACK);
         let msg = self.snap_ask(snap::GET_STORAGE_RANGES, &snap::get_storage_ranges(root, &[*account], origin, &[0xff; 32], bytes), max, wait)?;
-        let (mut runs, proof) = snap::read_storage_ranges(&msg).ok_or(Fail::Protocol("storage ranges do not read"))?;
-        if runs.len() > 1 {
-            return Err(Fail::Protocol("more accounts' storage than was asked"));
-        }
+        let (mut runs, proof) = snap::read_storage_ranges(&msg, 1).ok_or(Fail::Protocol("storage ranges do not read"))?;
         Ok(snap::Run { items: runs.pop().unwrap_or_default(), proof })
     }
 
@@ -937,7 +943,7 @@ impl Peer {
     pub fn codes(&mut self, hashes: &[[u8; 32]], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
         let p = self.begin_codes(hashes)?;
         let msg = self.finish(&[p], wait)?.pop().unwrap();
-        snap::read_strings(&msg).ok_or(Fail::Protocol("codes do not read"))
+        snap::read_strings(&msg, hashes.len()).ok_or(Fail::Protocol("codes do not read"))
     }
 
     /// Trie nodes by their places (`snap/1`): those the node has, in the order asked.
@@ -946,7 +952,9 @@ impl Peer {
             return Err(Fail::Protocol("trie nodes are snap/1's"));
         }
         let msg = self.snap_ask(snap::GET_TRIE_NODES, &snap::get_trie_nodes(root, paths, 2 << 20), 4 << 20, wait)?;
-        snap::read_strings(&msg).ok_or(Fail::Protocol("trie nodes do not read"))
+        // (a place alone is a node of the accounts' trie; one with others before it says whose storage theirs are)
+        let asked = paths.iter().map(|set| set.len().saturating_sub(1).max(1)).sum();
+        snap::read_strings(&msg, asked).ok_or(Fail::Protocol("trie nodes do not read"))
     }
 
     /// Whether the node can be asked for block access lists (`eth/71` on, or `snap/2`).
@@ -964,7 +972,7 @@ impl Peer {
         } else {
             return Err(Fail::Protocol("the node gives no access lists"));
         };
-        snap::read_access_lists(&msg).ok_or(Fail::Protocol("access lists do not read"))
+        snap::read_access_lists(&msg, blocks.len()).ok_or(Fail::Protocol("access lists do not read"))
     }
 }
 
@@ -1415,23 +1423,26 @@ mod tests {
                 let mut whole = Vec::new();
                 rlp::put_bytes(&t2, &mut whole);
                 p.send(wire::TRANSACTIONS, &list(&[&whole[..], &l2].concat()));
+                // (a message of more than the nodes send at a time is looked at as far as that: here each is one byte)
+                p.send(wire::TRANSACTIONS, &list(&[&[3; LOOKED_AT - 1][..], &[4, 5]].concat()));
                 p.send(wire::BLOCK_BODIES, &wire::reply_items(wire::request_id(&q).unwrap(), &[vec![0xc3, 0xc0, 0xc0, 0xc0]]));
             });
             let (mut p, looked) = (Peer::dial(&node, &new_key(), "evm-shard/test", &[1], Some(1)).unwrap(), Arc::new(Lookout::default()));
             assert_eq!(p.eth, eth);
             p.look_out(looked.clone());
-            [ours, keccak256(&legacy)].into_iter().for_each(|h| looked.look(h));
+            let (last, past) = (keccak256(&[4]), keccak256(&[5]));
+            [ours, keccak256(&legacy), last, past].into_iter().for_each(|h| looked.look(h));
             p.push(&[&typed, &legacy]).unwrap();
             let asked = p.begin_bodies(&[[1; 32], [2; 32]]).unwrap();
             let got = p.finish(&[asked], Duration::from_secs(5)).unwrap().pop().unwrap();
             assert_eq!(shard_base::header::answer_items(&got).unwrap(), [&[0xc3, 0xc0, 0xc0, 0xc0]]);
             // each once, by the first way it was told; and what nobody looks for is not kept
-            for h in [ours, keccak256(&legacy)] {
+            for h in [ours, keccak256(&legacy), last] {
                 assert_eq!(looked.told(&h).iter().map(|x| x.0).collect::<Vec<_>>(), [SocketAddr::V4(addr)], "eth/{eth}");
             }
-            assert!(looked.told(&keccak256(&legacy))[0].1 <= looked.told(&ours)[0].1 && looked.told(&other).is_empty());
+            assert!(looked.told(&keccak256(&legacy))[0].1 <= looked.told(&ours)[0].1 && looked.told(&other).is_empty() && looked.told(&past).is_empty());
             looked.leave(&ours);
-            assert!(looked.told(&ours).is_empty() && looked.some.load(Relaxed) == 1);
+            assert!(looked.told(&ours).is_empty() && looked.some.load(Relaxed) == 3);
             t.join().unwrap();
         }
     }

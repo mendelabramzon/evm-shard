@@ -609,7 +609,7 @@ fn read(root: &Word, keys: &[Key], roots: &HashMap<Address, Word>, answers: &[Ve
         }
     }
     if !codes.is_empty() {
-        let got = each.next().and_then(|m| snap::read_strings(m)).ok_or(Miss::Bad("codes that do not read"))?;
+        let got = each.next().and_then(|m| snap::read_strings(m, codes.len())).ok_or(Miss::Bad("codes that do not read"))?;
         for code in got.into_iter().filter(|c| !c.is_empty()) {
             let h = keccak256(&code);
             if !codes.remove(&h) {
@@ -627,7 +627,7 @@ fn slot_in(root: &Word, slot: &Word, msg: &[u8]) -> Result<Option<Word>, Miss> {
         return Ok(Some([0; 32]));
     }
     let key = keccak256(slot);
-    let (runs, nodes) = snap::read_storage_ranges(msg).ok_or(Miss::Bad("a slot's answer that does not read"))?;
+    let (runs, nodes) = snap::read_storage_ranges(msg, 1).ok_or(Miss::Bad("a slot's answer that does not read"))?;
     let items = runs.into_iter().next().unwrap_or_default();
     let value = match (nodes.is_empty(), items.is_empty()) {
         (false, _) => proof::get(root, &key, &nodes).map_err(|_| Miss::Bad("a slot's proof does not hold"))?,
