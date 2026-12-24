@@ -215,7 +215,7 @@ impl Board {
 
     /// The ear of session `id`, whose node's head is block `newest`.
     fn ear(self: &Arc<Self>, id: u64, newest: u64) -> Listener {
-        Listener { board: self.clone(), id, newest, since: Instant::now(), looked: Instant::now(), spent: false }
+        Listener { board: self.clone(), id, newest, rose: Instant::now(), since: Instant::now(), looked: Instant::now(), spent: false }
     }
 
     /// Session `id` names blocks: those whose headers it is to be asked for.
@@ -353,7 +353,8 @@ impl Board {
         let late = || shard_base::now_ns().saturating_sub(first) >= ASK_ANEW.as_nanos() as u64;
         g.on(b, last) == Some(false)
             || t.is_some_and(|t| t.header.is_some() && !t.why.is_empty())
-            || (b.0 > last.0 && !t.is_some_and(|t| t.linked) && late() && self.alive(g).is_some_and(|x| x > first))
+            // (nor is it said of the block that the last run held, before this one followed any: the first node may be behind it)
+            || (b.0 > last.0 && (g.best > 0 || b != g.held) && !t.is_some_and(|t| t.linked) && late() && self.alive(g).is_some_and(|x| x > first))
     }
 
     /// Every block that it is time for is held to the rule, once enough sessions named it, and those above the final block to that.
@@ -620,8 +621,9 @@ impl Inner {
 struct Listener {
     board: Arc<Board>,
     id: u64,
-    /// The highest block that its node named, and since when it is listened to.
+    /// The highest block that its node named, and when that was; and since when it is listened to.
     newest: u64,
+    rose: Instant,
     since: Instant,
     /// When it last looked at the board, and whether the session was of no use then.
     looked: Instant,
@@ -629,27 +631,36 @@ struct Listener {
 }
 
 impl Listener {
+    /// Its node names a block.
+    fn rises(&mut self, number: u64) {
+        if number > self.newest {
+            (self.newest, self.rose) = (number, Instant::now());
+        }
+    }
+
     /// Of no use: it names more than its share, again and again; or it had its time, and its node is far behind what is final, or
-    /// nobody who is listened to has a block to follow.
+    /// stands still while others go on, or nobody who is listened to has a block to follow.
     fn spent(&self, g: &Inner) -> bool {
         let (b, old) = (&self.board, self.board.old());
         let behind = (old.as_millis() / b.chain.block.as_millis()) as u64;
         // (behind what is held only where none is known to be final: whoever may make a block could name one far ahead, and have
         // all the others let go)
         let there = b.rule.last().map_or(g.held.0, |l| l.0);
-        g.over.get(&self.id).is_some_and(|n| *n > LOOSE) || (self.since.elapsed() > old && (g.deaf || there > self.newest.saturating_add(behind)))
+        // (what is final may stand still for hours where another chain says it: then a node that stopped is known by that it names none)
+        let still = self.rose.elapsed() > old && g.held.0 > self.newest;
+        g.over.get(&self.id).is_some_and(|n| *n > LOOSE) || (self.since.elapsed() > old && (g.deaf || still || there > self.newest.saturating_add(behind)))
     }
 }
 
 impl Ear for Listener {
     fn named(&mut self, blocks: &[([u8; 32], u64)]) -> Vec<[u8; 32]> {
-        self.newest = blocks.iter().map(|b| b.1).fold(self.newest, u64::max);
+        self.rises(blocks.iter().map(|b| b.1).fold(0, u64::max));
         self.board.named(self.id, blocks, shard_base::now_ns())
     }
 
     fn header(&mut self, raw: &[u8], sent: bool) {
         if let (true, Some(n)) = (sent, Header::read(raw).and_then(|h| h.number())) {
-            self.newest = self.newest.max(n);
+            self.rises(n);
         }
         self.board.header(self.id, raw, sent, shard_base::now_ns());
     }
@@ -925,6 +936,21 @@ mod tests {
     }
 
     #[test]
+    fn the_block_of_the_last_run_is_not_left_for_the_lower_head_of_a_node_that_is_behind() {
+        let (b, _, last) = board(1);
+        let (c, now) = (chain_of(100, 9, [9; 32], 0), shard_base::now_ns());
+        *last.lock().unwrap() = Some((102, c[2].1.hash));
+        for (raw, _) in &c[3..5] {
+            b.header(1, raw, true, now);
+        }
+        assert!(b.next(&c[7].1, NOW).is_none(), "#107 is held, and the first node has #104");
+        for (raw, _) in &c[5..] {
+            b.header(2, raw, true, now);
+        }
+        assert_eq!(b.next(&c[7].1, NOW).unwrap().b.hash, c[8].1.hash);
+    }
+
+    #[test]
     fn what_a_named_block_is_built_on_is_asked_of_those_who_named_it_until_it_is_linked() {
         let (b, _, last) = board(1);
         let c = chain_of(100, 32, [9; 32], 0);
@@ -1162,6 +1188,13 @@ mod tests {
         assert!(!gone(&mut e));
         *last.lock().unwrap() = Some((142, [7; 32]));
         assert!(gone(&mut e));
+        // no other is known to be final for long: one that names nothing any more goes, and one that does stays
+        *last.lock().unwrap() = Some((101, [7; 32]));
+        assert!(!gone(&mut e));
+        e.rose = ago(61);
+        assert!(gone(&mut e));
+        Ear::named(&mut e, &[([1; 32], 102)]);
+        assert!(!gone(&mut e));
     }
 
     #[test]

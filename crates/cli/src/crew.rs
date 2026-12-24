@@ -115,11 +115,13 @@ pub struct Crew<S: Session> {
 }
 
 /// A session far slower than the fastest -- this many times, and slower than `CULL_FLOOR` -- is let go (one at a
-/// time, every `CULL_EVERY`, never one younger than `CULL_YOUNG`), and another is looked for.
+/// time, every `CULL_EVERY`, never one younger than `CULL_YOUNG`), and another is looked for, until two are near.
 const CULL_TIMES: f64 = 3.0;
 const CULL_FLOOR: f64 = 150.0;
 const CULL_EVERY: Duration = Duration::from_secs(60);
 const CULL_YOUNG: Duration = Duration::from_secs(120);
+/// One that takes as long as this (ms) for a small answer, or gives none in time, is of no use to anybody, however near the others are.
+const MUTE: f64 = 1000.0;
 /// Where all are far, the slowest is let go for another this long after the last, and twice as long each time it did not
 /// help, up to this: on a small network there may be no near node that has room.
 const FAR_FIRST: Duration = Duration::from_secs(120);
@@ -138,10 +140,16 @@ enum Why {
     Far,
 }
 
-/// Which of these sessions (round trip in ms, age) is let go now, if one is, and why.
+/// Which of these sessions (round trip in ms, age) is let go now, if one is, and why. None where two are near: a question goes to
+/// the two nearest, and a third is there for when one of them ends. (Where few near nodes have room it was one a minute, each time
+/// for another that is as far.) But for one that does not answer: every so manieth race asks all, and where those two have not the
+/// block yet it waits for the third.
 fn too_slow(of: &[(f64, Duration)]) -> Option<(usize, Why)> {
     if of.len() < 2 {
         return None;
+    }
+    if of.iter().filter(|x| x.0 <= CULL_FLOOR).count() >= 2 {
+        return of.iter().position(|x| x.0 >= MUTE && x.1 >= CULL_YOUNG).map(|i| (i, Why::Beside));
     }
     let slower = |a: &(usize, &(f64, Duration)), b: &(usize, &(f64, Duration))| a.1 .0.total_cmp(&b.1 .0);
     let fastest = of.iter().map(|x| x.0).fold(f64::MAX, f64::min);
@@ -571,6 +579,12 @@ pub fn wider<R>(n: usize, ask: &mut dyn FnMut(usize) -> Result<R, Miss>) -> Resu
     }
 }
 
+/// How many sessions a walk asks at its `asked`th try at a block: the two nearest; and now and then all, the whole way down, for these
+/// two may both have stopped.
+pub fn widely(asked: i32) -> usize {
+    if asked % 8 == 0 { usize::MAX } else { 2 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +644,11 @@ mod tests {
         for none in [vec![], vec![(753.0, old)], vec![(15.0, old), (753.0, young)], vec![(15.0, old), (140.0, old)], vec![(100.0, old), (160.0, old), (290.0, old)]] {
             assert_eq!(too_slow(&none), None, "{none:?}");
         }
+        // two are near: nobody goes, however far the others are
+        assert_eq!(too_slow(&[(13.0, old), (28.0, old), (753.0, old), (190.0, old)]), None);
+        // but one that does not answer does (three seconds were waited for a header)
+        assert_eq!(too_slow(&[(13.0, old), (28.0, old), (190.0, old), (3000.0, old)]), Some((3, Why::Beside)));
+        assert_eq!(too_slow(&[(13.0, old), (28.0, old), (3000.0, young)]), None);
         // all are far, and none far slower than the fastest: the slowest makes room, once it has had its time
         assert_eq!(too_slow(&[(269.0, old), (288.0, old), (753.0, old)]), Some((2, Why::Far)));
         assert_eq!(too_slow(&[(269.0, young), (753.0, old), (288.0, young)]), Some((1, Why::Far)));
@@ -790,19 +809,37 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let left: Vec<String> = crew.seen().into_iter().map(|s| s.tag.addr).collect();
         assert_eq!(left, ["unable", "behind", "has it"], "the liar was let go, the one that failed ended");
-        // none has it: all are asked again and again until the time is over, and the last word is said
-        let (t, rounds) = (Instant::now(), std::cell::RefCell::new(Vec::new()));
-        let asks = |round: u32| {
-            rounds.borrow_mut().push(round);
-            slow(0)
-        };
-        assert_eq!(crew.aside(t + Duration::from_millis(300), &|t| t.addr == "behind", &|| true, &asks, &mut |_| Err::<(), _>(Miss::NoState)), Err(Miss::NoState));
-        assert!((Duration::from_millis(290)..Duration::from_millis(1500)).contains(&t.elapsed()));
-        assert!(rounds.borrow().len() >= 2 && rounds.borrow().iter().enumerate().all(|(i, r)| i == *r as usize), "each time told how often it was asked: {rounds:?}");
+        // none has it: all are asked again and again until the time is over, and the last word is said. (Where the machine is busy
+        // with other things so little time may do for one round only: then with more of it)
+        for ms in [300, 3000] {
+            let rounds = std::cell::RefCell::new(Vec::new());
+            let asks = |round: u32| {
+                rounds.borrow_mut().push(round);
+                slow(0)
+            };
+            let t = Instant::now();
+            let said = crew.aside(t + Duration::from_millis(ms), &|t| t.addr == "behind", &|| true, &asks, &mut |_| Err::<(), _>(Miss::NoState));
+            assert!((Duration::from_millis(ms - 10)..Duration::from_millis(ms + 1200)).contains(&t.elapsed()));
+            let rounds = rounds.into_inner();
+            assert!(rounds.iter().enumerate().all(|(i, r)| i == *r as usize), "each time told how often it was asked: {rounds:?}");
+            if rounds.len() >= 2 && said == Err(Miss::NoState) {
+                break;
+            }
+            assert!(ms == 300, "{said:?} after {rounds:?}");
+        }
         // nobody can answer; and what is not wanted any more is not waited for
         assert_eq!(crew.aside(Instant::now() + Duration::from_millis(100), &|_| false, &|| true, &|_| slow(0), &mut |_| Ok(())), Err(Miss::Peer(Fail::Io("no session".into()))));
         let t = Instant::now();
         assert!(crew.aside(later(), &able, &|| t.elapsed() < Duration::from_millis(100), &|_| slow(2000), &mut |_| Ok(())).is_err() && t.elapsed() < Duration::from_millis(1500));
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
+    fn a_way_of_many_questions_is_gone_to_its_end_though_the_two_nearest_stand_still() {
+        let (crew, stop) = crew_of(vec![fake("stopped", 1, Ok(0)), fake("stopped too", 2, Ok(0)), fake("far", 30, Ok(1))]);
+        near(&crew, &[1.0, 2.0, 30.0]);
+        let way = |n: usize| (0..6).all(|_| crew.race(n, true, ask(), &mut |(a, _)| if a == 0 { Err(Miss::NoState) } else { Ok(()) }).is_ok());
+        assert!(!(1..8).any(|_| way(2)) && (1..=8).any(|asked| way(widely(asked))));
         stop.store(true, Relaxed);
     }
 

@@ -56,6 +56,7 @@ const NEAR_ONES: usize = 64;
 const FAVOURED: (usize, usize) = (8, 3);
 /// One that let this side in when nobody was looked for any more is kept for so long, and then left: it has room for others.
 const SPARE: Duration = Duration::from_secs(5);
+const SPARED: &str = "let in when nobody was looked for any more";
 
 /// What is asked of a node that let this side in before it is taken for a session, on the thread that dialled it: why it is
 /// not wanted, or nothing.
@@ -631,7 +632,7 @@ impl Pool {
                 if let Some(w) = &wanted {
                     if !its_turn(w, SPARE, &mut || p.idle(Duration::from_millis(20)))? {
                         p.leave();
-                        return Err(Fail::Protocol("let in when nobody was looked for any more"));
+                        return Err(Fail::Protocol(SPARED));
                     }
                 }
                 Ok(p)
@@ -674,6 +675,7 @@ impl Pool {
         match &r {
             Ok(_) => self.took(&node, Some(all.saturating_sub(SETTLE))),
             Err(Fail::Disconnected(4)) => self.took(&node, Some(all)),
+            Err(Fail::Protocol(SPARED)) => self.took(&node, Some(all.saturating_sub(SETTLE + SPARE))),
             // (one there is a session with already)
             Err(Fail::Disconnected(5)) => {}
             Err(_) => self.took(&node, None),
@@ -707,7 +709,8 @@ impl Pool {
                 None
             }
             Err(f) => {
-                if f == Fail::Disconnected(4) && !self.forks.is_empty() {
+                // (one that had room and was not needed is knocked at again like one that had none)
+                if (f == Fail::Disconnected(4) || f == Fail::Protocol(SPARED)) && !self.forks.is_empty() {
                     self.full.push_back((at, node));
                 }
                 let kind = match &f {
@@ -902,6 +905,18 @@ mod tests {
     }
 
     #[test]
+    fn a_near_node_that_had_room_when_nobody_was_looked_for_any_more_is_not_forgotten() {
+        let mut p = pool("--network 56");
+        let now = Instant::now();
+        let began = now.checked_sub(SETTLE + SPARE + Duration::from_millis(80)).unwrap();
+        assert!(p.judge((node(3), Err(Fail::Protocol(SPARED)), now, began), &|_| true).is_none());
+        assert_eq!((p.near.first().map(|x| &x.1), p.full.front().map(|x| &x.1)), (Some(&node(3)), Some(&node(3))));
+        // one that was not wanted for what it is, is
+        assert!(p.judge((node(3), Err(Fail::Protocol("its head is old")), now, began), &|_| true).is_none());
+        assert!(p.near.is_empty());
+    }
+
+    #[test]
     fn where_there_is_no_list_the_nodes_met_that_can_be_reached_are_written_down_for_another_time() {
         static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         let file = std::env::temp_dir().join(format!("evm-shard-known-{}", std::process::id())).to_string_lossy().into_owned();
@@ -984,8 +999,10 @@ mod tests {
         let known = |p: &Pool, n: &Node| p.seen.contains_key(&n.key.serialize());
         assert!(!known(&p, &first) && known(&p, &last) && known(&p, &node(1)));
         // what is remembered of a node goes with it, and does not come back if it is knocked at once more
+        let gone = |p: &Pool| p.gone.iter().copied().collect::<Vec<_>>();
+        assert_eq!(gone(&p), [last.key.serialize()]);
         no_answer(&mut p, &first);
-        assert_eq!(p.gone.iter().collect::<Vec<_>>(), [&last.key.serialize()]);
+        assert_eq!(gone(&p), [last.key.serialize()]);
         // it is new when it is named again
         tx.send(first.clone()).unwrap();
         p.take_met(Duration::ZERO);

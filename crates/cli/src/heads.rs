@@ -444,6 +444,12 @@ impl Heads {
         g.recent.get(g.at(number)).filter(|x| x.number == number).map(|x| x.hash)
     }
 
+    /// The transactions of the blocks remembered that have this number among their sender's, whoever that is.
+    pub fn numbered(&self, nonce: u64) -> Vec<Vec<u8>> {
+        let g = self.inner.lock().unwrap();
+        g.recent.iter().flat_map(|b| &b.txs).filter(|t| crate::txs::nonce_of(t) == Some(nonce)).cloned().collect()
+    }
+
     /// Whether blocks are taken: not while Ethereum says that their signer is not the chain's.
     pub fn open(&self, is: bool) {
         self.shut.store(!is, Relaxed);

@@ -175,6 +175,8 @@ const FAILED: Duration = Duration::from_secs(30);
 const BRINGS: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(3));
 /// How long before the newest view's block another was heard that a far side some way behind has.
 const BEFORE: Duration = Duration::from_secs(2);
+/// Authorizations whose signature is checked for one account's next number: many can be put into one transaction.
+const AUTHORIZED: usize = 256;
 /// Questions that may wait at once, for a transaction's block or for a far side that is left alone for a moment: the door has
 /// other visitors.
 const WAITING: usize = 12;
@@ -468,15 +470,24 @@ impl Node {
     }
 
     /// What an account's next transaction is numbered: `next` by the view, or more by those of its own heard in the blocks
-    /// after it. And when the last of these was heard (0: none was).
+    /// after it, and by what it authorized in anybody's (EIP-7702). And when the last of these was heard (0: none was).
     fn next_nonce(&self, v: &View, a: &Address, mut next: u64) -> (u64, u64) {
-        let mut came = 0;
+        let (mut came, mut looks) = (0, AUTHORIZED);
         for (b, t) in self.heads.since(v.number()).iter().flat_map(|b| b.txs.iter().map(move |t| (b, t))) {
             // (whose it is takes a signature's check: only where its number may be the account's last, its next, or some after
             // those that were not heard)
             let near = crate::txs::nonce_of(t).is_some_and(|n| (next.saturating_sub(1)..next.saturating_add(64)).contains(&n));
             if let Some(t) = near.then(|| crate::txs::read(t, self.chain)).flatten().filter(|t| t.from == *a) {
                 (next, came) = (next.max(t.nonce + 1), b.heard);
+            }
+            // (its sender's number is used first; and of an authorization something comes only if its number is the next just then)
+            for x in crate::txs::authorizations(t, self.chain) {
+                if x.number == next && looks > 0 {
+                    looks -= 1;
+                    if x.by() == Some(*a) {
+                        (next, came) = (next + 1, b.heard);
+                    }
+                }
             }
         }
         (next, came)
@@ -1328,8 +1339,9 @@ impl Node {
                 let after = next.as_ref().and_then(|n| n.over.sure_account(&a));
                 match r.method.as_str() {
                     "eth_getTransactionCount" => {
-                        let next = acct.nonce.max(after.map_or(0, |x| x.0));
-                        Ok(quantity(if pending { self.counted(&v, &a, next) } else { next }))
+                        // (from the view's own number: what the blocks after it authorized is judged from there)
+                        let ran = after.map_or(0, |x| x.0);
+                        Ok(quantity(if pending { self.counted(&v, &a, acct.nonce, ran) } else { acct.nonce.max(ran) }))
                     }
                     "eth_getBalance" => {
                         let has = after.map_or_else(|| word(&acct.balance), |x| x.1);
@@ -1994,6 +2006,9 @@ fn flags_ok(a: &Args) -> Result<(), String> {
     if a.has("--want") && a.get("--chain").and_then(gossip::chain_of).is_none() {
         return Err("--want: with a chain whose blocks are gossiped (--chain base, optimism, unichain, ink, world)".into());
     }
+    if let Some(f) = ["--send-to", "--warm", "--pass"].iter().find(|f| a.has(f) && !a.has("--rpc")) {
+        return Err(format!("{f}: with --rpc HOST:PORT: what is sent, or handed on, comes in at that door"));
+    }
     opens(a).map(|_| ())
 }
 
@@ -2349,10 +2364,11 @@ mod tests {
         assert_eq!(of("--chain base --every 500 --no-ahead --far 127.0.0.1:1 --far 127.0.0.1:2 --ethereum URL --attested --trust 0x00"), Ok(()));
         let open = |w: &str| opens(&Args::of(format!("part --chain base {w}").split_whitespace().map(str::to_string))).unwrap().map(|o| (o.bind.to_string(), o.ip.map(|ip| ip.to_string())));
         assert_eq!([open(""), open("--listen 0.0.0.0:9222"), open("--listen 0.0.0.0:9222 --at 9.9.9.9"), open("--listen 9.9.9.9:9222")], [None, Some(("0.0.0.0:9222".into(), None)), Some(("0.0.0.0:9222".into(), Some("9.9.9.9".into()))), Some(("9.9.9.9:9222".into(), Some("9.9.9.9".into())))]);
-        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--chain base --ladder", "with --chain and --ethereum"), ("--chain-id 5 --ethereum URL --ladder", "with --chain and --ethereum"), ("--chain base --ethereum URL --ladder --events URL", "told in Ethereum's events"), ("--chain robinhood --ethereum URL --events URL", "with --ladder"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --archive none", "whose sequencer has a feed"), ("--chain-id 5 --feed URL", "whose sequencer has a feed"), ("--chain robinhood --want 3", "are gossiped"), ("--chain base --at 1.2.3.4", "with --listen"), ("--chain arbitrum --listen 0.0.0.0:9222", "whose blocks are gossiped"), ("--chain base --listen 9222", "an IPv4 address of this machine and a port"), ("--chain base --listen 0.0.0.0:80", "1024 or above"), ("--chain base --listen 0.0.0.0:9222 --at here", "the IPv4 address")] {
+        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--chain base --ladder", "with --chain and --ethereum"), ("--chain-id 5 --ethereum URL --ladder", "with --chain and --ethereum"), ("--chain base --ethereum URL --ladder --events URL", "told in Ethereum's events"), ("--chain robinhood --ethereum URL --events URL", "with --ladder"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --archive none", "whose sequencer has a feed"), ("--chain-id 5 --feed URL", "whose sequencer has a feed"), ("--chain robinhood --want 3", "are gossiped"), ("--chain base --at 1.2.3.4", "with --listen"), ("--chain arbitrum --listen 0.0.0.0:9222", "whose blocks are gossiped"), ("--chain base --listen 9222", "an IPv4 address of this machine and a port"), ("--chain base --listen 0.0.0.0:80", "1024 or above"), ("--chain base --listen 0.0.0.0:9222 --at here", "the IPv4 address"), ("--chain base --send-to URL", "with --rpc"), ("--chain base --warm 3", "with --rpc"), ("--chain base --pass URL", "with --rpc")] {
             assert!(of(w).is_err_and(|e| e.contains(why)), "{w}");
         }
         assert_eq!((of("--chain arbitrum --feed URL --feed URL --archive none"), of("--chain base --want 3")), (Ok(()), Ok(())));
+        assert_eq!(of("--chain base --rpc 127.0.0.1:0 --send-to URL --send-to URL --warm 0 --pass URL"), Ok(()));
         assert_eq!((of("--chain arbitrum --ethereum URL --attested --ladder --events URL --events URL"), of("--chain world --ethereum URL --ladder")), (Ok(()), Ok(())));
     }
 
@@ -3083,7 +3099,8 @@ mod tests {
         let body = [&[0x82, 0x12, 0x37, 1, 0x80, 9, 0x82, 0x52, 8][..], &word(7), &[0x80, 0x80, 0xc0, 1, 3, 4]].concat();
         let raw = [&[2u8, 0xc0 + body.len() as u8][..], &body].concat();
         let refused = node.send(&format!("0x{}", hex(&raw)), Instant::now() + WAIT).unwrap_err();
-        assert!(refused.why.contains("http://127.0.0.1:1/..: ") && !refused.why.contains("KEY"), "{}", refused.why);
+        let (why, said) = (refused.why, refused.data.unwrap());
+        assert!(said.contains("http://127.0.0.1:1/..: ") && !said.contains("KEY") && !why.contains("KEY"), "{why}: {said}");
     }
 
     /// One that answers at once and then says nothing (PublicNode: for three seconds, and "less often" only then) is not
@@ -3599,9 +3616,10 @@ mod tests {
     }
 
     /// The count at `pending`: by every transaction of the account that was heard, however far after the view, and though
-    /// one of them was missed.
+    /// one of them was missed. And by what it authorized, in whoever's transaction: where the number was the next just then.
     #[test]
     fn the_next_number_of_an_account_is_by_all_that_was_heard_of_it() {
+        use crate::txs::testing::{authorizes, bringing};
         let chain = Arc::new(Mutex::new(Chain::default()));
         chain.lock().unwrap().add(world());
         let heads = Arc::new(Heads::default());
@@ -3612,7 +3630,10 @@ mod tests {
         let (key, other) = (secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(), secp256k1::SecretKey::from_slice(&[8; 32]).unwrap());
         let tx = |key: &secp256k1::SecretKey, nonce: u64| crate::keep::Tx { chain: 4663, nonce, tip: 0, max_fee: 1 << 40, gas: 100_000, to: [9; 20], value: 0, data: vec![] }.signed(key).unwrap().0;
         let count = |tag: &str| rpc::reply(&format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getTransactionCount\",\"params\":[\"0x{}\",\"{tag}\"]}}", hex(&crate::keep::address_of(&key))), &*node);
-        for (number, txs, says) in [(101, vec![tx(&other, 0)], 0), (150, vec![tx(&key, 0), tx(&other, 1)], 1), (390, vec![tx(&key, 3)], 4), (391, vec![tx(&other, 4), tx(&other, 2)], 4)] {
+        for (number, txs, says) in [(101, vec![tx(&other, 0)], 0), (150, vec![tx(&key, 0), tx(&other, 1)], 1), (390, vec![tx(&key, 3)], 4), (391, vec![tx(&other, 4), tx(&other, 2)], 4),
+            (392, vec![bringing(&other, 4663, 5, &[authorizes(&key, 4663, 5), authorizes(&key, 4663, 4), authorizes(&key, 0, 5), authorizes(&key, 1, 6)])], 6),
+            (393, vec![bringing(&key, 4663, 6, &[authorizes(&key, 4663, 7), authorizes(&key, 4663, 7)])], 8),
+            (394, vec![bringing(&other, 4663, 6, &[authorizes(&other, 4663, 8)])], 8)] {
             heads.say(Said { number, hash: n(number), txs, ..said(&chain, vec![]) });
             assert!(count("pending").contains(&format!("\"result\":\"0x{says:x}\"")), "{number}: {}", count("pending"));
             assert!(count("latest").contains("\"result\":\"0x0\""));
