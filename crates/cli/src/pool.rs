@@ -41,9 +41,12 @@ const ROAM_FROM: usize = 400;
 const ROAM_AGAIN: Duration = Duration::from_secs(120);
 /// How long a node that has let this side in is listened to before it is taken for a session.
 const SETTLE: Duration = Duration::from_millis(700);
-/// A node whose own word ended a dial this soon is a near one: a dial is some three ways there and back. As many are remembered.
-const NEAR: Duration = Duration::from_millis(400);
+/// A node that let this side in, or said that it has no room, this soon is a near one: that is two or three ways there and back. As
+/// many are remembered.
+const NEAR: Duration = Duration::from_millis(250);
 const NEAR_ONES: usize = 64;
+/// Nodes put at the front at a time, and how many of these places are kept for favourites that are not near.
+const FAVOURED: (usize, usize) = (8, 3);
 /// One that let this side in when nobody was looked for any more is kept for so long, and then left: it has room for others.
 const SPARE: Duration = Duration::from_secs(5);
 /// Somebody waits for a session if this has been said since so long ago.
@@ -89,8 +92,8 @@ pub struct Pool {
     /// a session is looked for -- a node that had no room a moment ago is the likeliest to have it soon.
     favourites: Vec<Node>,
     favoured: Instant,
-    /// The near nodes, the nearest first, let in or not: they too are put at the front again, and before the favourites. What a
-    /// session is worth is how soon it answers, and near nodes are few and mostly full: one asked once is missed.
+    /// The near nodes, the nearest first, whether they let this side in or had no room: they too are put at the front again. What
+    /// a session is worth is how soon it answers, and near nodes are few and mostly full: one asked once is missed.
     near: Vec<(Duration, Node)>,
     /// When each node was last knocked at.
     knocked: std::collections::HashMap<[u8; 33], Instant>,
@@ -467,7 +470,7 @@ impl Pool {
         self.favourites.iter().chain(self.near.iter().map(|x| &x.1)).any(|f| f.key == n.key)
     }
 
-    /// How long a dial of `node` took: None where the node said nothing.
+    /// How long a dial of `node` took that let this side in or said that there is no room: None where it did neither.
     fn took(&mut self, node: &Node, took: Option<Duration>) {
         self.near.retain(|x| x.1.key != node.key);
         if let Some(t) = took.filter(|t| *t < NEAR) {
@@ -532,10 +535,10 @@ impl Pool {
         }
     }
 
-    /// The near nodes and the favourites again, at the front, every `FAVOURED_EVERY` -- those not waiting there already and not knocked
-    /// at for the chain's `rest`, eight at a time -- once eight other nodes had their turns (or none waits, and the list
-    /// has no more to name: until then an empty queue has the list walked). A node that let this side in before is
-    /// the likeliest to have room again soon.
+    /// The near nodes and the favourites again, at the front, every `FAVOURED_EVERY` -- those not waiting there already and not
+    /// knocked at for the chain's `rest`, eight at a time, of both those first whose last turn is the longest ago -- once eight other
+    /// nodes had their turns (or none waits, and the list has no more to name: until then an empty queue has the list walked). A node
+    /// that let this side in before is the likeliest to have room again soon.
     fn favour(&mut self) {
         if self.favourites.is_empty() && self.near.is_empty() {
             return;
@@ -544,8 +547,14 @@ impl Pool {
             self.others = 0;
             self.favoured = Instant::now();
             let waiting: HashSet<[u8; 33]> = self.candidates.iter().map(|n| n.key.serialize()).collect();
-            let far = self.favourites.iter().filter(|n| !self.near.iter().any(|x| x.1.key == n.key));
-            let again: Vec<Node> = self.near.iter().map(|x| &x.1).chain(far).filter(|n| !waiting.contains(&n.key.serialize()) && self.rested(n)).take(8).cloned().collect();
+            let may = |n: &&Node| !waiting.contains(&n.key.serialize()) && self.rested(n);
+            let mut near: Vec<&Node> = self.near.iter().map(|x| &x.1).filter(may).collect();
+            let mut far: Vec<&Node> = self.favourites.iter().filter(|n| !self.near.iter().any(|x| x.1.key == n.key)).filter(may).collect();
+            let last = |n: &&Node| self.knocked.get(&n.key.serialize()).copied();
+            (near.sort_by_key(last), far.sort_by_key(last));
+            near.truncate(FAVOURED.0 - far.len().min(FAVOURED.1));
+            far.truncate(FAVOURED.0 - near.len());
+            let again: Vec<Node> = near.into_iter().chain(far).cloned().collect();
             for n in again.into_iter().rev() {
                 self.candidates.push_front(n);
             }
@@ -610,14 +619,13 @@ impl Pool {
             self.first_ends.push(format!("{} {kind} {:.1}s", node.addr.ip(), at.duration_since(began).as_secs_f64()));
         }
         let all = at.duration_since(began);
-        self.took(
-            &node,
-            match &r {
-                Ok(_) => Some(all.saturating_sub(SETTLE)),
-                Err(Fail::Disconnected(_)) => Some(all),
-                Err(_) => None,
-            },
-        );
+        match &r {
+            Ok(_) => self.took(&node, Some(all.saturating_sub(SETTLE))),
+            Err(Fail::Disconnected(4)) => self.took(&node, Some(all)),
+            // (one there is a session with already)
+            Err(Fail::Disconnected(5)) => {}
+            Err(_) => self.took(&node, None),
+        }
         match r {
             Ok(mut p) if good(&p) => {
                 // one that waited its turn: still there?
@@ -626,10 +634,8 @@ impl Pool {
                     return None;
                 }
                 self.note("session");
-                if !self.forks.is_empty() {
-                    self.with.retain(|(_, live)| live.strong_count() > 0);
-                    self.with.push((node.key.serialize(), std::sync::Arc::downgrade(&p.live)));
-                }
+                self.with.retain(|(_, live)| live.strong_count() > 0);
+                self.with.push((node.key.serialize(), std::sync::Arc::downgrade(&p.live)));
                 if self.verbose {
                     eprintln!("pool: {} {} eth/{} snap/{}", p.addr, p.client, p.eth, p.snap);
                 }
@@ -694,7 +700,7 @@ mod tests {
         p.took(&node(4), ms(20));
         p.took(&node(5), ms(900));
         p.took(&node(6), ms(10));
-        // (one that says nothing any more, one that moved away, one knocked at a moment ago)
+        // (one that wants nothing of this side any more, one that moved away, one knocked at a moment ago)
         p.took(&node(6), None);
         p.took(&node(7), ms(15));
         p.took(&node(7), ms(700));
@@ -761,5 +767,32 @@ mod tests {
         assert!(!p.take_met(Duration::ZERO), "it has ended");
         p.again();
         assert_eq!(p.candidates.iter().map(|n| n.addr.ip().octets()[3]).collect::<Vec<_>>(), [1, 2, 5]);
+    }
+
+    #[test]
+    fn every_near_node_and_every_favourite_has_its_turn() {
+        let mut p = pool("--tree one.example");
+        (1..=24).for_each(|n| p.took(&node(n), Some(Duration::from_millis(n as u64))));
+        p.favourites = (41..=50).map(node).collect();
+        let mut turns: BTreeMap<u8, u32> = BTreeMap::new();
+        // ten minutes, in steps of fifteen seconds
+        for _ in 0..40 {
+            p.knocked.values_mut().for_each(|t| *t = t.checked_sub(FAVOURED_EVERY).unwrap());
+            (p.favoured, p.others) = (Instant::now().checked_sub(FAVOURED_EVERY).unwrap(), 8);
+            p.favour();
+            let round: Vec<Node> = p.candidates.drain(..).collect();
+            assert_eq!(round.len(), FAVOURED.0);
+            for n in round {
+                *turns.entry(n.addr.ip().octets()[3]).or_default() += 1;
+                p.knocked.insert(n.key.serialize(), Instant::now());
+            }
+        }
+        assert!(turns.len() == 34 && turns.values().all(|n| (8..=12).contains(n)), "{turns:?}");
+        // where one of the two has nobody, the other has all the places
+        p.favourites.clear();
+        p.knocked.clear();
+        (p.favoured, p.others) = (Instant::now().checked_sub(FAVOURED_EVERY).unwrap(), 8);
+        p.favour();
+        assert_eq!(p.candidates.iter().map(|n| n.addr.ip().octets()[3]).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }
