@@ -29,6 +29,12 @@ const CONSOLIDATION_REQUEST: Kind = Container(&[ADDRESS, KEY, KEY]);
 /// Validators that may vote in one slot, by the committees' greatest sizes.
 const VOTERS: Option<u64> = Some(2048 * 64);
 
+/// Transactions in a block, at the most: bytes that say more are not read. Its gas allows far fewer (each takes 21,000 at the least: it
+/// would have to be 344 million), its layout a million. Each is 25 levels of a tree, however short it is: some megabytes of
+/// one-byte transactions would keep whoever hashes them at work for half a minute, and anybody can send such bytes. All else
+/// that a block holds takes work in proportion to its size.
+const TRANSACTIONS: usize = 1 << 14;
+
 mod electra {
     use super::*;
     const INDEXED: Kind = Container(&[Basics { size: 8, most: VOTERS }, VOTE, SIGNATURE]);
@@ -203,6 +209,10 @@ pub fn read(ssz: &[u8], gloas: bool) -> Option<Block> {
         Exec::Bids { hash: bid[2].try_into().ok()?, on: bid[0].try_into().ok()? }
     } else {
         let p = fields(electra::PAYLOAD, f[9])?;
+        // (a list of things of any length begins with where each of them is, four bytes for one)
+        if !p[13].is_empty() && at(p[13], 0)? / 4 > TRANSACTIONS {
+            return None;
+        }
         Exec::Carries { number: number(p[6]), hash: p[12].try_into().ok()?, state_root: p[2].try_into().ok()? }
     };
     let body_root = if gloas { Growing(gloas::BODY).root(body) } else { Container(electra::BODY).root(body) }?;
@@ -254,19 +264,15 @@ mod tests {
         }
     }
 
-    /// How long it takes to know whose a block of today's size is (250 transactions, 135 KB): run by hand, in a release build.
-    #[test]
-    #[ignore = "it measures, and says nothing of right or wrong"]
-    fn how_long_a_block_takes() {
+    /// Mainnet's block above with other transactions, and what comes after them moved on.
+    fn with(txs: &[Vec<u8>]) -> Vec<u8> {
         let main = include_bytes!("../tests/data/mainnet-15929917.ssz");
         let (m, w) = (&main[100..], |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize);
         let body = &m[84..];
         let (from, to) = (w(body, 380), w(body, 384));
         let p = &body[from..to];
-        // (the fixture's payload with other transactions, and what comes after them moved on)
-        let txs: Vec<Vec<u8>> = (0..250usize).map(|i| (0..110 + (i * i) % 860).map(|k| (i ^ k) as u8).collect()).collect();
-        let (mut list, mut at) = (Vec::new(), 1000u32);
-        for x in &txs {
+        let (mut list, mut at) = (Vec::new(), 4 * txs.len() as u32);
+        for x in txs {
             list.extend(at.to_le_bytes());
             at += x.len() as u32;
         }
@@ -279,7 +285,25 @@ mod tests {
             let moved = w(&body, at) + payload.len() - p.len();
             body[at..at + 4].copy_from_slice(&(moved as u32).to_le_bytes());
         }
-        let ssz = [&main[..184], &body].concat();
+        [&main[..184], &body].concat()
+    }
+
+    /// Bytes made to be hashed for half a minute are not.
+    #[test]
+    fn a_block_of_more_transactions_than_any_gas_pays_for_is_not_read() {
+        let of = |n: usize| read(&with(&vec![vec![7]; n]), false);
+        assert!(of(0).is_some() && of(1).is_some_and(|b| Some(b.root) != of(0).map(|b| b.root)));
+        assert!(of(TRANSACTIONS).is_some());
+        let t = std::time::Instant::now();
+        assert!(of(TRANSACTIONS + 1).is_none() && of(1 << 20).is_none() && t.elapsed().as_secs() < 5);
+    }
+
+    /// How long it takes to know whose a block of today's size is (250 transactions, 135 KB), and one made to take as long as it
+    /// can: run by hand, in a release build.
+    #[test]
+    #[ignore = "it measures, and says nothing of right or wrong"]
+    fn how_long_a_block_takes() {
+        let ssz = with(&(0..250usize).map(|i| (0..110 + (i * i) % 860).map(|k| (i ^ k) as u8).collect()).collect::<Vec<_>>());
         let root = read(&ssz, false).unwrap().root;
         let k = blst::min_pk::SecretKey::key_gen(&[7; 32], &[]).unwrap();
         let signature = k.sign(&root, b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_", &[]).to_bytes();
@@ -290,6 +314,9 @@ mod tests {
         };
         println!("a block of {} bytes", ssz.len());
         time("hashed", &|| assert!(read(&ssz, false).is_some()));
+        let t = std::time::Instant::now();
+        assert!(read(&with(&vec![vec![7]; TRANSACTIONS]), false).is_some());
+        println!("one of {TRANSACTIONS} transactions of a byte: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         time("its signature checked", &|| assert!(crate::signed(&[&k.sk_to_pk()], &root, &signature)));
         let level = vec![[7; 32]; 20_000];
         time("ten thousand hashes side by side", &|| drop(std::hint::black_box(crate::wide::pairs(&level))));

@@ -70,7 +70,8 @@ Nothing here is believed; everything is checked against the root that is trusted
 * **How much is checked**: anybody can send false votes and blocks, and a check costs a millisecond or two. At most 100 a
   second go to votes for blocks that were heard, 20 to other votes and 40 to blocks. What is over is not looked at; where
   votes were missed for it the next block still carries them, and a block so passed over is kept, some thousand of a slot,
-  and looked at when two thirds have voted for it.
+  and looked at when two thirds have voted for it. A block that says it has more than 16,384 transactions is not read: no
+  block's gas pays for so many, and to hash them would take long.
 * **The root to begin from**: `--trust-file` if it is there (each final block's root is written to it, so a restart needs
   nobody); else `--trust 0xROOT`; else, on mainnet, what four of five public checkpoint servers call final. A root older
   than two weeks is refused: validators who have left since could sign another history for nothing.
