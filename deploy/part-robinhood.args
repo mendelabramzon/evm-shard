@@ -1,0 +1,19 @@
+# evm-shard-part@robinhood.service's flags (installed as /etc/evm-shard/part-robinhood.args: a change takes effect at the next
+# restart). docs/part.md says what each does. An address with somebody's key in it does not belong here: it goes to
+# /etc/evm-shard/private/part-robinhood.args on the box, which is read after this file (a --far there is one more).
+# (Robinhood's own JSON-RPC is not among those asked for proofs: it bears the fewest questions, and its terms call it not
+# meant for production. The feed, its archive and the sequencer are Robinhood's: there are no others.)
+--chain robinhood
+--list /etc/evm-shard/pools-robinhood.txt
+--tokens /etc/evm-shard/tokens-robinhood.txt
+--manager 0x8366a39cc670b4001a1121b8f6a443a643e40951    # Uniswap v4's PoolManager
+--far https://robinhood-rpc.publicnode.com              # who is asked for proofs: strangers, held to the signed block
+--far https://robinhood.rpc.blxrbdn.com
+--far https://robinhood.drpc.org
+--pass https://robinhood.drpc.org                       # receipts and logs: handed on as they come, unproved
+--ethereum https://ethereum-rpc.publicnode.com          # whether the key that signs is the chain's, proved from the state
+--attested                                              # of a block that Ethereum's validators signed
+--trust-file /var/lib/evm-shard/trust-robinhood
+--rpc 127.0.0.1:8558
+--ring /dev/shm/evm-shard/robinhood.ring
+--status /dev/shm/evm-shard/robinhood.status

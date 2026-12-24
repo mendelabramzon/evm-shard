@@ -38,8 +38,10 @@ pub struct Said {
 pub struct Tally {
     pub blocks: u64,
     pub connects: u64,
-    /// What did not come between the first that was heard and the newest: messages of a feed, blocks of a gossip.
+    /// What did not come (yet) between the first that was heard and the newest: messages of a feed, blocks of a gossip. And
+    /// what did not come in its place, and came later: said by another, or fetched.
     pub gaps: u64,
+    pub late: u64,
     pub not_theirs: u64,
     pub not_read: u64,
     /// Signed by the right key and not written as its messages are: the block is taken, what else it says is not.
@@ -72,7 +74,7 @@ struct Inner {
     /// The chain turned at or below this number, and where is not known: what is not remembered up to it may be of
     /// either branch.
     doubt: u64,
-    /// The highest number that gossip said, and which below it did not come (of the last of them).
+    /// The highest number that was said, and which below it did not come (of the last of them).
     high: u64,
     missing: BTreeSet<u64>,
 }
@@ -99,13 +101,14 @@ impl Inner {
         }
     }
 
-    /// A feed numbers its messages; what gossip did not bring is known by the blocks' numbers, until it comes late.
+    /// What a feed or a gossip did not bring is known by the blocks' numbers, until it comes late.
     fn count(&mut self, number: u64) {
         if self.high > 0 && number > self.high {
             self.tally.gaps += number - self.high - 1;
             self.missing.extend((self.high + 1).max(number.saturating_sub(BLOCKS as u64))..number);
         }
-        self.tally.gaps -= self.missing.remove(&number) as u64;
+        let late = self.missing.remove(&number) as u64;
+        (self.tally.gaps, self.tally.late) = (self.tally.gaps - late, self.tally.late + late);
         self.high = self.high.max(number);
         while self.missing.len() > BLOCKS {
             self.missing.pop_first();
@@ -177,6 +180,35 @@ impl Heads {
         }
         self.say(b);
         true
+    }
+
+    /// The same of a chain whose blocks are all said one after the other by a feed, whoever passes it on: another feed that is some
+    /// way behind, or an archive. One that did not come before, or comes after all that did, is no old one said again.
+    pub fn fed(&self, b: Said) -> bool {
+        let number = b.number;
+        let missed = {
+            let g = self.inner.lock().unwrap();
+            g.high > 0 && (number > g.high || g.missing.contains(&number))
+        };
+        let took = self.signed(b, missed);
+        if took {
+            self.inner.lock().unwrap().count(number);
+        }
+        took
+    }
+
+    /// Which blocks did not come, and the newest that did (0: none did).
+    pub fn missing(&self) -> (Vec<u64>, u64) {
+        let g = self.inner.lock().unwrap();
+        (g.missing.iter().copied().collect(), g.high)
+    }
+
+    /// Nobody has these any more: they stay counted as what did not come, and are looked for no longer.
+    pub fn give_up(&self, numbers: impl Iterator<Item = u64>) {
+        let mut g = self.inner.lock().unwrap();
+        for n in numbers {
+            g.missing.remove(&n);
+        }
     }
 
     /// The next block; or one that comes late, and goes to its place; or another at a number that was heard: the chain
@@ -518,7 +550,8 @@ mod tests {
         // (the chain turned: nothing more is missed for that, and the one that is may come yet)
         assert_eq!([13, 14].map(|n| gaps(n, 0x80, true)), [1, 1]);
         assert_eq!([11, 11, 16, 5000, 4990, 17].map(|n| gaps(n, 0, true)), [0, 0, 1, 4984, 4983, 4983]);
-        // (what a feed did not bring it counts itself)
+        assert_eq!(h.told().late, 3, "12, 11 and 4990: that 17 did not come was forgotten by then");
+        // (what a feed did not bring is counted where it is said: see `fed`)
         assert_eq!(gaps(6000, 0, false), 4983);
     }
 

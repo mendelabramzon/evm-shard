@@ -101,6 +101,8 @@ pub struct Node {
     soon: Mutex<HashMap<String, Duration>>,
     /// What was asked of them beside the views, for the door and the forecast: bodies, calls, bytes received.
     aside: [AtomicU64; 3],
+    /// The feeds the blocks are heard from, where it is feeds.
+    feeds: Vec<Arc<nitro::Line>>,
 }
 
 /// What a call returned; anything else it came to is a refusal.
@@ -1850,8 +1852,10 @@ impl Follower {
         };
         let sides: Vec<String> = self.turns.sides.iter().enumerate().map(side).collect();
         let aside = self.node.aside.each_ref().map(|n| n.load(Relaxed));
+        let feed = |l: &Arc<nitro::Line>| format!("{{\"url\":{},\"up\":{},\"told\":{},\"first\":{}}}", text(&crate::web::shown(&l.url)), l.up.load(Relaxed), l.told.load(Relaxed), l.first.load(Relaxed));
+        let feeds: Vec<String> = self.node.feeds.iter().map(feed).collect();
         format!(
-            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now}}}",
+            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}],\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now}}}",
             self.node.chain,
             v.as_ref().map_or(0, |v| v.number()),
             v.as_ref().map_or("null".into(), |v| data(&v.hash())),
@@ -1876,12 +1880,14 @@ impl Follower {
             h.blocks,
             h.connects,
             h.gaps,
+            h.late,
             h.not_theirs,
             h.not_read,
             h.turned,
             h.untimely,
             h.off,
             h.odd,
+            feeds.join(","),
             self.node.heads.signer().map_or("null".into(), |(at, is)| format!("{{\"is\":{is},\"checked_s_ago\":{}}}", now.saturating_sub(at) / 1_000_000_000)),
             Some(self.node.forecast.lock().unwrap().clone()).filter(|f| !f.is_empty()).unwrap_or("null".into()),
             sides.join(","),
@@ -1949,8 +1955,8 @@ fn same_chain(fars: &[String], chain: u64) {
 }
 
 /// The flags of `part` that take a value, and the switches.
-const VALUED: [&str; 30] = [
-    "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--ring", "--ring-mb", "--status", "--ethereum", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
+const VALUED: [&str; 31] = [
+    "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--ring", "--ring-mb", "--status", "--ethereum", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
 ];
 const SWITCHES: [&str; 2] = ["--attested", "--no-ahead"];
 
@@ -2005,7 +2011,7 @@ fn watch_signer(mut now: impl FnMut() -> Result<(Word, String), String> + Send +
 }
 
 pub fn run(a: &Args) {
-    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL] [--want 8] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
+    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
     flags_ok(a).unwrap_or_else(|e| crate::die(&format!("part: {e} (docs/part.md)")));
     crate::run::stop_on_signals();
     let (feed, op) = (a.get("--chain").and_then(nitro::chain_of), a.get("--chain").and_then(gossip::chain_of));
@@ -2071,11 +2077,15 @@ pub fn run(a: &Args) {
     if known.is_none() && agree >= fars.len() {
         crate::die(&format!("--agree {agree}: that many beside one must have a block, and there are {} JSON-RPCs in all", fars.len()));
     }
+    let mut feeds = Vec::new();
     match (&feed, &op) {
         (Some(c), _) => {
-            let url = a.get("--feed").unwrap_or(c.feed).to_string();
-            println!("{} (chain {}): heads from {}, signed by {}", c.name, c.id, crate::web::shown(&url), nitro::signer_text(c));
-            nitro::listen(c.clone(), url, heads.clone(), &STOP);
+            let given = a.all("--feed");
+            let urls: Vec<String> = if given.is_empty() { &c.feeds[..] } else { &given[..] }.iter().map(|s| s.to_string()).collect();
+            let archive = Some(a.get("--archive").unwrap_or(c.archive)).filter(|u| *u != "none").map(str::to_string);
+            let said: Vec<String> = urls.iter().map(|u| crate::web::shown(u)).collect();
+            println!("{} (chain {}): heads from {}{}, signed by {}", c.name, c.id, said.join(" and "), archive.as_ref().map_or(String::new(), |u| format!(" (what these do not say from {})", crate::web::shown(u))), nitro::signer_text(c));
+            feeds = nitro::listen(c, &urls, archive, &heads, &STOP);
         }
         (None, Some(c)) => {
             println!("{} (chain {}): heads from its network's gossip, signed by 0x{} (Ethereum's {} says so)", c.name, c.id, hex(&c.signer), c.config);
@@ -2127,6 +2137,7 @@ pub fn run(a: &Args) {
         size: Default::default(),
         soon: Mutex::default(),
         aside: Default::default(),
+        feeds,
         reached: AtomicU64::new(if ahead { 0 } else { u64::MAX }),
     });
     if feed.is_none() && op.is_none() {
@@ -2214,7 +2225,7 @@ mod tests {
     use shard_state::Account;
 
     fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
-        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), fars, lines: Mutex::default(), send, sent: Mutex::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), size: Default::default() })
+        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), fars, lines: Mutex::default(), send, sent: Mutex::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), size: Default::default() })
     }
 
     /// Each far side was seen to have the blocks as soon as they are heard; `floor`: how far apart the views are at the least.

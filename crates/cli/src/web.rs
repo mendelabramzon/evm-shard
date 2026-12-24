@@ -202,12 +202,17 @@ pub fn post(addr: &str, body: &str, deadline: Duration, max: usize) -> Result<An
     answer.map_err(|e| format!("{}: {e}", shown(addr)))
 }
 
-/// What a server has at `path` (below what `addr` names), asked for as `accept` says: its status and its bytes.
+/// What a server has at `path` (below what `addr` names), asked for as `accept` says: its status and its bytes (they may
+/// travel compressed: `max` bounds them as they travel and as they are).
 pub fn get(addr: &str, path: &str, accept: &str, deadline: Duration, max: usize) -> Result<(u16, Vec<u8>), String> {
     let whole = format!("{}{path}", addr.trim_end_matches('/'));
     let url = parse(&whole)?;
-    let request = format!("GET {} HTTP/1.1\r\nhost: {}\r\nuser-agent: evm-shard\r\naccept: {accept}\r\nconnection: close\r\n\r\n", url.path, url.authority);
-    once(&url, &request, deadline, max).map(|r| (r.status, r.body)).map_err(|e| format!("{}: {e}", shown(addr)))
+    let request = format!("GET {} HTTP/1.1\r\nhost: {}\r\nuser-agent: evm-shard\r\naccept: {accept}\r\naccept-encoding: gzip\r\nconnection: close\r\n\r\n", url.path, url.authority);
+    let answer = once(&url, &request, deadline, max).and_then(|r| {
+        let body = if r.gzip && !r.body.is_empty() { gunzip(&r.body, max).ok_or("a compressed answer that does not read")? } else { r.body };
+        Ok((r.status, body))
+    });
+    answer.map_err(|e| format!("{}: {e}", shown(addr)))
 }
 
 /// One request on a connection of its own.

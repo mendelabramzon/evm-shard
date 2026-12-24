@@ -6,6 +6,10 @@
 //! node of a part: the message is the newest word there is of the chain, and its hash, signed, is what every proof
 //! can be held to -- whoever gives the proof.
 //!
+//! The same messages are said by a second feed, half a second later, and kept for a minute or so in an archive that is
+//! asked by their numbers. Both are strangers like the first: each message is signed. So what one connection does not
+//! bring another does ([`listen`]).
+//!
 //! The chain has no network of peers that serves state: what the feed does not say (the state itself) is asked of a
 //! JSON-RPC and proved ([`crate::far`]).
 //!
@@ -18,7 +22,8 @@ use crate::ws::{Msg, Ws};
 use shard_base::json::Val;
 use shard_base::keccak::keccak256;
 use shard_base::{b64, rlp};
-use std::sync::atomic::Ordering::Relaxed;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +32,10 @@ use std::time::{Duration, Instant};
 pub struct Chain {
     pub id: u64,
     pub name: &'static str,
-    pub feed: &'static str,
+    /// Where it is heard first; and by another way, some half a second later.
+    pub feeds: [&'static str; 2],
+    /// Where the last messages are kept: `/feed/v1/chunk/N` below it has fifty, from number N on.
+    pub archive: &'static str,
     /// The block number of message 0.
     pub genesis: u64,
     pub signer: [u8; 20],
@@ -80,7 +88,8 @@ pub const CHAINS: [Chain; 2] = [
     Chain {
         id: 42_161,
         name: "arbitrum",
-        feed: "wss://arb1.arbitrum.io/feed",
+        feeds: ["wss://arb1.arbitrum.io/feed", "wss://arb1-delayed-feed.arbitrum.io/feed"],
+        archive: "https://arb1.arbitrum.io",
         genesis: 22_207_817,
         signer: [0xc1, 0xb6, 0x34, 0x85, 0x3c, 0xb3, 0x33, 0xd3, 0xad, 0x86, 0x63, 0x71, 0x5b, 0x08, 0xf4, 0x1a, 0x3a, 0xec, 0x47, 0xcc],
         inbox: "0x1c479675ad559dc151f6ec7ed3fbf8cee79582b6",
@@ -90,7 +99,8 @@ pub const CHAINS: [Chain; 2] = [
     Chain {
         id: 4_663,
         name: "robinhood",
-        feed: "wss://feed.mainnet.chain.robinhood.com/",
+        feeds: ["wss://feed.mainnet.chain.robinhood.com/", "wss://delayed-feed.mainnet.chain.robinhood.com/"],
+        archive: "https://rpc.mainnet.chain.robinhood.com",
         genesis: 0,
         signer: [0xda, 0xa5, 0x26, 0x08, 0x67, 0x87, 0xd9, 0xde, 0xbe, 0x1d, 0x7f, 0x3f, 0xfd, 0xb1, 0xfe, 0x50, 0xcf, 0x86, 0x87, 0xf4],
         inbox: "0xbd0d173eeb87d57a09521c24388a12789f33ba96",
@@ -269,79 +279,157 @@ pub fn read(fm: &Val<'_>, chain: &Chain, now: u64) -> Heard {
     got.unwrap_or(Heard::NotRead)
 }
 
-/// A block of the feed said to `heads`; `next`: the message after the last of which anything was taken. After a break the
-/// ones that were missed are asked for, and come however old they are.
-fn tell(b: Said, genesis: u64, next: &mut u64, heads: &Heads) {
-    let seq = b.number - genesis;
-    let missed = *next > 0 && seq >= *next;
-    if missed {
-        heads.tally(|t| t.gaps += seq - *next);
+/// How a feed goes: what it said, how much of that before any other did, and whether it is connected.
+#[derive(Default)]
+pub struct Line {
+    pub url: String,
+    pub told: AtomicU64,
+    pub first: AtomicU64,
+    pub up: AtomicBool,
+}
+
+/// All that messages of the feed say, whoever passed them on (as JSON: `messages`), said to `heads`: how many there were, and how
+/// many of them nobody had said before.
+fn take(text: &[u8], chain: &Chain, heads: &Heads) -> (u64, u64) {
+    let now = shard_base::now_ns();
+    let Some((v, _)) = Val::parse(text) else {
+        heads.tally(|t| t.not_read += 1);
+        return (0, 0);
+    };
+    let (mut told, mut first) = (0, 0);
+    for fm in v.get("messages").map(|m| m.items()).into_iter().flatten() {
+        told += 1;
+        // (what is known already, by its number and its block's hash, is not looked at again)
+        let number = fm.get("sequenceNumber").and_then(|s| s.u64()).and_then(|s| s.checked_add(chain.genesis));
+        if number.is_some_and(|n| fixed(fm.get("blockHash")).is_some_and(|h| heads.hash_of(n) == Some(h))) {
+            continue;
+        }
+        let got = read(&fm, chain, now);
+        heads.tally(|t| t.odd += matches!(got, Heard::Odd(_)) as u64);
+        match got {
+            Heard::Block(b) | Heard::Odd(b) => first += heads.fed(b) as u64,
+            Heard::NotTheirs => heads.tally(|t| t.not_theirs += 1),
+            Heard::NotRead => heads.tally(|t| t.not_read += 1),
+        }
     }
-    if heads.signed(b, missed) {
-        *next = (*next).max(seq + 1);
+    (told, first)
+}
+
+/// Listens to the chain's feeds for as long as the process runs, to each on a thread of its own, every block said to `heads`:
+/// what one does not say another does, or the `archive` has. Returns how each goes.
+pub fn listen(chain: &Chain, urls: &[String], archive: Option<String>, heads: &Arc<Heads>, stop: &'static AtomicBool) -> Vec<Arc<Line>> {
+    if let Some(from) = archive {
+        let (chain, heads) = (chain.clone(), heads.clone());
+        std::thread::spawn(move || fill(&chain, &from, &heads, stop));
+    }
+    let lines: Vec<Arc<Line>> = urls.iter().map(|u| Arc::new(Line { url: u.clone(), ..Line::default() })).collect();
+    for line in &lines {
+        let (chain, line, heads) = (chain.clone(), line.clone(), heads.clone());
+        std::thread::spawn(move || hear(&chain, &line, &heads, stop));
+    }
+    lines
+}
+
+/// One feed. After a break it is asked for the messages from the first that did not come: a relay keeps some.
+fn hear(chain: &Chain, line: &Line, heads: &Heads, stop: &AtomicBool) {
+    // (`not`: the one of the server's addresses that brought nothing the last time: the next try begins with another)
+    let (mut wait, mut not) = (1u64, None);
+    while !stop.load(Relaxed) {
+        let (missing, high) = heads.missing();
+        let from = missing.first().map_or(high + 1, |n| *n).saturating_sub(chain.genesis).to_string();
+        let mut headers = vec![("Arbitrum-Feed-Client-Version", "2")];
+        if high > 0 {
+            headers.push(("Arbitrum-Requested-Sequence-Number", from.as_str()));
+        }
+        let why = match Ws::connect_deflate(&line.url, &headers, Duration::from_secs(10), &mut not) {
+            Err(e) => format!("no connection: {e}"),
+            Ok(mut ws) => {
+                heads.tally(|t| t.connects += 1);
+                line.up.store(true, Relaxed);
+                let (mut last, mut any) = (Instant::now(), false);
+                let why = loop {
+                    if stop.load(Relaxed) {
+                        return ws.close();
+                    }
+                    match ws.recv(Duration::from_secs(1)) {
+                        Err(e) => break e.to_string(),
+                        Ok(None) if last.elapsed() > Duration::from_secs(20) => break "silent for 20 s".to_string(),
+                        Ok(None) | Ok(Some(Msg::Binary(_))) => {}
+                        Ok(Some(Msg::Text(text))) => {
+                            (last, wait, any) = (Instant::now(), 1, true);
+                            let (told, first) = take(&text, chain, heads);
+                            line.told.fetch_add(told, Relaxed);
+                            line.first.fetch_add(first, Relaxed);
+                        }
+                    }
+                };
+                line.up.store(false, Relaxed);
+                if !any {
+                    not = Some(ws.to());
+                }
+                why
+            }
+        };
+        eprintln!("part: the feed {}: {why}: again in {wait} s", crate::web::shown(&line.url));
+        for _ in 0..wait * 10 {
+            if stop.load(Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        wait = (wait * 2).min(10);
     }
 }
 
-/// Listens to the feed for as long as the process runs, each block said to `heads`. After a break it asks for the
-/// messages from the one after the last it has: the relay keeps some.
-pub fn listen(chain: Chain, url: String, heads: Arc<Heads>, stop: &'static std::sync::atomic::AtomicBool) {
-    std::thread::spawn(move || {
-        // (`not`: the one of the server's addresses that brought nothing the last time: the next try begins with another)
-        let (mut next, mut wait, mut not) = (0u64, 1u64, None);
-        while !stop.load(Relaxed) {
-            let from = next.to_string();
-            let mut headers = vec![("Arbitrum-Feed-Client-Version", "2")];
-            if next > 0 {
-                headers.push(("Arbitrum-Requested-Sequence-Number", from.as_str()));
+/// Messages in one piece of the archive. A piece is there once all of it is said, and until it is as old as what the archive
+/// keeps (on 2026-12-24 a little over two minutes at Arbitrum One, forty seconds at Robinhood).
+const PIECE: u64 = 50;
+/// How long what did not come is left to the feeds: one may be behind the other. And how often a piece is asked for that is not
+/// given.
+const GRACE: Duration = Duration::from_secs(2);
+const TRIES: u32 = 6;
+
+/// Which piece of the archive to ask for: the newest that may be there and has one of the `missing` (what is older may be gone,
+/// and then all before it is). `due`: when each is to be asked for (again), and how often it was in vain. Numbers as the feed has
+/// them; `high`: the newest message said.
+fn next_piece(missing: &[u64], high: u64, due: &mut BTreeMap<u64, (Instant, u32)>, now: Instant) -> Option<u64> {
+    let of = |n: &u64| n / PIECE * PIECE;
+    due.retain(|p, _| missing.iter().any(|n| of(n) == *p));
+    for n in missing {
+        due.entry(of(n)).or_insert((now + GRACE, 0));
+    }
+    due.iter().rev().find(|(p, (t, _))| **p + PIECE <= high + 1 && *t <= now).map(|(p, _)| *p)
+}
+
+/// Fetches what no feed brought from the archive of what they said, for as long as that has it: the chain's state needs none of it
+/// (the next block is proved by itself), whoever asks where a transaction went does.
+fn fill(chain: &Chain, archive: &str, heads: &Heads, stop: &AtomicBool) {
+    let mut due = BTreeMap::new();
+    while !stop.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        let (missing, high) = heads.missing();
+        let missing: Vec<u64> = missing.iter().map(|n| n - chain.genesis).collect();
+        let Some(p) = next_piece(&missing, high.saturating_sub(chain.genesis), &mut due, Instant::now()) else { continue };
+        let up_to = |end: u64| heads.give_up(missing.iter().filter(|n| **n < end).map(|n| n + chain.genesis));
+        let got = crate::web::get(archive, &format!("/feed/v1/chunk/{p}"), "application/json", Duration::from_secs(10), 64 << 20);
+        match got {
+            Ok((200, text)) => {
+                take(&text, chain, heads);
+                // (what is not in it now never will be)
+                heads.give_up(missing.iter().filter(|n| (p..p + PIECE).contains(n)).map(|n| n + chain.genesis));
             }
-            let why = match Ws::connect_deflate(&url, &headers, Duration::from_secs(10), &mut not) {
-                Err(e) => format!("no connection: {e}"),
-                Ok(mut ws) => {
-                    heads.tally(|t| t.connects += 1);
-                    let (mut last, mut any) = (Instant::now(), false);
-                    let why = loop {
-                        if stop.load(Relaxed) {
-                            return ws.close();
-                        }
-                        match ws.recv(Duration::from_secs(1)) {
-                            Err(e) => break e.to_string(),
-                            Ok(None) if last.elapsed() > Duration::from_secs(20) => break "silent for 20 s".to_string(),
-                            Ok(None) | Ok(Some(Msg::Binary(_))) => {}
-                            Ok(Some(Msg::Text(text))) => {
-                                (last, wait, any) = (Instant::now(), 1, true);
-                                let now = shard_base::now_ns();
-                                let Some((v, _)) = Val::parse(&text) else {
-                                    heads.tally(|t| t.not_read += 1);
-                                    continue;
-                                };
-                                for fm in v.get("messages").map(|m| m.items()).into_iter().flatten() {
-                                    let got = read(&fm, &chain, now);
-                                    heads.tally(|t| t.odd += matches!(got, Heard::Odd(_)) as u64);
-                                    match got {
-                                        Heard::Block(b) | Heard::Odd(b) => tell(b, chain.genesis, &mut next, &heads),
-                                        Heard::NotTheirs => heads.tally(|t| t.not_theirs += 1),
-                                        Heard::NotRead => heads.tally(|t| t.not_read += 1),
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    if !any {
-                        not = Some(ws.to());
-                    }
-                    why
+            Ok((410, _)) => up_to(p + PIECE),
+            other => {
+                let (at, tries) = due.get_mut(&p).expect("one of those that are due");
+                (*at, *tries) = (Instant::now() + GRACE * (1 << (*tries).min(5)), *tries + 1);
+                if *tries >= TRIES {
+                    let why = other.map_or_else(|e| e, |(status, _)| format!("{}: {status}", crate::web::shown(archive)));
+                    eprintln!("part: the feed's messages {p} to {}: not to be had: {why}", p + PIECE - 1);
+                    up_to(p + PIECE);
                 }
-            };
-            eprintln!("part: the feed {}: {why}: again in {wait} s", crate::web::shown(&url));
-            for _ in 0..wait * 10 {
-                if stop.load(Relaxed) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
-            wait = (wait * 2).min(10);
         }
-    });
+    }
 }
 
 /// The L1 block number a Nitro header carries (what the chain's `NUMBER` answers): in its mix digest, after the count
@@ -417,24 +505,103 @@ mod tests {
     fn after_a_break_of_minutes_nothing_that_was_missed_is_passed_over() {
         let (heads, now) = (Heads::default(), shard_base::now_ns() / 1_000_000_000);
         let said = |seq: u64, ago: u64| Said { number: 1000 + seq, hash: [seq as u8; 32], parent: None, state_root: None, time: now - ago, l1_block: 0, heard: shard_base::now_ns(), txs: vec![vec![0xc0, seq as u8]] };
-        let mut next = 0;
-        let mut hear = |seq: u64, ago: u64| {
-            tell(said(seq, ago), 1000, &mut next, &heads);
-            next
+        // the newest that anything was taken of
+        let hear = |seq: u64, ago: u64| {
+            heads.fed(said(seq, ago));
+            heads.missing().1
         };
         let newest = || heads.newest().map(|n| n.0);
         // (a relay that begins with old ones: none of them is taken, nor what follows them)
-        assert_eq!([hear(50, 900), hear(51, 899), hear(60, 1)], [0, 0, 61]);
-        assert_eq!((hear(61, 300), newest()), (62, Some(1060)), "the first after the break");
-        assert_eq!([hear(62, 299), hear(64, 298)], [63, 65]);
-        assert_eq!((newest(), hear(65, 0), newest()), (Some(1060), 66, Some(1065)));
-        assert_eq!(hear(55, 600), 66);
+        assert_eq!([hear(50, 900), hear(51, 899), hear(60, 1)], [0, 0, 1060]);
+        assert_eq!((hear(61, 300), newest()), (1061, Some(1060)), "the first after the break");
+        assert_eq!([hear(62, 299), hear(64, 298)], [1062, 1064]);
+        assert_eq!((newest(), hear(65, 0), newest()), (Some(1060), 1065, Some(1065)));
+        assert_eq!(hear(55, 600), 1065);
         let t = heads.told();
-        assert_eq!((t.gaps, t.untimely, t.turned, t.blocks), (1, 6, 0, 2));
+        assert_eq!((t.gaps, t.late, t.untimely, t.turned, t.blocks), (1, 0, 6, 0, 2));
         assert_eq!(heads.since(1050).iter().map(|b| b.number).collect::<Vec<_>>(), [1060, 1065]);
         let block_of = |seq: u8| heads.wait_for(&keccak256(&[0xc0, seq]), Instant::now()).map(|p| p.block);
         assert_eq!([60, 61, 62, 64, 65].map(block_of), [1060, 1061, 1062, 1064, 1065].map(Some));
-        assert_eq!([50, 51, 55].map(block_of), [None; 3]);
+        assert_eq!([50, 51, 55, 63].map(block_of), [None; 4]);
+        // the one that did not come is said by another feed, or fetched: however old it is; and once
+        assert_eq!((heads.missing(), hear(63, 299), heads.missing()), ((vec![1063], 1065), 1065, (vec![], 1065)));
+        assert_eq!((block_of(63), heads.told().gaps, heads.told().late), (Some(1063), 0, 1));
+        assert!(!heads.fed(said(63, 299)) && newest() == Some(1065));
+        // nobody has it: it is looked for no more, and counted
+        assert_eq!((hear(68, 0), heads.missing().0), (1068, vec![1066, 1067]));
+        heads.give_up([1066].into_iter());
+        assert_eq!((heads.missing().0, heads.told().gaps), (vec![1067], 2));
+    }
+
+    /// Which piece of the archive is asked for, and when: not before the other feed had its time, not before all of it is said, the
+    /// newest first; one that was not given again a while later.
+    #[test]
+    fn what_no_feed_said_is_looked_for_in_the_archive_by_whole_pieces() {
+        let (t, mut due) = (Instant::now(), BTreeMap::new());
+        let s = Duration::from_secs;
+        assert_eq!((next_piece(&[], 700, &mut due, t), due.len()), (None, 0));
+        let missing = [212, 213, 288, 301, 349, 402];
+        assert_eq!((next_piece(&missing, 420, &mut due, t), next_piece(&missing, 420, &mut due, t + s(1))), (None, None));
+        assert_eq!(next_piece(&missing, 420, &mut due, t + s(2)), Some(300), "400 .. 449 is not whole yet");
+        assert_eq!((next_piece(&missing, 448, &mut due, t + s(2)), next_piece(&missing, 449, &mut due, t + s(2))), (Some(300), Some(400)));
+        due.get_mut(&400).unwrap().0 = t + s(9);
+        assert_eq!((next_piece(&missing, 470, &mut due, t + s(3)), next_piece(&missing, 470, &mut due, t + s(9))), (Some(300), Some(400)));
+        // (what came meanwhile is not asked for)
+        assert_eq!((next_piece(&missing[..3], 470, &mut due, t + s(9)), due.keys().copied().collect::<Vec<_>>()), (Some(250), vec![200, 250]));
+    }
+
+    /// A feed that says half of the messages, another that is behind it, and an archive that has pieces of fifty for a while: all
+    /// that can be had is told, each once, and what is gone is given up.
+    #[test]
+    fn what_one_feed_does_not_say_comes_from_the_archive() {
+        use secp256k1::{Message, Secp256k1, SecretKey};
+        use std::io::{Read, Write};
+        let key = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let chain = Chain { signer: crate::keep::address_of(&key), genesis: 1000, ..CHAINS[0].clone() };
+        let now = shard_base::now_ns() / 1_000_000_000;
+        let message = |seq: u64| {
+            let l2 = [&[SIGNED][..], &[0xc1, (seq % 100) as u8]].concat();
+            let m = FeedMessage { seq, block_hash: Some([seq as u8; 32]), metadata: &[], delayed_read: 900, kind: 3, poster: SEQUENCER, l1_block: 77, timestamp: now, request_id: None, l1_base_fee: 0, l2msg: &l2 };
+            let (rec, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(m.signature_hash(chain.id)), &key).serialize_compact();
+            written(&m, &[&sig[..], &[rec.to_i32() as u8]].concat())
+        };
+        let say = |all: &[u64]| format!("{{\"version\":1,\"messages\":[{}]}}", all.iter().map(|s| message(*s)).collect::<Vec<_>>().join(","));
+        // the archive: 100 .. 149 is gone, 150 .. 199 is there; what it was asked for
+        let whole = say(&(150..200).collect::<Vec<_>>());
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", door.local_addr().unwrap());
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let told = asked.clone();
+        std::thread::spawn(move || {
+            for mut s in door.incoming().flatten() {
+                let (mut buf, mut n) = ([0u8; 4096], 0);
+                while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    n += s.read(&mut buf[n..]).unwrap();
+                }
+                let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap().to_string();
+                let (status, body) = if path.ends_with("/150") { ("200 OK", whole.as_str()) } else { ("410 Gone", "") };
+                told.lock().unwrap().push(path);
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        let heads = Arc::new(Heads::default());
+        assert_eq!(take(say(&[120, 121, 160, 162, 200]).as_bytes(), &chain, &heads), (5, 5));
+        assert_eq!((heads.told().gaps, heads.missing().1), (76, 1200));
+        // the feed that is behind: what is known is not taken again
+        assert_eq!(take(say(&[160, 161, 162]).as_bytes(), &chain, &heads), (3, 1));
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let (c, h) = (chain.clone(), heads.clone());
+        let filler = std::thread::spawn(move || fill(&c, &at, &h, &STOP));
+        let until = Instant::now() + Duration::from_secs(20);
+        while !heads.missing().0.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        STOP.store(true, Relaxed);
+        filler.join().unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["/feed/v1/chunk/150", "/feed/v1/chunk/100"]);
+        let t = heads.told();
+        assert_eq!((t.gaps, t.late, t.not_theirs, t.not_read, t.turned), (28, 48, 0, 0, 0), "122 .. 149 are gone");
+        assert!((1150..=1200).all(|n| heads.hash_of(n) == Some([(n - 1000) as u8; 32])) && heads.hash_of(1140).is_none());
     }
 
     /// A message as JSON, signed by `key` (v: 27, 28), with the borders between its fields as `m` has them.

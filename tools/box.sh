@@ -12,13 +12,16 @@
 #
 # The service (Ethereum mainnet, deploy/evm-shard-eth.service):
 #   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- built and tested there from its tree alone
-#   tools/box.sh install REV [lp]  # that tested binary put in place (/opt/evm-shard/bin), the services restarted
-#                                  # (lp: the LP reader alone; the node takes the binary at its next restart)
+#   tools/box.sh install REV [WHICH]  # that tested binary put in place (/opt/evm-shard/bin), the services restarted
+#                                  # (WHICH: one alone -- eth, lp, or a rollup's NAME -- or none; the others take the
+#                                  # binary at their next restart)
 #   tools/box.sh unit              # the service's user, folders, unit, flags, watch list; enabled (not started)
+#   tools/box.sh part-unit NAME .. # a rollup's node (deploy/evm-shard-part@.service, an instance a chain: arbitrum,
+#                                  # robinhood): its unit, flags, lists; enabled (not started)
 #   tools/box.sh keep-unit         # the keeper's unit (deploy/evm-shard-keep@.service) and its user put in place:
 #                                  # nothing enabled or started (real money: a person starts it, docs/keep.md)
 #   tools/box.sh seed              # the research node's state and the nodes that let it in -> the service's (stopped)
-#   tools/box.sh svc start|stop|restart [lp]   # the node (or, with lp, the LP board's reader)
+#   tools/box.sh svc start|stop|restart [WHICH]   # the node (or lp: the LP board's reader; or a rollup's NAME)
 #   tools/box.sh status            # what the services say of themselves
 #
 # Everything runs in containers of the research slice (~/bin/rrun there: capped CPU and memory, below the live
@@ -35,6 +38,10 @@ IMAGE=${IMAGE:-rust:1-slim}
 case "$DIR" in "" | *[!A-Za-z0-9._/+-]*) die "DIR: a plain path" ;; esac
 case "$IMAGE" in "" | *[!A-Za-z0-9._/:-]*) die "IMAGE: an image's name" ;; esac
 name() { case "$1" in "" | *[!A-Za-z0-9._-]*) die "'$1': not a name" ;; esac; }
+# the unit that is meant by eth (or nothing), lp, or the name of a rollup's node
+unit_of() {
+    case "${1:-}" in "" | eth) echo evm-shard-eth ;; lp) echo evm-shard-lp-eth ;; *) [ -f "deploy/part-$1.args" ] || die "'$1': neither eth nor lp nor a rollup's node (deploy/part-NAME.args)"; echo "evm-shard-part@$1" ;; esac
+}
 # arguments as one line a remote shell reads back as the same arguments
 quoted() { for a in "$@"; do printf " '%s'" "$(printf '%s' "$a" | sed "s/'/'\\\\''/g")"; done; }
 
@@ -94,7 +101,7 @@ REMOTE
 # the binary of a tested release put in place, and the service (if it is there) restarted on it
 install_rev() {
     rev=$1; name "$rev"
-    case "${2:-}" in "") only=all ;; lp) only=evm-shard-lp-eth ;; *) die "install REV [lp]: '${2:-}' is not lp" ;; esac
+    case "${2:-}" in "") only=all ;; none) only=none ;; *) only=$(unit_of "$2") ;; esac
     $SSH "$BOX" "sh -eu -s -- $DIR $rev $only" <<'REMOTE'
 dir=$1; rev=$2; only=$3
 # under the builds' lock: no release of this revision rebuilds it while it is put in place
@@ -108,7 +115,13 @@ sudo ln -sfn "evm-shard-$rev" "/opt/evm-shard/bin/evm-shard.new.$$"
 sudo mv -T "/opt/evm-shard/bin/evm-shard.new.$$" /opt/evm-shard/bin/evm-shard
 /opt/evm-shard/bin/evm-shard --version
 rc=0
-for u in evm-shard-eth evm-shard-lp-eth; do
+units="evm-shard-eth evm-shard-lp-eth"
+for f in /etc/evm-shard/part-*.args; do
+    [ -f "$f" ] || continue
+    n=${f##*/part-}
+    units="$units evm-shard-part@${n%.args}"
+done
+for u in $units; do
     [ "$only" = all ] || [ "$only" = "$u" ] || continue
     if systemctl cat "$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u.service"; then
         if sudo systemctl restart "$u.service"; then echo "$u restarted"; else echo "box: $u did not restart" >&2; rc=1; fi
@@ -156,7 +169,38 @@ done
 REMOTE
 }
 
-# the research node's state and the nodes that let it in, given to the service (stopped) to start from
+# rollups' nodes, an instance of one unit each: what is the repository's is put in place (the unit, the flags, the lists);
+# addresses with a key in them are put by hand into /etc/evm-shard/private/part-NAME.args, and left alone here
+part_unit() {
+    [ $# -gt 0 ] || die "part-unit NAME ..: whose flags are deploy/part-NAME.args"
+    for n in "$@"; do
+        name "$n"
+        for f in "deploy/part-$n.args" "data/pools-$n.txt" "data/tokens-$n.txt"; do [ -f "$f" ] || die "there is no $f"; done
+    done
+    $SSH "$BOX" "mkdir -p $DIR/deploy"
+    rsync -a -e "$SSH" deploy/ data/pools-*.txt data/tokens-*.txt "${BOX}:$DIR/deploy/"
+    $SSH "$BOX" "sh -eu -s -- $DIR$(quoted "$@")" <<'REMOTE'
+d="$HOME/$1/deploy"; shift
+[ -x /opt/evm-shard/bin/evm-shard ] || { echo "box: no binary in place: tools/box.sh install REV" >&2; exit 1; }
+getent passwd evm-shard >/dev/null || { echo "box: no user evm-shard: tools/box.sh unit" >&2; exit 1; }
+u=/etc/systemd/system/evm-shard-part@.service
+if [ -f "$u" ] && ! cmp -s "$d/evm-shard-part@.service" "$u"; then
+    echo "box: the rollups' unit text changed: an instance already started keeps its old text until the box's next daemon-reload" >&2
+fi
+sudo install -m 0644 "$d/evm-shard-part@.service" "$u"
+sudo install -d -m 0750 -o root -g evm-shard /etc/evm-shard/private
+for n in "$@"; do
+    sudo install -m 0644 "$d/pools-$n.txt" "$d/tokens-$n.txt" "$d/part-$n.args" /etc/evm-shard/
+    sudo systemctl enable --no-reload "evm-shard-part@$n.service"
+    if systemctl is-active -q "evm-shard-part@$n.service"; then
+        echo "box: evm-shard-part@$n runs: its flags and lists are read at start (tools/box.sh svc restart $n)"
+    else
+        echo "box: evm-shard-part@$n enabled; tools/box.sh svc start $n"
+    fi
+done
+REMOTE
+}
+
 keep_unit() {
     $SSH "$BOX" "mkdir -p $DIR/deploy"
     rsync -a -e "$SSH" deploy/evm-shard-keep@.service deploy/keep-wbtc-usdc.args.example "${BOX}:$DIR/deploy/"
@@ -171,6 +215,7 @@ echo "box: /etc/systemd/system/evm-shard-keep@.service in place; nothing enabled
 REMOTE
 }
 
+# the research node's state and the nodes that let it in, given to the service (stopped) to start from
 seed() {
     $SSH "$BOX" "sh -eu -s -- $DIR" <<'REMOTE'
 dir=$1
@@ -212,15 +257,27 @@ start)
     binary_there "-d --rm --name evm-shard-$n" sh -c 'exec "$@" >"/out/$0.log" 2>&1' "$n" /bin-shard/evm-shard "$@" ;;
 log) n=${1:-}; name "$n"; lines=${2:-40}; name "$lines"; $SSH "$BOX" "tail -n $lines $DIR/out/$n.log" ;;
 stop) n=${1:-}; name "$n"; $SSH "$BOX" "docker stop evm-shard-$n" ;;
-ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Status}}'; systemctl is-active evm-shard-eth.service 2>/dev/null | sed 's/^/evm-shard-eth.service\t/'" ;;
+ps) $SSH "$BOX" "docker ps --filter name=evm-shard- --format '{{.Names}}\t{{.Status}}'; systemctl list-units --all --plain --no-legend --no-pager 'evm-shard-*'" ;;
 release) release ;;
 install) install_rev "${1:-}" "${2:-}" ;;
 unit) unit ;;
+part-unit) part_unit "$@" ;;
 keep-unit) keep_unit ;;
 seed) seed ;;
 svc)
-    case "${2:-}" in "") u=evm-shard-eth ;; lp) u=evm-shard-lp-eth ;; *) die "svc start|stop|restart [lp]: '${2:-}' is neither" ;; esac
-    case "${1:-}" in start | stop | restart) $SSH "$BOX" "rc=0; sudo systemctl $1 $u.service || rc=\$?; systemctl is-active $u.service || true; exit \$rc" ;; *) die "svc start|stop|restart [lp]" ;; esac ;;
-status) $SSH "$BOX" "systemctl status evm-shard-eth.service --no-pager -n 0 | head -5; cat /dev/shm/evm-shard/eth.status; echo; systemctl status evm-shard-lp-eth.service --no-pager -n 0 2>/dev/null | head -3; cat /dev/shm/evm-shard/eth-lp.status 2>/dev/null; echo" ;;
+    u=$(unit_of "${2:-}")
+    case "${1:-}" in start | stop | restart) $SSH "$BOX" "rc=0; sudo systemctl $1 $u.service || rc=\$?; systemctl is-active $u.service || true; exit \$rc" ;; *) die "svc start|stop|restart [eth|lp|NAME]" ;; esac ;;
+status)
+    $SSH "$BOX" "sh -s" <<'REMOTE'
+say() { systemctl status "$1.service" --no-pager -n 0 2>/dev/null | head -5; cat "/dev/shm/evm-shard/$2.status" 2>/dev/null; echo; }
+say evm-shard-eth eth
+say evm-shard-lp-eth eth-lp
+for f in /etc/evm-shard/part-*.args; do
+    [ -f "$f" ] || continue
+    n=${f##*/part-}; n=${n%.args}
+    say "evm-shard-part@$n" "$n"
+done
+REMOTE
+    ;;
 *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

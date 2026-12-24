@@ -1,0 +1,17 @@
+# evm-shard-part@arbitrum.service's flags (installed as /etc/evm-shard/part-arbitrum.args: a change takes effect at the next
+# restart). docs/part.md says what each does. An address with somebody's key in it does not belong here: it goes to
+# /etc/evm-shard/private/part-arbitrum.args on the box, which is read after this file (a --far there is one more).
+--chain arbitrum
+--list /etc/evm-shard/pools-arbitrum.txt
+--tokens /etc/evm-shard/tokens-arbitrum.txt
+--manager 0x360e68faccca8ca495c1b759fd9eee466db9fb32    # Uniswap v4's PoolManager
+--far https://arbitrum-one-rpc.publicnode.com           # who is asked for proofs: strangers, held to the signed block
+--far https://arb-one.api.pocket.network
+--far https://arb1.arbitrum.io/rpc
+--pass https://arb1.arbitrum.io/rpc                     # receipts and logs: handed on as they come, unproved
+--ethereum https://ethereum-rpc.publicnode.com          # whether the key that signs is the chain's, proved from the state
+--attested                                              # of a block that Ethereum's validators signed
+--trust-file /var/lib/evm-shard/trust-arbitrum
+--rpc 127.0.0.1:8557
+--ring /dev/shm/evm-shard/arbitrum.ring
+--status /dev/shm/evm-shard/arbitrum.status

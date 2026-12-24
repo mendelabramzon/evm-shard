@@ -1,0 +1,51 @@
+# evm-shard part on the Tokyo box: chosen pools of a rollup, an instance a chain (docs/part.md). evm-shard-part@NAME reads
+# its flags from /etc/evm-shard/part-NAME.args (the repository's deploy/part-NAME.args) and, if there is one, from
+# /etc/evm-shard/private/part-NAME.args, which only root and the service can read: the addresses that have somebody's key
+# in them (--far https://.../KEY), and nothing else.
+# Installed by tools/box.sh part-unit NAME; the binary by tools/box.sh install REV (a tested build of a pushed commit).
+# On that box no daemon-reload is done (it puts back the swap of Docker's containers that should have none): the unit
+# is enabled with --no-reload and started by name, and a change to THIS file waits for the next reload the box's
+# owner makes. Flags change in the args files instead.
+[Unit]
+Description=evm-shard part %i: chosen pools of a rollup, every slot proved against the block its sequencer signed
+Documentation=https://github.com/mendelabramzon/evm-shard/blob/main/docs/part.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=evm-shard
+Group=evm-shard
+Slice=cochain.slice
+ExecStart=/opt/evm-shard/bin/evm-shard part --args /etc/evm-shard/part-%i.args --args-if /etc/evm-shard/private/part-%i.args
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+MemoryMax=500M
+TasksMax=256
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StateDirectory=evm-shard
+StateDirectoryMode=0750
+ReadWritePaths=/dev/shm/evm-shard
+
+[Install]
+WantedBy=multi-user.target

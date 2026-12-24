@@ -1,6 +1,7 @@
 //! The command line: a command, then `--name value` pairs (a name alone is a switch; a name may come again).
 //! `--args FILE` stands for the words of FILE (`#` to the end of a line is a comment): a service's flags live in a
-//! file, so that changing them needs no change to its unit.
+//! file, so that changing them needs no change to its unit. `--args-if FILE`: the same, and nothing if there is no such
+//! file -- one that only the service may read, for the addresses that have somebody's key in them.
 
 #[derive(Clone)]
 pub struct Args {
@@ -14,10 +15,13 @@ impl Args {
         let mut words: Vec<String> = Vec::new();
         let mut argv = std::env::args().skip(1);
         while let Some(w) = argv.next() {
-            if w == "--args" {
-                let file = argv.next().unwrap_or_else(|| crate::die("--args FILE"));
-                let text = std::fs::read_to_string(&file).unwrap_or_else(|e| crate::die(&format!("{file}: {e}")));
-                words.extend(Self::words(&text));
+            if w == "--args" || w == "--args-if" {
+                let file = argv.next().unwrap_or_else(|| crate::die(&format!("{w} FILE")));
+                match std::fs::read_to_string(&file) {
+                    Ok(text) => words.extend(Self::words(&text)),
+                    Err(e) if w == "--args-if" && e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => crate::die(&format!("{file}: {e}")),
+                }
             } else {
                 words.push(w);
             }
