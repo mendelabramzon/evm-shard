@@ -415,8 +415,14 @@ mod tests {
         let h = shard_base::header::Header::read(crate::seal::tests::HEADERS[0]).unwrap();
         assert_eq!((m.last, m.hash), (h.number().unwrap(), h.hash()));
         assert_eq!(spans.of(m.last).unwrap().producers, [sealer(&h).unwrap()]);
-        // in the next span it is somebody else's: the same seal is refused there
-        assert!(!spans.of(99_605_056).unwrap().producers.contains(&sealer(&h).unwrap()));
+        // in the next span it is somebody else's: the same seal is refused there. (The two blocks on both sides of that change were
+        // made more than two hours after the proof that foretells it)
+        let sides = crate::seal::tests::TURN.map(|raw| shard_base::header::Header::read(raw).unwrap());
+        assert_eq!((sides[0].number(), sides[1].parent()), (Some(99_605_055), sides[0].hash()));
+        for (i, side) in sides.iter().enumerate() {
+            let turn = |s: usize| spans.of(sides[s].number().unwrap()).unwrap().producers.contains(&sealer(side).unwrap());
+            assert_eq!([turn(0), turn(1)], [i == 0, i == 1]);
+        }
         // another key's proof, another store's, one of another time, and a proof with any byte changed
         assert_eq!(l.holds("bor", &span_key(15_811), val(SPANS[1])), Err(Wrong::Proof));
         assert_eq!(l.holds("stake", &last_span_key(), val(LAST)), Err(Wrong::Proof));

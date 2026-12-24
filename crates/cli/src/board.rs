@@ -31,6 +31,12 @@ pub enum Not {
 /// What a chain's blocks are held to. (Every header that is heard comes by, so that a rule can learn from one what it needs for
 /// the next: where a header has the votes for the one before it, say.)
 pub trait Rule: Send + Sync {
+    /// A node of the chain that let this side in, before it counts as a session: whatever the rule has to ask of the chain's own
+    /// nodes is asked here, on the dial's thread (BSC's: the header that is trusted, by its hash, and those of the epochs since).
+    /// An error: the node is of no use.
+    fn meet(&self, _p: &mut Peer) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// Whether the chain's rules let this header be made by whoever signed it. `now`: seconds since 1970.
     fn judge(&self, h: &Header, now: u64) -> Result<(), Not>;
     /// The newest block that is known to be final, by its number and hash.
@@ -58,6 +64,9 @@ const OLD: Duration = Duration::from_secs(60);
 const TIMES: usize = 400;
 /// No block to follow for so long: said, once.
 const SILENT: Duration = Duration::from_secs(20);
+/// Blocks that are refused are said no more often than this (their number is in the status): after a change of the chain's rules
+/// that is not known here it would be every one.
+const REFUSED: Duration = Duration::from_secs(10);
 
 struct Told {
     number: u64,
@@ -86,6 +95,9 @@ struct Inner {
     /// When a block was last given to follow (or first asked for), and whether it was said that none comes.
     given: Option<Instant>,
     said: bool,
+    /// Blocks refused, and when one was last said.
+    refused: u64,
+    refused_said: Option<Instant>,
 }
 
 /// What all the ears heard.
@@ -118,9 +130,10 @@ impl Board {
         let raw = p.headers(Start::Hash(hash), 1, false, Duration::from_secs(4)).map_err(|_| "it does not give the header of its head")?;
         let b = raw.first().and_then(|r| chain::read(r)).filter(|b| b.hash == hash).ok_or("it does not have its own head")?;
         let now = shard_base::now_ns();
-        if b.time + OLD.as_secs() < now / 1_000_000_000 {
+        if b.time.saturating_add(OLD.as_secs()) < now / 1_000_000_000 {
             return Err("its head is old");
         }
+        self.rule.meet(p)?;
         if Header::read(&raw[0]).is_none_or(|h| matches!(self.rule.judge(&h, now / 1_000_000_000), Err(Not::Ever(_)))) {
             return Err("its head is nobody's block");
         }
@@ -198,16 +211,7 @@ impl Board {
     }
 
     fn choose(&self, g: &mut Inner, head: &Block) -> Option<[u8; 32]> {
-        let (last, now) = (self.rule.last(), shard_base::now_ns() / 1_000_000_000);
-        g.told.values_mut().for_each(|t| t.judge(&*self.rule, now));
-        if let Some((n, of)) = last {
-            let against: Vec<[u8; 32]> = g.told.iter().filter(|(h, t)| t.stands == Some(true) && t.number > n && g.above(h, n).is_some_and(|x| x != of)).map(|(h, _)| *h).collect();
-            for h in against {
-                let t = g.told.get_mut(&h).unwrap();
-                t.stands = Some(false);
-                println!("#{} ({}): not followed: it is not built on the final block {n} ({})", t.number, short(&h), short(&of));
-            }
-        }
+        self.look(g);
         let good = g.told.iter().filter(|(_, t)| t.stands == Some(true) && t.number > head.number && t.by.len() >= self.enough && t.tried < TRIES);
         // (of two at one height the one heard first)
         let (hash, number) = good.max_by_key(|(_, t)| (t.number, u64::MAX - t.first)).map(|(h, t)| (*h, t.number))?;
@@ -230,11 +234,27 @@ impl Board {
         Some(first.filter(|h| g.told.get(h).is_some_and(|t| t.header.is_some() && t.tried < TRIES)).unwrap_or(hash))
     }
 
+    /// Every block that it is time for is held to the rule, and those above the final block to that.
+    fn look(&self, g: &mut Inner) {
+        let now = shard_base::now_ns() / 1_000_000_000;
+        let refused: Vec<(u64, [u8; 32], String)> = g.told.iter_mut().filter_map(|(h, t)| t.judge(&*self.rule, now).then(|| (t.number, *h, t.why.clone()))).collect();
+        for (number, hash, why) in refused {
+            g.refuse(|| format!("#{number} ({}): refused: {why}", short(&hash)));
+        }
+        let Some((n, of)) = self.rule.last() else { return };
+        let against: Vec<[u8; 32]> = g.told.iter().filter(|(h, t)| t.stands == Some(true) && t.number > n && g.above(h, n).is_some_and(|x| x != of)).map(|(h, _)| *h).collect();
+        for h in against {
+            let t = g.told.get_mut(&h).unwrap();
+            t.stands = Some(false);
+            let number = t.number;
+            g.refuse(|| format!("#{number} ({}): not followed: it is not built on the final block {n} ({})", short(&h), short(&of)));
+        }
+    }
+
     /// The highest block that stands (a contract is taken at its state), if one is known.
     pub fn newest(&self, above: u64) -> Option<Block> {
         let mut g = self.inner.lock().unwrap();
-        let now = shard_base::now_ns() / 1_000_000_000;
-        g.told.values_mut().for_each(|t| t.judge(&*self.rule, now));
+        self.look(&mut g);
         let best = g.told.values().filter(|t| t.stands == Some(true) && t.by.len() >= self.enough && t.number > above).max_by_key(|t| t.number)?;
         best.header.as_ref().map(|(b, _)| b.clone())
     }
@@ -255,7 +275,8 @@ impl Board {
         };
         let waiting = g.told.values().filter(|t| t.stands.is_none() && !t.why.is_empty()).max_by_key(|t| t.number).map_or(String::new(), |t| format!(",\"not_yet\":\"#{}: {}\"", t.number, t.why));
         format!(
-            "{{\"proposed\":{proposed},\"final\":{last},\"first_after_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"enough_after_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}}{waiting},{}}}",
+            "{{\"proposed\":{proposed},\"final\":{last},\"refused\":{},\"first_after_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"enough_after_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}}{waiting},{}}}",
+            g.refused,
             p(|t| t.0, 0.5),
             p(|t| t.0, 0.9),
             p(|t| t.1, 0.5),
@@ -279,23 +300,21 @@ impl Told {
         }
     }
 
-    /// Held to the rule, if it was not yet, or if it is time to ask again.
-    fn judge(&mut self, rule: &dyn Rule, now: u64) {
+    /// Held to the rule, if it was not yet, or if it is time to ask again. True: refused by it, now.
+    fn judge(&mut self, rule: &dyn Rule, now: u64) -> bool {
         if self.stands.is_some() || Instant::now() < self.again {
-            return;
+            return false;
         }
-        let Some(h) = self.header.as_ref().and_then(|(_, raw)| Header::read(raw)) else { return };
+        let Some(h) = self.header.as_ref().and_then(|(_, raw)| Header::read(raw)) else { return false };
         match rule.judge(&h, now) {
             Ok(()) => (self.stands, self.why) = (Some(true), String::new()),
             Err(Not::Yet(why)) => {
                 self.wait = (2 * self.wait).min(SOON.1);
                 (self.again, self.why) = (Instant::now() + self.wait, why);
             }
-            Err(Not::Ever(why)) => {
-                println!("#{} ({}): refused: {why}", self.number, short(&h.hash()));
-                (self.stands, self.why) = (Some(false), why);
-            }
+            Err(Not::Ever(why)) => (self.stands, self.why) = (Some(false), why),
         }
+        self.stands == Some(false)
     }
 }
 
@@ -317,6 +336,15 @@ impl Inner {
                 std::cmp::Ordering::Greater if b.number == number + 1 => return Some(b.parent),
                 std::cmp::Ordering::Greater => at = b.parent,
             }
+        }
+    }
+
+    /// A block is refused: counted, and said if none was for a while.
+    fn refuse(&mut self, words: impl Fn() -> String) {
+        self.refused += 1;
+        if self.refused_said.is_none_or(|t| t.elapsed() >= REFUSED) {
+            self.refused_said = Some(Instant::now());
+            println!("{} (refused so far: {})", words(), self.refused);
         }
     }
 
@@ -536,7 +564,9 @@ mod tests {
             b.header(1, raw, true, 5);
         }
         assert_eq!(b.next(&c[1].1, NOW).unwrap().b.hash, other[5].1.hash, "the higher branch, as long as nothing is final");
+        assert_eq!(b.newest(0).unwrap().hash, other[5].1.hash);
         *last.lock().unwrap() = Some((103, c[3].1.hash));
+        assert_eq!(b.newest(0).unwrap().hash, c[5].1.hash, "nor is a contract taken at one");
         let f = b.next(&c[3].1, NOW).unwrap();
         assert!(c.iter().any(|x| x.1.hash == f.b.hash), "{}", f.b.number);
         assert!(b.say().contains(&format!("\"final\":{{\"block\":103,\"hash\":\"0x{}\",\"ours\":true}}", hex(&c[3].1.hash))), "{}", b.say());
@@ -562,6 +592,8 @@ mod tests {
             b.header(2, &header(i, hash, 3, 0), true, i);
         }
         assert_eq!(held(&b), 2 * LOOSE);
+        b.newest(0);
+        assert!(b.say().contains(&format!("\"refused\":{LOOSE},")), "{}", b.say());
         // others are heard all the same; and after a while it is forgotten
         let c = chain_of(6000, 2, [9; 32], 0);
         let later = 5000 + LOOSE_FOR.as_nanos() as u64;

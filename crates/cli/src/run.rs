@@ -361,7 +361,7 @@ fn whole(crew: &Crew<Peer>, head: &Block, w: &mut Watched, chunk: u64, newer: Op
             Ok(x) => x,
             // (what is had is worth waiting for where it can be gone on with: a state gone sooner than was reckoned with, or no
             // node there for a while)
-            Err(m) if newer.is_some() && lost < 240 => {
+            Err(m) if newer.is_some() && lost < 240 && !STOP.load(Relaxed) => {
                 lost += 1;
                 if lost == 8 {
                     eprintln!("  {}: {m}: asked again from {}", w.name, short(&cursor));
@@ -397,7 +397,7 @@ fn whole(crew: &Crew<Peer>, head: &Block, w: &mut Watched, chunk: u64, newer: Op
         let plan = heal::plan_with(&mut |sets, hashes| nodes(crew, root, sets, hashes), &[(&c, want)]);
         match plan.and_then(|p| heal::apply(&mut c, &p[0].0, want, &mut healed)) {
             Ok(_) => {}
-            Err(m) if tries == 40 => return Err(m),
+            Err(m) if tries == 40 || STOP.load(Relaxed) => return Err(m),
             Err(_) => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(250));
@@ -900,6 +900,8 @@ pub fn run(a: &Args) {
                 // storage by a walk of the trie nodes that moved
                 let (mut asked, mut failed) = (1, 0);
                 let mut ahead = of.guess.then(|| guess::Ahead::new(&ways, &keys));
+                // (where blocks come fast, for as long as two of them: there is a newer one by then)
+                let patient = |asked: i32| if board.is_some() { t_block.elapsed() < 2 * of.block } else { asked < if heard.is_some() { 140 } else { 20 } };
                 let got = loop {
                     let walked = accounts::walk(&root, &keys, &mut ways, &mut |places, hashes| match ahead.as_mut() {
                         Some(x) => x.accounts(places, hashes, &|i| slots_ahead(&held, &moves, i), &mut |sets, want| guess::ask(&crew, root, sets, want)),
@@ -910,9 +912,8 @@ pub fn run(a: &Args) {
                         ways.accounts.iter().map(|acct| acct.clone().unwrap_or_default()).collect::<Vec<_>>()
                     });
                     match had {
-                    // the nodes have not run the block yet: asked again in a moment (where blocks come fast, for as long as
-                    // two of them: there is a newer one by then)
-                    Err(Miss::NoState) if if board.is_some() { t_block.elapsed() < 2 * of.block } else { asked < if heard.is_some() { 140 } else { 20 } } => {
+                    // the nodes have not run the block yet: asked again in a moment
+                    Err(Miss::NoState) if patient(asked) => {
                         asked += 1;
                         std::thread::sleep(Duration::from_millis(if heard.is_some() { 60 } else { 200 }));
                     }
