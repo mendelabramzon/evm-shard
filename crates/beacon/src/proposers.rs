@@ -168,6 +168,12 @@ mod tests {
         Cut { root: d[..32].try_into().unwrap(), slot: block::number(&d[32..40]), who: block::number(&d[40..48]), key: d[48..96].try_into().unwrap(), turns: roots(turns), of_key: roots(of_key), block: block.to_vec() }
     }
 
+    /// Mainnet's by today's rules (2026-12-22), and Hoodi's of after Glamsterdam (2026-12-24).
+    fn cuts() -> [(&'static Net, bool, Cut); 2] {
+        let of = |chain: u64, gloas: bool, d: &[u8]| (Net::of(chain).unwrap(), gloas, cut(d));
+        [of(1, false, include_bytes!("../tests/data/mainnet-proposer.raw")), of(560_048, true, include_bytes!("../tests/data/hoodi-proposer.raw"))]
+    }
+
     fn signs(k: &SecretKey, message: &Root) -> [u8; 96] {
         k.sign(message, b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_", &[]).to_bytes()
     }
@@ -180,60 +186,63 @@ mod tests {
         assert_eq!((key_of(true, 0), key_of(true, 1), key_of(true, 4), key_of(true, 5)), (716 * 2 * 8, 1433 * 8 * 8, (1433 * 8 + 3) * 8, 2867 * 32 * 8));
     }
 
-    /// The proposers of an epoch and one's key, cut from mainnet's state by a public node, and a block of that epoch.
+    /// The proposers of an epoch and one's key, cut from the chain's state by a public node, and a block of that epoch.
     #[test]
     fn a_block_is_its_proposers_by_keys_proved_from_a_state() {
-        let Cut { root, slot, who, key: k, turns: a, of_key: b, block } = cut(include_bytes!("../tests/data/mainnet-proposer.raw"));
-        let block = block::read(&block, false).unwrap();
-        let mut p = Proposers::new(Net::of(1).unwrap());
-        assert!(!p.turns(slot, &[1; 32], &a) && !p.turns(slot, &root, &a[1..]) && p.made(&block, || true).is_none());
-        assert!(p.turns(slot, &root, &a) && p.knows(slot / 32) && p.knows(slot / 32 + 1));
-        assert!(p.unknown().contains(&who) && p.made(&block, || true).is_none());
-        assert!(!p.keys(slot, &root, &[who], &[[7; 48]], &b) && !p.keys(slot, &root, &[who + 1], &[k], &b));
-        assert!(p.keys(slot, &root, &[who], &[k], &b) && !p.unknown().contains(&who));
-        assert_eq!(p.made(&block, || true), Some(true));
-        // one that is not its proposer's, or not signed
-        let other = block::Block { root: [3; 32], ..block.clone() };
-        let header = block::Header { proposer: who + 1, ..block.header };
-        assert_eq!((p.made(&other, || true), p.made(&block::Block { header, ..block.clone() }, || true)), (Some(false), Some(false)));
-        let next = block::Header { slot: block.header.slot + 64, ..block.header };
-        assert_eq!(p.made(&block::Block { header: next, ..block }, || true), None);
+        for (net, gloas, Cut { root, slot, who, key: k, turns: a, of_key: b, block }) in cuts() {
+            assert_eq!(net.gloas_at(slot), gloas);
+            let block = block::read(&block, gloas).unwrap();
+            let mut p = Proposers::new(net);
+            assert!(!p.turns(slot, &[1; 32], &a) && !p.turns(slot, &root, &a[1..]) && p.made(&block, || true).is_none());
+            assert!(p.turns(slot, &root, &a) && p.knows(slot / 32) && p.knows(slot / 32 + 1));
+            assert!(p.unknown().contains(&who) && p.made(&block, || true).is_none());
+            assert!(!p.keys(slot, &root, &[who], &[[7; 48]], &b) && !p.keys(slot, &root, &[who + 1], &[k], &b));
+            assert!(p.keys(slot, &root, &[who], &[k], &b) && !p.unknown().contains(&who));
+            assert_eq!(p.made(&block, || true), Some(true));
+            // one that is not its proposer's, or not signed
+            let other = block::Block { root: [3; 32], ..block.clone() };
+            let header = block::Header { proposer: who + 1, ..block.header };
+            assert_eq!((p.made(&other, || true), p.made(&block::Block { header, ..block.clone() }, || true)), (Some(false), Some(false)));
+            let next = block::Header { slot: block.header.slot + 64, ..block.header };
+            assert_eq!(p.made(&block::Block { header: next, ..block }, || true), None);
+        }
     }
 
     /// The same by a block's bytes alone, as they are gossiped: nothing is said of what is not known, and nothing that is false is let by.
     #[test]
     fn a_gossiped_block_is_told_from_one_that_its_proposer_did_not_sign() {
-        let c = cut(include_bytes!("../tests/data/mainnet-proposer.raw"));
-        let mut p = Proposers::new(Net::of(1).unwrap());
-        assert_eq!(p.made_of(&c.block), None, "whose turn it was is not known");
-        assert!(p.turns(c.slot, &c.root, &c.turns));
-        assert_eq!(p.made_of(&c.block), None, "nor is the key");
-        let with = |at: usize, to: &[u8]| {
-            let mut b = c.block.clone();
-            b[at..at + to.len()].copy_from_slice(to);
-            b
-        };
-        let slot = block::number(&c.block[100..108]);
-        let another = with(108, &(c.who + 1).to_le_bytes());
-        assert_eq!(p.made_of(&another), Some(false), "one that names another validator needs no key to be told");
-        assert!(p.keys(c.slot, &c.root, &[c.who], &[c.key], &c.of_key));
-        assert_eq!(p.made_of(&c.block), Some(true));
-        // the parent, the state, two bytes of the body (its randao, its graffiti), the signature: another block, or not signed
-        for at in [116, 148, 184, 360, 4, 99] {
-            assert_eq!(p.made_of(&with(at, &[c.block[at] ^ 1])), Some(false), "byte {at}");
+        for (net, _, c) in cuts() {
+            let mut p = Proposers::new(net);
+            assert_eq!(p.made_of(&c.block), None, "whose turn it was is not known");
+            assert!(p.turns(c.slot, &c.root, &c.turns));
+            assert_eq!(p.made_of(&c.block), None, "nor is the key");
+            let with = |at: usize, to: &[u8]| {
+                let mut b = c.block.clone();
+                b[at..at + to.len()].copy_from_slice(to);
+                b
+            };
+            let slot = block::number(&c.block[100..108]);
+            let another = with(108, &(c.who + 1).to_le_bytes());
+            assert_eq!(p.made_of(&another), Some(false), "one that names another validator needs no key to be told");
+            assert!(p.keys(c.slot, &c.root, &[c.who], &[c.key], &c.of_key));
+            assert_eq!(p.made_of(&c.block), Some(true));
+            // the parent, the state, two bytes of the body (its randao, its graffiti), the signature: another block, or not signed
+            for at in [116, 148, 184, 360, 4, 99] {
+                assert_eq!(p.made_of(&with(at, &[c.block[at] ^ 1])), Some(false), "byte {at}");
+            }
+            assert_eq!(p.made_of(&another), Some(false));
+            // what cannot be read has no root that anybody could have signed
+            assert_eq!((p.made_of(&c.block[..c.block.len() / 2]), p.made_of(&with(180, &[85]))), (Some(false), Some(false)));
+            // of another time nothing is known, nor of what names no slot and no proposer
+            assert_eq!(p.made_of(&with(100, &(slot + 64).to_le_bytes())), None);
+            for b in [&c.block[..110], &c.block[..60], &[], &with(0, &[96])[..]] {
+                assert_eq!(p.made_of(b), None);
+            }
+            // the turns let go: nothing is known of that epoch any more, nor of those after it
+            let mut q = p.clone();
+            q.forget(slot / EPOCH);
+            assert!(q.made_of(&c.block).is_none() && q.made_of(&another).is_none() && !q.knows(c.slot / EPOCH + 1) && p.made_of(&c.block) == Some(true));
         }
-        assert_eq!(p.made_of(&another), Some(false));
-        // what cannot be read has no root that anybody could have signed
-        assert_eq!((p.made_of(&c.block[..c.block.len() / 2]), p.made_of(&with(180, &[85]))), (Some(false), Some(false)));
-        // of another time nothing is known, nor of what names no slot and no proposer
-        assert_eq!(p.made_of(&with(100, &(slot + 64).to_le_bytes())), None);
-        for b in [&c.block[..110], &c.block[..60], &[], &with(0, &[96])[..]] {
-            assert_eq!(p.made_of(b), None);
-        }
-        // the turns let go: nothing is known of that epoch any more, nor of those after it
-        let mut q = p.clone();
-        q.forget(slot / EPOCH);
-        assert!(q.made_of(&c.block).is_none() && q.made_of(&another).is_none() && !q.knows(c.slot / EPOCH + 1) && p.made_of(&c.block) == Some(true));
     }
 
     /// Whose turns the first slots after the fork are says the last state before it, and the first blocks after it are signed as the

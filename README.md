@@ -2,8 +2,8 @@
 
 A node for a PART of an EVM chain. It holds the contracts it is told to watch -- every storage slot of them -- keeps
 them true block after block, each block's result set against the chain's own state root, and gives them to whoever
-asks: a door that answers as a node does (`eth_getStorageAt` and its kin), a ring that says every change, a file the
-state is kept in. No full node behind it, no RPC provider: it asks the network's peers for pieces and takes none of
+asks: a door that answers as a node does (`eth_getStorageAt` and its kin; with `--calls`, `eth_call` too), a ring that says every
+change, a file the state is kept in. No full node behind it, no RPC provider: it asks the network's peers for pieces and takes none of
 them on their word.
 
 It is a product of its own, built alone (`cargo build`: it needs no other repository). cochain is its first user:
@@ -28,7 +28,14 @@ of a swap's steps, block after block. cochain's owner asks it over MCP (`rank_lp
 
 **Heads by the validators' signatures** (2026-12-23): `--attest` says of Ethereum's newest blocks who signed them -- the
 proposer as a block arrives, two thirds of the sync committee some 8 to 9 s into the slot, then finality -- from one
-trusted root on, before and after the fork (`docs/attest.md`).
+trusted root on, before and after the fork (`docs/attest.md`). A gossiped block that the validator whose turn it was did not
+sign is not followed (2026-12-24).
+
+**Calls and sending at the same door** (2026-12-24): `--calls` runs `eth_call` and `eth_estimateGas`, and answers for any
+account: what is not held is fetched from the peers with its proof. A quote by Uniswap's own quoter takes a quarter of a second the
+first time and a millisecond at the next blocks. `--send` takes a signed transaction, looks at it by the rules and its sender's proved
+account, gives it to the peers (and to the builders named), and tells which block has it. With both, a wallet or a bot can live on this
+node without any provider; no transaction has been sent on a public network with it yet (`docs/interface.md`).
 
 **Polygon by its peers alone** (2026-12-24): `evm-shard run --network 137` is one process that joins Polygon's network,
 hears its blocks from its nodes and holds each to its producer's signature, takes whole contracts from them, and proves
@@ -262,10 +269,10 @@ whose state no node comes to hold is passed over. Who signed it is found out bes
 hears already:
 
 * Ethereum: `evm-shard attest`, or `run --attest` (`docs/attest.md`), from one trusted root on. *Proposed*: the
-  validator whose turn it was signed the block, known as it arrives. *Attested*: two thirds of the sync committee (512
-  validators) signed its root, known some 8 to 9 s into the slot. *Final*. The node does not wait: it serves the newest
-  state at once, and says at `shard_attested` how far the blocks have come. It does not yet refuse a block for want of
-  a signature.
+  validator whose turn it was signed the block, known as it arrives: with `run --attest` a gossiped block that is not so signed is not
+  followed. *Attested*: two thirds of the sync committee (512 validators) signed its root, known some 8 to 9 s into the
+  slot. *Final*. For these the node does not wait: it serves the newest state at once, and says at `shard_attested` how
+  far the blocks have come.
 * OP Stack chains (Base, Ink), Arbitrum, Robinhood: the sequencer's signature on each block, before anything is taken:
   `evm-shard part` -- and with `--attested` that the key is the chain's, proved from a block Ethereum's validators signed.
 * Polygon: `run --network 137` (`docs/peers-only.md`). No block is followed that the producer whose turn it is did not
@@ -317,7 +324,8 @@ The rows from BSC down are what the research of 2026-12-22 measured with program
 2. **Calls need more than the contract.** Reading slots needs the contract alone. *Running* its code (`eth_call`, a
    swap simulated) needs whatever the code touches: a pool's swap reads the two tokens' balances of the pool. That
    set is known for pools and small (the tokens' code, a few of their slots); for an arbitrary contract it is not
-   bounded, and a miss has to be fetched with a proof, on demand.
+   bounded. So a miss is fetched with its proof when it is met (`--calls`): a round trip for each step of the call's way the
+   first time, nobody asked the next.
 3. **Validating transactions "of the shard"** -- re-running the transactions that touched the watched contracts and
    comparing with what the block claims -- becomes possible with access lists (they say which transactions wrote
    which slots, and give every value written), needs an EVM (revm), and for chains without lists has no complete
@@ -413,16 +421,17 @@ the Swap events, and v4 pools with hooks; (E3) Glamsterdam: blocks by their acce
 changed proved, gaps filled and turns taken back by lists, the consensus layer's new layout and envelopes read.
 `docs/full-node-for-a-part.md` goes through a full node's functions and the ideas; what is next:
 
-1. **Heads proved by consensus**: built (`--attest`), and told beside the state. Next: the node itself passing over a block
-   its proposer did not sign. And a source of heads of its own, for running without cochain.
+1. **Heads proved by consensus**: built (`--attest`): a gossiped block its proposer did not sign is not followed, and how many
+   validators signed one is told beside the state. Next: a source of heads of its own, for running without cochain.
 2. **The fork** (mainnet targeted 2027-01-26): the node is ready (E3). What remains is cochain's beacon listener
    taking the fork's topics -- its new digest, the Gloas beacon block, and the `execution_payload` envelopes as ring
    code 10 (until it does, the node follows the serving nodes' headers after 36 s of silence) -- and a look on the
    day.
 3. **Sessions**: a port others can dial (the nodes near are full more often than not); whole transactions passed
    on.
-4. **More behind the door**: `eth_getProof` (the storage half is ready), then calls (`crates/evm` runs them for `part`)
-   and the slots of big contracts a call needs (a token's balance of a pool), fetched by `snap`.
+4. **More behind the door**: calls, any account's state and sending are built (`--calls`, `--send`). Next: a first real transaction,
+   to know what an order sent this way is worth beside a provider's (its owner decides: it takes money); `eth_getProof` (the
+   storage half is ready); receipts and logs.
 5. **Rollups**: `evm-shard part` is a service (`docs/part.md`); next is the rest of `docs/other-chains.md`.
 
 ## Sources

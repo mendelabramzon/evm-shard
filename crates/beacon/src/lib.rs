@@ -21,6 +21,7 @@ mod proof;
 mod proposers;
 pub mod ssz;
 mod votes;
+mod wide;
 
 pub use light::{Light, Stands, Wrong, ENOUGH};
 pub use proof::Plan;

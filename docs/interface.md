@@ -15,7 +15,12 @@ evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --peers peers
     --ring eth.ring --ring-mb 64 --status eth.status --snapshot eth.snap --rpc 127.0.0.1:8547
 ```
 
-On the box it is the system service `evm-shard-eth` (`deploy/`): its flags are `/etc/evm-shard/eth.args`, its ring
+Three switches more, each off unless it is given. `--attest` (with `--trust-file FILE`): a gossiped block that the validator whose
+turn it was did not sign is not followed, and `shard_attested` says which blocks the validators signed (`docs/attest.md`).
+`--calls`: the door runs calls, and answers for any account. `--send` (with `--send-to URL`): it takes signed transactions and
+follows them into their block. Without them the door, the ring and the snapshot are what they were.
+
+On the box it is the system service `evm-shard-eth` (`deploy/`), with all three: its flags are `/etc/evm-shard/eth.args`, its ring
 and status in `/dev/shm/evm-shard/`, its snapshot and remembered nodes in `/var/lib/evm-shard/`, the door on
 `127.0.0.1:8547`; it runs in `cochain.slice` with 1,500 MB at the most and is started again if it ends.
 `tools/box.sh release`, `install REV`, `svc start|stop|restart`, `status`. Beside it `evm-shard-lp-eth` reads its
@@ -56,7 +61,7 @@ a web page in a browser asks is answered 415.
 | `eth_call`, `eth_estimateGas` | with `--calls` only, and with it the two lines above for any address: see below |
 | `eth_sendRawTransaction`, `shard_tx`, and `eth_getTransactionCount` at `pending` | with `--send` only: see below |
 | `shard_status` | the status line below |
-| `shard_attested` | with `--attest`: the newest block signed by its proposer, the newest signed by two thirds of the sync committee, each with its slot, root, execution block and how long into the slot that was known; and the final one, its slot and root (`docs/attest.md`); without the switch `null` |
+| `shard_attested` | with `--attest`: the newest block signed by its proposer, the newest signed by two thirds of the sync committee, each with its slot, root, execution block and how long into the slot that was known; and the final one, its slot and root (`docs/attest.md`); without the switch `null`. What is held is served before it is attested: who needs that waits until the block named here is the one he read, or a later one |
 | `shard_held` | every held contract: address, name, slots, storage root |
 | `shard_pools` | every Uniswap pool of the watch list at the head: what it is and its words (below) |
 | `shard_pool` (pool, ticks) | one pool, the ticks in use that many ticks either side of its price (2,000), and what moving its price 1, 5, 25, 100 bp takes |
@@ -339,9 +344,11 @@ gossiped for 36 s, the serving nodes' headers followed until it speaks again); `
 ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`. With `--calls`, at its end,
 `calls`: the door's questions of that kind `answered` (a revert is an answer) and `refused`, those `begun_again` because the
 head had moved; the accounts, slots and codes `asked` of the network, those proved again at each block among them, and the
-`asked_bytes` that came; the `accounts` and `slots` remembered when the last block came. With `--send`, at its very end, `sending`:
+`asked_bytes` that came; the `accounts` and `slots` remembered when the last block came. With `--send`, after that, `sending`:
 the transactions that are `out` now, and since the start those `taken` by somebody, `refused` (at the door, or by everybody), found
-`in_blocks`, and `passed_by` something else that used their number.
+`in_blocks`, and `passed_by` something else that used their number. With `--attest`, at its very end, `proposers`: the gossiped blocks
+that were `signed` by the validator whose turn it was; those `refused` because they were not, and so not followed; those of which it was
+`not_known`; and `check_ms`, how long the check of the last 300 signed ones took (`p50`: half of them no longer; `p90`: nine in ten).
 
 ## Sessions
 
@@ -387,10 +394,13 @@ the fork, every contract is proved at the head and those that changed are taken 
 
 ## What it proves, and what it takes on trust
 
-Every account, slot and code it holds is proved against the state root of the block it says it holds. The state
-root itself is taken from the consensus layer's gossip (`--heads`) or from the serving node, and the node does not wait
-for the validators' signatures of it: with `--attest`, `shard_attested` says which blocks have them (`docs/attest.md`).
-A reader that needs more than the newest should wait for that, or a block or two, as it would with any node's head.
+Every account, slot and code it holds is proved against the state root of the block it says it holds; so is what a call
+fetched. The state root itself is taken from the consensus layer's gossip (`--heads`). With `--attest` a gossiped block is followed only if
+the validator whose turn it was signed it, as soon as whose turn it is is known here (some seconds after a start; until then, and
+without the switch, it is the gossip's word). The two thirds of the committee that sign it some 8 to 9 s into its slot are not waited
+for: `shard_attested` says which blocks have them (`docs/attest.md`). A reader that needs more than the newest should wait for
+that, or a block or two, as it would with any node's head. While the gossip is silent the head is the serving nodes' word
+(`heads` in the status says so), and no signature stands behind it.
 In which block a transaction sent from here is, is proved by that block's own transactions; who has it before that is the word of
 whoever says so.
 

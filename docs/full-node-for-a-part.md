@@ -1,28 +1,29 @@
 # A full node for a part of the chain
 
 What a full node does, function by function; what each takes when only a part of the state is kept; where
-evm-shard stands (2026-12-16); and the ideas not yet tried. The measurements are the README's.
+evm-shard stands (the table: 2026-12-24; the rest: 2026-12-16); and the ideas not yet tried. The measurements are the README's.
 
 ## The functions, one by one
 
 | A full node ... | ... needs for it | A node of a part needs | evm-shard today |
 |---|---|---|---|
-| knows the head, and that it is the chain's | a consensus client beside it; it runs every block | the consensus layer's gossip, and the signatures on it: the proposer's at once, the sync committee's (512 validators) some 8 to 9 s into the slot, finality after | the roots come from the gossip (`--heads`); the signatures are checked beside it with `--attest` (`docs/attest.md`), and not waited for |
-| holds the state | ~1 TB of disk, 16-32 GB of memory | the watched contracts, whole or by slot | whole contracts: 235 bytes a slot in memory, nothing on disk |
+| knows the head, and that it is the chain's | a consensus client beside it; it runs every block | the consensus layer's gossip, and the signatures on it: the proposer's at once, the sync committee's (512 validators) some 8 to 9 s into the slot, finality after | the roots come from the gossip (`--heads`); with `--attest` a gossiped block is followed only if its proposer signed it, and the other signatures are checked beside it and not waited for (`docs/attest.md`) |
+| holds the state | ~1 TB of disk, 16-32 GB of memory | the watched contracts, whole or by slot | whole contracts: 235 bytes a slot in memory; on disk the snapshot a restart begins from |
 | follows the state | runs every transaction | the block's access list (after Glamsterdam), or a walk down the trie nodes that changed (before) | both, each block set against the state root |
-| answers reads (`eth_getStorageAt`, `getCode`, `getBalance`) | a database lookup | a lookup in memory | in process; no RPC door yet |
+| answers reads (`eth_getStorageAt`, `getCode`, `getBalance`) | a database lookup | a lookup in memory | JSON-RPC at the door (`docs/interface.md`): a held contract from memory; with `--calls` any other account too, fetched from the peers with its proof |
 | proves state to others (`eth_getProof`) | the trie | the same: a held contract's trie is whole, the account's proof is kept | the tries are there; not served yet |
-| runs code (`eth_call`, gas estimates, simulation) | an EVM and whatever the code touches | an EVM, and the *closure* of the watched code: a pool's swap reads its two tokens' balances of the pool; a v4 pool may call a hooks contract | not built |
+| runs code (`eth_call`, gas estimates, simulation) | an EVM and whatever the code touches | an EVM, and the *closure* of the watched code: a pool's swap reads its two tokens' balances of the pool; a v4 pool may call a hooks contract | built (`--calls`): what is not held is fetched with its proof when the code comes to it, remembered, and proved again at each block |
 | gives logs (`eth_getLogs`) | receipts of every block | the blocks' receipts, checked against the receipts root, filtered to the watched contracts (cochain's listener already fetches and checks them) | not built here |
-| sends transactions | a pool and peers | to sign, and to tell peers: its own account is in the part (nonce, balance), the base fee is in the header | telling peers is built (`relay`); signing and a sender's door are not |
+| sends transactions | a pool and peers | to sign, and to tell peers: its own account is in the part (nonce, balance), the base fee is in the header | built (`--send`): a signed transaction is looked at by the rules and its sender's proved account, given to the peers and to the builders named, and followed into its block. Signing is its owner's |
 | sees pending transactions | its pool | the listener's ring; with an EVM, each one that touches a watched pool run against the pool as it stands | the ring is read (`relay`); nothing is simulated |
 | validates blocks | runs them | for the part: the transactions the access list says wrote the watched contracts, run again and set against the list. For the whole block: the validators' word -- or, when clients ship them, a zero-knowledge proof of the block | not built |
 | serves the network | everything it has | what it can give first or cheaply: transactions (below), the newest headers and bodies (it hears them from the consensus gossip before execution nodes run them), recent access lists, proofs of its own contracts | transactions only |
 | keeps history | terabytes more | the per-block changes of the watched contracts are a few slots: kept, they are an archive OF THE PART -- a pool's state at any block since it was first held | not kept |
-| survives a restart | its database | a file of keys and values (95 MB for all of Uniswap v4) and the changes since | nothing is written to disk |
+| survives a restart | its database | a file of keys and values (95 MB for all of Uniswap v4) and the changes since | built: the snapshot (`--snapshot`), brought forward by the ring, or by a walk of what changed |
 
-Six of the thirteen are done or need only a door put on what is held; four need an EVM (revm) and the closure; the
-rest is signatures, files and serving.
+Seven of the thirteen are built. Of the others, `eth_getProof` needs only a door; logs need the blocks' receipts; simulating what
+is pending and validating the blocks' transactions need the EVM that calls have now; serving and history are begun by the ring
+and by what `relay` passes on.
 
 ## What it weighs
 
@@ -99,16 +100,18 @@ a session that brings transactions in fact outlives one that does not -- that ta
    what its watched slots cost, not its 18.8 million.
 3. **The part that grows by need.** A call that reads what is not held asks for it with a proof, answers, and
    keeps watching it. The closure of a contract is then found by use, not written down; after the fork whatever
-   was once fetched stays true for free (the access list covers everything).
+   was once fetched stays true for free (the access list covers everything). DONE for what calls read (`--calls`): it is
+   kept true for ten minutes after the last answer that read it.
 4. **The access list with the block.** After Glamsterdam the list travels inside the execution payload on the
    consensus gossip. Read there, a block updates the part with no round trip at all; proofs become an audit, asked
-   now and then.
+   now and then. DONE, but that the accounts a block changed are proved at every one.
 5. **Undo.** Each block's old values are known when it is applied: kept for the last few hundred blocks, a block
-   the chain takes back is undone from memory, and the same log is the archive of the part.
-6. **An EVM** (revm) on top: calls, a pending swap run against the pool, the part's transactions run again and
-   set against the access list -- "validation for the part".
+   the chain takes back is undone from memory, and the same log is the archive of the part. DONE for the last 64
+   blocks that were followed by lists; no archive.
+6. **An EVM** (revm) on top: calls (DONE, `--calls`), a pending swap run against the pool, the part's transactions run
+   again and set against the access list -- "validation for the part".
 7. **Doors**: JSON-RPC for reads, proofs and calls (so anything that speaks to a node speaks to this); a ring for
-   the bot (what changed, block by block).
+   the bot (what changed, block by block). DONE but for the proofs.
 8. **Serve what others will need**: after the fork a syncing node heals from access lists (`snap/2`); a node
    that keeps the recent ones can hand them out -- cheap to hold, useful to have, a reason to be kept.
 9. **v4 pools with hooks**: their keys cannot be guessed; one pass over the exchange's `Initialize` events, from

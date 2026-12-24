@@ -253,4 +253,46 @@ mod tests {
             }
         }
     }
+
+    /// How long it takes to know whose a block of today's size is (250 transactions, 135 KB): run by hand, in a release build.
+    #[test]
+    #[ignore = "it measures, and says nothing of right or wrong"]
+    fn how_long_a_block_takes() {
+        let main = include_bytes!("../tests/data/mainnet-15929917.ssz");
+        let (m, w) = (&main[100..], |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize);
+        let body = &m[84..];
+        let (from, to) = (w(body, 380), w(body, 384));
+        let p = &body[from..to];
+        // (the fixture's payload with other transactions, and what comes after them moved on)
+        let txs: Vec<Vec<u8>> = (0..250usize).map(|i| (0..110 + (i * i) % 860).map(|k| (i ^ k) as u8).collect()).collect();
+        let (mut list, mut at) = (Vec::new(), 1000u32);
+        for x in &txs {
+            list.extend(at.to_le_bytes());
+            at += x.len() as u32;
+        }
+        txs.iter().for_each(|x| list.extend(x));
+        let (a, b) = (w(p, 504), w(p, 508));
+        let mut payload = [&p[..a], &list, &p[b..]].concat();
+        payload[508..512].copy_from_slice(&((a + list.len()) as u32).to_le_bytes());
+        let mut body = [&body[..from], &payload, &body[to..]].concat();
+        for at in [384, 388, 392] {
+            let moved = w(&body, at) + payload.len() - p.len();
+            body[at..at + 4].copy_from_slice(&(moved as u32).to_le_bytes());
+        }
+        let ssz = [&main[..184], &body].concat();
+        let root = read(&ssz, false).unwrap().root;
+        let k = blst::min_pk::SecretKey::key_gen(&[7; 32], &[]).unwrap();
+        let signature = k.sign(&root, b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_", &[]).to_bytes();
+        let time = |what: &str, f: &dyn Fn()| {
+            let mut all: Vec<f64> = (0..300).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).collect();
+            all.sort_by(f64::total_cmp);
+            println!("{what}: {:.2} ms at best, {:.2} in the median", all[0], all[150]);
+        };
+        println!("a block of {} bytes", ssz.len());
+        time("hashed", &|| assert!(read(&ssz, false).is_some()));
+        time("its signature checked", &|| assert!(crate::signed(&[&k.sk_to_pk()], &root, &signature)));
+        let level = vec![[7; 32]; 20_000];
+        time("ten thousand hashes side by side", &|| drop(std::hint::black_box(crate::wide::pairs(&level))));
+        time("one after the other", &|| drop(std::hint::black_box(level.chunks(2).map(|p| crate::ssz::pair(&p[0], &p[1])).collect::<Vec<_>>())));
+    }
 }

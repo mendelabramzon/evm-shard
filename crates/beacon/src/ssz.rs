@@ -8,6 +8,7 @@
 //! Beside the classic types, whose trees are as wide as the most they may hold, Glamsterdam's: lists and containers that
 //! grow (EIP-7916, EIP-7495), a chain of trees each four times as wide as the one before.
 
+use crate::wide::pairs;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
@@ -45,30 +46,45 @@ fn empty(levels: usize) -> Root {
     })[levels]
 }
 
-fn chunks(b: &[u8]) -> Vec<Root> {
-    b.chunks(32)
-        .map(|c| {
-            let mut w = [0; 32];
-            w[..c.len()].copy_from_slice(c);
-            w
-        })
-        .collect()
+fn chunks(b: &[u8]) -> impl Iterator<Item = Root> + '_ {
+    b.chunks(32).map(|c| {
+        let mut w = [0; 32];
+        w[..c.len()].copy_from_slice(c);
+        w
+    })
 }
 
 /// The root over `level`, in a tree with room for `most`.
-fn tree(mut level: Vec<Root>, most: u64) -> Root {
+fn tree(level: Vec<Root>, most: u64) -> Root {
+    let n = level.len();
+    trees(level, vec![n], most)[0]
+}
+
+/// The roots over several levels that lie one after the other in `level`, `each` having so many of it: each in a tree with room for
+/// `most`. They grow together, so that there are many hashes to be made at once even where each of them is short: of a block's
+/// transactions, that is, whose trees have room for a billion bytes and hold some hundred.
+fn trees(mut level: Vec<Root>, mut each: Vec<usize>, most: u64) -> Vec<Root> {
     let levels = most.max(1).next_power_of_two().ilog2() as usize;
-    debug_assert!(level.len() as u64 <= most.max(1));
+    debug_assert!(each.iter().all(|n| *n as u64 <= most.max(1)) && each.iter().sum::<usize>() == level.len());
     for below in 0..levels {
-        if level.is_empty() {
-            break;
+        if each.iter().any(|n| n % 2 == 1) {
+            let (mut even, mut left) = (Vec::with_capacity(level.len() + each.len()), &level[..]);
+            for n in &mut each {
+                let (its, others) = left.split_at(*n);
+                even.extend_from_slice(its);
+                if *n % 2 == 1 {
+                    even.push(empty(below));
+                    *n += 1;
+                }
+                left = others;
+            }
+            level = even;
         }
-        if level.len() % 2 == 1 {
-            level.push(empty(below));
-        }
-        level = level.chunks(2).map(|p| pair(&p[0], &p[1])).collect();
+        level = pairs(&level);
+        each.iter_mut().for_each(|n| *n /= 2);
     }
-    level.first().copied().unwrap_or(empty(levels))
+    let mut made = level.into_iter();
+    each.iter().map(|n| if *n == 0 { empty(levels) } else { made.next().unwrap() }).collect()
 }
 
 /// The root over what grows: the first `width` in a tree, and beside it the rest in one four times as wide.
@@ -88,7 +104,11 @@ fn number(n: u64) -> Root {
 
 /// A list's root: over its chunks (`most` of them), and its length.
 fn list(all: Vec<Root>, most: Option<u64>, n: u64) -> Root {
-    pair(&most.map_or_else(|| growing(&all, 1), |m| tree(all.clone(), m)), &number(n))
+    let over = match most {
+        Some(m) => tree(all, m),
+        None => growing(&all, 1),
+    };
+    pair(&over, &number(n))
 }
 
 fn offset(b: &[u8], at: usize) -> Option<usize> {
@@ -110,10 +130,10 @@ impl Kind {
     pub fn root(&self, b: &[u8]) -> Option<Root> {
         let within = |n: u64, most: &Option<u64>| most.is_none_or(|m| n <= m);
         Some(match self {
-            Kind::Bytes(n) => (b.len() == *n).then(|| tree(chunks(b), (*n as u64).div_ceil(32)))?,
+            Kind::Bytes(n) => (b.len() == *n).then(|| tree(chunks(b).collect(), (*n as u64).div_ceil(32)))?,
             Kind::Basics { size, most } => {
                 let n = (b.len() / size) as u64;
-                (b.len() % size == 0 && within(n, most)).then(|| list(chunks(b), most.map(|m| (m * *size as u64).div_ceil(32)), n))?
+                (b.len() % size == 0 && within(n, most)).then(|| list(chunks(b).collect(), most.map(|m| (m * *size as u64).div_ceil(32)), n))?
             }
             Kind::Bits { most } => {
                 // (a one is set after the last of them)
@@ -122,7 +142,7 @@ impl Kind {
                 let mut v = b.to_vec();
                 *v.last_mut().unwrap() ^= 1 << last;
                 v.truncate(n.div_ceil(8) as usize);
-                within(n, most).then(|| list(chunks(&v), most.map(|m| m.div_ceil(256)), n))?
+                within(n, most).then(|| list(chunks(&v).collect(), most.map(|m| m.div_ceil(256)), n))?
             }
             Kind::List { of, most } => {
                 let each = items(of, b)?;
@@ -130,7 +150,20 @@ impl Kind {
                 if !within(n, most) {
                     return None;
                 }
-                list(each.into_iter().map(|x| of.root(x)).collect::<Option<_>>()?, *most, n)
+                let all = match of {
+                    // (as `Basics` alone, all of them at once)
+                    Kind::Basics { size, most: Some(m) } => {
+                        let whole = |x: &&[u8]| x.len() % size == 0 && (x.len() / size) as u64 <= *m;
+                        if !each.iter().all(whole) {
+                            return None;
+                        }
+                        let level = each.iter().flat_map(|x| chunks(x)).collect();
+                        let over = trees(level, each.iter().map(|x| x.len().div_ceil(32)).collect(), (m * *size as u64).div_ceil(32));
+                        pairs(&over.into_iter().zip(&each).flat_map(|(r, x)| [r, number((x.len() / size) as u64)]).collect::<Vec<_>>())
+                    }
+                    _ => each.into_iter().map(|x| of.root(x)).collect::<Option<_>>()?,
+                };
+                list(all, *most, n)
             }
             Kind::Vector { of, n } => {
                 let size = of.size()?;
@@ -207,7 +240,7 @@ mod tests {
     }
 
     fn w(b: &[u8]) -> Root {
-        chunks(b)[0]
+        chunks(b).next().unwrap()
     }
 
     #[test]
@@ -246,6 +279,40 @@ mod tests {
             bad[at] += 4;
             assert_eq!(many.root(&bad), None);
         }
+    }
+
+    /// Lists of bytes in a list, whose trees are made together: as if each had been made alone, however long, the empty ones too.
+    #[test]
+    fn many_short_lists_have_the_roots_they_have_alone() {
+        const BYTES: Kind = Kind::Basics { size: 1, most: Some(1 << 30) };
+        let many = Kind::List { of: &BYTES, most: Some(64) };
+        for lens in [&[0usize][..], &[1], &[0, 0, 33, 0], &[100, 0, 32, 31, 33, 4000, 64, 65, 1, 0, 900, 96, 97], &[5; 64]] {
+            let each: Vec<Vec<u8>> = lens.iter().enumerate().map(|(i, n)| (0..*n).map(|k| (i * 7 + k) as u8).collect()).collect();
+            let mut at = 4 * each.len() as u32;
+            let mut b = Vec::new();
+            for x in &each {
+                b.extend(at.to_le_bytes());
+                at += x.len() as u32;
+            }
+            each.iter().for_each(|x| b.extend(x));
+            // (one after the other, by the plain hash: the leaves, up to their root in a tree of 2^25 chunks, and the length)
+            let alone = |x: &Vec<u8>| {
+                let mut level: Vec<Root> = chunks(x).collect();
+                for below in 0..25 {
+                    if level.len() % 2 == 1 {
+                        level.push(empty(below));
+                    }
+                    level = level.chunks(2).map(|p| h(&[&p[0], &p[1]])).collect();
+                }
+                h(&[&level.first().copied().unwrap_or(empty(25)), &number(x.len() as u64)])
+            };
+            assert_eq!(many.root(&b), Some(list(each.iter().map(alone).collect(), Some(64), each.len() as u64)), "{lens:?}");
+            assert_eq!(each.first().and_then(|x| BYTES.root(x)), each.first().map(alone));
+        }
+        // one that is too long is no value; nor is one of numbers that ends within one
+        let twos = Kind::List { of: &Kind::Basics { size: 2, most: Some(2) }, most: Some(64) };
+        let one = |n: usize| [&4u32.to_le_bytes()[..], &vec![1; n]].concat();
+        assert!(twos.root(&one(4)).is_some() && twos.root(&one(6)).is_none() && twos.root(&one(3)).is_none());
     }
 
     #[test]

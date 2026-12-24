@@ -6,8 +6,10 @@
 //! it is not asked. What is read is what the consensus network's peers pass around, heard from two dozen of them.
 //!
 //! Whether the block is signed by the validator whose turn it was is asked where somebody can tell ([`Heads::judge`]:
-//! `run --attest`): one that is not is as if it had not been heard. (The sync committee's votes, which come some seconds
-//! later, are not waited for: [`crate::attest`] counts them, beside.)
+//! `run --attest`): one that is not is as if it had not been heard. That takes some milliseconds of work, and the block's way is not
+//! made longer by them: it is found out while the nodes are asked for the block ([`Heads::beside`]), which have to run it
+//! first. Only where false blocks were heard of late is it looked at first, and nobody asked after one that is false. (The sync
+//! committee's votes, which come some seconds later, are not waited for: [`crate::attest`] counts them.)
 //!
 //! A block reaches the gossip a second or two into its slot, before execution nodes have run it: a node asked for a
 //! proof against its state root answers "not held" for the first moments.
@@ -23,6 +25,7 @@ use shard_base::rec;
 use shard_base::ring::{Poll, Reader};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// What a gossiped beacon block says of its execution block.
@@ -128,8 +131,18 @@ pub struct Heads {
     /// Who tells whether a block is by the validator whose turn it was, if anybody does; and what came of it.
     pub judge: Option<Judge>,
     pub judged: Judged,
+    /// The block given last, if it was given before it was looked at whose it is.
+    open: Option<Gossiped>,
     /// When the ring was opened (ns): what it held then is read, and not counted.
     opened: u64,
+}
+
+/// A gossiped block whose signature is looked at: its bytes; its slot, and the hash of its execution block; when it was heard (ns).
+struct Gossiped {
+    ssz: Vec<u8>,
+    slot: u64,
+    hash: [u8; 32],
+    at: u64,
 }
 
 /// Whose the blocks were that were gossiped, where that is asked.
@@ -140,16 +153,18 @@ pub struct Judged {
     pub signed: u64,
     pub refused: u64,
     pub unknown: u64,
-    /// How long it took to know it of those that are signed.
+    /// How long it took to know it of those that are signed; and how long they had to wait for it.
     took: Took,
-    /// The slots of which a refused block was said: one line for each, however many there are.
+    waited: Took,
+    /// When the last one was refused; the slots of which that was said: one line for each, however many there are.
+    lied: Option<Instant>,
     said: BTreeSet<u64>,
 }
 
 impl Judged {
     /// As the status has it.
     pub fn say(&self) -> String {
-        format!("{{\"signed\":{},\"refused\":{},\"not_known\":{},\"check_ms\":{}}}", self.signed, self.refused, self.unknown, self.took.say())
+        format!("{{\"signed\":{},\"refused\":{},\"not_known\":{},\"check_ms\":{},\"waited_ms\":{}}}", self.signed, self.refused, self.unknown, self.took.say(), self.waited.say())
     }
 }
 
@@ -158,9 +173,13 @@ const BIDS_KEPT: usize = 64;
 const EARLY_KEPT: usize = 8;
 /// Envelopes heard within this long: they come (ns).
 const PAYLOADS_COME_NS: u64 = 120_000_000_000;
-/// How long false blocks are read one after the other before whoever asked for the next one is answered (a check is a millisecond or
-/// two of work, and anybody can send any number of them): it has other things to look at.
+/// How long false blocks are read one after the other before whoever asked for the next one is answered (a check is some
+/// milliseconds of work, and anybody can send any number of them): it has other things to look at.
 const PATIENCE: Duration = Duration::from_millis(250);
+/// For so long after a false block every one is looked at before it is given. So it is, too, while nothing was heard for so long
+/// (ns) that the gossip may count as silent: a block that ends the silence has to be a true one.
+const WARY: Duration = Duration::from_secs(3600);
+const SILENT_NS: u64 = 30_000_000_000;
 /// Slots remembered as said.
 const SAID: usize = 256;
 
@@ -170,35 +189,67 @@ impl Heads {
         let mut ring = Reader::open(Path::new(path))?;
         ring.seek_oldest();
         let now = shard_base::now_ns();
-        Ok(Heads { ring, net, lost: 0, last: now, payloads: None, bids: Default::default(), early: Default::default(), judge: None, judged: Judged::default(), opened: now })
+        Ok(Heads { ring, net, lost: 0, last: now, payloads: None, bids: Default::default(), early: Default::default(), judge: None, judged: Judged::default(), open: None, opened: now })
     }
 
-    /// Whether a block may be given: any but one that is proved to be not by the validator whose turn it was. `slot`, `hash`: what it
-    /// says of its slot and its execution block; `at`: when it was heard.
-    fn stands(&mut self, ssz: &[u8], slot: u64, hash: &[u8; 32], at: u64) -> bool {
-        let Some(judge) = &self.judge else { return true };
-        let (t, j) = (Instant::now(), &mut self.judged);
-        match judge(ssz) {
-            Some(true) => {
-                j.took.note(t.elapsed());
+    /// Whether a block may be given: any but one that is proved to be not by the validator whose turn it was. `waits`: whether
+    /// anything waits for that meanwhile.
+    fn stands(&mut self, b: &Gossiped, waits: bool) -> bool {
+        let t = Instant::now();
+        let is = self.judge.as_ref().map(|judge| judge(&b.ssz));
+        let took = t.elapsed();
+        self.settle(b, is, took, if waits { took } else { Duration::ZERO })
+    }
+
+    /// What was found out of a block, written down: `is` as the judge says it (`None`: there is no judge), after how long, and how
+    /// long the block waited for it. Whether it stands.
+    fn settle(&mut self, b: &Gossiped, is: Option<Option<bool>>, took: Duration, waited: Duration) -> bool {
+        let j = &mut self.judged;
+        match is {
+            None => {}
+            Some(Some(true)) => {
+                j.took.note(took);
+                j.waited.note(waited);
                 if j.signed == 0 {
-                    println!("slot {slot}: signed by the validator whose turn it was. A gossiped block that is not is not followed, from now on");
+                    println!("slot {}: signed by the validator whose turn it was. A gossiped block that is not is not followed, from now on", b.slot);
                 }
                 j.signed += 1;
             }
-            Some(false) => {
+            Some(Some(false)) => {
                 j.refused += 1;
-                if j.said.insert(slot) {
-                    println!("slot {slot}: a gossiped block ({}) is not signed by the validator whose turn it was: not followed", short(hash));
+                j.lied = Some(Instant::now());
+                if j.said.insert(b.slot) {
+                    println!("slot {}: a gossiped block ({}) is not signed by the validator whose turn it was: not followed", b.slot, short(&b.hash));
                 }
                 if j.said.len() > SAID {
                     j.said.pop_first();
                 }
                 return false;
             }
-            None => j.unknown += (at >= self.opened) as u64,
+            Some(None) => j.unknown += (b.at >= self.opened) as u64,
         }
+        self.last = self.last.max(b.at);
         true
+    }
+
+    /// Something done for the block given last (a node asked whether it has it), and meanwhile, where that is open still, looked at whose
+    /// it is. `None`: it is not by the validator whose turn it was. What is done is told so as soon as it is known, by the flag: it need not
+    /// go on.
+    pub fn beside<T>(&mut self, what: impl FnOnce(&AtomicBool) -> T) -> Option<T> {
+        let not = AtomicBool::new(false);
+        let (Some(b), Some(judge)) = (self.open.take(), &self.judge) else { return Some(what(&not)) };
+        let (done, (is, took), waited) = std::thread::scope(|s| {
+            let look = s.spawn(|| {
+                let t = Instant::now();
+                let is = judge(&b.ssz);
+                not.store(is == Some(false), Relaxed);
+                (is, t.elapsed())
+            });
+            let done = what(&not);
+            let t = Instant::now();
+            (done, look.join().unwrap_or((None, Duration::ZERO)), t.elapsed())
+        });
+        self.settle(&b, Some(is), took, waited).then_some(done)
     }
 
     /// Whether envelopes have come lately (heard in the last two minutes): the listener takes the `execution_payload`
@@ -214,9 +265,14 @@ impl Heads {
 
     /// The next thing gossiped of a block, if one waits in the ring. Never waits. An envelope is given only once a bid
     /// for its block was heard (before it, or a little after: then it is given in the bid's place). A block that is refused
-    /// ([`Heads::stands`]) is as if it had not been heard: no sign of life, and no envelope is taken for its bid.
+    /// is as if it had not been heard: no sign of life, and no envelope is taken for its bid.
+    ///
+    /// A block of before the fork is given before it is known whose it is, if all is calm: whoever goes on with it does so
+    /// [`Heads::beside`] that. (A bid's block comes a second later than the bid: there is time to look first.)
     pub fn next(&mut self) -> Option<Heard> {
         let (t, refused) = (Instant::now(), self.judged.refused);
+        // (the last one was not gone on with: whose it was does not matter)
+        self.open = None;
         loop {
             if self.judged.refused > refused && t.elapsed() > PATIENCE {
                 return None;
@@ -250,16 +306,16 @@ impl Heads {
                         continue;
                     }
                     if let Some(b) = crate::gloas::bid_of(&ssz) {
-                        if !self.stands(&ssz, b.slot, &b.block_hash, at) {
+                        let fits = |e: &crate::gloas::Envelope| e.hash == b.block_hash && crate::chain::read(&e.header).is_some_and(|h| h.parent == b.parent_block_hash);
+                        let waits = self.early.iter().position(|(e, _)| fits(e));
+                        if !self.stands(&Gossiped { ssz, slot: b.slot, hash: b.block_hash, at }, waits.is_some()) {
                             continue;
                         }
-                        self.last = self.last.max(at);
                         self.bids.push_back((b.block_hash, b.parent_block_hash));
                         while self.bids.len() > BIDS_KEPT {
                             self.bids.pop_front();
                         }
-                        let fits = |e: &crate::gloas::Envelope| e.hash == b.block_hash && crate::chain::read(&e.header).is_some_and(|h| h.parent == b.parent_block_hash);
-                        if let Some(k) = self.early.iter().position(|(e, _)| fits(e)) {
+                        if let Some(k) = waits {
                             let (e, ts) = self.early.remove(k).unwrap();
                             self.payloads = Some(self.payloads.unwrap_or(0).max(ts));
                             return Some(Heard::Payload(Box::new(e), ts));
@@ -267,10 +323,13 @@ impl Heads {
                         return Some(Heard::Bid(b, at));
                     }
                     if let Some(seen) = read(&ssz, at) {
-                        if !self.stands(&ssz, seen.slot, &seen.hash, at) {
+                        let b = Gossiped { ssz, slot: seen.slot, hash: seen.hash, at };
+                        let calm = self.judged.lied.is_none_or(|t| t.elapsed() > WARY) && self.silent_ns() < SILENT_NS;
+                        if self.judge.is_some() && calm {
+                            self.open = Some(b);
+                        } else if !self.stands(&b, true) {
                             continue;
                         }
-                        self.last = self.last.max(at);
                         return Some(Heard::Block(seen));
                     }
                 }
@@ -364,10 +423,21 @@ mod tests {
         let (mut put, mut h) = judged("false", &[(1, &block_of(&says(0), 0), now - 1_000_000_000)]);
         let number = |h: Option<Heard>| h.map(|h| h.seen().unwrap().number - 26_642_811);
         // what the ring held when it was opened, of which nothing is known: given, and not counted
-        assert_eq!((number(h.next()), h.judged.unknown), (Some(0), 0));
-        // two that are not their proposer's: neither given nor a sign that the gossip speaks; one line for their slot
+        assert_eq!((number(h.next()), h.beside(|_| 7), h.judged.unknown), (Some(0), Some(7), 0));
+        // while all is calm a block is given at once, and a false one found out beside what is done for it: no sign of life
         let last = h.last;
         put(1, &block_of(&says(1), 2), now + 5_000_000_000);
+        assert_eq!((number(h.next()), h.judged.refused), (Some(1), 0));
+        let ended = |not: &AtomicBool| {
+            let t = Instant::now();
+            while !not.load(Relaxed) && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            t.elapsed() < Duration::from_secs(10)
+        };
+        let mut told = false;
+        assert!(h.beside(|not| told = ended(not)).is_none() && told && h.last == last && h.judged.refused == 1);
+        // from then on none is given that is false; one line is said for their slot
         put(1, &block_of(&Seen { hash: [0xee; 32], ..says(1) }, 2), now + 5_000_000_000);
         assert!(h.next().is_none() && h.last == last);
         assert_eq!((h.judged.refused, h.judged.said.len()), (2, 1));
@@ -377,13 +447,27 @@ mod tests {
         put(1, &block_of(&says(2), 0), now + 7_000_000_000);
         assert_eq!((number(h.next()), h.last), (Some(1), now + 6_000_000_000));
         assert_eq!((number(h.next()), h.last), (Some(2), now + 7_000_000_000));
-        assert!(h.next().is_none());
+        assert!(h.next().is_none() && h.beside(|_| ()).is_some());
         let said = h.judged.say();
-        assert!(said.starts_with("{\"signed\":1,\"refused\":3,\"not_known\":1,\"check_ms\":{\"p50\":0.") && said.ends_with("}}"), "{said}");
+        assert!(said.starts_with("{\"signed\":1,\"refused\":3,\"not_known\":1,\"check_ms\":{\"p50\":0.") && said.ends_with("}}") && said.contains("\"waited_ms\":{"), "{said}");
+        // an hour later all is calm again: given at once, and signed when that is known; one that nobody goes on with is not looked at
+        h.judged.lied = Instant::now().checked_sub(WARY + Duration::from_secs(1));
+        if h.judged.lied.is_some() {
+            put(1, &block_of(&says(3), 1), now + 8_000_000_000);
+            put(1, &block_of(&says(4), 1), now + 9_000_000_000);
+            assert_eq!((number(h.next()), number(h.next()), h.judged.signed, h.last), (Some(3), Some(4), 1, now + 7_000_000_000));
+            assert_eq!((h.beside(|not| not.load(Relaxed)), h.judged.signed, h.last), (Some(false), 2, now + 9_000_000_000));
+        }
+        // a block that ends a silence is looked at before it is given
+        h.judged.lied = None;
+        h.last = now - 40_000_000_000;
+        put(1, &block_of(&says(5), 2), now + 10_000_000_000);
+        put(1, &block_of(&says(5), 1), now + 11_000_000_000);
+        assert_eq!((number(h.next()), h.judged.refused, h.last), (Some(5), 4, now + 11_000_000_000));
         // where nobody is asked every block is given
         h.judge = None;
-        put(1, &block_of(&says(3), 2), now + 8_000_000_000);
-        assert_eq!((number(h.next()), h.judged.refused), (Some(3), 3));
+        put(1, &block_of(&says(6), 2), now + 12_000_000_000);
+        assert_eq!((number(h.next()), h.judged.refused, h.last), (Some(6), 4, now + 12_000_000_000));
     }
 
     /// After Glamsterdam: what a false block bids for is no sign that its builder's envelope is the chain's.

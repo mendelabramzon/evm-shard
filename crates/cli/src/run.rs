@@ -205,10 +205,11 @@ fn newest(crew: &Crew<Peer>, from: &Block) -> Result<Block, Miss> {
 /// The header a node has of the block a gossip named: the header whose hash is the gossiped hash (its hash is its
 /// bytes' Keccak-256: no node can give another) and which says what the gossip said (`says`). What is followed is
 /// that header's word, not the gossip's. A block just gossiped may not have reached the nodes yet: asked again for
-/// `wait`. A node that answers with another header than the one asked for is let go.
-fn known(crew: &Crew<Peer>, hash: [u8; 32], wait: Duration, says: &dyn Fn(&Block) -> bool) -> Option<Block> {
+/// `wait`, or until it is known that it is no block to be followed (`not`). A node that answers with another header than the one
+/// asked for is let go.
+fn known(crew: &Crew<Peer>, hash: [u8; 32], wait: Duration, not: &AtomicBool, says: &dyn Fn(&Block) -> bool) -> Option<Block> {
     let until = Instant::now() + wait;
-    while Instant::now() < until && !STOP.load(Relaxed) {
+    while Instant::now() < until && !STOP.load(Relaxed) && !not.load(Relaxed) {
         let r = crew.race(2, true, Arc::new(move |p: &mut Peer| p.headers(Start::Hash(hash), 1, false, Duration::from_secs(3))), &mut |raws: Vec<Vec<u8>>| match raws.first().map(|r| chain::read(r)) {
             Some(Some(h)) if h.hash == hash => Ok(h),
             Some(_) => Err(Miss::Bad("a header that is not the one asked for")),
@@ -246,8 +247,9 @@ pub struct Found {
 
 /// What a gossiped thing gives to follow: a block of before the fork as a node's header of its hash that says what
 /// the gossip said; an envelope's block as it is (its header rebuilt and hashed: its list with it); a bid's block as
-/// a node's header of its hash whose parent is the bid's -- unless envelopes come, which bring it whole.
-fn from_gossip(heard: Heard, payloads: bool, crew: &Crew<Peer>, head: &Block) -> Option<Found> {
+/// a node's header of its hash whose parent is the bid's -- unless envelopes come, which bring it whole. While the nodes
+/// are asked it is looked at whose the block is, if that is open yet and can be known: nothing of one that is not its proposer's.
+fn from_gossip(heard: Heard, heads: &mut Heads, crew: &Crew<Peer>, head: &Block) -> Option<Found> {
     match heard {
         Heard::Block(s) => {
             // a child of what is held, or (blocks between not heard, or the chain turned) any block after it
@@ -260,7 +262,7 @@ fn from_gossip(heard: Heard, payloads: bool, crew: &Crew<Peer>, head: &Block) ->
                 return None;
             }
             // what is followed is a node's header of that hash, and only if it says what the gossip said
-            match known(crew, s.hash, KNOWN_WAIT, &|h| h.number == s.number && h.parent == s.parent && h.state_root == s.state_root) {
+            match heads.beside(|not| known(crew, s.hash, KNOWN_WAIT, not, &|h| h.number == s.number && h.parent == s.parent && h.state_root == s.state_root))? {
                 Some(h) => Some(Found { b: h, heard: Some(s.heard_ns), jumped: false, list: None }),
                 None => {
                     println!("a gossiped block {} ({}): no node asked has a header of its hash that says what the gossip said: passed over", s.number, short(&s.hash));
@@ -275,7 +277,7 @@ fn from_gossip(heard: Heard, payloads: bool, crew: &Crew<Peer>, head: &Block) ->
             }
             // followed once a node has it: its header by its hash, saying its number, parent and state root (an
             // envelope says only what its builder made; a node that has the block took it from the chain)
-            match known(crew, b.hash, KNOWN_WAIT, &|h| h.number == b.number && h.parent == b.parent && h.state_root == b.state_root) {
+            match heads.beside(|not| known(crew, b.hash, KNOWN_WAIT, not, &|h| h.number == b.number && h.parent == b.parent && h.state_root == b.state_root))? {
                 Some(_) => Some(Found { b, heard: Some(heard_ns), jumped: false, list: Some(e.list) }),
                 None => {
                     println!("an envelope of block {} ({}): no node asked has a header of its hash that says what it said: passed over", b.number, short(&b.hash));
@@ -284,10 +286,10 @@ fn from_gossip(heard: Heard, payloads: bool, crew: &Crew<Peer>, head: &Block) ->
             }
         }
         Heard::Bid(bid, heard_ns) => {
-            if payloads || bid.block_hash == head.hash || shard_base::now_ns().saturating_sub(heard_ns) > BID_STALE_NS {
+            if heads.payloads_come() || bid.block_hash == head.hash || shard_base::now_ns().saturating_sub(heard_ns) > BID_STALE_NS {
                 return None;
             }
-            match known(crew, bid.block_hash, BID_WAIT, &|h| h.parent == bid.parent_block_hash) {
+            match heads.beside(|not| known(crew, bid.block_hash, BID_WAIT, not, &|h| h.parent == bid.parent_block_hash))? {
                 Some(h) if h.number > head.number => Some(Found { b: h, heard: Some(heard_ns), jumped: false, list: None }),
                 Some(_) => None,
                 None => {
@@ -435,7 +437,7 @@ fn next_blocks(heads: &mut Option<Heads>, quiet: &mut bool, crew: &Crew<Peer>, h
                 if std::mem::take(quiet) {
                     println!("the gossip speaks again: its blocks are followed");
                 }
-                return Ok(from_gossip(heard, h.payloads_come(), crew, head).into_iter().collect());
+                return Ok(from_gossip(heard, h, crew, head).into_iter().collect());
             }
             None if h.silent_ns() < QUIET.as_nanos() as u64 => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -488,7 +490,7 @@ fn gossiped(heads: &mut Heads, crew: &Crew<Peer>) -> Option<Block> {
         if shard_base::now_ns().saturating_sub(*at) >= QUIET.as_nanos() as u64 {
             return None;
         }
-        if let Some(f) = from_gossip(h, heads.payloads_come(), crew, &Block::default()) {
+        if let Some(f) = from_gossip(h, heads, crew, &Block::default()) {
             return Some(f.b);
         }
     }
@@ -2150,13 +2152,13 @@ mod tests {
         stop.store(true, Relaxed);
     }
 
-    /// No node is asked for a false one, which would take the time that nodes are given to come to have it: the true one, heard after
-    /// it, is followed at once.
+    /// The first false one is given up as soon as it is known for that, though the nodes would be given eight seconds to come to have
+    /// it; after it no node is asked for one. The true one, heard behind them, is followed at once.
     #[test]
-    fn a_gossiped_block_that_is_not_its_proposers_is_asked_of_no_node() {
+    fn a_gossiped_block_that_is_not_its_proposers_holds_up_nothing() {
         use crate::beacon::testing::block_of;
         use crate::far::testing::World;
-        use crate::madeup::{crew_of, Asked, Chain, Node};
+        use crate::madeup::{crew_of, Chain, Node};
         use shard_base::rec::{gossip_head, ENC_PLAIN, GOSSIP};
         let world = |n: u64| World { contracts: [([0x10; 20], (Account { nonce: n, ..Account::default() }, Default::default(), vec![0x60]))].into(), ..World::default() };
         let mut chain = Chain::default();
@@ -2175,17 +2177,26 @@ mod tests {
         };
         let mut quiet = false;
         node.told();
-        // one that nobody has, and the chain's own with somebody else's signature
+        let t = Instant::now();
+        // the chain's own with somebody else's signature: a node has it, and it is not followed all the same
+        say(&next, 0);
+        assert!(next_blocks(&mut heads, &mut quiet, &crew, &head).unwrap().is_empty());
+        assert_eq!((heads.as_ref().unwrap().judged.refused, node.told().len()), (1, 1));
+        // (an hour without another one)
+        heads.as_mut().unwrap().judged = Default::default();
+        // one that nobody has
         say(&Block { hash: [7; 32], state_root: [8; 32], ..next.clone() }, 0);
+        assert!(next_blocks(&mut heads, &mut quiet, &crew, &head).unwrap().is_empty());
+        assert!(node.told().len() <= 4 && t.elapsed() < KNOWN_WAIT / 2, "{:?}", t.elapsed());
+        // and from then on they are asked of nobody
+        say(&Block { hash: [6; 32], ..next.clone() }, 0);
         say(&next, 0);
         assert!(next_blocks(&mut heads, &mut quiet, &crew, &head).unwrap().is_empty() && node.told().is_empty());
-        say(&Block { hash: [6; 32], ..next.clone() }, 0);
+        say(&Block { hash: [5; 32], ..next.clone() }, 0);
         say(&next, 1);
-        let t = Instant::now();
         let got = next_blocks(&mut heads, &mut quiet, &crew, &head).unwrap();
-        assert!(got.len() == 1 && got[0].b.hash == next.hash && got[0].heard.is_some() && t.elapsed() < KNOWN_WAIT / 2, "{:?}", t.elapsed());
-        assert_eq!(node.told(), [Asked::Header]);
-        assert_eq!(heads.unwrap().judged.refused, 3);
+        assert!(got.len() == 1 && got[0].b.hash == next.hash && got[0].heard.is_some() && t.elapsed() < KNOWN_WAIT, "{:?}", t.elapsed());
+        assert_eq!((node.told().len(), heads.unwrap().judged.refused), (1, 4));
         stop.store(true, Relaxed);
     }
 
