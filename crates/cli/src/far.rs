@@ -655,6 +655,10 @@ impl Far {
         calls.push(("eth_getBlockByNumber", format!("{latest},false")));
         let mut got = self.ask(&calls, wait)?;
         let (head, codes) = (got.pop().unwrap(), got.split_off(whose.len()));
+        // (one that said "less often" to some of it is not asked for that again at once)
+        if got.contains(&Err(Miss::Slower)) {
+            return Err(Miss::Slower);
+        }
         // (what is refused for many slots at once may be given for fewer)
         if let Some(most) = whose.iter().zip(&got).filter(|((_, some), r)| some.len() > FEW && matches!(r, Err(Miss::Refused(_)))).map(|x| x.0 .1.len()).max() {
             (self.slots, self.batch, self.fewer) = (most.div_ceil(2), batch, Instant::now());
@@ -1318,6 +1322,9 @@ mod tests {
         }
         assert!(matches!(&lost(&asks).unwrap()[..], [Some(Ok(5)), Some(Err(Miss::Refused(_))), Some(Ok(3))]));
         assert_eq!(lost(&asks[1..2]).err(), Some(Miss::TooOld));
+        // one that says "less often" to a part of it has said it to all
+        chain.lock().unwrap().twist = Some(|text| text.replace("missing trie node 5c1f (path )", "rate limit exceeded"));
+        assert_eq!(lost(&asks).err(), Some(Miss::Slower));
     }
 
     /// Many slots of one contract are asked for in as few calls as it takes, and in as few as it took the last time.

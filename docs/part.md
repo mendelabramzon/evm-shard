@@ -143,8 +143,9 @@ held comes with the next view. When a block has waited five seconds for a view, 
 a JSON-RPC that proves no other. On the OP Stack such a one is asked for its newest block, whichever that is: every proof, and
 the header last, in one batch at `latest`. A proof begins with the root it leads to, so it says itself which block it is of,
 and it is taken if the sequencer signed a block with that root. (If the JSON-RPC had the block before the gossip brought it,
-the word of it is waited for, a second at the most.) If a new block came in the middle of the answer, what was proved of the
-older one is asked for once more, by the newer one's hash. So is what the first proofs show to be needed beside, in every other
+the word of it is waited for, a second at the most. While no block is heard it is asked for nothing: what it proved could be
+held to nothing.) If a new block came in the middle of the answer, what was proved of the older one is asked for once more, by
+the newer one's hash. So is what the first proofs show to be needed beside, in every other
 view or so. That has to come while the block is the newest there still, so the first question is put when the JSON-RPC has just
 got a block: when that is, its answers tell (which block it had, and when that one was heard here). If it is too late all the
 same there is no view this time, and the next asks at once for all that this one was found to need.
@@ -426,7 +427,15 @@ enter a block has been sent: that needs its owner's word.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
   fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
-  114 s; and in the first minutes the last session may be lost again (27 and 81 s without a block were seen). After ten
-  minutes four or five were open, and none was lost. `--want` says how many sessions are sought.
+  114 s; and in the first minutes the last session may be lost again (27 to 81 s without a block were seen). After ten
+  minutes four or five were open, and none was lost. `--want` says how many sessions are sought, and `--listen` lets others
+  call beside that: above it is told what came of it.
+* **Of `--listen`**: IPv4 alone. The node has a new key at every start, so to the network it is a new node each time, and those
+  who have its old record call in vain for a while. Whoever calls 120 times a minute from many addresses keeps other callers
+  out for as long as he does (the sessions there are, and those this node wins itself, are not touched). The address is what
+  most of the nodes asked say: a wrong one brings no calls, and nothing worse.
+* **A JSON-RPC that is asked for its newest block has to answer sooner than the next one comes.** If its answer to six calls takes
+  three blocks, or the machines behind its address are at different ones, few answers are of one block (bloXroute's on Base:
+  above).
 * What was missed for longer than the archive keeps it (2.6 minutes on Arbitrum One, 40 seconds on Robinhood) stays missed: the
   views go on from the next block heard, but `shard_tx` does not know those transactions.
