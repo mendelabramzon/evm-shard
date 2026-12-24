@@ -206,8 +206,8 @@ himself by his word alone:
 --send-to https://rpc.quasar.win
 ```
 
-**Measured** (2026-12-24). NO transaction that could enter a block of a public network has been sent, and so it is not known how soon
-one from here is in a block of mainnet; nor has a builder been asked.
+**Measured** (2026-12-24). NO transaction that could enter a block of a public network has been sent, to a node or to a builder. So
+it is not known how soon one from here is in a block of mainnet, nor what the builders say to one.
 
 * On a private network of three geths (1.17.11), one of them making the blocks: 276 transactions at the bounds of the rules, by those
   of today and by Amsterdam's -- of every kind, with one unit of gas less than needed and with just enough, one byte too long, one wei
@@ -223,7 +223,11 @@ one from here is in a block of mainnet; nor has a builder been asked.
   is true. 331 with "nonce too low", which is said after the transaction itself has been looked at; ten for their blobs, ten because
   they offer no tip. The numbers and balances it proved of 80 of their senders were those of a public JSON-RPC at the same block.
 * The look at a transaction took 18 ms in the median on mainnet for a sender nobody had asked for before (90%: 152), and 1 ms for
-  one that was: ask for the sender's `pending` number first, as whoever signs has to.
+  one that was: ask for the sender's `pending` number first, as whoever signs has to. After that it is written to the nodes within
+  a millisecond or a few.
+* A builder has it later: he is reached over a new connection for each transaction. Until one stands takes 57 to 74 ms from the
+  machine of the trials to the first address of each of the three above (what is behind it may be farther), and a quarter of a second
+  to half a second to those of theirs on other continents.
 
 ## The ring (`--ring PATH`)
 
