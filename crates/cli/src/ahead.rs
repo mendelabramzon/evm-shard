@@ -76,6 +76,8 @@ pub struct Next {
     pub l1_block: u64,
     pub heard: u64,
     pub made: u64,
+    /// What a unit of gas costs in it, where that is known and is not as in `on`.
+    pub base_fee: Option<u64>,
     pub over: Over,
     /// Of the transactions since `on`: run with all they read held, run as if their senders could pay, not to be run.
     pub exact: u32,
@@ -85,7 +87,7 @@ pub struct Next {
 
 impl Next {
     pub fn of(view: Arc<View>, time: u64, l1_block: u64) -> Next {
-        Next { block: view.number(), time, l1_block, heard: view.heard, made: view.held, on: view, over: Over::default(), exact: 0, guessed: 0, unknown: 0 }
+        Next { block: view.number(), time, l1_block, heard: view.heard, made: view.held, on: view, base_fee: None, over: Over::default(), exact: 0, guessed: 0, unknown: 0 }
     }
 }
 

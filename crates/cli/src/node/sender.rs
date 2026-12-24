@@ -274,25 +274,28 @@ impl Node {
             let call = Call { from: t.from, to: t.to, data: t.data.clone(), value: t.value, gas: t.gas.min(CALL_GAS), gas_price: t.max_fee, tip: Some(t.tip), unpaid: true };
             (Some(s), call, view, next)
         };
+        let ahead = next.as_ref().map(|n| n.block);
+        let mut after = self.after(&view, next);
         let (base_fee, by) = self.next_fee_by(&view, until)?;
+        after.base_fee = u64::try_from(base_fee).ok();
         // (nobody said a price: what the block asks for, and no more)
         let (most, tip) = if call.gas_price > 0 { (call.gas_price, call.tip.unwrap_or(call.gas_price)) } else { (2 * base_fee, 0) };
         let tip = if self.nitro && !self.tips.load(Relaxed) { 0 } else { tip.min(most.saturating_sub(base_fee)) };
         let price = base_fee + tip;
-        // it is run whoever pays for it, and at a price at which the view's block would have it
+        // it is run whoever pays for it, and at a price at which the block would have it
         let limit = signed.as_ref().and_then(|s| s.tx.as_ref()).map(|t| t.gas).or((call.gas < CALL_GAS).then_some(call.gas));
         call.unpaid = true;
         if call.gas_price > 0 {
-            call.gas_price = call.gas_price.max(view.head.block.base_fee as u128);
+            call.gas_price = call.gas_price.max(base_fee);
         }
-        let ran = self.call(&view, next.as_deref(), &call, until)?.0;
+        let ran = self.call(&view, Some(&after), &call, until)?.0;
         let fails = match &ran.out {
             _ if most < base_fee => Some(format!("max fee per gas less than block base fee: {most} and {base_fee}")),
             Out::Returned(_) => None,
             Out::Reverted(b) => Some(format!("execution reverted: 0x{}", hex(&b[..b.len().min(100)]))),
             Out::Halted(why) => Some(why.clone()),
         };
-        let least = if matches!(ran.out, Out::Returned(_)) { Some(self.least_gas(&view, next.as_deref(), &call, ran.gas, until)?) } else { None };
+        let least = if matches!(ran.out, Out::Returned(_)) { Some(self.least_gas(&view, Some(&after), &call, ran.gas, until)?) } else { None };
         let raw = match &signed {
             Some(s) => s.raw.clone(),
             None => {
@@ -318,17 +321,42 @@ impl Node {
         };
         let execution = (ran.gas as u128).saturating_mul(price);
         Ok(format!(
-            "{{\"block\":{},\"ahead\":{},\"tx\":{},\"fails\":{},\"gas\":{{\"used\":{},\"needs\":{},\"limit\":{}}},\"base_fee\":{base_fee},\"base_fee_by\":\"{by}\",\"tip\":{tip},\"price\":{price},\"execution\":\"{execution}\",\"bytes\":{bytes},\"operator_fee\":{},\"all\":\"{}\"}}",
+            "{{\"block\":{},\"ahead\":{},\"tx\":{},\"fails\":{},\"gas\":{{\"used\":{},\"needs\":{},\"limit\":{}}},\"base_fee\":{base_fee},\"base_fee_by\":\"{by}\",\"tip\":{tip},\"price\":{price},\"execution\":\"{execution}\",\"bytes\":{bytes},\"operator_fee\":{},\"all\":\"{}\",\"run_in\":{{\"block\":{},\"time\":{}}}}}",
             view.number(),
-            or_null(next.map(|n| n.block)),
+            or_null(ahead),
             or_null(signed.map(|s| data(&s.hash))),
             or_null(fails.map(|f| text(&f))),
             ran.gas,
             or_null(least.map(|g| g.saturating_add(gas))),
             or_null(limit),
             or_null(operator.map(|x| format!("\"{x}\""))),
-            execution.saturating_add(fee).saturating_add(operator.unwrap_or(0))
+            execution.saturating_add(fee).saturating_add(operator.unwrap_or(0)),
+            after.block,
+            after.time
         ))
+    }
+
+    /// The block that comes after what is asked of, as far as it is known: with nothing in it yet. What is still to be sent is in
+    /// that one at the earliest, and it has a number of its own and often another second. Contracts look at both: a pool of Uniswap
+    /// v3 writes its price down once a second, and on Base there are some that refuse in one block what they do in the next.
+    fn after(&self, view: &Arc<View>, next: Option<Arc<Next>>) -> Next {
+        let mut n = next.map_or_else(
+            || {
+                let env = view.env(self.chain, self.nitro);
+                Next::of(view.clone(), env.time, env.number)
+            },
+            Arc::unwrap_or_clone,
+        );
+        let after = self.heads.of(n.block + 1);
+        let time = after.as_ref().map(|b| b.time).or_else(|| if self.nitro { None } else { self.due(n.block, n.time) });
+        n.time = n.time.max(time.unwrap_or_else(|| {
+            // (one of Nitro's is made when there is something for it: by the clock, and by how far they are apart)
+            let due = self.heads.of(n.block).map_or(n.heard, |b| b.heard) + self.apart().unwrap_or_default().as_nanos() as u64;
+            self.heads.first_above(n.block).unwrap_or(due.max(shard_base::now_ns())) / 1_000_000_000
+        }));
+        n.l1_block = n.l1_block.max(after.map_or(0, |b| b.l1_block));
+        n.block += 1;
+        n
     }
 
     /// What others paid lately for their place: of the last blocks (100, or as many as are asked for), and of those of their
@@ -362,14 +390,34 @@ impl Node {
         }
     }
 
+    /// The second of the block after `n`, which has the second `time`, on a chain that makes its blocks by a timetable: one in so many
+    /// seconds, or so many in each, as the OP Stack's do. None: too little was heard to say.
+    fn due(&self, n: u64, time: u64) -> Option<u64> {
+        let apart = self.apart()?.as_secs_f64();
+        if apart > 0.75 {
+            return Some(time + apart.round() as u64);
+        }
+        let in_a_second = (1.0 / apart).round() as u64;
+        let second = |n: u64| self.heads.of(n).map(|b| b.time);
+        // counted from the last that was the first of its second
+        let first = (n.saturating_sub(2 * in_a_second) + 1..=n).rev().find(|f| second(f - 1).zip(second(*f)).is_some_and(|(before, its)| before < its))?;
+        Some(second(first)? + (n + 1 - first) / in_a_second)
+    }
+
+    /// How far blocks are apart, by those of the last minutes. None: too few were heard to say.
+    fn apart(&self) -> Option<Duration> {
+        let (newest, heard) = self.heads.newest()?;
+        let older = (1..=newest.min(2 * validity::BLOCKS)).rev().find_map(|d| self.heads.of(newest - d))?;
+        let since = Duration::from_nanos(heard.saturating_sub(older.heard));
+        (since >= Duration::from_secs(5)).then(|| (since / (newest - older.number) as u32).max(Duration::from_millis(1)))
+    }
+
     /// The newest block that was heard; how many more are made in as long as Base has a transaction wait at the most; how far they
-    /// are apart: by those of the last minutes, or as Base makes them.
+    /// are apart, or as Base makes them.
     fn pace(&self) -> Result<(u64, u64, Duration), Refusal> {
-        let (newest, heard) = self.heads.newest().ok_or(Refusal::from((-32002, "no block is heard yet".to_string())))?;
-        let older = (1..=2 * validity::BLOCKS.min(newest / 2)).rev().find_map(|d| self.heads.of(newest - d));
-        let since = older.map(|b| (newest - b.number, Duration::from_nanos(heard.saturating_sub(b.heard)))).filter(|(_, t)| *t >= Duration::from_secs(5));
+        let newest = self.heads.newest().ok_or(Refusal::from((-32002, "no block is heard yet".to_string())))?.0;
         let minute = Duration::from_secs(validity::SECONDS);
-        let apart = since.map_or(minute / validity::BLOCKS as u32, |(n, t)| t / n as u32).max(Duration::from_millis(1));
+        let apart = self.apart().unwrap_or(minute / validity::BLOCKS as u32);
         Ok((newest, (minute.as_secs_f64() / apart.as_secs_f64()).ceil() as u64, apart))
     }
 
@@ -706,6 +754,73 @@ mod tests {
             let said = ask(&node, "shard_cost", &call.replace(&"09".repeat(20), &"08".repeat(20)));
             assert!(of(&said, &["result", "fails"]).contains("execution reverted: 0x") && of(&said, &["result", "gas", "needs"]) == "null" && of(&said, &["result", "execution"]) != "\"0\"", "{said}");
         }
+    }
+
+    /// What is still to be sent is in the next block at the earliest. That has another number and often another second, and there are
+    /// contracts that do otherwise then.
+    #[test]
+    fn what_it_costs_is_reckoned_as_in_the_block_after_the_one_that_is_asked_of() {
+        // these end without an answer where NUMBER is that of block 100, or TIMESTAMP, or BASEFEE; or what ArbSys says is
+        let ends_at = |what: u8, is: u32| [&[what, 0x63][..], &is.to_be_bytes(), &[0x14, 0x60, 11, 0x57, 0x00, 0x5b, 0xfe]].concat();
+        let by_arbsys = vec![0x63, 0xa3, 0xb1, 0xb3, 0x1d, 0x5f, 0x52, 0x60, 32, 0x5f, 0x60, 4, 0x60, 28, 0x60, 0x64, 0x5a, 0xfa, 0x50, 0x5f, 0x51, 0x60, 100, 0x14, 0x60, 28, 0x57, 0x00, 0x5b, 0xfe];
+        let mut w = World { extra: "01000000fa000000060000000000000001", ..world() };
+        for (at, code) in [(4, ends_at(0x48, 20_000_000)), (5, by_arbsys), (6, ends_at(0x42, 1_797_000_100)), (7, ends_at(0x43, 100))] {
+            w.contracts.insert([at; 20], (Account { nonce: 1, ..Account::default() }, BTreeMap::new(), code));
+        }
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        chain.lock().unwrap().add(w);
+        for (on_nitro, numbered) in [(false, 7), (true, 5)] {
+            // the next block was not heard yet; it is of the same second; it is of the next one
+            for (next, fails) in [(None, false), (Some(1_797_000_100), true), (Some(1_797_000_101), false)] {
+                let heads = Arc::new(Heads::default());
+                let mut node = node(vec![serve(chain.clone())], heads.clone(), vec![]);
+                Arc::get_mut(&mut node).unwrap().nitro = on_nitro;
+                heads.say(said(&chain, vec![]));
+                view(&mut follower(node.clone(), vec![]));
+                if let Some(time) = next {
+                    heads.say(Said { number: 101, hash: n(101), time, ..said(&chain, vec![]) });
+                }
+                for (at, fails) in [(numbered, false), (6, fails)] {
+                    let call = format!("{{\"to\":\"0x{}\"}}", hex(&[at; 20]));
+                    let as_there = ask(&node, "eth_estimateGas", &call);
+                    assert!(as_there.contains("\"error\"") && as_there.contains("-32000"), "{at}: {as_there}");
+                    let cost = ask(&node, "shard_cost", &call);
+                    let is = |k: &[&str]| of(&cost, &[&["result"][..], k].concat()).to_string();
+                    assert_eq!((is(&["fails"]) != "null", is(&["block"]), is(&["run_in", "block"])), (fails, "100".into(), "101".into()), "{on_nitro} {next:?} {at}: {cost}");
+                    let time: u64 = is(&["run_in", "time"]).parse().unwrap();
+                    assert!(next.map_or(time > 1_797_000_101, |t| time == t), "{next:?}: {cost}");
+                }
+                // (who names no price is told that a unit costs nothing, as everywhere)
+                let cost = ask(&node, "shard_cost", &format!("{{\"to\":\"0x{}\",\"maxFeePerGas\":\"0x10000000000\"}}", "04".repeat(20)));
+                assert_eq!(of(&cost, &["result", "fails"]), "null", "{on_nitro}: {cost}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_of_a_block_not_heard_yet_is_counted_by_the_chains_timetable() {
+        let (began, second) = (1_797_000_000, 1_000_000_000);
+        // so many milliseconds apart; heard 700 ms after their time, and one late
+        let heard = |apart: u64, missing: &[u64]| {
+            let heads = Arc::new(Heads::default());
+            for number in (1_001..=1_050).filter(|n| !missing.contains(n)) {
+                let ms = (number - 1_000) * apart;
+                let late = 700 + if number == 1_030 { 400 } else { 0 };
+                heads.say(Said { number, hash: n(number), parent: None, state_root: None, time: began + ms / 1000, l1_block: 0, heard: began * second + (ms + late) * 1_000_000, txs: vec![] });
+            }
+            node(vec![], heads, vec![])
+        };
+        let due = |node: &Node, apart: u64, number: u64| node.due(number, began + (number - 1_000) * apart / 1000);
+        for apart in [200, 250, 1000, 2000] {
+            let node = heard(apart, &[]);
+            for number in 1_040..=1_050 {
+                assert_eq!(due(&node, apart, number), Some(began + (number + 1 - 1_000) * apart / 1000), "{apart} ms, after {number}");
+            }
+        }
+        // blocks are missing: counted from the second before, and not guessed where that does not show either
+        assert_eq!(due(&heard(200, &[1_050, 1_049]), 200, 1_048), Some(began + 9));
+        assert_eq!(due(&heard(200, &[1_045]), 200, 1_049), Some(began + 10));
+        assert_eq!(due(&heard(200, &[1_039, 1_044]), 200, 1_048), None);
     }
 
     /// A chain of neither kind: what it takes for bytes, if anything, is not known, and is told so.

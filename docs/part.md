@@ -87,12 +87,12 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 |---|---|
 | `3` | the call reverted: its data is there |
 | `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction for certain, in its words, or its number is proved to be used: what is known here of its sender is told with it, in words and in `data` |
-| `-32001`, `-32004` | `shard_slots` of a contract that is not held; a code that is not held at this moment |
+| `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list; a code that is not held at this moment |
 | `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
 | `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
 | `-32006`, `-32007` | nowhere to send it; sent, and it is not known whether it was taken: it may have been (`shard_tx` tells) |
 | `-32010` | not to be had with a proof at this moment, or too many wait: **ask again**, some seconds later. (It is tried for up to 8 seconds, in smaller parts where a JSON-RPC says "less often", and for two or three where each says that it has not the block, its state or the contract; where all of them are left alone for longer than that -- a single one for 15 seconds, one of several for two minutes at the most -- it is refused at once.) The same where a call took 30 seconds or lacked something still after 24 runs, and for the rest of a batch that took 30 seconds or 16 MB: ask for that in another |
-| `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over); not a request |
+| `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over; so are conditions that are not well formed); not a request |
 
 In two cases asking again does not help at once. What is not held of a **kept block that no JSON-RPC proves any more** is not
 to be had: ask at `latest`. And a call that reads **more contracts that are not held than the JSON-RPCs bear in 8 seconds**
@@ -395,8 +395,14 @@ not met before is missed.
  "bytes":{"size":430,"pressed":347,"fee":"2470137512","exact":true},"operator_fee":"0","all":"678370137512"}
 ```
 
-* `gas`: `used` by running it on the proved state of `block` (or at `pending`), `needs` the least limit it does not fail at, as
-  `eth_estimateGas` tells it, `limit` its own. If it `fails` it costs all the same. Whether its sender can pay is not looked at.
+* `gas`: `used` by running it on the proved state of `block` (or, at `pending`, on the forecast of the block `ahead`) **as the first
+  of the block after that**, which is the soonest it can be in: with that one's number, its second (`run_in`: as it was heard, or by
+  the chain's timetable; on Arbitrum's kind, which has none, and where too little was heard, by the clock) and its base fee. `needs` is the least limit it does not fail at, `limit` its own. If it `fails` it costs all the
+  same. Whether its sender can pay is not looked at.
+  (`eth_estimateGas` and `eth_call` run a call as in the block itself, as every node does, and that is not always the same. Of 50
+  transactions that were the first of their block, run on the state before it as in the block before, three went otherwise than in
+  their own: one traded in a new second with a pool of Uniswap v3, which writes its price down once a second, for some 5,900 units
+  more; two, on Base, went by the block's number, and what the one refused in the one block it did in the next.)
 * `base_fee`: the next block's, by what the state says (`state`: Arbitrum's kind) or by what follows from the header (`header`: the
   OP Stack); `last block`: by what rule it moves there is not known here, and it is the last one's. `tip`: what it pays above that.
 * `bytes`: the part for keeping its bytes on Ethereum. **On the OP Stack exact**, by the prices that `block` has: Ethereum's base fee
@@ -478,6 +484,8 @@ could enter a block has been sent: that needs its owner's word.
   on them.
 * **What runs outside the EVM is not run here**: Stylus programs, ArbOS's precompiles, Base's own contracts. A call that
   needs one is refused, not guessed.
+* **What a chain itself writes at the start of a block is not foretold**: `shard_cost` and the forecast know it as the block before
+  left it. On Base that is the millisecond that its contract `BaseTime` tells, and every 12 seconds or so Ethereum's prices.
 * **The forecast leaves some transactions out**: those that give accounts code (EIP-7702's kind, 4), those that make a
   contract, those that name nothing held and went through a contract not met before. The next proof shows what they did.
   In the first minutes after a start it knows few of the contracts around the pools, and is right less often.
