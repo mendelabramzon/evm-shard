@@ -6,11 +6,13 @@
 //!   the liquidity in range; 5 the ticks; 6 the bitmap of the ticks in use. Its tokens, fee and tick spacing are
 //!   immutables in its code: the tokens' addresses are looked for there, so a pool's tokens are what its proved code
 //!   says, not what its name says.
+//! * **PancakeSwap's v3**: Uniswap's, with other words for the protocol's share of the fees: it stands in slot 1, and all that
+//!   comes after it one slot later (the fee counters in 2 and 3, .. the bitmap in 7).
 //! * **v4**: every pool inside the PoolManager, `pools[id]` (slot 6): its first word (price, tick, the protocol's fee,
 //!   the pool's fee), the two fee counters, the liquidity, the ticks, the bitmap, the positions. A pool's id is the
 //!   hash of its key: where the key is known (no hooks contract) the tokens are proved by hashing it again.
 //!
-//! The watch list names pools `v3-A-B-FEE`, `v4-A-B-FEE-SPACING` (found on the grid of keys without hooks) and
+//! The watch list names pools `v3-A-B-FEE`, `pancake3-A-B-FEE`, `v4-A-B-FEE-SPACING` (found on the grid of keys without hooks) and
 //! `v4-A-B-FEE-kXXXXXXXX` (from their ids: a hooks contract, or a fee off the grid); A is token0, B token1.
 
 use crate::hex::hex;
@@ -82,6 +84,8 @@ impl Tokens {
 pub struct Def {
     pub name: String,
     pub v4: bool,
+    /// PancakeSwap's v3 (`v4` false).
+    pub pancake: bool,
     /// The contract that holds its words: the pool (v3), the PoolManager (v4).
     pub holder: [u8; 20],
     /// v4: the pool's id; v3: zero.
@@ -118,6 +122,8 @@ pub struct State {
     pub fee_growth0: [u8; 32],
     pub fee_growth1: [u8; 32],
     pub lp_fee: u32,
+    /// As the pool has it: v3's byte (a fraction 1/n of the fee for each token, token0's in the low four bits); v4's 24 bits
+    /// (hundredths of a basis point of the amount, twelve bits each); PancakeSwap's 32 (ten thousandths of the fee, sixteen each).
     pub protocol_fee: u32,
 }
 
@@ -136,12 +142,13 @@ fn i24(b: &[u8]) -> i32 {
     (i32::from_be_bytes([b[0], b[1], b[2], 0])) >> 8
 }
 
-/// The tick spacing a v3 pool of that fee has (the factory's table as deployed).
-fn v3_spacing(fee: u32) -> Option<i32> {
+/// The tick spacing a v3 pool of that fee has (the factory's table as deployed; PancakeSwap's has 2500 for 3000).
+fn v3_spacing(fee: u32, pancake: bool) -> Option<i32> {
     match fee {
         100 => Some(1),
         500 => Some(10),
-        3000 => Some(60),
+        2500 if pancake => Some(50),
+        3000 if !pancake => Some(60),
         10_000 => Some(200),
         _ => None,
     }
@@ -153,7 +160,7 @@ fn holds(code: &[u8], w: &[u8; 32]) -> bool {
 }
 
 impl Def {
-    /// A watch list's line (`0xADDRESS=v3-A-B-FEE`, `v4:ID=v4-A-B-FEE-SPACING`, `v4:ID=v4-A-B-FEE-kXXXX`), with its
+    /// A watch list's line (`0xADDRESS=v3-A-B-FEE` or `pancake3-..`, `v4:ID=v4-A-B-FEE-SPACING`, `v4:ID=v4-A-B-FEE-kXXXX`), with its
     /// tokens proved where they can be: by the pool's code (v3, `code`), by the pool's id (v4 on the grid). None: not
     /// a pool's line.
     pub fn of_line(line: &str, manager: &[u8; 20], tokens: &Tokens, code: &dyn Fn(&[u8; 20]) -> Option<Vec<u8>>) -> Option<Def> {
@@ -184,22 +191,24 @@ impl Def {
             if let (Some(s), true) = (spacing, proved) {
                 let _ = cell.set(s);
             }
-            return Some(Def { name: name.to_string(), v4: true, holder: *manager, id, fee, token0, token1, proved, keys: words.map(|w| keccak256(&w)), words, ticks: after(&base, 4), bitmap: after(&base, 5), spacing: cell });
+            return Some(Def { name: name.to_string(), v4: true, pancake: false, holder: *manager, id, fee, token0, token1, proved, keys: words.map(|w| keccak256(&w)), words, ticks: after(&base, 4), bitmap: after(&base, 5), spacing: cell });
         }
-        if parts[0] != "v3" {
+        let pancake = parts[0] == "pancake3";
+        if parts[0] != "v3" && !pancake {
             return None;
         }
         let holder: [u8; 20] = crate::hex::unhex(what)?;
-        let words = [word(&[0]), word(&[1]), word(&[2]), word(&[4])];
+        let at = |n| v3_word(n, pancake);
+        let words = [word(&[0]), at(1), at(2), at(4)];
         let code = code(&holder).unwrap_or_default();
         // (v3 trades no native coin: the address of all zeros would be found in any code)
         let found: Vec<([u8; 20], [u8; 20])> = pairs().filter(|(x, y)| *x != [0u8; 20] && holds(&code, &word(x)) && holds(&code, &word(y))).collect();
         let (token0, token1) = if found.len() == 1 { (Some(found[0].0), Some(found[0].1)) } else { (None, None) };
         let cell = OnceLock::new();
-        if let Some(s) = v3_spacing(fee) {
+        if let Some(s) = v3_spacing(fee, pancake) {
             let _ = cell.set(s);
         }
-        Some(Def { name: name.to_string(), v4: false, holder, id: [0; 32], fee, token0, token1, proved: token1.is_some(), keys: words.map(|w| keccak256(&w)), words, ticks: word(&[5]), bitmap: word(&[6]), spacing: cell })
+        Some(Def { name: name.to_string(), v4: false, pancake, holder, id: [0; 32], fee, token0, token1, proved: token1.is_some(), keys: words.map(|w| keccak256(&w)), words, ticks: at(5), bitmap: at(6), spacing: cell })
     }
 
     /// The pool's key as a reader names it: the v3 pool's address, the v4 pool's id.
@@ -213,7 +222,11 @@ impl Def {
 
     pub fn state(&self, c: &Contract) -> State {
         let w = c.slot(&self.words[0]);
-        let (lp_fee, protocol_fee) = if self.v4 { (u24(&w[3..6]), u24(&w[6..9])) } else { (self.fee, w[2] as u32) };
+        let (lp_fee, protocol_fee) = match self.v4 {
+            true => (u24(&w[3..6]), u24(&w[6..9])),
+            false if self.pancake => (self.fee, u32::from_be_bytes(c.slot(&word(&[1]))[28..].try_into().unwrap())),
+            false => (self.fee, w[2] as u32),
+        };
         let l = c.slot(&self.words[3]);
         State {
             sqrt_price: w[12..].try_into().unwrap(),
@@ -283,8 +296,14 @@ impl Def {
     }
 }
 
-/// Where a v3 pool keeps its oracle's observations (a fixed array: observation i at slot 8 + i).
-const V3_OBSERVATIONS: u8 = 8;
+/// The word of a v3 pool's that Uniswap's has in slot `n`, after the first: PancakeSwap's stand one later.
+fn v3_word(n: u16, pancake: bool) -> [u8; 32] {
+    word(&(n + pancake as u16).to_be_bytes())
+}
+
+/// What the protocol has earned in a v3 pool; and where its oracle's observations are (a fixed array: observation i at slot 8 + i).
+const V3_EARNED: u16 = 3;
+const V3_OBSERVATIONS: u16 = 8;
 /// Of them the newest, and those the next swaps will write: held, so many in all.
 const V3_AHEAD: u64 = 5;
 
@@ -295,14 +314,17 @@ impl Def {
     pub fn window(&self, get: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>, width: i32) -> Vec<[u8; 32]> {
         let mut need: Vec<[u8; 32]> = self.words.to_vec();
         if !self.v4 {
-            need.push(word(&[3]));
+            need.push(v3_word(V3_EARNED, self.pancake));
+        }
+        if self.pancake {
+            need.push(word(&[1]));
         }
         if let (Some(w), Some(s)) = (get(&self.words[0]), self.spacing.get().copied().filter(|_| get(&self.words[0]).is_some_and(|w| w != [0; 32]))) {
             if !self.v4 {
                 // (index, how many there are: 16 bits each above the tick)
                 let (index, many) = (u16::from_be_bytes([w[7], w[8]]) as u64, u16::from_be_bytes([w[5], w[6]]).max(1) as u64);
                 // (a pool writes one a second at the most, where blocks come faster than that)
-                need.extend((index..index + V3_AHEAD).map(|i| word(&(i % many + V3_OBSERVATIONS as u64).to_be_bytes())));
+                need.extend((index..index + V3_AHEAD).map(|i| self.observation((i % many) as u16)));
             }
             let tick = i24(&w[9..12]);
             let (lo, hi) = ((tick - width).max(-MAX_TICK).div_euclid(s), (tick + width).min(MAX_TICK).div_euclid(s));
@@ -321,6 +343,22 @@ impl Def {
         need
     }
 
+    /// The slot of a v3 pool's `i`th observation. (There are no more than 65,535.)
+    fn observation(&self, i: u16) -> [u8; 32] {
+        word(&(i as u64 + (V3_OBSERVATIONS + self.pancake as u16) as u64).to_be_bytes())
+    }
+
+    /// The words that a swap in the pool writes, by their keys: its own, what the protocol has earned if it has a share, and where
+    /// its oracle writes next.
+    pub fn swapped(&self, c: &Contract) -> Vec<[u8; 32]> {
+        let mut all = self.keys.to_vec();
+        if !self.v4 && self.state(c).protocol_fee != 0 {
+            all.push(keccak256(&v3_word(V3_EARNED, self.pancake)));
+        }
+        all.extend(self.next_observation(c));
+        all
+    }
+
     /// Where a v3 pool's oracle writes next: the slot of the observation after the newest, as the chain keys it.
     pub fn next_observation(&self, c: &Contract) -> Option<[u8; 32]> {
         let w = c.slot(&self.words[0]);
@@ -331,7 +369,7 @@ impl Def {
             return None;
         }
         let many = if soon > many && index == many - 1 { soon } else { many };
-        Some(keccak256(&word(&((index + 1) % many + V3_OBSERVATIONS as u64).to_be_bytes())))
+        Some(keccak256(&self.observation(((index + 1) % many) as u16)))
     }
 
     /// Its tick spacing said by whoever knows it (a v3 pool of a fee outside the first deployment's table).
@@ -366,8 +404,6 @@ pub struct Pools {
     pub v3: HashMap<[u8; 20], usize>,
     /// v4: a word's key in the PoolManager -> the pool, and which word.
     pub v4: HashMap<[u8; 32], (usize, u32)>,
-    /// v3: a word's key in any pool -> which word.
-    pub v3_words: HashMap<[u8; 32], u32>,
     pub manager: [u8; 20],
 }
 
@@ -389,9 +425,6 @@ impl Pools {
                 }
             } else {
                 p.v3.insert(d.holder, i);
-                for (k, f) in d.keys.iter().zip(WORD_FLAGS) {
-                    p.v3_words.insert(*k, f);
-                }
             }
             p.defs.push(d);
         }
@@ -407,8 +440,12 @@ impl Pools {
                 }
             }
         } else if let Some(i) = self.v3.get(address) {
+            let d = &self.defs[*i];
+            // (the protocol's share, set anew: v3 has it in the first word)
+            let share = d.pancake.then(|| keccak256(&word(&[1])));
             for k in keys {
-                if let Some(f) = self.v3_words.get(&k) {
+                let which = d.keys.iter().position(|x| *x == k).map(|n| WORD_FLAGS[n]);
+                if let Some(f) = which.or((share == Some(k)).then_some(rec::POOL_PRICE)) {
                     *out.entry(*i).or_default() |= f;
                 }
             }
@@ -656,6 +693,56 @@ mod tests {
         code2.extend_from_slice(&word(&[0xa0; 20]));
         let d = Def::of_line(&format!("0x{}=v3-GUSD-USDC-100", hex(&[2u8; 20])), &[0x44; 20], &tokens(), &|_| Some(code2.clone())).unwrap();
         assert_eq!((d.token0, d.token1), (Some([0x05; 20]), Some([0xa0; 20])));
+    }
+
+    #[test]
+    fn a_pancakeswap_pools_words_are_read_as_that_contract_says_them_itself() {
+        // the USDT-WBNB pool of 0.05 % on BNB Smart Chain at block 141,234,907: slots 0 to 5, a word of the bitmap, a tick and the
+        // newest observation, beside what slot0(), liquidity(), protocolFees(), tickBitmap(), ticks() and observations() answer there
+        let h = |s: &str| crate::hex::unhex::<32>(&format!("{s:0>64}")).unwrap();
+        let (pool, usdt, wbnb) = ([0x36; 20], [0x55; 20], [0xbb; 20]);
+        let mut c = Contract::new(pool);
+        let own = [
+            "83408340721ff103e00000000000000000be62be951ec908c00c3f45c",
+            "10d480d48",
+            "237c6d4b65f5172a199f6e0ffa47dabed",
+            "e9a32ffe29c55565e6e6e2a0410bf7",
+            "6e007d5a62dc0aa000000000000000e8ccda3b31b8123ef",
+            "eb98a02c73d00d402832",
+        ];
+        for (i, w) in own.iter().enumerate() {
+            c.set_slot(&word(&[i as u8]), &h(w));
+        }
+        c.set_slot(&map_slot(&int_word(-24), &word(&[7])), &h("3ffbfcf1936f3f6a6fffe7ffffffffffffffffffff7f8f347f13b97fdaddfdff"));
+        c.set_slot(&map_slot(&int_word(-61_380), &word(&[6])), &h("ec4c25e77344957f0cc0000000000000ec549912f9efaf1976c"));
+        let mut t = Tokens::default();
+        for (symbol, address) in [("USDT", usdt), ("WBNB", wbnb)] {
+            t.by_symbol.insert(symbol.into(), vec![t.list.len()]);
+            t.list.push(Token { symbol: symbol.into(), address, decimals: 18, peg: "USD".into() });
+        }
+        let code = [&[0x7f][..], &word(&usdt), &[0x7f], &word(&wbnb)].concat();
+        let list = format!("0x{}=pancake3-USDT-WBNB-500\n0x{}=v3-USDT-WBNB-500", hex(&pool), hex(&[1; 20]));
+        let p = Pools::of_list(&list, [4; 20], &t, &|_| Some(code.clone()));
+        let d = &p.defs[0];
+        assert_eq!((d.v4, d.pancake, d.token0, d.token1, d.proved, d.spacing(&c), p.defs[1].pancake), (false, true, Some(usdt), Some(wbnb), true, Some(10), false));
+        let s = d.state(&c);
+        assert_eq!((s.tick, s.liquidity, s.lp_fee, s.protocol_fee), (-61_378, 1_112_571_570_300_852_933_503_026, 500, 0x0d48_0d48));
+        assert_eq!((&s.sqrt_price[..], s.fee_growth0, s.fee_growth1), (&h("be62be951ec908c00c3f45c")[12..], h("237c6d4b65f5172a199f6e0ffa47dabed"), h("e9a32ffe29c55565e6e6e2a0410bf7")));
+        assert_eq!(d.tick(&c, -61_380), (0xec549912f9efaf1976c, 0xec4c25e77344957f0cc));
+        assert_eq!(d.ticks_between(&c, -61_400, -61_350).iter().map(|t| t.0).collect::<Vec<_>>(), [-61_400, -61_390, -61_380, -61_370, -61_360]);
+        // a swap writes its four words, what the protocol has earned (it takes 34 % here), and the 1,827th observation
+        let key = |n: u16| keccak256(&word(&n.to_be_bytes()));
+        assert_eq!(d.swapped(&c), [key(0), key(2), key(3), key(5), key(4), key(9 + 1826)]);
+        let mut out = HashMap::new();
+        p.touched(&pool, &mut [key(3), key(4)].into_iter(), &mut out);
+        p.touched(&[1; 20], &mut [key(1), key(3)].into_iter(), &mut out);
+        assert_eq!(out, HashMap::from([(0, rec::POOL_FEES1), (1, rec::POOL_FEES0)]));
+        p.touched(&pool, &mut [key(1)].into_iter(), &mut out);
+        assert_eq!(out[&0], rec::POOL_FEES1 | rec::POOL_PRICE, "the protocol's share");
+        // what a holder of slots needs of it is the same, one later
+        let need = d.window(&|k| Some(c.slot(k)), 20);
+        assert!([0, 1, 2, 3, 4, 5, 9 + 1825, 9 + 1826].iter().all(|n: &u16| need.contains(&word(&n.to_be_bytes()))) && need.contains(&map_slot(&int_word(-24), &word(&[7]))));
+        assert_eq!((v3_spacing(2500, true), v3_spacing(3000, true), v3_spacing(2500, false), v3_spacing(3000, false)), (Some(50), None, None, Some(60)));
     }
 
     #[test]

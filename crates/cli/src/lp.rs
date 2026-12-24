@@ -891,6 +891,10 @@ pub(crate) fn ask_pools(door: &str) -> Result<(u64, [u8; 32], u64, Vec<(Info, La
     let mut out = Vec::new();
     for p in elements(member(&r, "pools").ok_or("no pools")?) {
         let Some(key) = s(member(p, "key")) else { continue };
+        // (the protocol's share of its fees is written down otherwise: what is reckoned from it here would be wrong)
+        if member(p, "pancake") == Some("true") {
+            return Err(format!("{key} is a PancakeSwap pool: fees are not reckoned for those"));
+        }
         let v4 = member(p, "v4") == Some("true");
         let Some(holder) = member(p, "holder").and_then(|h| unhex::<20>(h.trim_matches('"'))) else { continue };
         let id = if v4 { w32(&key).unwrap_or([0; 32]) } else { [0; 32] };

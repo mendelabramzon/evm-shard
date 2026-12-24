@@ -108,7 +108,7 @@ impl Moves {
     /// and the first level whole.
     pub fn places(&self, i: usize, c: &Contract, pools: &Pools) -> Vec<Vec<u8>> {
         // (a v4 pool is one of thousands in its contract: which of them changes is what the slots that changed say)
-        let own = pools.defs.iter().filter(|d| d.holder == c.address && !d.v4).flat_map(|d| d.keys.into_iter().chain(d.next_observation(c)));
+        let own = pools.defs.iter().filter(|d| d.holder == c.address && !d.v4).flat_map(|d| d.swapped(c));
         let mut all: BTreeSet<Vec<u8>> = below(c, &[]).into_iter().collect();
         if !all.is_empty() {
             all.insert(Vec::new());

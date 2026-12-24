@@ -165,8 +165,10 @@ pub(crate) fn pool_json(d: &Def, c: &Contract, spacing: Option<i32>, tokens: &To
         (Some(d0), Some(d1)) => num(root * root * 10f64.powi(d0 - d1)),
         _ => "null".to_string(),
     };
+    // (said of such a pool only: whoever reads the others reads them as before)
+    let kind = if d.pancake { ",\"pancake\":true" } else { "" };
     format!(
-        "{{\"key\":{},\"name\":{},\"v4\":{},\"holder\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"tokens_proved\":{},\"sqrtPriceX96\":{},\"tick\":{},\"liquidity\":\"{}\",\"feeGrowthGlobal0X128\":{},\"feeGrowthGlobal1X128\":{},\"lpFee\":{},\"protocolFee\":{},\"price\":{price}}}",
+        "{{\"key\":{},\"name\":{},\"v4\":{}{kind},\"holder\":{},\"fee\":{},\"spacing\":{},\"token0\":{},\"token1\":{},\"tokens_proved\":{},\"sqrtPriceX96\":{},\"tick\":{},\"liquidity\":\"{}\",\"feeGrowthGlobal0X128\":{},\"feeGrowthGlobal1X128\":{},\"lpFee\":{},\"protocolFee\":{},\"price\":{price}}}",
         text(&d.key()),
         text(&d.name),
         d.v4,
