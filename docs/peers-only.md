@@ -131,8 +131,11 @@ only if it began with that very block. If nothing was final for a day (the machi
 As a rule it is the third header of an epoch that has the votes by which the first is final, and the validators in it
 known. Later votes do as well, as long as it is the validators of the epoch before who give them: for its first 88 blocks.
 If none of those became final (forty seconds; not seen), nobody could prove from the old validators who the new ones are.
-Then the beginning is looked for anew, by the public JSON-RPCs' word, once three nodes have shown headers without the votes.
-A hash given with `--trust` is not dropped for that: the log and `validators.trouble` say that a later one is needed.
+Then the beginning is looked for anew, by the public JSON-RPCs' word, once three nodes have shown that it is so: by all the
+headers from the epoch's first one to the one after the last that the old validators judge, in a row, sealed by more than half of
+them. (Nobody makes such a run without their keys, nor takes the votes out of one, for the seal covers them. Whoever shows less is
+taken for a node that lacks them.) A hash given with `--trust` is not dropped for that: the log and `validators.trouble` say that a
+later one is needed.
 
 The votes also go round by themselves, before the next block has them (`bsc/1`). They are not listened to: to offer that
 protocol moves the numbers of all other messages, for a rung that comes 0.45 seconds later anyway.
@@ -166,7 +169,9 @@ this side in.
   less than a minute old on Polygon, 20 seconds on BNB Smart Chain: some that answer are months behind. One that was full is
   knocked at again after 45 seconds; a node that sees the same address sooner than that closes without a word. If several
   let this side in at the same moment one is taken; the others are kept for five seconds, in case another is wanted, and left.
-* A session is ended whose node is so far (a minute, 20 seconds) behind the final block. All of them are, for others, if
+  (These are knocked at again as those that were full are.)
+* A session is ended whose node is so far (a minute, 20 seconds) behind the final block, or has named no newer block for as long
+  while a newer one is held here. All of them are, for others, if
   none named a block to follow for as long, or for half as long if there is known to be a newer final block. One that is
   silent altogether is asked for a sign of life after 25 seconds, and ended if none comes.
 
