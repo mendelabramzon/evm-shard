@@ -6,7 +6,8 @@
 //! changed: they are asked for with the root. Where a node further down has moved it is, as good as always, because the watched
 //! account below it was changed: the rest of the way to it is asked for at once, and with it the places in its storage that
 //! move when it changes -- the ways to a Uniswap v3 pool's own words and to where its oracle writes next, and to the slots that
-//! change time and again.
+//! change most often. (Ten minutes of Polygon, 2026-12-24: all that a block changed of a v3 pool was so foretold in 72 of 79 cases;
+//! of v4's PoolManager, which holds thousands of pools, in 35 of 89. What is not is found a level at a time.)
 //!
 //! What comes is kept by its hash, and a level that is all there is not asked for. Nothing else is different: the walks take a
 //! node only by the hash that its parent has for it, so a wrong guess costs its bytes and nothing more.
@@ -20,16 +21,19 @@ use shard_net::Peer;
 use shard_state::Contract;
 use shard_trie::nibbles::{compact, from_compact, span, starts_with};
 use shard_trie::Link;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// The levels of the state that move with nearly every block (a few hundred accounts change in one: of the 256 nodes of the
 /// third level most, of the 4,096 of the next hardly any).
 const SHARED: usize = 3;
-/// Slots remembered of each contract, those that changed last; and guessed of them, those that did so more than once.
-const KEPT: usize = 32;
-const LIKELY: usize = 8;
+/// Slots remembered of each contract with how often they changed, a change of long ago counting for less: half after so many
+/// changes of the contract. Guessed are the first so many of them, if they count for this much: more than one change.
+const KEPT: usize = 64;
+const HALF: f32 = 20.0;
+const LIKELY: usize = 16;
+const OFTEN: f32 = 1.5;
 /// Places guessed in one request, at the most (a node looks up 1,024 for one).
 const MOST: usize = 600;
 /// No node of a contract's storage stands deeper than so many nibbles, as good as always.
@@ -43,31 +47,36 @@ type Nodes = (Vec<Vec<u8>>, u64);
 /// Asks for the places of `Sets`, and hands over what came if any node of the hashes is among it.
 pub type Ask<'a> = &'a mut dyn FnMut(Sets, Vec<[u8; 32]>) -> Result<Nodes, Miss>;
 
-/// The slots of each contract that changed last, by their keys, the newest first, with how often they did.
-pub struct Moves(Vec<VecDeque<([u8; 32], u32)>>);
+/// The slots of each contract that change, by their keys, those that do so most often first.
+pub struct Moves(Vec<Vec<([u8; 32], f32)>>);
 
 impl Moves {
     pub fn new(contracts: usize) -> Moves {
-        Moves(vec![VecDeque::new(); contracts])
+        Moves(vec![Vec::new(); contracts])
     }
 
     /// The slots that a block changed of the `i`th contract.
     pub fn note(&mut self, i: usize, keys: impl Iterator<Item = [u8; 32]>) {
         let r = &mut self.0[i];
+        let fade = 0.5f32.powf(1.0 / HALF);
+        r.iter_mut().for_each(|(_, n)| *n *= fade);
         for k in keys.take(KEPT) {
-            let times = r.iter().position(|(x, _)| *x == k).and_then(|at| r.remove(at)).map_or(0, |(_, n)| n);
-            r.push_front((k, times + 1));
+            match r.iter_mut().find(|(x, _)| *x == k) {
+                Some((_, n)) => *n += 1.0,
+                None => r.push((k, 1.0)),
+            }
         }
+        r.sort_by(|a, b| b.1.total_cmp(&a.1));
         r.truncate(KEPT);
     }
 
     /// The places in the `i`th contract's storage that move when it changes, as far as can be told: the ways, from the root
-    /// down, to its pool's words and next observation, and to the slots that change time and again.
+    /// down, to its pool's words and next observation, and to the slots that change most often.
     pub fn places(&self, i: usize, c: &Contract, pools: &Pools) -> Vec<Vec<u8>> {
         // (a v4 pool is one of thousands in its contract: which of them changes is what the slots that changed say)
         let own = pools.defs.iter().filter(|d| d.holder == c.address && !d.v4).flat_map(|d| d.keys.into_iter().chain(d.next_observation(c)));
         let mut all = BTreeSet::new();
-        for key in own.chain(self.0[i].iter().filter(|(_, n)| *n > 1).map(|(k, _)| *k).take(LIKELY)) {
+        for key in own.chain(self.0[i].iter().filter(|(_, n)| *n >= OFTEN).map(|(k, _)| *k).take(LIKELY)) {
             all.extend((0..=DEEP).map(|d| span(&key, 0, d)).filter(|at| matches!(c.storage.link_at_ro(at), Link::Hash(_))));
         }
         all.into_iter().map(|at| compact(&at, false)).collect()
@@ -301,15 +310,23 @@ mod tests {
     }
 
     #[test]
-    fn the_slots_guessed_are_those_that_changed_last_and_more_than_once() {
+    fn the_slots_guessed_are_those_that_change_most_often_and_more_than_once() {
         let mut m = Moves::new(2);
         m.note(1, (0..4).map(key));
         m.note(1, (2..6).map(key));
-        let said = |m: &Moves| m.0[1].iter().map(|(k, n)| ((0..100).find(|x| key(*x) == *k).unwrap(), *n)).collect::<Vec<_>>();
-        assert_eq!((m.0[0].len(), said(&m)), (0, vec![(5, 1), (4, 1), (3, 2), (2, 2), (1, 1), (0, 1)]));
-        m.note(1, (50..50 + KEPT as u64 - 2).map(key));
-        assert_eq!((m.0[1].len(), &said(&m)[KEPT - 2..]), (KEPT, &[(5, 1), (4, 1)][..]));
+        let said = |m: &Moves| m.0[1].iter().map(|(k, _)| (0..200).find(|x| key(*x) == *k).unwrap()).collect::<Vec<_>>();
+        assert_eq!((m.0[0].len(), said(&m)), (0, vec![2, 3, 4, 5, 0, 1]));
+        // many that change once do not crowd out those that do so again and again; one that does so no more is let go
+        m.note(1, (100..100 + KEPT as u64).map(key));
+        assert_eq!((m.0[1].len(), &said(&m)[..2]), (KEPT, &[2, 3][..]));
+        assert!(m.0[1][0].1 >= OFTEN);
+        (0..KEPT).for_each(|_| m.note(1, [key(3)].into_iter()));
+        assert!(said(&m)[0] == 3 && m.0[1].iter().filter(|(_, n)| *n >= OFTEN).count() == 1);
+        // and it counts for no more than what changes now, however long it did
+        assert!(m.0[1][0].1 < 2.0 * HALF, "{}", m.0[1][0].1);
         // the ways to them are what is asked for: nothing of a slot that changed once
+        let mut m = Moves::new(2);
+        m.note(1, (0..6).map(key));
         let (mut c, pools) = (Contract::new([1; 20]), Pools::default());
         (0..500).for_each(|n| {
             c.storage.insert(&key(n), &[1]);
