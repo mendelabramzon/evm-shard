@@ -48,7 +48,7 @@ pub enum Heads {
     Peers(fn(&Args) -> Result<Box<dyn Rule>, String>),
 }
 
-static CHAINS: [Chain; 2] = [
+static CHAINS: [Chain; 3] = [
     Chain {
         number: 1,
         name: "Ethereum",
@@ -83,6 +83,32 @@ static CHAINS: [Chain; 2] = [
         guess: true,
         pool_manager: "67366782805870060151383f4bbff9dab53e5cd6",
         heads: Heads::Peers(crate::polygon::rule),
+    },
+    Chain {
+        number: 56,
+        name: "BNB Smart Chain",
+        tree: None,
+        // the bootnodes in its client's source (v1.8.3): four of the six answer (2026-12-22)
+        seeds: &[
+            "enode://433c8bfdf53a3e2268ccb1b829e47f629793291cbddf0c76ae626da802f90532251fc558e2e0d10d6725e759088439bf1cd4714716b03a259a35d4b2e4acfa7f@52.69.102.73:30311",
+            "enode://571bee8fb902a625942f10a770ccf727ae2ba1bab2a2b64e121594a99c9437317f6166a395670a00b7d93647eacafe598b6bbcef15b40b6d1a10243865a3e80f@35.73.84.120:30311",
+            "enode://fac42fb0ba082b7d1eebded216db42161163d42e4f52c9e47716946d64468a62da4ba0b1cac0df5e8bf1e5284861d757339751c33d51dfef318be5168803d0b5@18.203.152.54:30311",
+            "enode://3063d1c9e1b824cfbb7c7b6abafa34faec6bb4e7e06941d218d760acdd7963b274278c5c3e63914bd6d1b58504c59ec5522c56f883baceb8538674b92da48a96@34.250.32.100:30311",
+            "enode://ad78c64a4ade83692488aa42e4c94084516e555d3f340d9802c2bf106a3df8868bc46eae083d2de4018f40e8d9a9952c32a0943cd68855a9bc9fd07aac982a6d@34.204.214.24:30311",
+            "enode://5db798deb67df75d073f8e2953dad283148133acb520625ea804c9c4ad09a35f13592a762d8f89056248f3889f6dcc33490c145774ea4ff2966982294909b37a@107.20.191.97:30311",
+        ],
+        forks: &[[0x23, 0xd3, 0x5e, 0x07]],
+        // (as Polygon's: a node that sees the same address again sooner closes without a word)
+        rest: Duration::from_secs(45),
+        sessions: 6,
+        block: Duration::from_millis(450),
+        states: 128,
+        // (a block is there before the one before it is held: the newest is gone to, and those between are passed over)
+        behind: 0,
+        always_changes: false,
+        guess: true,
+        pool_manager: "28e2ea090877bf75740558f6bfb36a5ffee9e9df",
+        heads: Heads::Peers(crate::bsc::rule),
     },
 ];
 
@@ -135,13 +161,20 @@ mod tests {
         let forks = [3_395_000, 14_750_000, 23_850_000, 50_523_000, 54_876_000, 73_440_256, 99_034_200];
         assert_eq!(fork_id(bor, &forks[..6]), [0x22, 0xd5, 0x23, 0xb2], "what the records of the DNS list still have");
         assert_eq!(of(137).forks, [fork_id(bor, &forks)]);
+        // BNB Smart Chain's: eleven by a block's number, then by its time, the last of them Jenner (2026-12-08)
+        let bsc = "0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b";
+        let blocks = [5_184_000, 13_082_000, 18_907_621, 21_962_149, 22_107_423, 23_846_001, 27_281_024, 29_020_050, 30_720_096, 31_302_048, 34_140_700];
+        let times =
+            [1_705_996_800, 1_713_419_340, 1_718_863_500, 1_727_316_120, 1_727_317_200, 1_742_436_600, 1_745_903_100, 1_751_250_600, 1_768_357_800, 1_777_343_400, 1_787_625_000, 1_796_697_000];
+        assert_eq!(of(56).forks, [fork_id(bsc, &[&blocks[..], &times].concat())]);
     }
 
     #[test]
     fn a_chain_without_an_entry_is_taken_as_ethereum_is() {
         assert_eq!((of(1).number, of(560_048).number, of(137).number), (1, 1, 137));
         assert!(matches!(of(1).heads, Heads::Ring) && of(1).forks.is_empty() && of(1).tree.is_none() && !of(1).guess);
-        assert_eq!(of(137).window(), Duration::from_secs(192));
+        assert_eq!((of(137).window(), of(56).window()), (Duration::from_secs(192), Duration::from_millis(57_600)));
+        assert!(of(56).seeds.iter().all(|s| shard_p2p::nodes::from_enode(s).is_some()));
         for c in &CHAINS {
             assert!(crate::hex::unhex::<20>(c.pool_manager).is_some(), "{}", c.name);
         }

@@ -8,6 +8,9 @@
 //! evm-shard run --network 137 --contracts FILE [--trust HEIGHT:0xHASH] [--trust-file FILE] [--heimdall URL ..] [--named 2] ..
 //!     the same for Polygon PoS, by its own nodes and no ring: its blocks as they tell each other of them, each held to the
 //!     seal of the producer whose turn it is, and to what Heimdall's validators signed as final
+//! evm-shard run --network 56 --contracts FILE [--trust 0xHASH] [--trust-file FILE] [--trust-by URL ..] [--named 2] ..
+//!     the same for BNB Smart Chain: each block held to the seal of a validator who may make it, and to what two thirds of
+//!     them voted for, which stands in the headers after it
 //! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH]
 //!     a node for chosen slots where no peer hands out state: the sequencer's signed blocks (feed or gossip), any JSON-RPC's proofs held
 //!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on
@@ -71,6 +74,7 @@ mod attest;
 mod bals;
 mod beacon;
 mod board;
+mod bsc;
 mod chain;
 mod chains;
 mod check;

@@ -36,10 +36,10 @@ pub enum Not {
 /// What a chain's blocks are held to. (The header of every block that enough sessions named comes by, so that a rule can learn from
 /// one what it needs for the next: where a header has the votes for the one before it, say.)
 pub trait Rule: Send + Sync {
-    /// A node of the chain that let this side in, before it counts as a session: whatever the rule has to ask of the chain's own
-    /// nodes is asked here, on the dial's thread (BSC's: the header that is trusted, by its hash, and those of the epochs since).
-    /// An error: the node is of no use.
-    fn meet(&self, _p: &mut Peer) -> Result<(), &'static str> {
+    /// A node of the chain that let this side in, before it counts as a session, and the block that it says is its newest: whatever
+    /// the rule has to ask of the chain's own nodes is asked here, on the dial's thread (BSC's: the header that is trusted, by its
+    /// hash, and those of the epochs since). An error: the node is of no use.
+    fn meet(&self, _p: &mut Peer, _head: &Block) -> Result<(), &'static str> {
         Ok(())
     }
     /// Whether the chain's rules let this header be made by whoever signed it. `now`: seconds since 1970.
@@ -191,7 +191,7 @@ impl Board {
         if b.time.saturating_add(self.old().as_secs()) < now / 1_000_000_000 && (best == 0 || b.number < best) {
             return Err("its head is old");
         }
-        self.rule.meet(p)?;
+        self.rule.meet(p, &b)?;
         if Header::read(&raw[0]).is_none_or(|h| matches!(self.rule.judge(&h, now / 1_000_000_000), Err(Not::Ever(_)))) {
             return Err("its head is nobody's block");
         }

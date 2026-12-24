@@ -244,13 +244,18 @@ pub struct Peer {
 
 /// A request for `amount` headers from `from` on, but for its number.
 fn get_headers(from: Start, amount: u64, reverse: bool) -> Vec<u8> {
+    get_headers_apart(from, amount, 0, reverse)
+}
+
+/// The same, so many blocks left out between one and the next.
+fn get_headers_apart(from: Start, amount: u64, skip: u64, reverse: bool) -> Vec<u8> {
     let (mut q, mut rest) = (Vec::new(), Vec::new());
     match from {
         Start::Hash(h) => rlp::put_bytes(&h, &mut q),
         Start::Number(n) => rlp::put_num(n, &mut q),
     }
     rlp::put_num(amount, &mut q);
-    rlp::put_num(0, &mut q);
+    rlp::put_num(skip, &mut q);
     rlp::put_num(reverse as u64, &mut q);
     rlp::put_list(&q, &mut rest);
     rest
@@ -613,6 +618,15 @@ impl Peer {
             }
         }
         self.there()
+    }
+
+    /// The header of block `first` and of every `step`th after it, `amount` of them at the most, each as it came (it is `first`'s,
+    /// if it is any).
+    pub fn headers_apart(&mut self, first: u64, step: u64, amount: u64, wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        // (one that names a chain's validators is longer than others)
+        let msg = self.ask(wire::GET_BLOCK_HEADERS, &get_headers_apart(Start::Number(first), amount, step.saturating_sub(1), false), wire::BLOCK_HEADERS, 4 * headers_size(amount), wait)?;
+        let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
+        Ok(items.into_iter().map(|h| h.to_vec()).collect())
     }
 
     /// Whether the node is still there. A link that broke somewhere on the way says nothing of it, and as long as this side sends
