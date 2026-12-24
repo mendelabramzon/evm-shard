@@ -582,6 +582,10 @@ pub fn run(a: &Args) {
     if a.has("--send") && matches!(chain, 56 | 137) {
         crate::die("--send: not on this chain: what the next block's gas costs is not reckoned as on Ethereum");
     }
+    // (a call is run by Ethereum's rules: these have others, and say other things of a block to a contract that asks)
+    if a.has("--calls") && matches!(chain, 56 | 137) {
+        crate::die("--calls: not on this chain: a call would be run by Ethereum's rules, and it has others");
+    }
     if a.valued("--send") {
         crate::die("--send takes no value: a builder or a relay is named with --send-to URL");
     }

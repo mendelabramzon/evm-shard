@@ -73,7 +73,16 @@ pub struct Env {
     /// GASPRICE is the base fee, whatever was offered.
     pub tips: bool,
     pub blob_fee: BlobFee,
+    /// Whether code, and what makes it, may be as long as Ethereum's rules say and no longer (EIPs 170 and 3860; 7954 from
+    /// Amsterdam on). Other chains have bounds of their own, which are not known here: there it may be of any length.
+    pub sizes: bool,
+    /// The most gas that a run may have for anything but new state: from Amsterdam on what its limit has beyond that is for new
+    /// state alone (EIP-8037), before it a run with a higher limit does not begin (EIP-7825). None: whatever its limit is.
+    pub most: Option<u64>,
 }
+
+/// The most gas a transaction of Ethereum's may have for anything but new state ([`Env::most`]).
+pub const TX_GAS: u64 = eip7825::TX_GAS_LIMIT_CAP;
 
 /// What BLOBBASEFEE answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,6 +119,14 @@ pub enum Out {
     Reverted(Vec<u8>),
     /// It ended without either (out of gas, a bad instruction): the reason in words.
     Halted(String),
+}
+
+impl Out {
+    /// Whether it ended for want of gas: with more of it, it might have gone on. (What asks for more than there can be ends the
+    /// same way with any limit.)
+    pub fn out_of_gas(&self) -> bool {
+        matches!(self, Out::Halted(why) if why.starts_with("OutOfGas(") && why != "OutOfGas(InvalidOperand)")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,8 +298,8 @@ impl<S: State + ?Sized> Database for Db<'_, S> {
     }
 }
 
-/// Runs `call` in the block `env` on `state`, changing nothing. Err: it cannot be run at all (more gas than a block
-/// has, a price under the base fee, ...).
+/// Runs `call` in the block `env` on `state`, changing nothing. Err: it cannot be run at all (less gas than it takes to
+/// begin, a price under the base fee, ...).
 pub fn run<S: State + ?Sized>(state: &S, env: &Env, call: &Call) -> Result<Ran, String> {
     let question = call.gas_price == 0;
     let free = question || call.unpaid;
@@ -295,8 +312,9 @@ pub fn run<S: State + ?Sized>(state: &S, env: &Env, call: &Call) -> Result<Ran, 
     cfg.disable_base_fee = question;
     cfg.disable_fee_charge = free; // (so the block's coinbase is not read either, unless the call reads it)
     cfg.disable_balance_check = free && call.value == [0; 32];
-    cfg.tx_gas_limit_cap = Some(u64::MAX);
-    cfg.limit_contract_code_size = Some(usize::MAX >> 2);
+    cfg.tx_gas_limit_cap = Some(env.most.unwrap_or(u64::MAX));
+    // (None: as the rules have it)
+    cfg.limit_contract_code_size = (!env.sizes).then_some(usize::MAX >> 2);
     let block = BlockEnv {
         number: U256::from(env.number),
         beneficiary: Address::from(env.coinbase),
@@ -537,6 +555,73 @@ mod tests {
                 assert_eq!([l.intrinsic.max(l.floor), l.intrinsic.max(l.floor) - 1].map(begins), [true, false], "{amsterdam} {to:?} {value} {}", data.len());
             }
         }
+    }
+
+    /// A state with nothing in it.
+    struct Nothing;
+
+    impl State for Nothing {
+        fn account(&self, _: &[u8; 20]) -> Option<Acct> {
+            Some(NOBODY)
+        }
+        fn slot(&self, _: &[u8; 20], _: &[u8; 32]) -> Option<[u8; 32]> {
+            Some([0; 32])
+        }
+        fn block_hash(&self, _: u64) -> Option<[u8; 32]> {
+            None
+        }
+    }
+
+    /// (Found by a review: on every chain code of any length was allowed. A contract that no block takes was estimated, and what
+    /// a factory called here made was there of nothing.)
+    #[test]
+    fn code_is_no_longer_than_the_rules_have_it_where_these_are_ethereums() {
+        for (amsterdam, code, initcode) in [(false, 24_576, 49_152), (true, 65_536, 131_072)] {
+            let env = Env { chain: 1, number: 8, gas_limit: 1 << 50, floor: true, sizes: true, amsterdam, ..Default::default() };
+            let makes = |env: &Env, data: Vec<u8>| run(&Nothing, env, &Call { from: [9; 20], data, gas: 1 << 30, ..Default::default() }).map(|r| r.out);
+            // return(0, n)
+            let zeros = |n: usize| vec![0x62, (n >> 16) as u8, (n >> 8) as u8, n as u8, 0x5f, 0xf3];
+            assert_eq!(makes(&env, zeros(code)), Ok(Out::Returned(vec![0; code])));
+            assert_eq!(makes(&env, zeros(code + 1)), Ok(Out::Halted("CreateContractSizeLimit".into())));
+            assert_eq!(makes(&env, vec![0; initcode]), Ok(Out::Returned(vec![])));
+            assert!(makes(&env, vec![0; initcode + 1]).unwrap_err().contains("create initcode size limit"));
+            // a contract that makes another: create(0, 0, n) of what returns code + 1 zeros, and what it is told of that
+            let within = |n: usize| [&[0x65][..], &zeros(n), &[0x5f, 0x52, 0x60, 6, 0x60, 26, 0x5f, 0xf0, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]].concat();
+            let at = |env: &Env, n: usize| makes(env, within(n)).map(|o| matches!(o, Out::Returned(b) if b != [0; 32]));
+            assert_eq!((at(&env, code), at(&env, code + 1)), (Ok(true), Ok(false)));
+            // another chain's bounds are not known here
+            let other = Env { sizes: false, ..env };
+            assert_eq!((makes(&other, zeros(code + 1)), makes(&other, vec![0; initcode + 1]), at(&other, code + 1)), (Ok(Out::Returned(vec![0; code + 1])), Ok(Out::Returned(vec![])), Ok(true)));
+        }
+    }
+
+    #[test]
+    fn the_gas_for_anything_but_new_state_has_a_bound_of_its_own() {
+        let (me, c) = ([9; 20], [0xaa; 20]);
+        let go = |c_code: &[u8], amsterdam: bool, most: u64, gas: u64| {
+            let mut m = Mem::default();
+            m.accounts.extend([(me, NOBODY), ([0; 20], NOBODY), (c, code(c_code))]);
+            m.slots.insert((c, w(0)), w(0));
+            let env = Env { chain: 1, number: 8, gas_limit: 1 << 50, floor: true, slot: 5, amsterdam, most: Some(most), ..Default::default() };
+            run(&m, &env, &Call { from: me, to: Some(c), gas, ..Default::default() })
+        };
+        // a thousand turns of 26 gas each, after the 21,000 or 15,000 it costs to begin
+        let turns = [0x61, 0x03, 0xe8, 0x5b, 0x60, 1, 0x90, 0x03, 0x80, 0x60, 3, 0x57, 0x00];
+        let used = |r: Result<Ran, String>| r.map(|r| (r.out.out_of_gas(), r.gas));
+        assert_eq!(used(go(&turns, false, 48_000, 48_000)), Ok((false, 47_003)));
+        assert_eq!(used(go(&turns, false, 47_002, 47_002)), Ok((true, 47_002)));
+        assert!(go(&turns, false, 48_000, 48_001).is_err(), "before Amsterdam it is the most that one may have");
+        let least = go(&turns, true, 1_000_000, 1_000_000).unwrap().gas;
+        assert_eq!(used(go(&turns, true, least, 1_000_000)), Ok((false, least)));
+        assert!(used(go(&turns, true, least - 1, 1_000_000)).unwrap().0, "what is for new state is for nothing else");
+        // a slot written that held nothing costs 97,920 for the state it takes, and that is no part of the bound
+        let writes = [0x60, 1, 0x5f, 0x55, 0x00];
+        let r = go(&writes, true, 60_000, 200_000).unwrap();
+        assert!(r.out == Out::Returned(vec![]) && r.gas > 97_920 + 15_000, "{r:?}");
+        assert!(go(&writes, true, 60_000, 100_000).unwrap().out.out_of_gas());
+        // memory at a place that no gas pays for
+        assert_eq!(go(&[0x5f, 0x5f, 0x19, 0x52], false, 100_000, 100_000).unwrap().out, Out::Halted("OutOfGas(InvalidOperand)".into()));
+        assert!(!Out::Halted("OutOfGas(InvalidOperand)".into()).out_of_gas() && !Out::Halted("StackUnderflow".into()).out_of_gas() && !Out::Reverted(vec![]).out_of_gas());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # Using evm-shard
 
 (This is `evm-shard run`, for Ethereum. On Polygon, `--network 137`, and BNB Smart Chain, `--network 56`, all of it holds
-but for how the newest block is known, and `shard_attested` says other things: `docs/peers-only.md`. For chosen slots of a
+but for how the newest block is known; `shard_attested` says other things, and `--calls` and `--send` are refused at the start,
+for those chains have rules of their own: `docs/peers-only.md`. For chosen slots of a
 rollup there is `evm-shard part`: `docs/part.md`; its ring has these records but CODE, and one more, for slots it holds no
 longer; its door answers more, but neither `shard_pool` nor `shard_attested`.)
 
@@ -104,9 +105,17 @@ is said above.
 * **The blocks come first.** What the door needs goes to one session at a time, behind what a block needs of it; of the two
   nearest sessions, which a block's questions go to, one is always left free. With a single session (`--sessions 1`) a
   block's question can wait behind one portion of a call's. Half the processors run calls at a time (one to four), and 16
-  such questions are at work at once: of the door's 32 connections some are left for what is held.
-* `eth_estimateGas` is the least limit the call does not fail at (to 1.5%), found by running it; with a price and a sender,
-  within what the sender can pay.
+  such questions are at work at once (whoever sends has four places more): of the door's 32 connections some are left for what
+  is held.
+* **A call has 100 million gas** if it names no limit, and at the most: before Amsterdam more than a block has. From Amsterdam on new
+  state costs many times what it did, and a block has more gas for it: there a call has as much as the block, 100 million of it
+  for anything but new state. One that runs out of gas by this bound, and not by a limit of its own, is refused with `-32005`: that
+  says nothing of the call. Code is as long as Ethereum's rules allow and no longer (24,576 bytes, from Amsterdam on 65,536). A
+  call that names another chain (`chainId`) is refused.
+* `eth_estimateGas` is the least limit the call does not fail at (to 1.5%), found by running it: among those that a transaction may
+  have, which is no more than a block has and no more than 16,777,216 (EIP-7825; from Amsterdam on that bounds all but what new state
+  costs); with a price and a sender, within what the sender can pay. What needs more is refused in geth's words: `gas required
+  exceeds allowance (16777216)`.
 * BLOCKHASH: of the blocks followed since the start, and of older ones as the chain's own contract keeps them (EIP-2935),
   that slot with its proof. BLOBBASEFEE: 1 wei where the header says no excess of blobs, refused elsewhere: by what rule an
   excess is priced changes with the forks, and no header says it.
@@ -114,9 +123,9 @@ is said above.
 | refused with | because |
 |---|---|
 | `3` | the call reverted: its data is there |
-| `-32000` | the call ended without an answer (out of gas, a bad instruction) or could not begin; or its sender could not pay for it |
+| `-32000` | the call ended without an answer (out of the gas it named, a bad instruction) or could not begin; no transaction can have the gas it needs; it names another chain; or its sender could not pay for it |
 | `-32002`, `-32003` | no block is held whole (a question waits up to four seconds for one); not the head |
-| `-32005` | **not answered here, whatever is asked again**: it reads more than 3,000 accounts and slots that are not held, hands back more than 1 MB, or asks what a blob costs or for the hash of a block that is known nowhere |
+| `-32005` | **not answered here, whatever is asked again**: it reads more than 3,000 accounts and slots that are not held, needs more gas than a call has here, hands back more than 1 MB, or asks what a blob costs or for the hash of a block that is known nowhere |
 | `-32010` | not to be had with a proof at this moment, or too many questions at once, or the time was over, or something was lacking still after 256 runs, or the head moved each time: **ask again** |
 | `-32602` | not such parameters (state and block overrides, access lists and authorizations are refused, not passed over) |
 

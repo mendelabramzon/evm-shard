@@ -382,6 +382,10 @@ pub(crate) fn env_of(raw: &[u8], block: &crate::chain::Block, chain: u64, nitro:
             Some(Some(0)) => BlobFee::Least,
             Some(_) => BlobFee::Unknown,
         },
+        // (code is as long as on Ethereum there, and on the OP Stack. Robinhood Chain allows more, and how much no header says: their
+        // nodes were asked on 2026-12-24)
+        sizes: !nitro || chain == 42161,
+        most: None,
     }
 }
 
