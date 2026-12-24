@@ -7,6 +7,8 @@ use shard_p2p::nodes::Node;
 use secp256k1::SecretKey;
 use shard_net::{find, roam, Fail, Peer};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Between the starts of two dials.
@@ -54,8 +56,6 @@ const NEAR_ONES: usize = 64;
 const FAVOURED: (usize, usize) = (8, 3);
 /// One that let this side in when nobody was looked for any more is kept for so long, and then left: it has room for others.
 const SPARE: Duration = Duration::from_secs(5);
-/// Somebody waits for a session if this has been said since so long ago.
-const WANTED: Duration = Duration::from_millis(250);
 
 /// What is asked of a node that let this side in before it is taken for a session, on the thread that dialled it: why it is
 /// not wanted, or nothing.
@@ -81,16 +81,16 @@ pub struct Pool {
     /// the discovery on Polygon are not to be reached, or never say their Status (of 220, 193 and 21; of the list's 304 every
     /// twelfth lets a stranger in: 2026-12-24).
     met: Vec<Node>,
-    /// Those that were not to be reached when they were last knocked at.
+    /// Those of all the nodes known that were not to be reached when they were last knocked at.
     gone: HashSet<[u8; 33]>,
     /// Nodes that had no room, and since when: there (where the list is as short as that) they are knocked at again after the
     /// chain's `rest`, by turns with those not tried yet.
     full: VecDeque<(Instant, Node)>,
     full_next: bool,
-    /// The nodes there is a session with, for as long as there is: they are not knocked at. And when a session was last waited
-    /// for ([`SPARE`]). (Both only where the nodes are known by their fork id.)
+    /// The nodes there is a session with, for as long as there is: they are not knocked at. And whether a session is looked for:
+    /// the first that lets this side in takes it ([`its_turn`]). (Both only where the nodes are known by their fork id.)
     with: Vec<([u8; 33], std::sync::Weak<()>)>,
-    wanted: std::sync::Arc<std::sync::Mutex<Instant>>,
+    wanted: Arc<AtomicBool>,
     tree: Option<String>,
     candidates: VecDeque<Node>,
     /// Every node ever named, in the order learned: knocked at again when the lists have no more.
@@ -169,7 +169,7 @@ impl Pool {
             full: VecDeque::new(),
             full_next: false,
             with: Vec::new(),
-            wanted: std::sync::Arc::new(std::sync::Mutex::new(Instant::now())),
+            wanted: Arc::default(),
             tree: a.get("--tree").map(str::to_string).or(if a.has("--bootnodes") { None } else { chain.tree.map(str::to_string) }),
             candidates: VecDeque::new(),
             all: Vec::new(),
@@ -263,6 +263,7 @@ impl Pool {
             let cut = self.all.len() - 10_000;
             self.all.drain(..cut);
             self.seen = self.all.iter().chain(&self.met).map(|n| (n.key.serialize(), n.addr)).collect();
+            self.gone.retain(|key| self.seen.contains_key(key));
         }
         self.candidates.len() - before
     }
@@ -309,6 +310,7 @@ impl Pool {
         if self.met.len() > 2 * MET {
             for n in self.met.drain(..self.met.len() - MET) {
                 self.seen.remove(&n.key.serialize());
+                self.gone.remove(&n.key.serialize());
             }
         }
         let mut got = rx.recv_timeout(wait).map_err(|e| if e == RecvTimeoutError::Timeout { TryRecvError::Empty } else { TryRecvError::Disconnected });
@@ -512,9 +514,11 @@ impl Pool {
 
     /// The next session with a node for which `good` holds. `None`: the candidates or the dials are used up. Up to
     /// `AT_ONCE` nodes are knocked at together; one that lets this side in while another session was already given is
-    /// kept for the next call.
+    /// kept for the next call (where the nodes are known by their fork id: for [`SPARE`], and then left).
     pub fn session(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        self.wanted.store(true, Relaxed);
         let got = self.seek(good);
+        self.wanted.store(false, Relaxed);
         // (nobody looks at what the walk brings until another is wanted, which may be never)
         self.take_met(Duration::ZERO);
         if self.tree.is_none() && self.met.len() != self.written {
@@ -527,7 +531,6 @@ impl Pool {
     fn seek(&mut self, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
         let mut said = Instant::now();
         loop {
-            *self.wanted.lock().unwrap() = Instant::now();
             if self.verbose && said.elapsed() >= Duration::from_secs(10) {
                 said = Instant::now();
                 eprintln!("pool: {}; {} nodes known, {} to be knocked at", self.said(), self.all.len(), self.candidates.len());
@@ -538,8 +541,7 @@ impl Pool {
                 self.walk_ahead();
             }
             while let Ok(d) = self.rx.try_recv() {
-                self.in_flight -= 1;
-                if let Some(p) = self.judge(d, good) {
+                if let Some(p) = self.came(d, good) {
                     return Some(p);
                 }
             }
@@ -567,8 +569,7 @@ impl Pool {
             }
             if wait {
                 if let Ok(d) = self.rx.recv_timeout(Duration::from_millis(100)) {
-                    self.in_flight -= 1;
-                    if let Some(p) = self.judge(d, good) {
+                    if let Some(p) = self.came(d, good) {
                         return Some(p);
                     }
                 }
@@ -627,13 +628,11 @@ impl Pool {
                     p.leave();
                     return Err(Fail::Protocol(why));
                 }
-                let since = Instant::now();
-                while wanted.as_ref().is_some_and(|w| w.lock().unwrap().elapsed() > WANTED) {
-                    if since.elapsed() > SPARE {
+                if let Some(w) = &wanted {
+                    if !its_turn(w, SPARE, &mut || p.idle(Duration::from_millis(20)))? {
                         p.leave();
                         return Err(Fail::Protocol("let in when nobody was looked for any more"));
                     }
-                    p.idle(Duration::from_millis(20))?;
                 }
                 Ok(p)
             };
@@ -645,6 +644,18 @@ impl Pool {
             dial(node);
         }
         self.in_flight += 1;
+    }
+
+    /// A dial that ended, while a session is looked for.
+    fn came(&mut self, d: Dialled, good: &dyn Fn(&Peer) -> bool) -> Option<Peer> {
+        self.in_flight -= 1;
+        let let_in = d.1.is_ok();
+        let got = self.judge(d, good);
+        // (it took the place of the one looked for, and is not that one: the next may)
+        if let_in && got.is_none() {
+            self.wanted.store(true, Relaxed);
+        }
+        got
     }
 
     /// What a dial came to: a session if it is one `good` takes.
@@ -669,7 +680,8 @@ impl Pool {
         }
         if self.tree.is_none() {
             let key = node.key.serialize();
-            if matches!(r, Err(Fail::Io(_) | Fail::Timeout)) { self.gone.insert(key) } else { self.gone.remove(&key) };
+            // (one that is known no more may still wait its turn to be knocked at)
+            if matches!(r, Err(Fail::Io(_) | Fail::Timeout)) && self.seen.contains_key(&key) { self.gone.insert(key) } else { self.gone.remove(&key) };
         }
         match r {
             Ok(mut p) if good(&p) => {
@@ -719,6 +731,20 @@ impl Pool {
         let parts: Vec<String> = self.ends.iter().map(|(k, n)| format!("{k} {n}")).collect();
         format!("{} dials: {}", self.dials, parts.join(", "))
     }
+}
+
+/// Whether a node that let this side in is taken for the session that is looked for: only one is, and of several that do so at the same
+/// moment the others are kept (`idle`, again and again) for `spare`, in case another is wanted. Nobody would else read what they send, nor
+/// answer them, until that time comes: they would hold a place, and be gone or far behind by then.
+fn its_turn(wanted: &AtomicBool, spare: Duration, idle: &mut dyn FnMut() -> Result<(), Fail>) -> Result<bool, Fail> {
+    let since = Instant::now();
+    while !wanted.swap(false, Relaxed) {
+        if since.elapsed() > spare {
+            return Ok(false);
+        }
+        idle()?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -795,6 +821,40 @@ mod tests {
         p.add((1..=2).map(node).collect());
         p.full.push_back((long_ago, node(8)));
         assert_eq!(std::iter::from_fn(|| p.next()).map(|n| n.addr.ip().octets()[3]).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn of_several_nodes_that_let_this_side_in_at_once_one_is_taken_and_the_others_wait_a_while_for_the_next_search() {
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let (looked_for, spare) = (Arc::new(AtomicBool::new(false)), Duration::from_millis(400));
+        let let_in = |n: usize| -> Vec<std::thread::JoinHandle<Result<bool, Fail>>> {
+            let dial = |_| {
+                let w = looked_for.clone();
+                let idle = || {
+                    std::thread::sleep(Duration::from_millis(2));
+                    Ok(())
+                };
+                std::thread::spawn(move || its_turn(&w, spare, &mut { idle }))
+            };
+            (0..n).map(dial).collect()
+        };
+        let taken = |all: Vec<std::thread::JoinHandle<Result<bool, Fail>>>| all.into_iter().map(|t| t.join().unwrap().unwrap()).filter(|t| *t).count();
+        // one search is on while three let this side in; a moment later there is another one
+        looked_for.store(true, Relaxed);
+        let three = let_in(3);
+        std::thread::sleep(spare / 4);
+        assert!(!looked_for.load(Relaxed), "the first has it");
+        looked_for.store(true, Relaxed);
+        assert_eq!(taken(three), 2);
+        // nobody is looked for: they leave when their time is over; and one that ends meanwhile says so
+        let t0 = Instant::now();
+        assert_eq!(taken(let_in(2)), 0);
+        assert!(t0.elapsed() >= spare);
+        assert_eq!(its_turn(&looked_for, spare, &mut || Err(Fail::Disconnected(4))), Err(Fail::Disconnected(4)));
+        // a search that is over looks for nobody
+        let mut p = pool("--network 56");
+        p.stop_on(&STOP);
+        assert!(p.session(&|_| true).is_none() && !p.wanted.load(Relaxed));
     }
 
     #[test]
@@ -909,10 +969,23 @@ mod tests {
         p.met[0] = first.clone();
         p.met[2 * MET] = last.clone();
         p.seen.extend([&first, &last].map(|n| (n.key.serialize(), n.addr)));
+        // (neither was to be reached; where there is no list that is remembered too)
+        p.tree = None;
+        let no_answer = |p: &mut Pool, n: &Node| {
+            let now = Instant::now();
+            assert!(p.judge((n.clone(), Err(Fail::Timeout), now, now), &|_| true).is_none());
+        };
+        for n in [&first, &last] {
+            no_answer(&mut p, n);
+        }
+        assert_eq!(p.gone.len(), 2);
         assert!(p.take_met(Duration::ZERO));
         assert_eq!((p.met.len(), p.met.last()), (MET, Some(&last)));
         let known = |p: &Pool, n: &Node| p.seen.contains_key(&n.key.serialize());
         assert!(!known(&p, &first) && known(&p, &last) && known(&p, &node(1)));
+        // what is remembered of a node goes with it, and does not come back if it is knocked at once more
+        no_answer(&mut p, &first);
+        assert_eq!(p.gone.iter().collect::<Vec<_>>(), [&last.key.serialize()]);
         // it is new when it is named again
         tx.send(first.clone()).unwrap();
         p.take_met(Duration::ZERO);

@@ -15,11 +15,12 @@
 //!
 //! What comes is kept by its hash, and a level that is all there is not asked for. Every question goes to two sessions, and what
 //! the slower one brings is kept as well: a node that answers soon and with next to nothing costs no more than the way to the
-//! second nearest. Nothing else is different: the walks take a node only by the hash that its parent has for it, so a wrong
-//! guess costs its bytes and nothing more.
+//! second nearest. If the two nearest have nothing at all of a block, every question about it goes to all sessions from then on:
+//! they may be some seconds behind the chain, and stay so, while others have it. Nothing else is different: the walks take a node
+//! only by the hash that its parent has for it, so a wrong guess costs its bytes and nothing more.
 
 use crate::accounts::Ways;
-use crate::crew::Crew;
+use crate::crew::{wider, Crew};
 use crate::sync::Miss;
 use crate::uni::Pools;
 use shard_base::keccak::keccak256;
@@ -28,6 +29,7 @@ use shard_state::Contract;
 use shard_trie::nibbles::{compact, from_compact, span, starts_with};
 use shard_trie::Link;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -58,7 +60,11 @@ pub type Ask<'a> = &'a mut dyn FnMut(Sets, Vec<[u8; 32]>) -> Result<u64, Miss>;
 
 /// The nodes that came for one block, by their hashes: whoever gave them, and whether they were still waited for or not.
 #[derive(Clone, Default)]
-pub struct Had(Arc<Mutex<HashMap<[u8; 32], Vec<u8>>>>);
+pub struct Had {
+    nodes: Arc<Mutex<HashMap<[u8; 32], Vec<u8>>>>,
+    /// The nearest sessions had nothing of this block when they were asked.
+    dry: Arc<AtomicBool>,
+}
 
 impl Had {
     /// Takes in an answer: whether any node that is wanted was in it.
@@ -70,7 +76,19 @@ impl Had {
     }
 
     fn all(&self) -> MutexGuard<'_, HashMap<[u8; 32], Vec<u8>>> {
-        self.0.lock().unwrap()
+        self.nodes.lock().unwrap()
+    }
+
+    /// One question by `race`, told of how many sessions: of the two nearest -- until these had nothing, whatever the question was:
+    /// then of all, this one and the next ones.
+    fn wider(&self, race: &mut dyn FnMut(usize) -> Result<u64, Miss>) -> Result<u64, Miss> {
+        if self.dry.load(Relaxed) {
+            return race(usize::MAX);
+        }
+        wider(2, &mut |n| {
+            self.dry.store(n > 2, Relaxed);
+            race(n)
+        })
     }
 
     /// Those of some hashes that there are, in their order.
@@ -239,20 +257,23 @@ impl<'a> Ahead<'a> {
     }
 }
 
-/// One request to the crew, raced: until the first answer that has a node wanted; the other's goes into `had` when it comes. (What
+/// One request to the crew, raced: until the first answer that has a node wanted; the others' go into `had` when they come. (What
 /// else is in them is of no consequence: it is looked for by its hash, or never.)
 pub fn ask(crew: &Crew<Peer>, root: [u8; 32], sets: Sets, want: Vec<[u8; 32]>, had: &Had) -> Result<u64, Miss> {
-    let had = had.clone();
-    crew.race(
-        2,
-        true,
-        Arc::new(move |p: &mut Peer| {
-            let before = p.received;
-            let got = p.trie_nodes(&root, &sets, WAIT)?;
-            Ok((had.put(got, &want), p.received - before))
-        }),
-        &mut |(any, bytes): (bool, u64)| if any { Ok(bytes) } else { Err(Miss::NoState) },
-    )
+    let (sets, want) = (Arc::new(sets), Arc::new(want));
+    had.wider(&mut |n| {
+        let (had, sets, want) = (had.clone(), sets.clone(), want.clone());
+        crew.race_by(
+            n,
+            Arc::new(|(any, _): &(bool, u64)| *any),
+            Arc::new(move |p: &mut Peer| {
+                let before = p.received;
+                let got = p.trie_nodes(&root, &sets, WAIT)?;
+                Ok((had.put(got, &want), p.received - before))
+            }),
+            &mut |(any, bytes): (bool, u64)| if any { Ok(bytes) } else { Err(Miss::NoState) },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -415,6 +436,29 @@ mod tests {
         };
         let (honest, scrap, alone) = (scraps(6, As::Honest), scraps(7, As::Scraps(true)), scraps(8, As::Scraps(false)));
         assert!(scrap <= honest + 1 && alone > 5 * honest, "{honest}, {scrap}, {alone}");
+    }
+
+    #[test]
+    fn once_the_two_nearest_have_nothing_of_a_block_all_are_asked_whatever_else_is_asked_of_it() {
+        // who has the block is the third nearest
+        let (had, mut asked) = (Had::default(), Vec::new());
+        let mut race = |n: usize| {
+            asked.push(n);
+            if n > 2 { Ok(1) } else { Err(Miss::NoState) }
+        };
+        assert_eq!((had.wider(&mut race), had.clone().wider(&mut race)), (Ok(1), Ok(1)));
+        assert_eq!(asked, [2, usize::MAX, usize::MAX]);
+        // of the next block it is the nearest that are asked first
+        let mut asked = Vec::new();
+        let next = Had::default();
+        (0..2).for_each(|_| {
+            next.wider(&mut |n| {
+                asked.push(n);
+                Ok(1)
+            })
+            .unwrap();
+        });
+        assert_eq!(asked, [2, 2]);
     }
 
     #[test]

@@ -31,12 +31,16 @@ const BLAMELESS: Duration = Duration::from_secs(10);
 /// Who hangs up so soon after he called has no place himself. (Base's client calls whomever the discovery finds it, and counts its
 /// sessions only when one more stands. Of the calls of such a one some later one finds a place there: so he is not kept waiting.)
 const FULL: Duration = Duration::from_secs(5);
+/// So many such calls in a row; after that his rest is twice as long each time, to 160 s. (Else a dozen addresses that hang up at once
+/// would have all of a minute's calls.) And so many bytes may come of him in one: who sends more has more to say than that he is full.
+const PATIENT: u32 = 5;
+const LITTLE: u64 = 64 << 10;
 
 /// Who may come in.
 pub struct Door {
     now: usize,
-    /// Until when an address rests, and how many of its calls came to nothing, one after another.
-    rests: HashMap<Ipv4Addr, (Instant, u32)>,
+    /// Until when an address rests, how many of its calls came to nothing, one after another, and how many that was no fault of.
+    rests: HashMap<Ipv4Addr, (Instant, u32, u32)>,
     minute: (Instant, u32),
 }
 
@@ -51,10 +55,12 @@ pub enum Call {
 }
 
 impl Call {
-    /// One that ended so after so long; `brought`: blocks of the present; `quiet`: nobody brings any now.
-    pub fn of(end: &End, lasted: Duration, brought: bool, quiet: bool) -> Call {
+    /// One that ended so after so long, and cost so many bytes beyond what blocks weigh; `brought`: blocks of the present; `quiet`:
+    /// nobody brings any now.
+    pub fn of(end: &End, lasted: Duration, cost: u64, brought: bool, quiet: bool) -> Call {
         match end {
             _ if brought && lasted > KEPT => Call::Held,
+            _ if cost > LITTLE => Call::Nothing,
             End::GoAway if lasted < FULL => Call::Blameless,
             End::Idle if quiet => Call::Blameless,
             _ => Call::Nothing,
@@ -92,9 +98,12 @@ impl Door {
             let first = self.rests.iter().min_by_key(|r| r.1 .0).map(|r| *r.0);
             first.map(|ip| self.rests.remove(&ip));
         }
-        let before = self.rests.get(&ip).filter(|r| now < r.0 + REMEMBERED).map_or(0, |r| r.1);
-        let (rest, times) = if call == Call::Blameless { (BLAMELESS, before) } else { (REST * (1 << before.min(6)), before + 1) };
-        self.rests.insert(ip, (now + rest, times));
+        let (nothing, full) = self.rests.get(&ip).filter(|r| now < r.0 + REMEMBERED).map_or((0, 0), |r| (r.1, r.2));
+        let is = match call {
+            Call::Blameless => (now + BLAMELESS * (1 << full.saturating_sub(PATIENT).min(4)), nothing, full + 1),
+            _ => (now + REST * (1 << nothing.min(6)), nothing + 1, full),
+        };
+        self.rests.insert(ip, is);
     }
 }
 
@@ -174,17 +183,28 @@ mod tests {
         assert!(!d.lets_in(ip(1), true, s(at + 189)) && d.lets_in(ip(1), true, s(at + 190 + 3600)));
         d.gone(ip(1), Call::Nothing, s(at + 4000));
         assert!(d.lets_in(ip(1), true, s(at + 4060)));
+        // who hangs up at once again and again is kept waiting too, though never for as long
+        d.gone(ip(1), Call::Held, s(at + 4060));
+        let mut at = at + 4060;
+        for rest in [10, 10, 10, 10, 10, 10, 20, 40, 80, 160, 160] {
+            assert!(d.lets_in(ip(2), true, s(at)));
+            d.gone(ip(2), Call::Blameless, s(at));
+            assert!(!d.lets_in(ip(2), true, s(at + rest - 1)), "{rest}");
+            at += rest;
+        }
     }
 
     /// Who has no place himself says so by hanging up at once, and may call again soon; who stays and brings nothing, or speaks
     /// something else, may not.
     #[test]
     fn what_a_call_came_to_is_told_by_how_it_ended() {
-        let of = |end: End, ms: u64, brought: bool, quiet: bool| Call::of(&end, Duration::from_millis(ms), brought, quiet);
+        let of = |end: End, ms: u64, brought: bool, quiet: bool| Call::of(&end, Duration::from_millis(ms), 3000, brought, quiet);
         let long = KEPT.as_millis() as u64 + 1000;
         assert_eq!([of(End::GoAway, 200, false, false), of(End::GoAway, 20_000, false, false), of(End::GoAway, long, true, false)], [Call::Blameless, Call::Nothing, Call::Held]);
         assert_eq!([of(End::Idle, 20_000, false, true), of(End::Idle, 20_000, false, false), of(End::Idle, long, true, false)], [Call::Blameless, Call::Nothing, Call::Held]);
         assert_eq!([of(End::Io("not a multistream line".into()), 10, false, true), of(End::Silent, 10_000, false, true)], [Call::Nothing; 2]);
+        let sent = |end: End, ms: u64, brought: bool| Call::of(&end, Duration::from_millis(ms), 1 << 20, brought, true);
+        assert_eq!([sent(End::GoAway, 200, false), sent(End::Idle, 20_000, false), sent(End::GoAway, long, true)], [Call::Nothing, Call::Nothing, Call::Held], "a megabyte is no hanging up");
     }
 
     #[test]

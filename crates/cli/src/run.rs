@@ -30,7 +30,7 @@ use crate::board::Board;
 use crate::calls::Calls;
 use crate::chain::{self, Block};
 use crate::chains::{self, Heads as KnownBy};
-use crate::crew::Crew;
+use crate::crew::{wider, Crew};
 use crate::guess;
 use crate::heal;
 use crate::hex::{hex, ms, short, size, unhex};
@@ -120,12 +120,12 @@ fn session(pool: &mut Pool, good: &dyn Fn(&Peer) -> bool, widen: bool) -> Option
     }
 }
 
-/// The nodes' answer for trie nodes at the places asked, raced: the first answer whose nodes are among those asked
-/// for (by the hashes `want`, in order) -- one with a node nobody asked for lets its session go; one with none at all
-/// is "not held".
-fn nodes(crew: &Crew<Peer>, root: [u8; 32], sets: Vec<Vec<Vec<u8>>>, want: Vec<[u8; 32]>) -> Result<(Vec<Vec<u8>>, u64), Miss> {
+/// The nodes' answer for trie nodes at the places asked, raced among `n` sessions: the first answer whose nodes are among
+/// those asked for (by the hashes `want`, in order) -- one with a node nobody asked for lets its session go; one with none at
+/// all is "not held".
+fn nodes(crew: &Crew<Peer>, n: usize, root: [u8; 32], sets: Vec<Vec<Vec<u8>>>, want: Vec<[u8; 32]>) -> Result<(Vec<Vec<u8>>, u64), Miss> {
     crew.race(
-        2,
+        n,
         true,
         Arc::new(move |p: &mut Peer| {
             let before = p.received;
@@ -304,20 +304,22 @@ fn from_gossip(heard: Heard, heads: &mut Heads, crew: &Crew<Peer>, head: &Block)
 /// A contract's code, by the hash its account names, raced. None: no node gave it.
 fn code_of(crew: &Crew<Peer>, code_hash: [u8; 32]) -> Option<Vec<u8>> {
     for _ in 0..3 {
-        let got = crew.race(2, true, Arc::new(move |p: &mut Peer| p.codes(&[code_hash], WAIT)), &mut |codes: Vec<Vec<u8>>| codes.into_iter().find(|c| keccak256(c) == code_hash).ok_or(Miss::NoState));
-        if let Ok(code) = got {
+        let mut ask = |n: usize| crew.race(n, true, Arc::new(move |p: &mut Peer| p.codes(&[code_hash], WAIT)), &mut |codes: Vec<Vec<u8>>| codes.into_iter().find(|c| keccak256(c) == code_hash).ok_or(Miss::NoState));
+        if let Ok(code) = wider(2, &mut ask) {
             return Some(code);
         }
     }
     None
 }
 
-/// Where a newer block than one is had, for a take that outlives the state it began with: a block above the number given.
-type Newer<'a> = &'a dyn Fn(u64) -> Option<Block>;
+/// Where a newer block than one is had, for a take that outlives the state it began with (or a better one, if that one is not on the
+/// chain).
+type Newer<'a> = &'a dyn Fn(&Block) -> Option<Block>;
 
 /// A contract's account in the state under `root`, raced. None: the state has no such account.
 fn account_at(crew: &Crew<Peer>, root: [u8; 32], key: [u8; 32]) -> Result<Option<Account>, Miss> {
-    crew.race(2, true, Arc::new(move |p: &mut Peer| p.account_range(&root, &key, &key, 4096, WAIT)), &mut |run: snap::Run| sync::account_in(&root, &key, &run)).map(|(acct, _)| acct)
+    let mut ask = |n: usize| crew.race(n, true, Arc::new(move |p: &mut Peer| p.account_range(&root, &key, &key, 4096, WAIT)), &mut |run: snap::Run| sync::account_in(&root, &key, &run));
+    wider(2, &mut ask).map(|(acct, _)| acct)
 }
 
 /// One contract whole, at `head`, from the crew: its account (raced), every slot of its storage in proved runs (one
@@ -337,11 +339,11 @@ fn whole(crew: &Crew<Peer>, head: &Block, w: &mut Watched, chunk: u64, newer: Op
     (c.account, c.storage) = (acct, Trie::new());
     let (mut cursor, mut requests, mut bytes, mut fails, mut said) = ([0u8; 32], 0u32, 0u64, 0, Instant::now());
     // on to a newer block's state. False: there is no newer block, or no node has its state yet
-    let (mut at, mut since, mut moved, mut lost) = (head.number, Instant::now(), 0u32, 0u32);
+    let (mut at, mut since, mut moved, mut lost) = (head.clone(), Instant::now(), 0u32, 0u32);
     let mut on = |root: &mut [u8; 32], want: &mut [u8; 32], c: &mut Contract| -> bool {
-        let Some(b) = newer.and_then(|(n, _)| n(at)) else { return false };
+        let Some(b) = newer.and_then(|(n, _)| n(&at)) else { return false };
         let Ok(Some(acct)) = account_at(crew, b.state_root, key) else { return false };
-        (*root, *want, at) = (b.state_root, acct.storage_root, b.number);
+        (*root, *want, at) = (b.state_root, acct.storage_root, b);
         c.account = acct;
         true
     };
@@ -351,7 +353,7 @@ fn whole(crew: &Crew<Peer>, head: &Block, w: &mut Watched, chunk: u64, newer: Op
             continue;
         }
         let (root, want, from) = (root, want, cursor);
-        let ask = |n: usize| {
+        let mut ask = |n: usize| {
             crew.race(n, false, Arc::new(move |p: &mut Peer| p.storage_range(&root, &key, &from, chunk, WAIT)), &mut |run: snap::Run| {
                 if run.items.is_empty() && run.proof.is_empty() {
                     return Err(Miss::NoState);
@@ -362,11 +364,7 @@ fn whole(crew: &Crew<Peer>, head: &Block, w: &mut Watched, chunk: u64, newer: Op
             })
         };
         // the nearest node first; what it has not, every node held
-        let got = match ask(1) {
-            Err(Miss::NoState) => ask(usize::MAX),
-            other => other,
-        };
-        let (run, more) = match got {
+        let (run, more) = match wider(1, &mut ask) {
             Ok(x) => x,
             // (what is had is worth waiting for where it can be gone on with: a state gone sooner than was reckoned with, or no
             // node there for a while)
@@ -403,7 +401,7 @@ fn whole(crew: &Crew<Peer>, head: &Block, w: &mut Watched, chunk: u64, newer: Op
     // slots of more than one state: what moved between them, by the trie nodes of the last
     let (mut healed, mut tries) = (heal::Healed::default(), 0);
     while moved > 0 && c.storage.root() != want {
-        let plan = heal::plan_with(&mut |sets, hashes| nodes(crew, root, sets, hashes), &[(&c, want)]);
+        let plan = heal::plan_with(&mut |sets, hashes| nodes(crew, if tries == 0 { 2 } else { usize::MAX }, root, sets, hashes), &[(&c, want)]);
         match plan.and_then(|p| heal::apply(&mut c, &p[0].0, want, &mut healed)) {
             Ok(_) => {}
             Err(m) if tries == 40 || STOP.load(Relaxed) => return Err(m),
@@ -807,8 +805,8 @@ pub fn run(a: &Args) {
             continue;
         }
         // (three quarters of the time that its nodes have a state: then the take goes on at a newer one)
-        let newer = board.as_ref().map(|b| -> Box<dyn Fn(u64) -> Option<Block>> { Box::new(|above| b.newest(above)) });
-        match newer.as_ref().map(|n| n(head.number)) {
+        let newer = board.as_ref().map(|b| -> Box<dyn Fn(&Block) -> Option<Block>> { Box::new(|than| b.newest(than)) });
+        match newer.as_ref().map(|n| n(&head)) {
             Some(Some(b)) => head = b,
             // (none stands yet, or none that is newer than the file's)
             Some(None) if downloaded == 0 => {
@@ -826,12 +824,13 @@ pub fn run(a: &Args) {
                 eprintln!("run: {}: {m}: again at a newer block", watched[i].name);
                 std::thread::sleep(Duration::from_secs((again as u64).min(30)));
                 let newer = match &board {
-                    Some(b) => b.newest(head.number),
+                    Some(b) => b.newest(&head),
                     None => heads.as_mut().and_then(|h| gossiped(h, &crew)).or_else(|| newest(&crew, &head).or_else(|_| head_now(&crew)).ok()),
                 };
                 if let Some(newer) = newer {
-                    // (a node behind does not take the head back below what is held)
-                    if newer.number > head.number {
+                    // (a node behind does not take the head back below what is held; a board gives a lower one only where that one
+                    // is not on the chain)
+                    if board.is_some() || newer.number > head.number {
                         head = newer;
                     }
                 }
@@ -919,7 +918,7 @@ pub fn run(a: &Args) {
     // a block's records, at the most: an eighth of the ring (and no more than a reader takes of one block), so that a
     // block is whole on the ring long after it is written. Past it, its largest contracts are said as HELD
     let max_block_bytes = ((ring_mb << 20) / 8).min(crate::history::MAX_RECORDS / 2 * 128);
-    // blocks in a row not applied: past three (following the nodes' headers), on to the newest block they have
+    // blocks in a row not applied (`counted`): past three (following the nodes' headers), on to the newest block they have
     let mut blocks_failed = 0u32;
     // where the ring's tail was at the last snapshot written by this run: the ring holds every block since, while
     // less than half of it was written over
@@ -1024,6 +1023,8 @@ pub fn run(a: &Args) {
                     _ => {
                         held.write().unwrap().head = if first { start_head.clone() } else { Some(head.clone()) };
                         eprintln!("run: block {}: not had whole; the state stays block {}'s", b.number, head.number);
+                        // (walked to again: it may have been the nodes, or the link)
+                        blocks_failed = 0;
                         continue 'blocks;
                     }
                 }
@@ -1040,7 +1041,7 @@ pub fn run(a: &Args) {
                             let had = x.had.clone();
                             x.accounts(places, hashes, &|i| slots_ahead(&held, &moves, i), &mut |sets, want| guess::ask(&crew, root, sets, want, &had))
                         }
-                        None => nodes(&crew, root, places.iter().map(|c| vec![c.clone()]).collect(), hashes.to_vec()),
+                        None => nodes(&crew, 2, root, places.iter().map(|c| vec![c.clone()]).collect(), hashes.to_vec()),
                     });
                     let had = walked.map(|w| {
                         last_bytes += w.bytes;
@@ -1082,7 +1083,7 @@ pub fn run(a: &Args) {
                 }
                 Some(Err(m)) => {
                     eprintln!("run: block {}: {m}: the next block is waited for, and walked to", b.number);
-                    blocks_failed += 1;
+                    blocks_failed += counted(&m, board.is_some());
                     if blocks_failed >= 3 && heard.is_none() {
                         if let Ok(n) = newest(&crew, &b) {
                             if n.number > b.number {
@@ -1097,7 +1098,7 @@ pub fn run(a: &Args) {
             // the block, applied as one change: every contract's storage remembers what it changes and is put back as
             // it was if any part fails (the state stays the last block's, whole)
             let (mut changed, mut code_due, mut undo): (Vec<Changed>, Vec<usize>, Undo) = (Vec::new(), Vec::new(), Undo::default());
-            if !apply_walk(&held, &crew, &b, &proved, &mut changed, &mut wrong, &mut last_bytes, &mut code_due, &mut undo, ahead.as_mut()) {
+            if let Err(m) = apply_walk(&held, &crew, &b, &proved, &mut changed, &mut wrong, &mut last_bytes, &mut code_due, &mut undo, ahead.as_mut()) {
                 // put back as it was: the head is again the last block whole
                 {
                     let mut g = held.write().unwrap();
@@ -1105,7 +1106,7 @@ pub fn run(a: &Args) {
                     g.head = if first { start_head.clone() } else { Some(head.clone()) };
                 }
                 eprintln!("run: block {}: not applied; the state stays block {}'s", b.number, head.number);
-                blocks_failed += 1;
+                blocks_failed += counted(&m, board.is_some());
                 if blocks_failed >= 3 && heard.is_none() {
                     if let Ok(n) = newest(&crew, &b) {
                         if n.number > b.number {
@@ -1143,7 +1144,8 @@ pub fn run(a: &Args) {
                     g.head = if first { start_head.clone() } else { Some(head.clone()) };
                 }
                 eprintln!("run: block {}: a contract's new code was not had: not applied; the state stays block {}'s", b.number, head.number);
-                blocks_failed += 1;
+                // (the nodes had not run the block, or did not answer: the way to it is no shorter by taking it whole)
+                blocks_failed += counted(&Miss::Peer(Fail::Timeout), board.is_some());
                 // following the nodes' headers, a later block may not need it (with the gossip, the next gossiped
                 // block is tried as it comes: only the consensus layer's blocks are followed)
                 if blocks_failed >= 3 && heard.is_none() {
@@ -1937,6 +1939,13 @@ fn follow_list(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, recent: &mut VecDequ
     Listed::Applied { changed, filled: gap.len() as u64, undone: undo_n as u64, by_list: true, lists: (undo_n == 0).then_some(all) }
 }
 
+/// What a block that was not applied counts for among those in a row. Where the nodes tell each other of blocks (`board`) three mean
+/// that what is held is too far away to walk from: a question that nobody answered says nothing of that, since one block is
+/// tried again and again while the link is down.
+fn counted(m: &Miss, board: bool) -> u32 {
+    !(board && matches!(m, Miss::Peer(_))) as u32
+}
+
 /// The places of the `i`th contract's storage that move when it changes, as far as can be told.
 fn slots_ahead(held: &RwLock<Held>, moves: &guess::Moves, i: usize) -> Vec<Vec<u8>> {
     let g = held.read().unwrap();
@@ -1944,11 +1953,11 @@ fn slots_ahead(held: &RwLock<Held>, moves: &guess::Moves, i: usize) -> Vec<Vec<u
 }
 
 /// A block applied by walking each contract's storage trie from what is held to the root the proved account names:
-/// planned while readers read, applied in one short step. False: the block could not be applied (the caller puts every
-/// contract back as it was). Contracts whose code hash changed are named in `code_due`.
+/// planned while readers read, applied in one short step. An error: the block could not be applied, and why the last time (the
+/// caller puts every contract back as it was). Contracts whose code hash changed are named in `code_due`.
 #[allow(clippy::too_many_arguments)]
-fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[Account], changed: &mut Vec<Changed>, wrong: &mut u64, bytes: &mut u64, code_due: &mut Vec<usize>, undo: &mut Undo, mut ahead: Option<&mut guess::Ahead>) -> bool {
-    let root = b.state_root;
+fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[Account], changed: &mut Vec<Changed>, wrong: &mut u64, bytes: &mut u64, code_due: &mut Vec<usize>, undo: &mut Undo, mut ahead: Option<&mut guess::Ahead>) -> Result<(), Miss> {
+    let (root, mut why) = (b.state_root, Miss::NoState);
     for _ in 0..3 {
         let plans = {
             let g = held.read().unwrap();
@@ -1959,7 +1968,7 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
                         let had = x.had.clone();
                         x.storage(sets, hashes, &read, &mut |sets, want| guess::ask(crew, root, sets, want, &had))
                     }
-                    None => nodes(crew, root, sets, hashes),
+                    None => nodes(crew, 2, root, sets, hashes),
                 },
                 &read,
             )
@@ -1968,6 +1977,7 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
             Ok(p) => p,
             Err(m) => {
                 eprintln!("run: block {}: the walk: {m}: asked again", b.number);
+                why = m;
                 continue;
             }
         };
@@ -1998,14 +2008,15 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
             }
         }
         if bad == 0 {
-            return true;
+            return Ok(());
         }
         // one contract came out unlike the chain's: every one is put back, and the walk is done again
         *wrong += bad;
         std::mem::take(undo).restore(&mut g);
         eprintln!("run: block {}: {bad} contracts came out of the walk with another root than the chain's: walked again", b.number);
+        why = Miss::Bad("contracts that came out of the walk with another root than the chain's");
     }
-    false
+    Err(why)
 }
 
 /// A state on its way to its file ([`save`]).
@@ -2046,6 +2057,14 @@ fn save(path: &str, held: &Arc<RwLock<Held>>, head: &Block) -> Option<std::threa
 mod tests {
     use super::*;
     use shard_state::bal::write;
+
+    #[test]
+    fn a_block_that_nobody_answered_for_is_no_sign_that_what_is_held_is_too_far_away_from_it() {
+        let misses = [Miss::Peer(Fail::Timeout), Miss::Peer(Fail::Io("no session".into())), Miss::NoState, Miss::Bad("contracts that came out of the walk with another root")];
+        assert_eq!(misses.each_ref().map(|m| counted(m, true)), [0, 0, 1, 1]);
+        // where the nodes' own headers are followed three of any kind are a reason to go on to the newest
+        assert_eq!(misses.each_ref().map(|m| counted(m, false)), [1; 4]);
+    }
 
     fn held(n: u8) -> Held {
         let contracts: Vec<Watched> = (0..n).map(|i| Watched::new([0x10 + i; 20], &format!("c{i}"))).collect();
