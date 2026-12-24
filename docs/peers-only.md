@@ -245,8 +245,9 @@ On BNB Smart Chain:
  "trusted":"141241000:0xfafc..","trusted_by":"3 public servers that agree"}
 ```
 
-* `proposed`: the highest block that is sealed as it should be, and how many sessions named it. `final`: the last final
-  one; `ours` says whether it is on one chain with the block that is held (`null`: a header between them was not heard).
+* `proposed`: the highest block that is sealed as it should be and built on the final one (as long as there is one such),
+  and how many sessions named it. `final`: the last final one; `ours` says whether it is on one chain with the block that is
+  held (`null`: a header between them was not heard).
   `justified`: the last one that the validators voted for, and how many of them did.
 * `first_after_ms`, `enough_after_ms`: how long after their time blocks were first named, and named by enough. A header's
   time on Polygon is in whole seconds and blocks come every 1.5, so half of them seem half a second later than they are.
@@ -298,6 +299,11 @@ it is now, begun from a snapshot.
   newest that was held. What was held was built on the final block at every look, once a second.
 * Started again seven minutes after it was stopped: the snapshot read in 1.9 s, a session 2.0 s after the first knock,
   and what 284 blocks had changed (372 slots of 8 contracts, 720 KB) had in 324 ms.
+* The program as it is now, which follows only what is linked to the final block, begun with nothing held, and knowing the
+  nodes that had let it in before: a session 1.0 s after the first knock, all 857,000 slots 6.7 s after the first question,
+  then 397 of 397 blocks in ten minutes, held 0.48 s after their time (median; nine in ten within 0.62, the slowest 0.76).
+  At every look, once a second for nine minutes, the block held was known to be built on the final one. Against two public
+  JSON-RPCs, 9 blocks: 270 words, 720 slots at random (375 not zero): no difference.
 * **From afar**, the nodes 200 ms away, a hundred minutes of an earlier build that looked for what it had not foreseen a
   level at a time (seven to nine round trips): 4,111 of 4,117 blocks followed. Three times it was more than two blocks
   behind and went on to the newest. A block's state was held 0.85 s after its time (median; nine in ten within 2.1 s,
@@ -338,6 +344,15 @@ Live on 2026-12-24, on the same machine. A block's time is the one in its header
   after the start. Then 282 of 282 blocks, 0.15 s after their time (median; the slowest 0.38).
 * A block was known to be final when the second one after it was there: at every look, once a second for a minute, the last
   final block was two behind the one held, or one. In the two runs three epochs began, and their validators were taken over.
+* The program as it is now, which follows only what is linked to the final block, begun with nothing held, and knowing the
+  nodes that had let it in before, the two nearest 10 and 14 ms away: a session 1.4 s after the first knock, all 861,000 slots
+  7.1 s after the first question, then 1,315 of 1,315 blocks in ten minutes, held 0.13 s after their time (median; nine in
+  ten within 0.19, the slowest 0.45), for 32 KB a block. At every look, once a second for nine minutes, the block held was
+  known to be built on the final one. Against a public JSON-RPC, 9 blocks: 360 words, 720 slots at random (543 not zero):
+  no difference.
+* The same with the far nodes only, the nearest 136 ms away, begun from a snapshot of 30,000 blocks before (3.8 hours): what
+  had changed since (12,212 slots of all ten contracts, 7.7 MB) had by one walk of 14 s, then 632 of 632 blocks, held 0.45 s
+  after their time (median; the slowest 1.05). 3 blocks compared, 120 words and 240 slots: no difference.
 * Not seen live: a turn of the chain, a validator who does not come (all 1,241 blocks were made in turn), a run of days.
 
 ## Limits
