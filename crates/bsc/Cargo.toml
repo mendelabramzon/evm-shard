@@ -1,0 +1,12 @@
+[package]
+name = "shard-bsc"
+description = "evm-shard: which block is BNB Smart Chain's newest and which are final -- a validator's seal on a header, and the votes of two thirds of the validators in the headers after it, proved from one trusted header of an epoch on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shard-base.workspace = true
+# its BLS signatures: BSC's validators vote with the same kind
+shard-beacon.workspace = true
+secp256k1.workspace = true

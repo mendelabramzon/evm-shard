@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/base", "crates/p2p", "crates/trie", "crates/state", "crates/net", "crates/evm", "crates/opp2p", "crates/beacon", "crates/polygon", "crates/cli"]
+members = ["crates/base", "crates/p2p", "crates/trie", "crates/state", "crates/net", "crates/evm", "crates/opp2p", "crates/beacon", "crates/polygon", "crates/bsc", "crates/cli"]
 
 [workspace.package]
 version = "0.0.1"
@@ -17,6 +17,7 @@ shard-evm = { path = "crates/evm" }
 shard-opp2p = { path = "crates/opp2p" }
 shard-beacon = { path = "crates/beacon" }
 shard-polygon = { path = "crates/polygon" }
+shard-bsc = { path = "crates/bsc" }
 libc = "0.2"
 secp256k1 = { version = "=0.29.1", default-features = false, features = ["std", "recovery"] }
 
