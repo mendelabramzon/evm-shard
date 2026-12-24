@@ -79,6 +79,15 @@ fn hash_at(number: u64) -> Word {
     word(&(number % KEPT_HASHES).to_be_bytes())
 }
 
+/// A place among those that wait for the network, for as long as this is held.
+pub(crate) struct Place<'a>(&'a AtomicU64);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// Why a question did not come to its answer.
 enum Stop {
     /// The head is another block than the one it was begun on.
@@ -1090,10 +1099,16 @@ impl Calls {
         (by_hash || !self.held.read().unwrap().by_address.contains_key(&a)).then_some(a)
     }
 
+    /// A place among those that wait for the network, if there is one: there are [`ASKING`], and `more` for whoever these are not
+    /// to keep out.
+    pub(crate) fn place(&self, more: u64) -> Result<Place<'_>, Refusal> {
+        let place = Place(&self.asking);
+        if self.asking.fetch_add(1, Relaxed) < ASKING + more { Ok(place) } else { refuse(-32010, "too many questions wait for the network at this moment: ask again") }
+    }
+
     /// One question more, if there are not too many already.
     fn one(&self, f: impl FnOnce() -> Result<String, Refusal>) -> Result<String, Refusal> {
-        let got = if self.asking.fetch_add(1, Relaxed) < ASKING { f() } else { refuse(-32010, "too many questions wait for the network at this moment: ask again") };
-        self.asking.fetch_sub(1, Relaxed);
+        let got = self.place(0).and_then(|_place| f());
         // (a call that reverts is an answer)
         if got.as_ref().is_err_and(|e| e.code != 3) { &self.told.refused } else { &self.told.answered }.fetch_add(1, Relaxed);
         got
@@ -1116,7 +1131,7 @@ mod tests {
     use super::*;
     use crate::far::testing::World;
     use crate::hex::hex;
-    use crate::madeup::{crew_of, slots_of, time_of, twice, Asked, Chain, Lie, Node as Far};
+    use crate::madeup::{crew_of, slots_of, twice, Asked, Chain, Lie, Node as Far};
     use shard_state::bal::write;
     use std::sync::atomic::AtomicBool;
 
@@ -1651,7 +1666,7 @@ mod tests {
         let n = net(2, &world(5));
         n.held.write().unwrap().head.as_mut().unwrap().raw = Default::default();
         *n.nodes[0].lies.lock().unwrap() = Some(Lie::Header);
-        let said = [w(1000), w(time_of(1000)), word(&[0xcb; 20]), [1000u64 as u8; 32], w(60_000_000)].concat();
+        let said = [w(1000), w(n.chain.lock().unwrap().head().time), word(&[0xcb; 20]), [1000u64 as u8; 32], w(60_000_000)].concat();
         assert_eq!(n.call(&BLOCK, &[]), Ok(data(&said)));
         assert_eq!(n.calls.crew.counts().1, 1, "a header that is not of that hash");
         assert_eq!(n.asked().iter().filter(|a| **a == Asked::Header).count(), 2);

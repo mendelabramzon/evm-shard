@@ -49,10 +49,12 @@ pub struct Chain {
     codes: HashMap<Word, Vec<u8>>,
     /// By the hash of the block.
     lists: HashMap<Word, Vec<u8>>,
+    /// Each block is of the moment it is made at, or of so many seconds before.
+    pub late: u64,
 }
 
 /// A header of Ethereum's: of Osaka's fields, or (`list`: what its access list hashes to) of Amsterdam's.
-fn header(number: u64, parent: &Word, (root, txs): (&Word, &Word), excess: u64, list: Option<Word>) -> Vec<u8> {
+fn header((number, time): (u64, u64), parent: &Word, (root, txs): (&Word, &Word), excess: u64, list: Option<Word>) -> Vec<u8> {
     let (mut f, mut out, z) = (Vec::new(), Vec::new(), [0u8; 256]);
     rlp::put_bytes(parent, &mut f);
     rlp::put_bytes(&z[..32], &mut f);
@@ -61,7 +63,7 @@ fn header(number: u64, parent: &Word, (root, txs): (&Word, &Word), excess: u64, 
     rlp::put_bytes(txs, &mut f);
     rlp::put_bytes(&z[..32], &mut f);
     rlp::put_bytes(&z, &mut f);
-    for n in [0, number, 60_000_000, 21_000, time_of(number)] {
+    for n in [0, number, 60_000_000, 21_000, time] {
         rlp::put_num(n, &mut f);
     }
     rlp::put_bytes(b"made up", &mut f);
@@ -81,10 +83,6 @@ fn header(number: u64, parent: &Word, (root, txs): (&Word, &Word), excess: u64, 
     out
 }
 
-pub fn time_of(number: u64) -> u64 {
-    1_800_000_000 + 12 * number
-}
-
 impl Chain {
     /// The next block (the first is number 1000), whose state is `w`; `list`: its access list, where it is one of Amsterdam's.
     pub fn add(&mut self, w: &World, list: Option<&[u8]>) -> Block {
@@ -102,7 +100,8 @@ impl Chain {
             self.codes.insert(keccak256(code), code.clone());
         }
         let of_txs = if txs.is_empty() { EMPTY_ROOT } else { ordered_root(txs.iter().map(|t| &t[..])).unwrap() };
-        let raw = header(number, &parent, (&state.root(), &of_txs), w.excess.unwrap_or(0), list.map(keccak256));
+        let time = shard_base::now_ns() / 1_000_000_000 - self.late;
+        let raw = header((number, time), &parent, (&state.root(), &of_txs), w.excess.unwrap_or(0), list.map(keccak256));
         let b = chain::read(&raw).unwrap();
         self.lists.extend(list.map(|l| (b.hash, l.to_vec())));
         self.blocks.push(Made { b: b.clone(), world: w.clone(), txs: txs.to_vec(), state, storage });

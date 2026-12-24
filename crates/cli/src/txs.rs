@@ -96,8 +96,14 @@ pub fn light(raw: &[u8]) -> Option<Light<'_>> {
 /// Reads a transaction of type 0, 1, 2 or 4 signed for `chain`. None: it is not one (or is a legacy one signed for
 /// no chain: read too, those are of every chain).
 pub fn read(raw: &[u8], chain: u64) -> Option<Tx> {
+    of_any_kind(raw, chain).filter(|_| raw[0] != 3)
+}
+
+/// The same, and of type 3 too (EIP-4844), whose blobs travel beside it. Nothing here runs one or passes one on: this is for
+/// whoever has to know whose it is that a block has.
+pub fn of_any_kind(raw: &[u8], chain: u64) -> Option<Tx> {
     let kind = if *raw.first()? < 0x80 { raw[0] } else { 0 };
-    if !matches!(chain_of(raw)?, None | Some(_)) || chain_of(raw)?.is_some_and(|c| c != chain) || kind == 3 {
+    if !matches!(chain_of(raw)?, None | Some(_)) || chain_of(raw)?.is_some_and(|c| c != chain) {
         return None;
     }
     let (list, _) = rlp::item(if kind > 0 { &raw[1..] } else { raw })?;
@@ -121,6 +127,10 @@ pub fn read(raw: &[u8], chain: u64) -> Option<Tx> {
         rlp::take(&mut f)?.list.then_some(())?; // the access list
     }
     let sets_code = if kind == 4 { !rlp::take(&mut f)?.body.is_empty() } else { false };
+    if kind == 3 {
+        rlp::take(&mut f)?.num(32)?; // the most it pays for a unit of the blobs' gas
+        rlp::take(&mut f)?.list.then_some(())?; // the blobs' hashes
+    }
     // what is signed: everything so far, in a list of its own (an old one with its chain and two zeros at the end)
     let mut signed = list.body[..list.body.len() - f.len()].to_vec();
     let y = rlp::take(&mut f)?.uint()?;
@@ -179,7 +189,7 @@ mod tests {
             (rec.to_i32() as u64, short(&sig[..32]), short(&sig[32..]))
         };
         let (to, data) = ([7u8; 20], vec![1u8; 70]);
-        for kind in [0u8, 1, 2, 4] {
+        for kind in [0u8, 1, 2, 3, 4] {
             let mut f: Vec<Vec<u8>> = if kind > 0 { vec![b(&be(4663))] } else { vec![] };
             f.push(b(&be(5)));
             if kind >= 2 {
@@ -192,6 +202,9 @@ mod tests {
             if kind == 4 {
                 f.push(list(&[list(&[b(&be(1))])]));
             }
+            if kind == 3 {
+                f.extend([b(&be(7)), list(&[b(&[1; 32])])]);
+            }
             let raw = if kind == 0 {
                 let mut s = f.clone();
                 s.extend([b(&be(4663)), b(&[]), b(&[])]);
@@ -203,19 +216,23 @@ mod tests {
                 f.extend([b(&be(y as u128)), b(&r), b(&x)]);
                 [vec![kind], list(&f)].concat()
             };
-            let t = read(&raw, 4663).unwrap_or_else(|| panic!("kind {kind}"));
+            let t = of_any_kind(&raw, 4663).unwrap_or_else(|| panic!("kind {kind}"));
+            // (one with blobs is read only by whoever asks for any)
+            assert_eq!(read(&raw, 4663), (kind != 3).then(|| t.clone()));
             assert_eq!((t.from, t.to, t.nonce, t.gas, t.max_fee, t.data.len(), t.sets_code), (me, Some(to), 5, 90_000, 20_000_000, 70, kind == 4), "kind {kind}");
             assert_eq!((t.tip, t.value[23], t.hash), (if kind >= 2 { 3 } else { 20_000_000 }, 64, keccak256(&raw)));
             assert_eq!((chain_of(&raw), nonce_of(&raw), read(&raw, 1)), (Some(Some(4663)), Some(5), None), "of another chain");
             // the same without its signature looked at: what it pays above a base fee, all of it if it is of the old kind
-            let l = light(&raw).unwrap();
-            assert_eq!((l.tip, l.max_fee, l.gas, l.to, l.data, l.names), (t.tip, t.max_fee, t.gas, &to[..], &data[..], false));
-            assert_eq!([0, 19_999_998, 20_000_001].map(|base| l.bid(base)), if kind >= 2 { [3, 2, 0] } else { [20_000_000, 2, 0] });
+            assert_eq!(light(&raw).is_some(), kind != 3);
+            if let Some(l) = light(&raw) {
+                assert_eq!((l.tip, l.max_fee, l.gas, l.to, l.data, l.names), (t.tip, t.max_fee, t.gas, &to[..], &data[..], false));
+                assert_eq!([0, 19_999_998, 20_000_001].map(|base| l.bid(base)), if kind >= 2 { [3, 2, 0] } else { [20_000_000, 2, 0] });
+            }
             // a byte more or less is no transaction; another signature is another sender
-            assert!(read(&raw[..raw.len() - 1], 4663).is_none() && read(&[&raw[..], &[0]].concat(), 4663).is_none());
+            assert!(of_any_kind(&raw[..raw.len() - 1], 4663).is_none() && of_any_kind(&[&raw[..], &[0]].concat(), 4663).is_none());
             let mut other = raw.clone();
             *other.last_mut().unwrap() ^= 1;
-            assert!(read(&other, 4663).is_none_or(|t| t.from != me));
+            assert!(of_any_kind(&other, 4663).is_none_or(|t| t.from != me));
         }
         assert_eq!((read(&[], 1), read(&[3, 0xc0], 1), chain_of(&[0xc0]), nonce_of(&[]), nonce_of(&[2, 0xc0])), (None, None, None, None, None));
         // (one that is said beforehand what it touches; one that Ethereum sent to an OP Stack chain; the zero byte)

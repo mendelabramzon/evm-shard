@@ -156,7 +156,7 @@ what becomes of them. Without it these methods are refused as any that the door 
 | method | answer |
 |---|---|
 | `eth_sendRawTransaction` (bytes) | its hash, once somebody has it |
-| `shard_tx` (hash, wait in ms) | what became of a transaction sent from here: below. With a wait it answers when that is known: a block has it, something else used its number, or it is over. It waits 30 seconds at the most; twelve callers wait at once, one more is told to ask again |
+| `shard_tx` (hash, wait in ms) | what became of a transaction sent from here: below. With a wait it answers when that is known: a block has it, something else used its number, or it is over. It waits 30 seconds at the most; eight callers wait at once, one more is told to ask again |
 | `eth_getTransactionCount` (address, `pending`) | the number of the sender's next one, those counted that went from here and are in no block yet. For any address, with `--calls` or without. What he sent another way is not known here |
 
 * **It is looked at here first.** A node ends its session with whoever gives it a transaction that cannot be valid, and one that
@@ -172,17 +172,20 @@ what becomes of them. Without it these methods are refused as any that the door 
 * **With each new block** it is given to the sessions that have not had it: those that are new, and one kept silent that has told
   nothing for four seconds. No node is given one twice, some hold that against whoever does it. After 25 blocks without it (five
   minutes on Ethereum) it is given to nobody any more, its number counts as free, and it can be sent again; should a block have it
-  within the hour, that is told all the same.
+  within the hour, that is told all the same. The nodes may have it still: so for that hour another of the same number has to offer
+  10% more than it, as if it counted. One that is out when the rules change, and that the new ones do not take, is given to nobody
+  from then on, nor is what its sender sends after it before another has taken its place.
 * **What became of it is told by the blocks.** When its sender's number has gone past its own, the blocks since are asked for their
-  transactions, which are held to the root in the header: there it is, with its place, or the one that was there instead. A
-  block that the chain leaves has nothing of it any more, and it is out as before: for 32 blocks this is watched.
+  transactions, which are held to the root in the header: there it is, with its place, or the one that was there instead (also
+  one with blobs). A block that the chain leaves has nothing of it any more, and it is out as one that has just gone: for 32 blocks
+  this is watched.
 * **Several of one sender** go out one after the other, each when those before it are out (16 of one sender at a time, 64 in all; of
   an account that has taken on code by EIP-7702 one, since the nodes keep no more). One with the number of another that is out takes
   its place if it offers 10% more of both, the fee and the tip.
 * **`--send-to URL`** (as often as wanted; none if not given): somebody who is given each transaction too, by `eth_sendRawTransaction`
   over HTTPS: a builder of blocks, or a relay. He is asked again with the next block only if he did not say yes or no. The request is
-  signed (`X-Flashbots-Signature`) with a key that is made when the node begins and is nobody's: BuilderNet takes nothing without. What
-  comes after the host in a URL may be a key, and is shown nowhere.
+  signed (`X-Flashbots-Signature`) with a key that is made when the node begins and is nobody's: BuilderNet takes nothing without. Each
+  is given eight at a time, the others wait their turn. What comes after the host in a URL may be a key, and is shown nowhere.
 
 `shard_tx` tells, in this order:
 
@@ -195,17 +198,17 @@ what becomes of them. Without it these methods are refused as any that the door 
 | `from`, `nonce`, `block_hash` | |
 | `spread_after_ms` | when a node told of it that did not have it from here |
 | `replaced_by` | the transaction that used its number, if one was found |
-| `why` | why it is given to nobody any more, or not at this block: what its sender can no longer pay for, or a price below the next base fee |
+| `why` | why it is given to nobody any more, or not at this block: another went out after it with its number, too many blocks came without it, the rules are others by now, its sender can no longer pay for it, or its price is below the next base fee |
 | `places` | everybody it was meant for: `to`; `client`, as a node names itself; `is`: `taken` (written to the node, or the builder's yes: `after_ms`), `silent`, `going`, `lost` (the session ended before), `refused` or `unsure` (the builder's no, or no answer that says it: `said`); `told_after_ms`: when the node told of it |
 
 | refused with | because |
 |---|---|
 | `-32602` | it is no transaction that could be sent from here: not signed for this chain, of a kind that is not passed on, too large, or it does not read |
 | `-32000` | the rules or its sender's account speak against it, in geth's words where geth has some; `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). Or every builder refused it and there is no session |
-| `-32002` | no block is held whole yet |
+| `-32002` | no block is held whole yet; or the newest one here is more than two minutes old, by which nothing can be said of the next: this node has just begun, or was cut off. **Ask again** |
 | `-32006` | there is no session with a node at this moment: it has not gone |
 | `-32007` | nobody said that he has it, and it may be out all the same: it is followed, and `shard_tx` tells. The same may be sent again; its number counts as used until then |
-| `-32010` | **ask again**: as many are out as may be (above), or his account is not to be had with a proof at this moment |
+| `-32010` | **ask again**: as many are out as may be (above), as many wait for the network as may, or his account is not to be had with a proof at this moment |
 
 **What it does not do.** What goes to nodes is public: whoever listens sees it before a block has it, and can act on it. `--send-to` does
 not change that: it goes to both. `taken` says that a node was given it, not that it kept it: a node does not say so, and its pool may
