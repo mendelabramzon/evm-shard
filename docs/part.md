@@ -382,23 +382,35 @@ its tokens and its fee as the exchanges' own contracts write them), or it change
 unit of gas.
 
 They are the sequencer's word and not proved, but for the base fees: those are of proved headers, and a block whose own was not
-proved is reckoned with the nearest that was (`own` says how many had theirs). One that reaches a pool through a contract that was
-not met before is missed.
+proved is reckoned with the nearest that was (`own` says how many had theirs). So a tip can be off by as much as the base fee moved
+in between: 74 of 88 were what their receipts say, and the furthest was off by 294,000 wei. One that reaches a pool through a
+contract that was not met before is missed.
+
+For a measure, on 2026-12-24 about 12:50 UTC, in wei a unit (the base fee was 20 million on Arbitrum's two and 5 million on Base):
+
+| | blocks, transactions | paid any | of these: median, 90%, 99% | the first of its block: least, median |
+|---|---|---|---|---|
+| Arbitrum One | 69, 183 | 71% | 2.0, 250, 250 million | 0, 1.0 million |
+| Robinhood | 100, 278 | 63% | 4.0, 40, 100 million | 0, 4.0 million |
+| Base | 88, 3,392 | 97% | 2.5, 16, 164 million | 1.5, 21 million |
 
 ## What a transaction costs
 
-`shard_cost [RAW]` of a signed transaction, or `shard_cost [{call}]` as for `eth_estimateGas`:
+`shard_cost [RAW]` of a signed transaction, or `shard_cost [{call}]` as for `eth_estimateGas`; after it, if it is not to be
+`latest`, the block. This one of Base's was in the next block, and cost that to the wei:
 
 ```json
-{"block":74576201,"ahead":null,"tx":"0x..","fails":null,"gas":{"used":112650,"needs":131800,"limit":180000},
- "base_fee":5000000,"base_fee_by":"header","tip":1000000,"price":6000000,"execution":"675900000000",
- "bytes":{"size":430,"pressed":347,"fee":"2470137512","exact":true},"operator_fee":"0","all":"678370137512"}
+{"block":74634219,"ahead":null,"tx":"0x66944a36..","fails":null,"gas":{"used":128837,"needs":129931,"limit":1141119},
+ "base_fee":5000000,"base_fee_by":"header","tip":24734787,"price":29734787,"execution":"3830940752719",
+ "bytes":{"size":338,"pressed":275,"fee":"1978558418","exact":true},"operator_fee":"0","all":"3832919311137",
+ "run_in":{"block":74634220,"time":1798117219}}
 ```
 
 * `gas`: `used` by running it on the proved state of `block` (or, at `pending`, on the forecast of the block `ahead`) **as the first
-  of the block after that**, which is the soonest it can be in: with that one's number, its second (`run_in`: as it was heard, or by
-  the chain's timetable; on Arbitrum's kind, which has none, and where too little was heard, by the clock) and its base fee. `needs` is the least limit it does not fail at, `limit` its own. If it `fails` it costs all the
-  same. Whether its sender can pay is not looked at.
+  of the block after that**, which is the soonest it can be in: with that one's number, its base fee and its second (`run_in`: as it
+  was heard, or by the chain's timetable; on Arbitrum's kind, which has none, and where too little was heard, by the clock). `needs`
+  is the least limit it does not fail at, `limit` its own. If it `fails` it costs all the same. Whether its sender can pay is not
+  looked at.
   (`eth_estimateGas` and `eth_call` run a call as in the block itself, as every node does, and that is not always the same. Of 50
   transactions that were the first of their block, run on the state before it as in the block before, three went otherwise than in
   their own: one traded in a new second with a pool of Uniswap v3, which writes its price down once a second, for some 5,900 units
@@ -416,9 +428,16 @@ not met before is missed.
   nothing. Of 50 real transactions none cost more; half were within 4% of it, and the one that was furthest off cost a fifth. But
   bytes are little of the whole there: on 2026-12-24, at 2,009,544 wei a unit, the whole cost came out right to 0.4% for nine of ten
   and to 1.4% for all. (At the price of two days before, fourteen times that, the same ones' would have to 5% and to 19%.) The price
-  moves: on Robinhood it was 0 up to 2026-12-22 -- then the answer is exact -- and between 0.6 and 3.8 million wei in the two days after.
+  moves: on Robinhood it was 0 up to 2026-12-22 -- then the answer is exact -- and between 0.6 and 5 million wei in the two days after.
 * A call has no signature yet: it is reckoned with one that no compressor makes shorter, as everybody's is, and is right to some
   bytes. On a chain of neither kind `bytes` is null: what it takes for them, if anything, is not known here, nor in `all`.
+
+Held against what followed (2026-12-24, 12:48 to 13:04 UTC): of the first transactions of 60 blocks -- 18 of Arbitrum One, 18 of
+Robinhood, 24 of Base --, each asked of the state before its block, all came out with their receipts' gas to the unit (on Arbitrum's
+kind without the part for the bytes), with their base fee and price, and failed or did not as was said. The whole was right to 0.02%
+on Base; on Arbitrum One it was 0.6% too much at the most and on Robinhood 1.6% (in two runs before that: 1.4% and 10%). Two more on Base were refused: one read more than a free
+JSON-RPC gave in time, one needs a contract of Base's own. What comes later in a block finds what those before it left, and that is
+not known here. It takes a millisecond where all that is read is held, and a second or two where nothing is.
 
 ## Only while a price holds
 
