@@ -23,10 +23,11 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
 
 1. **Hears** a block. Arbitrum and Robinhood: the sequencer's feed (a WebSocket; a signature on every message). Base, OP
    Mainnet, Unichain, Ink, World Chain: the network's own gossip, as one of its peers (discv5, libp2p): it calls others, and
-   others may call it (`--listen`, below). A block that the sequencer's key did not sign is not taken; nor one whose own time is a minute behind this machine's clock or 15
-   seconds ahead of it, because an old block is as well signed as the newest and anybody can pass it on again. (So the
-   clock has to be right. A message that came by way of Ethereum does not say when its block was made: it counts as made
-   when the one before it was.) What a feed hands on after a break of more than a minute is no newest block either, but
+   others may call it (`--listen`, below). A block that the sequencer's key did not sign is not taken; nor one whose own
+   time is a minute behind this machine's clock or 15 seconds ahead of it, because an old block is as well signed as the
+   newest and anybody can pass it on again. (So the clock has to be right. A message that came by way of Ethereum does not
+   say when its block was made: it counts as made when the one before it was.) What a feed hands on after a break of more
+   than a minute is no newest block either, but
    its transactions are in the chain, and `shard_tx` tells where. Arbitrum and Robinhood are heard from two feeds at once
    (`--feed URL`, several times, for others): the second is some half a second behind the first, and takes its place where that
    breaks off. What neither said within two seconds is fetched from the feed's archive (`--archive URL`, or `none`), which keeps
@@ -149,8 +150,9 @@ got a block: when that is, its answers tell (which block it had, and when that o
 same there is no view this time, and the next asks at once for all that this one was found to need.
 
 This is no switch. It is learned of each JSON-RPC: one is asked so once it has said twice in a row that it has a block's state
-no more, or was looked at and proved none of the last ones for that reason; and by a block's hash again, after some seconds,
-when that gave nothing six times in a row. `newest` in the status says of which it is so. (On Arbitrum's chains and with
+no more (or once, of a block as young as those it had not yet), or was looked at and proved none of the last ones for that
+reason; and by a block's hash again, after some seconds, when that gave nothing six times in a row, or as soon as it is seen to
+prove older blocks too. `newest` in the status says of which it is so. (On Arbitrum's chains and with
 `--chain-id` nothing of this is done: there no signature names the state's root.)
 
 Behind one address may be several machines, and one of them late or ill. What one of them has not is asked for again where
@@ -194,7 +196,6 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
 | `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest`, `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
 | `--feed URL`, `--want N` (8), `--lag MS` (500), `--ring-mb N` (16), `--seconds N` | another relay of the sequencer's feed; how many peers of a gossip to keep (1 to 32); how long after a block is heard a JSON-RPC is taken to have it before it was looked at; the ring's size; the time to run |
-
 | `--listen 0.0.0.0:PORT`, `--at IP` | the OP Stack's chains alone: others may call this node at that port (UDP and TCP), and the address they reach it at, if it is not to be found out: the next section |
 
 A switch that is none of these ends the program, and so does `--attested` without `--ethereum`: what somebody counts on is
@@ -217,14 +218,15 @@ who calls and brings signed blocks is a session as good as one that was won. Wit
   that came to nothing his address rests for a minute, each time twice as long, to an hour. Of the discovery's packets 50 a
   second are read of one address, and 2,000 of all.
 * **Who calls does not decide what is heard.** Three sessions are always of this node's own choosing (all, if fewer are
-  wanted), however many call. Nobody more is dialled once there are `--want` sessions and three of its own among them.
-* **What is given back**, with `--listen` and without. A peer that has this node in its mesh sends it every block whole, and
-  has few such places: this node asks for `--want` of them at the most, and owes something for them. So it passes on what it
-  has checked to be the sequencer's and of the present, and nothing else. A peer that asked for that (gossipsub's GRAFT) gets
-  each block at once; the others are told once a second which there are that they have not shown to have, and get those they
-  ask for. All together that is 1 MB a second at the most. (Nobody asks for it: by their sources neither op-node nor Base's
-  client counts what a peer delivers unless its owner switched that on. What they do count is a block told of and then not
-  given, and more than ten peers of one address.)
+  wanted), however many call. Nobody more is dialled once there are `--want` sessions and three of its own among them. A
+  peer that has this node in its mesh sends it every block whole and at once: with callers it is in the mesh only while there
+  are fewer than `--want` such peers, with those of its own choosing always.
+* **What is given back**, with `--listen` and without. Of such places a peer has few, and something is owed for one. So this
+  node passes on what it has checked to be the sequencer's and of the present, and nothing else. A peer that asked for that
+  (gossipsub's GRAFT) gets each block at once; the others are told once a second which there are that they have not shown to
+  have, and get those they ask for. All together that is 1 MB a second at the most. (Nobody insists on it: by their sources
+  neither op-node nor Base's client counts what a peer delivers unless its owner switched that on. What they do count is a
+  block told of and then not given, and more than ten peers of one address.)
 
 ## The ring and the status
 
