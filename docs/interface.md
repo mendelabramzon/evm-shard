@@ -52,7 +52,7 @@ a web page in a browser asks is answered 415.
 | `eth_getBlockByNumber` (`latest`) | the head: `number`, `hash`, `parentHash`, `stateRoot`, `timestamp` |
 | `eth_getStorageAt` (address, slot) | the slot's 32 bytes |
 | `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount` (address) | of a held contract's account |
-| `eth_call`, `eth_estimateGas` | with `--calls` only, and with it the three lines above for any address: see below |
+| `eth_call`, `eth_estimateGas` | with `--calls` only, and with it the two lines above for any address: see below |
 | `shard_status` | the status line below |
 | `shard_attested` | with `--attest`: the newest block signed by its proposer, the newest signed by two thirds of the sync committee, each with its slot, root, execution block and how long into the slot that was known; and the final one, its slot and root (`docs/attest.md`); without the switch `null` |
 | `shard_held` | every held contract: address, name, slots, storage root |
