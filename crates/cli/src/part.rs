@@ -15,7 +15,7 @@
 //! What is asked for and not held is fetched with its proof at the view's own block, answered, and held from then on:
 //! the part is what its users read.
 
-use crate::far::{Ask, Far, Head, Miss};
+use crate::far::{Ask, Far, Head, Miss, Which};
 use crate::heads::Said;
 use shard_base::header::Header;
 use shard_base::keccak::keccak256;
@@ -24,7 +24,7 @@ use shard_state::contract::{slot_rlp, slot_word};
 use shard_state::Account;
 use shard_trie::part::{Change, Cut, Nodes};
 use shard_trie::{Part, EMPTY_ROOT};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -414,13 +414,31 @@ impl Left<'_> {
     }
 }
 
-/// The view after the block `said`, from the view before (`None`: from nothing), with `more` taken in and the
+/// Of which block a view is asked for: this one; or whichever is the far side's newest, if it is one that is wanted.
+#[derive(Clone, Copy)]
+pub enum Of<'a> {
+    Block(&'a Said),
+    Newest(Which<'a>),
+}
+
+impl<'a> From<&'a Said> for Of<'a> {
+    fn from(said: &'a Said) -> Of<'a> {
+        Of::Block(said)
+    }
+}
+
+/// The view after the block that `of` says, from the view before (`None`: from nothing), with `more` taken in and the
 /// contracts `drop` says let go. `told`: what the blocks between are believed to have written. Everything in the view is
 /// proved against the header that hashes to what `said` names, whatever was believed. A contract that is not given, or not
 /// truly, is left out if it may be (`left`). Or why the view could not be made; nothing is changed by trying.
+///
+/// Of the far side's newest block (`Of::Newest`) all is asked at once; what came of another block, and what is owed after that,
+/// is asked for by the hash of the one it turned out to be. That may be too late: then the next view asks at first for what this
+/// one lacked.
 #[allow(clippy::too_many_arguments)]
-pub fn bring(far: &mut Far, from: Option<&View>, said: &Said, more: &Wanted, drop: &BTreeSet<Address>, told: Option<&Written>, wait: Duration, left: &mut Left) -> Result<(View, Vec<Moved>, Cost), Miss> {
+pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more: &Wanted, drop: &BTreeSet<Address>, told: Option<&Written>, wait: Duration, left: &mut Left) -> Result<(View, Vec<Moved>, Cost), Miss> {
     left.out.clear();
+    let of: Of = of.into();
     let round = from.map_or(0, |v| v.round) + 1;
     let mut jobs: Vec<Job> = Vec::new();
     let empty = BTreeMap::new();
@@ -444,15 +462,17 @@ pub fn bring(far: &mut Far, from: Option<&View>, said: &Said, more: &Wanted, dro
     }
     let mut cost = Cost::default();
     let until = Instant::now() + wait;
+    let found: OnceCell<Said> = OnceCell::new();
+    let mut known = if let Of::Block(said) = of { Some(said) } else { None };
     let mut head: Option<Head> = None;
     let mut codes: HashMap<Address, Result<Vec<u8>, Miss>> = HashMap::new();
     let mut long = Duration::ZERO;
     while head.is_none() || jobs.iter().any(|j| j.open()) {
         let rest = until.saturating_duration_since(Instant::now());
         // (what was not given is asked for again only if there is time for one more round like the last)
-        let again = cost.rounds > 0 && jobs.iter().filter(|j| j.open()).all(|j| j.ill.is_some());
+        let again = cost.rounds > 0 && head.is_some() && jobs.iter().filter(|j| j.open()).all(|j| j.ill.is_some());
         let late = cost.rounds > 0 && rest < if again { (long * 3 / 2).max(Duration::from_millis(5)) } else { Duration::from_millis(5) };
-        if late && jobs.iter().any(|j| j.open() && j.ill.is_none()) {
+        if late && (head.is_none() || jobs.iter().any(|j| j.open() && j.ill.is_none())) || cost.rounds == ROUNDS && head.is_none() {
             return Err(Miss::Broken(format!("not proved whole in {} rounds and {} ms", cost.rounds, wait.saturating_sub(rest).as_millis())));
         }
         if late || cost.rounds == ROUNDS {
@@ -471,7 +491,14 @@ pub fn bring(far: &mut Far, from: Option<&View>, said: &Said, more: &Wanted, dro
         cost.rounds += 1;
         left.rounds = cost.rounds;
         let t = Instant::now();
-        let (h, got, given) = match far.prove(&said.hash, head.as_ref(), &asks, &want, rest) {
+        let came = match (known, of) {
+            (None, Of::Newest(which)) => far.newest(&asks, &want, rest, which).map(|n| {
+                known = Some(found.get_or_init(|| n.said));
+                (n.head, n.got, n.codes)
+            }),
+            _ => far.prove(&known.unwrap().hash, head.as_ref(), &asks, &want, rest).map(|(h, got, codes)| (Some(h), got.into_iter().map(Some).collect(), codes)),
+        };
+        let (h, got, given) = match came {
             Ok(got) => got,
             // (and if that does not come at all, the rest is there all the same)
             Err(_) if again && open.iter().all(|i| (left.may)(&jobs[*i].old.address, open.len())) => {
@@ -481,13 +508,16 @@ pub fn bring(far: &mut Far, from: Option<&View>, said: &Said, more: &Wanted, dro
             Err(m) => return Err(m.having(rest, wait)),
         };
         long = t.elapsed();
-        if said.state_root.is_some_and(|r| r != h.block.state_root) || h.block.number != said.number {
+        let said = known.unwrap();
+        if h.as_ref().is_some_and(|h| said.state_root.is_some_and(|r| r != h.block.state_root) || h.block.number != said.number) {
             return Err(Miss::False("a header whose number or state root is not what the block's maker signed"));
         }
         codes.extend(want.into_iter().zip(given));
-        head = Some(h);
+        head = h.or(head);
         for (i, p) in open.into_iter().zip(got) {
             let j = &mut jobs[i];
+            // (it was proved of another block: once more, of this one)
+            let Some(p) = p else { continue };
             let p = match p {
                 Ok(p) => p,
                 Err(m) => {
@@ -587,7 +617,7 @@ pub fn bring(far: &mut Far, from: Option<&View>, said: &Said, more: &Wanted, dro
         }
         pieces.insert(p.address, p);
     }
-    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, pieces, extra: Mutex::default() }, moved, cost))
+    Ok((View { head, heard: known.unwrap().heard, held: shard_base::now_ns(), round, pieces, extra: Mutex::default() }, moved, cost))
 }
 
 /// A view as a call reads it.
@@ -849,6 +879,48 @@ mod tests {
         assert!(matches!(bring(&mut far, Some(&last), &Said { state_root: Some([1; 32]), ..said(259, h) }, &more, &none, None, T, &mut Left::none()), Err(Miss::False(_))));
         assert!(matches!(bring(&mut far, Some(&last), &said(258, h), &more, &none, None, T, &mut Left::none()), Err(Miss::False(_))));
         assert_eq!(bring(&mut far, Some(&last), &said(259, [5; 32]), &more, &none, None, T, &mut Left::none()).err(), Some(Miss::NoBlock));
+    }
+
+    /// A far side that proves the state after its newest block and after no other, while the next blocks come to it: between two
+    /// views, in the middle of an answer, between the rounds of one view. Whatever comes of that, a view is of one block, and true;
+    /// what fails is only too late, or nothing new.
+    #[test]
+    fn a_view_of_whichever_block_is_the_newest_is_of_one_block_and_true() {
+        let (mut r, mut w) = (Rng(88172645463325252), World::default());
+        for a in 6..=9u8 {
+            let slots = (0..200).map(|i| (n(i), n(r.below(1 << 40) + 1))).collect();
+            w.contracts.insert([a; 20], (Account { nonce: 1, balance: vec![a], ..Account::default() }, slots, vec![0x60, a]));
+        }
+        let chain = Arc::new(Mutex::new(Chain { newest_only: true, ..Chain::default() }));
+        chain.lock().unwrap().add(w.clone());
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let (mut more, none): (Wanted, _) = ([([7; 20], (0..60).map(n).collect()), ([8; 20], [n(1)].into()), ([9; 20], BTreeSet::new())].into(), BTreeSet::new());
+        let (mut worlds, mut v, mut views, mut late, mut none_new) = (vec![w.clone()], None::<View>, 0, 0, 0);
+        for block in 101..400u64 {
+            w.contracts.get_mut(&[7; 20]).unwrap().1.extend((0..r.below(4)).map(|_| (n(r.below(60)), n(block << 8))).collect::<Vec<_>>());
+            w.contracts.get_mut(&[8; 20]).unwrap().1.insert(n(200 + r.below(9)), n(block));
+            w.contracts.get_mut(&[9; 20]).unwrap().0.nonce = block;
+            worlds.push(w.clone());
+            chain.lock().unwrap().next.push_back((r.below(9) as usize, w.clone()));
+            let above = v.as_ref().map_or(0, |v| v.number());
+            let which = |roots: &[Word], _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| b.number > above && roots.contains(&b.state_root.unwrap()));
+            match bring(&mut far, v.as_ref(), Of::Newest(&which), &more, &none, None, T, &mut Left::none()) {
+                Ok((next, ..)) => {
+                    let truth = &worlds[next.number() as usize - 100].contracts;
+                    assert!(next.number() > above && next.slots() == 61 && next.pieces.len() == 3);
+                    for (a, p) in &next.pieces {
+                        assert_eq!((p.account.nonce, &p.account.balance), (truth[a].0.nonce, &truth[a].0.balance), "block {}", next.number());
+                        assert!(p.slots().all(|(k, x)| truth[a].1[&k] == x), "block {}", next.number());
+                    }
+                    (more, views, v) = (Wanted::new(), views + 1, Some(next));
+                }
+                Err(Miss::TooOld) => late += 1,
+                Err(m) => none_new += (m == Miss::NoBlock) as u32 + 1000 * (m != Miss::NoBlock) as u32,
+            }
+        }
+        let (asked, of_one) = far.latest;
+        println!("{views} views, {late} too late, {none_new} with nothing new; of {asked} answers {of_one} were of one block");
+        assert!(views > 100 && late > 5 && (5..1000).contains(&none_new) && of_one > 50 && asked - of_one > 50);
     }
 
     /// A far side that bears no more than the first two questions of a view, and a contract of which slots change that never did

@@ -1,5 +1,5 @@
 //! An OP Stack chain's blocks as its sequencer gossips them to the chain's network (Base, OP Mainnet, Unichain, Ink,
-//! World Chain): heard as a listen-only peer of it, each signed by the sequencer's key.
+//! World Chain): heard as a peer of it, each signed by the sequencer's key.
 //!
 //! What is signed is the whole block: its transactions, its hash, and the root of the state after it. So nothing more
 //! is needed to hold a proof to it, whoever gives the proof. And the key itself is on Ethereum: a slot of the chain's
@@ -7,15 +7,23 @@
 //! (`evm-shard run --contract SYSTEMCONFIG`): the keys below are those slots' values on 2026-12-22.
 //!
 //! The network's nodes are found by node discovery v5 from the chain's bootstrap nodes; a few are held at once, and
-//! a block is taken from whoever brings it first. Dialled only: nothing has to be opened.
+//! a block is taken from whoever brings it first. They are dialled, and nothing has to be opened; where a port is
+//! (`--listen`), they call as well, and who then brings blocks is a session like the others ([`crate::callers`]).
+//!
+//! **What is given back.** A peer of a gossip network is owed the blocks it has not. Whoever has us in his mesh by his own
+//! asking gets each block as soon as it is checked to be the sequencer's; the others are told once a second which there are
+//! that they have not shown to have, and get what they ask for. What is given is bounded, and nothing that is not signed by
+//! the sequencer is ever passed on. (Nobody would drop us for giving nothing: neither op-node nor Base's client scores a
+//! peer by what it delivers unless its owner says so. But of the few places for peers there are, we hold some.)
 
+use crate::callers::{self, Call, Door};
 use crate::heads::{Heads, Said};
+use shard_opp2p::block;
 use shard_opp2p::discv5::{self, Entries};
 use shard_opp2p::peer::{self, End, Me, Sink};
-use shard_opp2p::{block, wire};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -92,6 +100,26 @@ const NO_NEWS: Duration = Duration::from_secs(20);
 /// addresses do).
 const NOT_THEIRS: u32 = 8;
 const OF_ONE: usize = 2;
+/// The same of one that called; and the largest message taken of him, packed and unpacked (a block of Base is 18 KB in the
+/// mean, and none of 240 taken by chance on 2026-12-24 was over 132 KB; one that is larger comes from those we dialled).
+const NOT_THEIRS_CALLED: u32 = 3;
+const MAX_CALLED: usize = 2 << 20;
+/// Bytes a session may cost before it has brought anything, and beyond that for each byte of the blocks there were meanwhile.
+const FREE: u64 = 4 << 20;
+const FOLD: u64 = 3;
+/// Blocks are kept to be given for so long (gossipsub's six seconds), so many and so many bytes of them; they are pushed to
+/// one that asked for that while they are this fresh; and one is told of them once a second.
+const GIVEN: Duration = Duration::from_secs(6);
+const GIVEN_MOST: usize = 128;
+const GIVEN_BYTES: usize = 16 << 20;
+const FRESH: Duration = Duration::from_secs(2);
+const TELL_EVERY: Duration = Duration::from_secs(1);
+/// Bytes given in a second at the most, over all peers (twice that at once): eleven whole streams of Base's blocks.
+const PURSE: f64 = 1048576.0;
+/// Ids remembered of one peer: which it has, which it was given.
+const IDS: usize = 256;
+/// How often a session looks for what there is to give.
+const TICK: Duration = Duration::from_millis(200);
 /// A node that was not to be reached, or sent this one away, so many times one after another (within some three hours; within
 /// minutes while nobody brings blocks) is forgotten, until it is found again. But not while nobody brings blocks and so few are
 /// known: it may be this machine's own line that is down, and all would go with it.
@@ -100,7 +128,7 @@ const ENOUGH: usize = 200;
 /// Nodes that are known at the most, and of one address (or one that names a thousand keys would leave no room for others).
 const MOST: usize = 1000;
 const MOST_OF_ONE: usize = 8;
-/// Sessions that are too few to rest on.
+/// Sessions that are too few to rest on; and so many are always of our own choosing, however many call.
 const FEW: usize = 3;
 /// How soon the same address is dialled again while nobody brings blocks.
 const HURRY: Duration = Duration::from_secs(30);
@@ -118,9 +146,35 @@ struct Seen {
     order: VecDeque<[u8; 20]>,
     /// Those of the last that were the sequencer's and of the present, each with when it first came.
     good: VecDeque<([u8; 20], Instant)>,
+    /// The last of these as they came, to be given to others; how many there were, their bytes.
+    kept: VecDeque<Kept>,
+    count: u64,
+    bytes: usize,
+}
+
+/// A block that was checked to be the sequencer's: its message's id, topic and data, when it came, and its number among them.
+struct Kept {
+    id: [u8; 20],
+    topic: Vec<u8>,
+    data: Vec<u8>,
+    at: Instant,
+    n: u64,
 }
 
 impl Seen {
+    fn keep(&mut self, id: [u8; 20], topic: &[u8], data: &[u8], now: Instant) {
+        self.good.push_back((id, now));
+        if self.good.len() > 256 {
+            self.good.pop_front();
+        }
+        (self.count, self.bytes) = (self.count + 1, self.bytes + data.len());
+        self.kept.push_back(Kept { id, topic: topic.to_vec(), data: data.to_vec(), at: now, n: self.count });
+        while self.kept.len() > GIVEN_MOST || self.bytes > GIVEN_BYTES || self.kept.front().is_some_and(|k| now.duration_since(k.at) > GIVEN) {
+            let Some(k) = self.kept.pop_front() else { break };
+            self.bytes -= k.data.len();
+        }
+    }
+
     fn is_news(&self, id: &[u8; 20]) -> bool {
         self.good.iter().any(|(g, t)| g == id && t.elapsed() < NO_NEWS)
     }
@@ -163,7 +217,7 @@ impl Nodes {
     /// others. And one that failed rests the longer for it: were it also put after those that never did, the silent ones,
     /// which fail at nothing, would have all the turns.)
     fn next(&mut self, now: Instant, quiet: bool) -> Option<(discv5::Record, u32)> {
-        let free = |r: &discv5::Record| r.ip.is_some_and(|ip| self.taken.iter().filter(|t| **t == ip).count() < OF_ONE);
+        let free = |r: &discv5::Record| r.ip.is_some_and(|ip| self.at(ip) < OF_ONE);
         let last = |r: &discv5::Record| r.ip.and_then(|ip| self.turns.get(&ip)).copied();
         let may = |r: &discv5::Record, t: Instant| t <= now || quiet && last(r).is_none_or(|l| now >= l + HURRY);
         let i = self.queue.iter().enumerate().filter(|(_, (r, t, _))| may(r, *t) && free(r)).min_by_key(|(_, (r, t, _))| (last(r).unwrap_or(*t), *t))?.0;
@@ -173,11 +227,21 @@ impl Nodes {
         Some((r, fails))
     }
 
-    /// Its session is over: it may be dialled again after `rest`, or is forgotten.
-    fn over(&mut self, r: discv5::Record, now: Instant, rest: Duration, fails: u32, quiet: bool) {
-        if let Some(i) = self.taken.iter().position(|t| Some(*t) == r.ip) {
+    /// How many sessions are with peers at this address.
+    fn at(&self, ip: Ipv4Addr) -> usize {
+        self.taken.iter().filter(|t| **t == ip).count()
+    }
+
+    /// One session less at this address.
+    fn left(&mut self, ip: Option<Ipv4Addr>) {
+        if let Some(i) = self.taken.iter().position(|t| Some(*t) == ip) {
             self.taken.swap_remove(i);
         }
+    }
+
+    /// Its session is over: it may be dialled again after `rest`, or is forgotten.
+    fn over(&mut self, r: discv5::Record, now: Instant, rest: Duration, fails: u32, quiet: bool) {
+        self.left(r.ip);
         if fails < TRIES || quiet && self.known.len() <= ENOUGH {
             self.queue.push_back((r, now + rest, fails));
         } else {
@@ -207,21 +271,202 @@ fn again(end: &End, lasted: Duration, quiet: bool, fails: u32) -> (Duration, u32
     }
 }
 
-struct Ear {
+/// What is told of the network: how it is heard, what it costs, what is given back.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Told {
+    /// Sessions whose peers bring blocks now, and those of them that called.
+    pub sessions: usize,
+    pub callers: usize,
+    /// Calls let in since the start, those turned away, and callers that brought blocks.
+    pub called: u64,
+    pub turned: u64,
+    pub stayed: u64,
+    /// Where others reach us, as the record says.
+    pub at: Option<SocketAddrV4>,
+    /// Bytes that came; ids that peers said they have, how many of them were known, and how many were asked for.
+    pub bytes: u64,
+    pub announced: u64,
+    pub known: u64,
+    pub asked: u64,
+    /// Blocks given to peers, and their bytes.
+    pub given: u64,
+    pub given_bytes: u64,
+}
+
+/// What all sessions share.
+pub struct Net {
     chain: Chain,
-    seen: Arc<Mutex<Seen>>,
     heads: Arc<Heads>,
-    /// Sessions whose peers took the subscription; whether this one's did.
-    open: Arc<AtomicUsize>,
-    is_open: bool,
+    /// Sessions wanted: so many are won by dialling, and with so many at the most we are in the mesh, whose peers send every
+    /// block whole, each of them.
+    want: usize,
+    seen: Mutex<Seen>,
+    nodes: Mutex<Nodes>,
+    door: Mutex<Door>,
+    /// Sessions whose peers bring blocks, those of them that we dialled, and those in the mesh.
+    open: AtomicUsize,
+    own: AtomicUsize,
+    mesh: AtomicUsize,
+    /// Whom there is a session with; and this node itself, whose record may be named to it like any.
+    keys: Mutex<HashSet<[u8; 33]>>,
+    /// The bytes of all blocks heard, each once: what a session may cost is measured by them.
+    weight: AtomicU64,
+    /// What may be given now (bytes), and when that was so.
+    purse: Mutex<(f64, Instant)>,
+    /// How sessions ended.
+    ends: Mutex<BTreeMap<String, u32>>,
+    told: Mutex<Told>,
+}
+
+impl Net {
+    fn new(chain: Chain, want: usize, heads: Arc<Heads>) -> Arc<Net> {
+        let now = Instant::now();
+        Arc::new(Net {
+            chain,
+            heads,
+            want,
+            seen: Mutex::default(),
+            nodes: Mutex::default(),
+            door: Mutex::new(Door::new(now)),
+            open: AtomicUsize::new(0),
+            own: AtomicUsize::new(0),
+            mesh: AtomicUsize::new(0),
+            keys: Mutex::default(),
+            weight: AtomicU64::new(0),
+            purse: Mutex::new((PURSE, now)),
+            ends: Mutex::default(),
+            told: Mutex::default(),
+        })
+    }
+
+    pub fn told(&self) -> Told {
+        let open = self.open.load(Relaxed);
+        Told { sessions: open, callers: open.saturating_sub(self.own.load(Relaxed)), ..self.told.lock().unwrap().clone() }
+    }
+
+    fn quiet(&self) -> bool {
+        self.seen.lock().unwrap().quiet()
+    }
+
+    /// Whether nobody more has to be dialled: there are the sessions wanted, and a few of them are of our own choosing. (Those
+    /// who call are not: all of them could be one, who then says when we hear a block.)
+    fn enough(&self) -> bool {
+        self.open.load(Relaxed) >= self.want && self.own.load(Relaxed) >= FEW.min(self.want)
+    }
+
+    /// Whether so many bytes may be given now. What is owed (`owed`: a peer asked for what it was told of) is given anyway, and
+    /// counted.
+    fn pays(&self, bytes: usize, owed: bool) -> bool {
+        let (mut g, now) = (self.purse.lock().unwrap(), Instant::now());
+        let has = (g.0 + now.duration_since(g.1).as_secs_f64() * PURSE).min(2.0 * PURSE);
+        let pays = owed || has >= bytes as f64;
+        *g = (if pays { has - bytes as f64 } else { has }, now);
+        pays
+    }
+
+    fn ended(&self, how: String) {
+        let mut g = self.ends.lock().unwrap();
+        // (what a peer said may be in it, and he could say something else each time)
+        let how = if g.len() < 64 || g.contains_key(&how) { how } else { "something else".into() };
+        *g.entry(how).or_default() += 1;
+    }
+
+    /// One who calls from this address: his place, if he gets one.
+    fn lets_in(self: &Arc<Net>, ip: Ipv4Addr) -> Option<Caller> {
+        let may = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let may = self.door.lock().unwrap().lets_in(ip, nodes.at(ip) < OF_ONE, Instant::now());
+            nodes.taken.extend(may.then_some(ip));
+            may
+        };
+        let mut told = self.told.lock().unwrap();
+        (told.called, told.turned) = (told.called + may as u64, told.turned + !may as u64);
+        may.then(|| Caller { net: self.clone(), ip, key: None, call: Call::Nothing })
+    }
+}
+
+/// The place of one who called, for as long as he is there.
+struct Caller {
+    net: Arc<Net>,
+    ip: Ipv4Addr,
+    key: Option<[u8; 33]>,
+    call: Call,
+}
+
+impl Caller {
+    /// He has proved who he is: whether he may stay. (Not one there is a session with already, and not this node itself.)
+    fn is(&mut self, key: &[u8; 33]) -> bool {
+        let new = self.net.keys.lock().unwrap().insert(*key);
+        self.key = new.then_some(*key);
+        new
+    }
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        if let Some(k) = &self.key {
+            self.net.keys.lock().unwrap().remove(k);
+        }
+        self.net.nodes.lock().unwrap().left(Some(self.ip));
+        self.net.door.lock().unwrap().gone(self.ip, self.call, Instant::now());
+    }
+}
+
+/// One session, as it hears.
+struct Ear {
+    net: Arc<Net>,
+    /// The peer called: he chose us, and less is borne of him.
+    called: bool,
+    /// Whether he has brought a block of the present: then he counts as a session.
+    brings: bool,
+    /// Whether we are in the mesh with him; and whether that was his asking: then what is new goes to him at once, else he is
+    /// told of it.
+    meshed: bool,
+    pushes: bool,
     /// Messages of this peer that are not the sequencer's.
     others: u32,
+    /// Bytes that came of him, and what all blocks weighed when he came.
+    bytes: u64,
+    began: u64,
+    /// The last messages he is known to have; those that he asked for and got.
+    has: VecDeque<[u8; 20]>,
+    got: VecDeque<[u8; 20]>,
+    /// Up to which of the blocks kept he was given or told of them, and when he was told.
+    upto: u64,
+    told: Instant,
+}
+
+/// Remembers an id among the last.
+fn note(ids: &mut VecDeque<[u8; 20]>, id: &[u8; 20]) {
+    if !ids.contains(id) {
+        if ids.len() >= IDS {
+            ids.pop_front();
+        }
+        ids.push_back(*id);
+    }
+}
+
+impl Ear {
+    fn new(net: &Arc<Net>, called: bool) -> Ear {
+        let (began, upto) = (net.weight.load(Relaxed), net.seen.lock().unwrap().count);
+        Ear { net: net.clone(), called, brings: false, meshed: false, pushes: false, others: 0, bytes: 0, began, has: VecDeque::new(), got: VecDeque::new(), upto, told: Instant::now() }
+    }
+
+    fn largest(&self) -> usize {
+        if self.called { MAX_CALLED } else { MAX_MSG }
+    }
+
+    /// The place in the mesh is another's.
+    fn unmesh(&mut self) {
+        self.net.mesh.fetch_sub(std::mem::take(&mut self.meshed) as usize, Relaxed);
+        self.pushes = false;
+    }
 }
 
 /// What a gossiped message says, once it is known to be the sequencer's. None: it does not read. Some(None): signed
 /// by another.
-pub fn read(topic: &[u8], data: &[u8], chain: &Chain, now: u64) -> Option<Option<Said>> {
-    let n = snap::raw::decompress_len(data).ok().filter(|n| *n <= MAX_MSG)?;
+pub fn read(topic: &[u8], data: &[u8], chain: &Chain, now: u64, largest: usize) -> Option<Option<Said>> {
+    let n = snap::raw::decompress_len(data).ok().filter(|n| *n <= largest)?;
     let mut plain = vec![0; n];
     snap::raw::Decoder::new().decompress(data, &mut plain).ok()?;
     let b = block::parse(&plain, block::topic_version(topic)?)?;
@@ -235,59 +480,164 @@ pub fn read(topic: &[u8], data: &[u8], chain: &Chain, now: u64) -> Option<Option
 
 impl Sink for Ear {
     fn seen(&mut self, id: &[u8; 20]) -> bool {
-        self.seen.lock().unwrap().ids.contains(id)
+        let known = self.net.seen.lock().unwrap().ids.contains(id);
+        if known {
+            note(&mut self.has, id);
+        }
+        known
     }
 
-    fn message(&mut self, _: &[u8; 20], topic: &[u8], data: &[u8]) {
+    fn announced(&mut self, id: &[u8; 20]) -> bool {
+        let known = self.seen(id);
+        let mut g = self.net.told.lock().unwrap();
+        (g.announced, g.known) = (g.announced + 1, g.known + known as u64);
+        known
+    }
+
+    fn ask(&mut self, id: &[u8; 20]) -> bool {
+        note(&mut self.has, id);
+        self.net.told.lock().unwrap().asked += 1;
+        true
+    }
+
+    fn message(&mut self, id: &[u8; 20], topic: &[u8], data: &[u8]) {
         let now = shard_base::now_ns();
-        let id = wire::op_msg_id(data, MAX_MSG);
+        note(&mut self.has, id);
         {
-            let mut g = self.seen.lock().unwrap();
-            if !g.ids.insert(id) {
+            let mut g = self.net.seen.lock().unwrap();
+            if !g.ids.insert(*id) {
                 return;
             }
-            g.order.push_back(id);
+            g.order.push_back(*id);
             if g.order.len() > 20_000 {
                 let old = g.order.pop_front().unwrap();
                 g.ids.remove(&old);
             }
         }
-        match read(topic, data, &self.chain, now) {
+        match read(topic, data, &self.net.chain, now, self.largest()) {
             Some(Some(b)) => {
-                if self.heads.signed(b, false) {
-                    let mut g = self.seen.lock().unwrap();
-                    g.good.push_back((id, Instant::now()));
-                    if g.good.len() > 256 {
-                        g.good.pop_front();
-                    }
+                if self.net.heads.signed(b, false) {
+                    self.net.seen.lock().unwrap().keep(*id, topic, data, Instant::now());
+                    self.net.weight.fetch_add(data.len() as u64, Relaxed);
                 }
                 return;
             }
-            Some(None) => self.heads.tally(|t| t.not_theirs += 1),
-            None => self.heads.tally(|t| t.not_read += 1),
+            Some(None) => self.net.heads.tally(|t| t.not_theirs += 1),
+            None => self.net.heads.tally(|t| t.not_read += 1),
         }
         self.others += 1;
     }
 
     /// (Whoever says old blocks again, or anything of its own, tells nothing.)
     fn news(&mut self, id: &[u8; 20]) -> bool {
-        self.seen.lock().unwrap().is_news(id)
+        let is = self.net.seen.lock().unwrap().is_news(id);
+        if is && !self.brings {
+            self.brings = true;
+            self.net.open.fetch_add(1, Relaxed);
+            self.net.own.fetch_add(!self.called as usize, Relaxed);
+            self.net.told.lock().unwrap().stayed += self.called as u64;
+        }
+        is
     }
 
-    fn enough(&self) -> bool {
-        self.others > NOT_THEIRS
+    fn enough(&self) -> Option<&'static str> {
+        if self.others > if self.called { NOT_THEIRS_CALLED } else { NOT_THEIRS } {
+            return Some("messages that are not the network's");
+        }
+        let blocks = self.net.weight.load(Relaxed) - self.began;
+        (self.bytes > FREE + FOLD * blocks).then_some("more bytes than the blocks weigh")
+    }
+
+    fn came(&mut self, bytes: usize) {
+        self.bytes += bytes as u64;
+        self.net.told.lock().unwrap().bytes += bytes as u64;
     }
 
     fn ready(&mut self) {
-        self.heads.tally(|t| t.connects += 1);
-        self.open.fetch_add(1, Relaxed);
-        self.is_open = true;
+        self.net.heads.tally(|t| t.connects += 1);
+    }
+
+    fn mesh(&mut self) -> bool {
+        let want = self.net.want;
+        self.meshed = self.meshed || self.net.mesh.try_update(Relaxed, Relaxed, |n| (n < want).then_some(n + 1)).is_ok();
+        self.meshed
+    }
+
+    fn grafted(&mut self, _: &[u8]) -> bool {
+        self.pushes = self.mesh();
+        self.pushes
+    }
+
+    /// (A chain has a topic for each version of its blocks, and one of them is spoken: that we are out of another's mesh says
+    /// nothing.)
+    fn pruned(&mut self, topic: &[u8]) {
+        if self.net.seen.lock().unwrap().kept.back().is_none_or(|k| k.topic == topic) {
+            self.unmesh();
+        }
+    }
+
+    fn outbox(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        if !self.pushes {
+            return out;
+        }
+        let g = self.net.seen.lock().unwrap();
+        let first = g.kept.partition_point(|k| k.n <= self.upto);
+        for k in g.kept.range(first..) {
+            if k.at.elapsed() < FRESH && !self.has.contains(&k.id) {
+                if !self.net.pays(k.data.len(), false) {
+                    break;
+                }
+                out.push((k.topic.clone(), k.data.clone()));
+                note(&mut self.has, &k.id);
+            }
+            self.upto = k.n;
+        }
+        drop(g);
+        let mut told = self.net.told.lock().unwrap();
+        (told.given, told.given_bytes) = (told.given + out.len() as u64, told.given_bytes + out.iter().map(|m| m.1.len() as u64).sum::<u64>());
+        out
+    }
+
+    /// (Nothing is told of that could not be given now: a promise that is not kept counts against us.)
+    fn announce(&mut self) -> Vec<(Vec<u8>, Vec<[u8; 20]>)> {
+        let mut out: Vec<(Vec<u8>, Vec<[u8; 20]>)> = Vec::new();
+        if self.pushes || self.told.elapsed() < TELL_EVERY || !self.net.pays(0, false) {
+            return out;
+        }
+        self.told = Instant::now();
+        let g = self.net.seen.lock().unwrap();
+        let first = g.kept.partition_point(|k| k.n <= self.upto);
+        for k in g.kept.range(first..).filter(|k| k.at.elapsed() < FRESH && !self.has.contains(&k.id)) {
+            match out.iter_mut().find(|o| o.0 == k.topic) {
+                Some(o) => o.1.push(k.id),
+                None => out.push((k.topic.clone(), vec![k.id])),
+            }
+        }
+        self.upto = g.count;
+        out
+    }
+
+    /// (Once: it comes over a connection that loses nothing.)
+    fn wanted(&mut self, id: &[u8; 20]) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.got.contains(id) {
+            return None;
+        }
+        let (topic, data) = self.net.seen.lock().unwrap().kept.iter().find(|k| k.id == *id).map(|k| (k.topic.clone(), k.data.clone()))?;
+        self.net.pays(data.len(), true);
+        note(&mut self.got, id);
+        note(&mut self.has, id);
+        let mut told = self.net.told.lock().unwrap();
+        (told.given, told.given_bytes) = (told.given + 1, told.given_bytes + data.len() as u64);
+        Some((topic, data))
     }
 }
 
 impl Drop for Ear {
     fn drop(&mut self) {
-        self.open.fetch_sub(self.is_open as usize, Relaxed);
+        self.net.open.fetch_sub(self.brings as usize, Relaxed);
+        self.net.own.fetch_sub((self.brings && !self.called) as usize, Relaxed);
+        self.unmesh();
     }
 }
 
@@ -302,8 +652,24 @@ fn search_after(quiet: bool, open: usize, want: usize, pause: u64) -> Option<u64
     }
 }
 
-/// Listens for as long as the process runs, `want` sessions at once, each block said to `heads`.
-pub fn listen(chain: Chain, want: usize, heads: Arc<Heads>, stop: &'static AtomicBool) {
+/// Where this node is called, if it is: the address and port it listens on, and the one others reach it at, if that is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Open {
+    pub bind: SocketAddrV4,
+    pub ip: Option<Ipv4Addr>,
+}
+
+/// How often it is asked at which address others see us: while it is not known, and then.
+const LOOK: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(600)];
+
+/// What our record says, once others are to find us by it.
+fn entries(chain: u64, port: u16, ip: Option<Ipv4Addr>) -> Entries {
+    Entries { ip, tcp: Some(port), udp: Some(port), opstack: Some((chain, 0)), ..Entries::default() }
+}
+
+/// Listens for as long as the process runs, `want` sessions at once, each block said to `heads`; and is called, where it is
+/// `open` to that.
+pub fn listen(chain: Chain, want: usize, heads: Arc<Heads>, open: Option<Open>, stop: &'static AtomicBool) -> Arc<Net> {
     let boot: Vec<(SocketAddrV4, secp256k1::PublicKey)> = BOOT
         .iter()
         .filter_map(|e| {
@@ -314,28 +680,61 @@ pub fn listen(chain: Chain, want: usize, heads: Arc<Heads>, stop: &'static Atomi
         })
         .collect();
     let key = shard_p2p::ecies::new_key();
-    let dht = discv5::Node::start(key, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), Entries::default()).unwrap_or_else(|e| crate::die(&format!("discovery's socket: {e}")));
-    let topics: Vec<String> = (0..=7).map(|v| format!("/optimism/{}/{v}/blocks", chain.id)).collect();
-    let nodes: Arc<Mutex<Nodes>> = Arc::default();
-    let live = Arc::new(AtomicUsize::new(0));
-    let seen: Arc<Mutex<Seen>> = Arc::default();
+    // (the same port for both: a record can say two, but whoever opens one thinks of one)
+    let bind = open.map_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), |o| o.bind);
+    let says = open.map_or(Entries::default(), |o| entries(chain.id, o.bind.port(), o.ip));
+    let dht = discv5::Node::start(key, bind, says).unwrap_or_else(|e| crate::die(&format!("discovery's socket ({bind}, UDP): {e}")));
+    let topics: Arc<Vec<String>> = Arc::new((0..=7).map(|v| format!("/optimism/{}/{v}/blocks", chain.id)).collect());
+    let id = chain.id;
+    let net = Net::new(chain, want, heads);
+    net.keys.lock().unwrap().insert(secp256k1::PublicKey::from_secret_key(shard_p2p::ecies::secp(), &key).serialize());
+    if let Some(o) = open {
+        let l = TcpListener::bind(o.bind).unwrap_or_else(|e| crate::die(&format!("--listen {} (TCP): {e}", o.bind)));
+        println!("called at port {} (UDP: the discovery, TCP: the gossip): {} at once at the most", o.bind.port(), callers::PLACES);
+        be_called(&net, l, key, topics.clone()).unwrap_or_else(|e| crate::die(&format!("--listen: {e}")));
+    }
     {
-        let (nodes, live, seen, id) = (nodes.clone(), live.clone(), seen.clone(), chain.id);
+        let net = net.clone();
         std::thread::spawn(move || {
-            let mut pause = 2;
+            let (mut pause, mut ask, mut looked) = (2, boot.clone(), None::<Instant>);
+            // where others see us goes into the record before anybody is asked for theirs: each learns ours by that
+            let mut look = |ask: &[(SocketAddrV4, secp256k1::PublicKey)]| {
+                let Some(o) = open.filter(|o| o.ip.is_none()) else { return };
+                let was = dht.entries().ip;
+                if looked.is_some_and(|t| t.elapsed() < LOOK[was.is_some() as usize]) {
+                    return;
+                }
+                let first = looked.replace(Instant::now()).is_none();
+                match callers::seen_at(&dht, ask) {
+                    Some((ip, _)) if Some(ip) == was => {}
+                    Some((ip, other)) => {
+                        println!("others see this machine at {ip}: so says its record from now on{}", other.map_or(String::new(), |p| format!(" (and its packets come from port {p}: something translates between; what is sent to port {} there must reach this node)", o.bind.port())));
+                        dht.set_entries(entries(id, o.bind.port(), Some(ip)));
+                        net.told.lock().unwrap().at = Some(SocketAddrV4::new(ip, o.bind.port()));
+                    }
+                    None if first => println!("at which address others see this machine is not known yet (three must say it, and most of them the same): --at IP says it"),
+                    None => {}
+                }
+            };
+            net.told.lock().unwrap().at = open.and_then(|o| Some(SocketAddrV4::new(o.ip?, o.bind.port())));
             while !stop.load(Relaxed) {
+                look(&ask);
                 let t = Instant::now();
                 let all = discv5::crawl(&dht, &boot, 4 * want + 16, 400, &|r| r.opstack.is_some_and(|(c, _)| c == id));
+                // (some of them are asked beside the bootstrap nodes from now on where they see us)
+                ask.truncate(boot.len());
+                ask.extend(all.iter().filter_map(|r| Some((SocketAddrV4::new(r.ip?, r.udp?), r.key))).take(8));
                 let (fresh, known) = {
-                    let mut g = nodes.lock().unwrap();
+                    let mut g = net.nodes.lock().unwrap();
                     (g.found(all, Instant::now()), g.known.len())
                 };
                 println!("discovery: {fresh} new nodes of chain {id} ({known} known) in {:.1} s", t.elapsed().as_secs_f64());
                 let t = Instant::now();
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
-                    let quiet = seen.lock().unwrap().quiet();
-                    if search_after(quiet, live.load(Relaxed), want, pause).is_some_and(|s| t.elapsed() >= Duration::from_secs(s)) {
+                    look(&ask);
+                    let quiet = net.quiet();
+                    if search_after(quiet, net.open.load(Relaxed), want, pause).is_some_and(|s| t.elapsed() >= Duration::from_secs(s)) {
                         pause = if quiet { (2 * pause).min(30) } else { 2 };
                         break;
                     }
@@ -343,38 +742,88 @@ pub fn listen(chain: Chain, want: usize, heads: Arc<Heads>, stop: &'static Atomi
             }
         });
     }
-    let ends: Arc<Mutex<BTreeMap<String, u32>>> = Arc::default();
     {
         // how sessions ended, now and then: most nodes are full and say so by hanging up
-        let (ends, live) = (ends.clone(), live.clone());
+        let net = net.clone();
         std::thread::spawn(move || {
             while !stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_secs(30));
-                let all: Vec<String> = ends.lock().unwrap().iter().map(|(w, n)| format!("{w} {n}")).collect();
-                println!("gossip: {} sessions open; ended so far: {}", live.load(Relaxed), all.join(", "));
+                println!("gossip: {}", net.line(open.is_some()));
             }
         });
     }
     for _ in 0..want {
-        let (chain, seen, heads, nodes, live, topics, ends) = (chain.clone(), seen.clone(), heads.clone(), nodes.clone(), live.clone(), topics.clone(), ends.clone());
+        let (net, topics) = (net.clone(), topics.clone());
         std::thread::spawn(move || loop {
-            let quiet = seen.lock().unwrap().quiet();
-            let next = nodes.lock().unwrap().next(Instant::now(), quiet);
+            let quiet = net.quiet();
+            let next = if net.enough() { None } else { net.nodes.lock().unwrap().next(Instant::now(), quiet) };
             let Some((r, fails)) = next else {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             };
             let (Some(ip), Some(tcp)) = (r.ip, r.tcp) else { continue };
-            let me = Me::op(&key, "listener", &topics, MAX_MSG, NO_NEWS);
-            let mut ear = Ear { chain: chain.clone(), seen: seen.clone(), heads: heads.clone(), open: live.clone(), is_open: false, others: 0 };
+            // (one that called is there already)
+            if !net.keys.lock().unwrap().insert(r.key.serialize()) {
+                net.nodes.lock().unwrap().over(r, Instant::now(), KEPT, fails, quiet);
+                continue;
+            }
+            let me = Me { tick: TICK, ..Me::op(&key, "listener", &topics, MAX_MSG, NO_NEWS) };
             let t = Instant::now();
-            let end = peer::run(SocketAddr::V4(SocketAddrV4::new(ip, tcp)), Some(&r.key), &me, None, &mut ear);
-            drop(ear);
-            *ends.lock().unwrap().entry(format!("{end:?}")).or_default() += 1;
-            let quiet = seen.lock().unwrap().quiet();
+            let end = peer::run(SocketAddr::V4(SocketAddrV4::new(ip, tcp)), Some(&r.key), &me, None, &mut Ear::new(&net, false));
+            net.keys.lock().unwrap().remove(&r.key.serialize());
+            net.ended(format!("{end:?}"));
+            let quiet = net.quiet();
             let (rest, fails) = again(&end, t.elapsed(), quiet, fails);
-            nodes.lock().unwrap().over(r, Instant::now(), rest, fails, quiet);
+            net.nodes.lock().unwrap().over(r, Instant::now(), rest, fails, quiet);
         });
+    }
+    net
+}
+
+/// Whoever calls on `l` from now on, and is let in, is a session.
+fn be_called(net: &Arc<Net>, l: TcpListener, key: secp256k1::SecretKey, topics: Arc<Vec<String>>) -> std::io::Result<()> {
+    let (door, net) = (net.clone(), net.clone());
+    callers::answer(l, move |ip| door.lets_in(ip), move |s, mut place: Caller| {
+        let me = Me { tick: TICK, ..Me::op(&key, "listener", &topics, MAX_CALLED, NO_NEWS) };
+        let (t, mut ear) = (Instant::now(), Ear::new(&net, true));
+        let end = peer::serve(s, &me, None, &mut ear, &mut |k| place.is(k));
+        place.call = match end {
+            _ if ear.brings && t.elapsed() > KEPT => Call::Held,
+            End::Idle if net.quiet() => Call::Blameless,
+            _ => Call::Nothing,
+        };
+        net.ended(format!("called: {end:?}"));
+    })
+}
+
+impl Net {
+    /// The same as [`Told`], for the status.
+    pub fn json(&self) -> String {
+        let t = self.told();
+        format!(
+            "{{\"sessions\":{},\"callers\":{},\"at\":{},\"called\":{},\"turned_away\":{},\"stayed\":{},\"received\":{},\"announced\":{},\"known\":{},\"asked\":{},\"given\":{},\"given_bytes\":{}}}",
+            t.sessions,
+            t.callers,
+            t.at.map_or("null".into(), |a| format!("\"{a}\"")),
+            t.called,
+            t.turned,
+            t.stayed,
+            t.bytes,
+            t.announced,
+            t.known,
+            t.asked,
+            t.given,
+            t.given_bytes
+        )
+    }
+
+    /// How it goes, in a line; with a word of the callers where there can be any.
+    fn line(&self, open: bool) -> String {
+        let t = self.told();
+        let ends: Vec<String> = self.ends.lock().unwrap().iter().map(|(w, n)| format!("{w} {n}")).collect();
+        let calls = if open { format!(" ({} of them called; {} calls in all, {} brought blocks, {} turned away)", t.callers, t.called, t.stayed, t.turned) } else { String::new() };
+        let ids = format!("{} ids announced, {} of them known, {} asked for", t.announced, t.known, t.asked);
+        format!("{} sessions open{calls}; {} MB came, {ids}; {} blocks given ({} MB); ended so far: {}", t.sessions, t.bytes >> 20, t.given, t.given_bytes >> 20, ends.join(", "))
     }
 }
 
@@ -383,6 +832,7 @@ mod tests {
     use super::*;
     use secp256k1::{Message, Secp256k1, SecretKey};
     use shard_base::keccak::keccak256;
+    use shard_opp2p::wire;
 
     /// Keys cost nothing and an address in a record is only said: who names an address first does not keep others from it,
     /// and what is counted is who sits there.
@@ -490,46 +940,217 @@ mod tests {
         assert_eq!(secs(End::GoAway, 600, true, 4), (10, 0), "it held");
     }
 
+    const TOPIC: &[u8] = b"/optimism/8453/3/blocks";
+
+    /// A block signed by `key` as a message's data is before it is packed: its hash and its state root are its number, the one
+    /// before it is its parent, and it has one transaction.
+    fn signed(key: &SecretKey, chain: u64, number: u64, time: u64, tx: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 560];
+        p[..32].copy_from_slice(&[(number - 1) as u8; 32]);
+        p[52..84].copy_from_slice(&[0xaa; 32]);
+        p[404..412].copy_from_slice(&number.to_le_bytes());
+        p[428..436].copy_from_slice(&time.to_le_bytes());
+        for (at, v) in [(436, 560u32), (504, 560), (508, 560 + 4 + tx.len() as u32)] {
+            p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        p[472..504].copy_from_slice(&[number as u8; 32]);
+        p.extend(4u32.to_le_bytes());
+        p.extend(tx);
+        let body = [&[5u8; 32][..], &p].concat();
+        let mut m = [0u8; 96];
+        m[56..64].copy_from_slice(&chain.to_be_bytes());
+        m[64..].copy_from_slice(&keccak256(&body));
+        let (rec, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(keccak256(&m)), key).serialize_compact();
+        [&sig[..], &[rec.to_i32() as u8], &body].concat()
+    }
+
+    fn pack(b: &[u8]) -> Vec<u8> {
+        snap::raw::Encoder::new().compress_vec(b).unwrap()
+    }
+
     /// A block signed here, gossiped, read back: with its state root; another key's, or one byte changed, is not taken.
     #[test]
     fn a_block_is_taken_only_as_the_sequencer_signed_it() {
         let key = SecretKey::from_slice(&[0x21; 32]).unwrap();
         let chain = Chain { signer: crate::keep::address_of(&key), ..chain_of("base").unwrap() };
-        let mut p = vec![0u8; 560];
-        p[52..84].copy_from_slice(&[0xaa; 32]);
-        p[404..412].copy_from_slice(&77u64.to_le_bytes());
-        p[428..436].copy_from_slice(&1_797_900_000_200u64.to_le_bytes());
-        for (at, v) in [(436, 560u32), (504, 560), (508, 560 + 4 + 3)] {
-            p[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        p[472..504].copy_from_slice(&[0xbb; 32]);
-        p.extend(4u32.to_le_bytes());
-        p.extend([0xc0, 1, 2]);
-        let body = [&[5u8; 32][..], &p].concat();
-        let mut m = [0u8; 96];
-        m[56..64].copy_from_slice(&chain.id.to_be_bytes());
-        m[64..].copy_from_slice(&keccak256(&body));
-        let (rec, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(keccak256(&m)), &key).serialize_compact();
-        let plain = [&sig[..], &[rec.to_i32() as u8], &body].concat();
-        let pack = |b: &[u8]| snap::raw::Encoder::new().compress_vec(b).unwrap();
-        let topic = b"/optimism/8453/3/blocks";
-        let s = read(topic, &pack(&plain), &chain, 9).unwrap().unwrap();
-        assert_eq!((s.number, s.hash, s.state_root, s.time, s.heard, s.txs), (77, [0xbb; 32], Some([0xaa; 32]), 1_797_900_000, 9, vec![vec![0xc0, 1, 2]]));
-        assert_eq!(read(topic, &pack(&plain), &chain_of("base").unwrap(), 9), Some(None), "of the chain's own key: not this");
+        let plain = signed(&key, chain.id, 77, 1_797_900_000_200, &[0xc0, 1, 2]);
+        let topic = TOPIC;
+        let s = read(topic, &pack(&plain), &chain, 9, MAX_MSG).unwrap().unwrap();
+        assert_eq!((s.number, s.hash, s.state_root, s.time, s.heard, s.txs), (77, [77; 32], Some([0xaa; 32]), 1_797_900_000, 9, vec![vec![0xc0, 1, 2]]));
+        assert_eq!(read(topic, &pack(&plain), &chain_of("base").unwrap(), 9, MAX_MSG), Some(None), "of the chain's own key: not this");
+        assert_eq!(read(topic, &pack(&plain), &chain, 9, 500), None, "larger than what is taken of this one");
         // a peer keeps its place for blocks of the present alone: this one is old
-        let mut ear = Ear { chain: chain.clone(), seen: Arc::default(), heads: Arc::default(), open: Arc::default(), is_open: false, others: 0 };
-        let id = |data: &[u8]| wire::op_msg_id(data, MAX_MSG);
+        let mut ear = Ear::new(&Net::new(chain.clone(), 8, Arc::default()), false);
+        let id = |data: &[u8]| wire::op_id(topic, data, MAX_MSG);
         let old = pack(&plain);
         ear.message(&id(&old), topic, &old);
-        assert!(ear.seen(&id(&old)) && !ear.news(&id(&old)) && ear.seen.lock().unwrap().quiet() && ear.heads.newest().is_none());
+        assert!(ear.seen(&id(&old)) && !ear.news(&id(&old)) && ear.net.quiet() && ear.net.heads.newest().is_none());
+        assert!(ear.net.seen.lock().unwrap().kept.is_empty(), "and it is given to nobody");
         for i in 0..=NOT_THEIRS {
-            assert!(!ear.enough());
+            assert!(ear.enough().is_none());
             ear.message(&id(&[i as u8]), topic, &[i as u8]);
         }
-        assert!(ear.enough() && ear.heads.told().untimely == 1);
+        assert!(ear.enough().is_some() && ear.net.heads.told().untimely == 1);
         let mut other = plain.clone();
         other[65 + 32 + 60] ^= 1; // (a byte of the state root)
-        assert_eq!(read(topic, &pack(&other), &chain, 9), Some(None));
-        assert_eq!((read(topic, &plain, &chain, 9), read(b"/x", &pack(&plain), &chain, 9)), (None, None));
+        assert_eq!(read(topic, &pack(&other), &chain, 9, MAX_MSG), Some(None));
+        assert_eq!((read(topic, &plain, &chain, 9, MAX_MSG), read(b"/x", &pack(&plain), &chain, 9, MAX_MSG)), (None, None));
+    }
+
+    /// A node of the network in a test: what it has to say, and what it heard.
+    #[derive(Default, Clone)]
+    struct Other {
+        says: Arc<Mutex<Vec<Vec<u8>>>>,
+        heard: Arc<Mutex<Vec<Vec<u8>>>>,
+        ids: HashSet<[u8; 20]>,
+    }
+
+    impl Sink for Other {
+        fn seen(&mut self, id: &[u8; 20]) -> bool {
+            self.ids.contains(id)
+        }
+        fn message(&mut self, id: &[u8; 20], _: &[u8], data: &[u8]) {
+            self.ids.insert(*id);
+            self.heard.lock().unwrap().push(data.to_vec());
+        }
+        /// (One at a time: several that go together may be more than is taken in one piece.)
+        fn outbox(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut g = self.says.lock().unwrap();
+            let n = g.len().min(1);
+            g.drain(..n).map(|d| (TOPIC.to_vec(), d)).collect()
+        }
+    }
+
+    impl Other {
+        /// Calls, and stays for so long if it is let.
+        fn call(&self, key: u8, at: SocketAddr, stays: Duration) -> std::thread::JoinHandle<End> {
+            let mut other = self.clone();
+            std::thread::spawn(move || {
+                let (key, topics) = (SecretKey::from_slice(&[key; 32]).unwrap(), vec![String::from_utf8(TOPIC.to_vec()).unwrap()]);
+                let me = Me { tick: Duration::from_millis(20), ..Me::op(&key, "another", &topics, MAX_MSG, Duration::from_secs(60)) };
+                peer::run(at, None, &me, Some(Instant::now() + stays), &mut other)
+            })
+        }
+        fn say(&self, data: Vec<u8>) {
+            self.says.lock().unwrap().push(data);
+        }
+    }
+
+    /// A door in a test: to a network of `want` places in the mesh, whose blocks this key signs.
+    fn door(key: &SecretKey, want: usize) -> (Arc<Net>, SocketAddr) {
+        let net = Net::new(Chain { signer: crate::keep::address_of(key), ..chain_of("base").unwrap() }, want, Arc::default());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        be_called(&net, l, SecretKey::from_slice(&[0x31; 32]).unwrap(), Arc::new(vec![String::from_utf8(TOPIC.to_vec()).unwrap()])).unwrap();
+        (net, at)
+    }
+
+    fn until(what: &str, mut is: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !is() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn now_ms() -> u64 {
+        shard_base::now_ns() / 1_000_000
+    }
+
+    /// Who calls and brings signed blocks is a session as good as any; another that brings none is told which there are, and is
+    /// given those that he asks for, each once; a third of the same address is hung up on.
+    #[test]
+    fn who_calls_and_brings_blocks_is_a_session_and_others_are_given_them() {
+        let key = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let (net, at) = door(&key, 1);
+        let (a, b) = (Other::default(), Other::default());
+        let stay = Duration::from_secs(12);
+        let block = |n: u64| pack(&signed(&key, 8453, n, now_ms(), &[n as u8; 3000]));
+        let first = a.call(0x41, at, stay);
+        a.say(block(1));
+        until("the first block", || net.heads.newest().is_some_and(|b| b.0 == 1));
+        assert!(matches!(net.told(), Told { sessions: 1, callers: 1, called: 1, stayed: 1, .. }), "{:?}", net.told());
+        // (the only place in the mesh is taken: the second is told no when he asks for one)
+        let second = b.call(0x42, at, stay);
+        until("the second", || net.mesh.load(Relaxed) == 1 && net.nodes.lock().unwrap().taken.len() == 2 && net.heads.told().connects == 2);
+        let mut c = std::net::TcpStream::connect(at).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(std::io::Read::read(&mut c, &mut [0; 1]).map_or(true, |n| n == 0), "two of one address, and no more");
+        let blocks: Vec<Vec<u8>> = (2..=9).map(block).collect();
+        for d in &blocks {
+            a.say(d.clone());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        until("what the first said, by the second", || b.heard.lock().unwrap().len() >= blocks.len());
+        let mut heard = b.heard.lock().unwrap().clone();
+        heard.sort();
+        let mut all = blocks.clone();
+        all.sort();
+        assert!(heard == all, "each once, and as the sequencer packed it");
+        let t = net.told();
+        assert_eq!((t.sessions, t.callers, t.called, t.turned, t.stayed, t.given), (1, 1, 2, 1, 1, 8), "{t:?}");
+        assert!(a.heard.lock().unwrap().is_empty(), "nothing goes back to whom it came from");
+        assert!(!net.enough() && net.json().contains("\"callers\":1"), "one who called is not of our own choosing");
+        drop((first, second));
+    }
+
+    /// Lies, repetitions and noise: whoever brings no more than that is left for it, and his address rests.
+    #[test]
+    fn who_calls_and_brings_nothing_of_the_networks_is_left() {
+        let (key, other) = (SecretKey::from_slice(&[0x21; 32]).unwrap(), SecretKey::from_slice(&[0x22; 32]).unwrap());
+        // blocks that another key signed
+        let (net, at) = door(&key, 8);
+        let liar = Other::default();
+        (0..=NOT_THEIRS_CALLED as u64).for_each(|n| liar.say(pack(&signed(&other, 8453, n + 1, now_ms(), &[1]))));
+        assert_eq!(liar.call(0x43, at, Duration::from_secs(9)).join().unwrap(), End::GoAway);
+        until("he is gone", || net.nodes.lock().unwrap().taken.is_empty());
+        assert_eq!((net.heads.told().not_theirs, net.told().stayed, net.heads.newest()), (NOT_THEIRS_CALLED as u64 + 1, 0, None));
+        assert!(net.lets_in(Ipv4Addr::LOCALHOST).is_none(), "his address rests");
+        assert!(net.lets_in(Ipv4Addr::new(127, 0, 0, 2)).is_some());
+        // the same large message again and again: he is left at the byte that is one too many
+        let (net, at) = door(&key, 8);
+        let again = Other::default();
+        let noise: Vec<u8> = (0..1u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        (0..12).for_each(|_| again.say(noise.clone()));
+        assert!(matches!(again.call(0x44, at, Duration::from_secs(9)).join().unwrap(), End::GoAway | End::Io(_)));
+        until("he is gone", || net.nodes.lock().unwrap().taken.is_empty());
+        let t = net.told();
+        assert!((FREE..FREE + (3 << 20)).contains(&t.bytes) && net.heads.told().not_read == 1, "{t:?}");
+        until("why", || net.line(true).contains("more bytes than the blocks weigh"));
+    }
+
+    /// One who is there already is not taken twice, by whatever way he comes; nor is this node itself.
+    #[test]
+    fn there_is_one_session_with_each() {
+        let key = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let (net, at) = door(&key, 8);
+        let mine = |k: u8| secp256k1::PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[k; 32]).unwrap()).serialize();
+        net.keys.lock().unwrap().insert(mine(0x45));
+        let end = Other::default().call(0x45, at, Duration::from_secs(9)).join().unwrap();
+        assert!(matches!(end, End::Io(_)), "{end:?}");
+        until("he is gone", || net.nodes.lock().unwrap().taken.is_empty());
+        assert!(net.keys.lock().unwrap().contains(&mine(0x45)), "and the session that there is stays known");
+    }
+
+    /// Those who call do not keep us from choosing some ourselves; and with those we won nothing changes.
+    #[test]
+    fn some_sessions_are_always_of_our_own_choosing() {
+        let net = Net::new(chain_of("base").unwrap(), 8, Arc::default());
+        let is = |open: usize, own: usize| {
+            net.open.store(open, Relaxed);
+            net.own.store(own, Relaxed);
+            net.enough()
+        };
+        assert_eq!([is(16, 0), is(16, 2), is(16, 3), is(8, 8), is(7, 7), is(7, 3)], [false, false, true, true, false, false]);
+    }
+
+    /// What is given is bounded over all peers, a second's worth and another at once; but what was promised is given.
+    #[test]
+    fn no_more_is_given_than_the_purse_has() {
+        let net = Net::new(chain_of("base").unwrap(), 8, Arc::default());
+        let half = PURSE as usize / 2;
+        let paid = (0..10).filter(|_| net.pays(half, false)).count();
+        assert!((2..=3).contains(&paid), "{paid}");
+        assert!(net.pays(2 * half, true) && !net.pays(0, false), "owed: given, and then nothing is told of");
     }
 }

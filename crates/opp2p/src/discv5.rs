@@ -1,6 +1,7 @@
 // From cochain at 815eec8 (crates/opp2p/src/discv5.rs): evm-shard's own copy, so that it builds alone. Kept in step by hand.
-// Not in cochain's yet (2026-12-23): the signature of every record a node names is checked, of one answer sixteen are taken
-// at the most, and a crawl brings two records of one address at the most.
+// Not in cochain's yet (2026-12-24): the signature of every record a node names is checked, of one answer sixteen are taken
+// at the most, a crawl brings two records of one address at the most, and packets are counted, by their address and all (a
+// node whose record names a port is written to by anybody).
 //! Node discovery v5 (discv5.1): a node of the DHT on one UDP socket. It asks -- the records a node knows (FINDNODE),
 //! at the distances where most of them are, and the nodes it names in turn -- and it answers, so that it can be found:
 //! a packet from a node with no session gets a challenge (WHOAREYOU), a handshake opens a session, and then PING is
@@ -20,6 +21,7 @@
 use aes::cipher::{KeyIvInit, StreamCipher};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
+use crate::random;
 use shard_base::keccak::keccak256;
 use hmac::{Hmac, Mac};
 use secp256k1::{ecdh, Message, PublicKey, Secp256k1, SecretKey};
@@ -45,13 +47,10 @@ const TALKRESP: u8 = 6;
 const MAX_ANSWER: usize = 16;
 /// Nodes known, sessions, challenges and packets awaiting an answer: no more than this many of each.
 const MAX_HELD: usize = 4096;
-
-fn random<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("/dev/urandom");
-    b
-}
+/// Packets read in a second at the most, of one address and of all; what comes beyond is dropped unread. (Whoever asks for
+/// records needs a few; a session costs a stranger one handshake, and in it he could ask for as long as his line lasts.)
+const OF_ONE: u32 = 50;
+const OF_ALL: u32 = 2000;
 
 /// A node's id: keccak256 of its public key (uncompressed, without the prefix byte).
 pub fn node_id(pk: &PublicKey) -> [u8; 32] {
@@ -465,6 +464,8 @@ pub struct Stats {
     pub packets: u64,
     /// Packets not masked for us, or not discv5 at all.
     pub not_ours: u64,
+    /// Packets dropped unread, being too many in a second.
+    pub dropped: u64,
     pub challenged: u64,
     /// Sessions opened by a node that asked us (it proved its key) and by us.
     pub handshakes_in: u64,
@@ -515,6 +516,26 @@ struct St {
     stats: Stats,
     /// Challenges sent in the current second (no more than 200: whoever asks, a node answers at its own pace).
     budget: (Instant, u32),
+    /// The current second, how many packets were read in it, and how many of each address.
+    second: (Instant, u32),
+    came: HashMap<Ipv4Addr, u32>,
+}
+
+impl St {
+    /// Whether another packet of this address is read in this second.
+    fn reads(&mut self, from: &Ipv4Addr, now: Instant) -> bool {
+        if now.duration_since(self.second.0) >= Duration::from_secs(1) {
+            self.second = (now, 0);
+            self.came.clear();
+        }
+        if self.second.1 >= OF_ALL {
+            return false;
+        }
+        let n = self.came.entry(*from).or_default();
+        let room = *n < OF_ONE;
+        (*n, self.second.1) = (*n + room as u32, self.second.1 + room as u32);
+        room
+    }
 }
 
 /// The oldest of a map, by a time its values carry: what goes when the map is full.
@@ -543,7 +564,7 @@ impl Node {
         // a record's number must only grow: the clock's seconds, so that the record after a restart is the newer one
         let seq = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs());
         let record = own_record(&sk, seq, &entries);
-        let st = St { sk, entries, seq, record, sessions: HashMap::new(), challenges: HashMap::new(), sent: HashMap::new(), pending: HashMap::new(), known: HashMap::new(), stats: Stats::default(), budget: (Instant::now(), 0) };
+        let st = St { sk, entries, seq, record, sessions: HashMap::new(), challenges: HashMap::new(), sent: HashMap::new(), pending: HashMap::new(), known: HashMap::new(), stats: Stats::default(), budget: (Instant::now(), 0), second: (Instant::now(), 0), came: HashMap::new() };
         let node = Arc::new(Node { sock, id, st: Mutex::new(st) });
         let w = Arc::downgrade(&node);
         std::thread::Builder::new().name("discv5".into()).spawn(move || serve(w))?;
@@ -649,6 +670,10 @@ impl Node {
     fn on_packet(&self, pkt: &[u8], from: SocketAddrV4) {
         let mut st = self.st.lock().unwrap();
         st.stats.packets += 1;
+        if !st.reads(from.ip(), Instant::now()) {
+            st.stats.dropped += 1;
+            return;
+        }
         let Some(p) = parse(&self.id, pkt) else {
             st.stats.not_ours += 1;
             return;

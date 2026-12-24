@@ -23,7 +23,7 @@ use crate::gossip;
 use crate::hex::{hex, short, unhex};
 use crate::lp::text_of;
 use crate::nitro;
-use crate::part::{bring, Address, Cost, Left, Moved, StateOf, View, Wanted, Word, Written};
+use crate::part::{bring, Address, Cost, Left, Moved, Of, StateOf, View, Wanted, Word, Written};
 use crate::rpc::{self, data, quantity, text, word_of, Answers, Refusal, Request};
 use crate::turns::{For, Manners, Side, Turns, CONTRACTS, LATER, LOOK, PURSE, RIPE, SMALL};
 use crate::uni::{Def, Pools, Tokens};
@@ -35,6 +35,7 @@ use shard_base::ring::Writer;
 use shard_evm::{Call, Keys, Out};
 use shard_state::bal::word;
 use shard_state::Contract;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -101,8 +102,9 @@ pub struct Node {
     soon: Mutex<HashMap<String, Duration>>,
     /// What was asked of them beside the views, for the door and the forecast: bodies, calls, bytes received.
     aside: [AtomicU64; 3],
-    /// The feeds the blocks are heard from, where it is feeds.
+    /// The feeds the blocks are heard from, where it is feeds; or the network that gossips them.
     feeds: Vec<Arc<nitro::Line>>,
+    gossip: Option<Arc<gossip::Net>>,
 }
 
 /// What a call returned; anything else it came to is a refusal.
@@ -1467,9 +1469,13 @@ struct Looked {
     took: f64,
 }
 
-/// What a connection has counted: bodies, calls, how often it was told "less often", bytes.
-fn counted(f: &Far) -> [u64; 4] {
-    [f.bodies, f.calls, f.slower, f.received()]
+/// How long the word of a block is waited for whose state is proved already.
+const HEARD: Duration = Duration::from_secs(1);
+
+/// What a connection has counted: bodies, calls, how often it was told "less often", bytes; how often it was asked for its newest
+/// block, and all of the answer was of one.
+fn counted(f: &Far) -> [u64; 6] {
+    [f.bodies, f.calls, f.slower, f.received(), f.latest.0, f.latest.1]
 }
 
 pub struct Follower {
@@ -1477,7 +1483,7 @@ pub struct Follower {
     /// The far sides, by a connection of the views' own to each: none to one that is looked at, which goes on beside the views.
     /// What each had counted before that; what comes of the looks; and whose turn it is, for what.
     fars: Vec<Option<Far>>,
-    counted: Vec<[u64; 4]>,
+    counted: Vec<[u64; 6]>,
     looks: (Sender<Looked>, Receiver<Looked>),
     turns: Turns,
     list: Vec<Address>,
@@ -1642,6 +1648,8 @@ impl Follower {
                 return false;
             }
         }
+        // (one that is asked for its newest block: when it has just got it)
+        std::thread::sleep(self.turns.beat(i, || self.node.heads.rhythm(), shard_base::now_ns()));
         let ripe = |above| self.node.heads.pick(above, self.turns.sides[i].lag, Instant::now() + Duration::from_millis(100));
         let age = |b: &Said| Duration::from_nanos(shard_base::now_ns().saturating_sub(b.heard));
         // (the newest that it may have; or the next one, where it proves none as old as that any more)
@@ -1658,7 +1666,9 @@ impl Follower {
             self.turns.nothing(i, t);
             return false;
         }
-        let told = view.as_ref().and_then(|v| self.node.beliefs.lock().unwrap().iter().rev().find(|(r, b, _)| (*r, *b) == (v.round, said.number)).map(|x| x.2.clone()));
+        // (of its newest block nothing is believed: which one that is is known only when it has answered)
+        let newest = self.turns.sides[i].newest;
+        let told = view.as_ref().filter(|_| !newest).and_then(|v| self.node.beliefs.lock().unwrap().iter().rev().find(|(r, b, _)| (*r, *b) == (v.round, said.number)).map(|x| x.2.clone()));
         let thinner = view.as_ref().filter(|_| !self.less.is_empty()).map(|v| v.without(&self.less));
         let wait = self.turns.patience(turn, more.values().map(|s| s.len()).sum(), t);
         let grown = more.iter().filter(|x| held(x.0) && !x.1.is_empty()).map(|x| (*x.0, x.1.len())).collect();
@@ -1667,10 +1677,22 @@ impl Follower {
         let may = |a: &Address, lost: usize| turns.may(&q, a, lost, Instant::now());
         let mut left = Left { may: &may, out: BTreeMap::new(), rounds: 0 };
         let far = self.fars[i].as_mut().expect("nobody is asked for a view while it is looked at");
-        let got = bring(far, thinner.as_ref().or(view.as_deref()), &said, &more, &drop, told.as_deref(), wait, &mut left);
+        // (which block that was, and for how many ms the word of it was waited for)
+        let (asked, found) = (shard_base::now_ns(), Cell::new(None));
+        let which = |roots: &[Word], until: Instant| {
+            let t = Instant::now();
+            let said = self.node.heads.of_roots(roots, above, until.min(t + HEARD));
+            found.set(said.as_ref().map(|b| (b.number, t.elapsed().as_secs_f64() * 1e3)));
+            said
+        };
+        let of = if newest { Of::Newest(&which) } else { Of::Block(&said) };
+        let got = bring(far, thinner.as_ref().or(view.as_deref()), of, &more, &drop, told.as_deref(), wait, &mut left);
         let but = std::mem::take(&mut far.but);
         let (out, rounds, took, now) = (left.out, left.rounds, t.elapsed().as_secs_f64() * 1e3, Instant::now());
         q.partly = rounds > 1;
+        if let (Some((number, waited)), Some(rhythm)) = (found.get(), self.node.heads.rhythm()) {
+            self.turns.sides[i].beat.met(&rhythm, number, asked, rounds, took - waited, matches!(got, Err(Miss::TooOld)));
+        }
         match got {
             Ok((v, ..)) if self.node.heads.dead(v.number(), &v.hash()) => self.turns.turned(&q, now),
             Ok((v, moved, cost)) => {
@@ -1845,17 +1867,19 @@ impl Follower {
         let (heard, at) = self.node.heads.newest().unwrap_or((0, 0));
         let now = shard_base::now_ns();
         let side = |(i, s): (usize, &Side)| {
-            let ([bodies, calls, slower, received], addr) = (self.fars[i].as_ref().map_or(self.counted[i], counted), &self.node.fars[i]);
+            let ([bodies, calls, slower, received, latest, one], addr) = (self.fars[i].as_ref().map_or(self.counted[i], counted), &self.node.fars[i]);
             let m = self.node.manners(addr);
             let named = m.named.map_or(String::new(), |n| format!("\"names\":{n},"));
-            format!("{{\"url\":{},{named}\"views\":{},\"late\":{},\"too_old\":{},\"slower\":{slower},\"failed\":{},\"lied\":{},\"lag_ms\":{},\"took_ms\":{:.0},\"bodies\":{bodies},\"calls\":{calls},\"received\":{received},\"ahead_most\":{:.0}}}", text(&crate::web::shown(addr)), s.views, s.late, s.old, s.failed, s.lied, s.lag.as_millis(), s.took, m.purse.rate)
+            let newest = if s.newest || latest > 0 { format!("\"newest\":{{\"is\":{},\"asked\":{latest},\"of_one\":{one}}},", s.newest) } else { String::new() };
+            format!("{{\"url\":{},{named}\"views\":{},\"late\":{},\"too_old\":{},\"slower\":{slower},\"failed\":{},\"lied\":{},{newest}\"lag_ms\":{},\"took_ms\":{:.0},\"bodies\":{bodies},\"calls\":{calls},\"received\":{received},\"ahead_most\":{:.0}}}", text(&crate::web::shown(addr)), s.views, s.late, s.old, s.failed, s.lied, s.lag.as_millis(), s.took, m.purse.rate)
         };
         let sides: Vec<String> = self.turns.sides.iter().enumerate().map(side).collect();
         let aside = self.node.aside.each_ref().map(|n| n.load(Relaxed));
         let feed = |l: &Arc<nitro::Line>| format!("{{\"url\":{},\"up\":{},\"told\":{},\"first\":{}}}", text(&crate::web::shown(&l.url)), l.up.load(Relaxed), l.told.load(Relaxed), l.first.load(Relaxed));
         let feeds: Vec<String> = self.node.feeds.iter().map(feed).collect();
+        let gossip = self.node.gossip.as_ref().map_or(String::new(), |g| format!(",\"gossip\":{}", g.json()));
         format!(
-            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}],\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now}}}",
+            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}]{gossip},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now}}}",
             self.node.chain,
             v.as_ref().map_or(0, |v| v.number()),
             v.as_ref().map_or("null".into(), |v| data(&v.hash())),
@@ -1955,8 +1979,8 @@ fn same_chain(fars: &[String], chain: u64) {
 }
 
 /// The flags of `part` that take a value, and the switches.
-const VALUED: [&str; 31] = [
-    "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--ring", "--ring-mb", "--status", "--ethereum", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
+const VALUED: [&str; 33] = [
+    "--listen", "--at", "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--ring", "--ring-mb", "--status", "--ethereum", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
 ];
 const SWITCHES: [&str; 2] = ["--attested", "--no-ahead"];
 
@@ -1975,7 +1999,24 @@ fn flags_ok(a: &Args) -> Result<(), String> {
     if let Some(f) = ["--agree", "--poll"].iter().find(|f| a.has(f) && !a.has("--chain-id")) {
         return Err(format!("{f}: with --chain-id: where the blocks are signed the JSON-RPCs are not asked for them"));
     }
-    Ok(())
+    opens(a).map(|_| ())
+}
+
+/// Where this node is called by its chain's network (`--listen`, and `--at`: where others reach that port), if it is.
+fn opens(a: &Args) -> Result<Option<gossip::Open>, String> {
+    let ip = a.get("--at").map(|x| x.parse().map_err(|_| format!("--at {}: the IPv4 address others reach this machine at", crate::web::shown(x)))).transpose()?;
+    let Some(x) = a.get("--listen") else {
+        return if ip.is_some() { Err("--at: with --listen 0.0.0.0:PORT: it says where others reach that port".into()) } else { Ok(None) };
+    };
+    if a.get("--chain").and_then(gossip::chain_of).is_none() {
+        return Err("--listen: with a chain whose blocks are gossiped (base, optimism, unichain, ink, world): nobody else calls".into());
+    }
+    let bind: std::net::SocketAddrV4 = x.parse().map_err(|_| format!("--listen {}: an IPv4 address of this machine and a port, 0.0.0.0:9222 say", crate::web::shown(x)))?;
+    // (the network's nodes write to no port below: discovery is what is looked for behind those above)
+    if bind.port() < 1024 {
+        return Err(format!("--listen {bind}: a port of 1024 or above, and a fixed one: others are told of it"));
+    }
+    Ok(Some(gossip::Open { bind, ip: ip.or(Some(*bind.ip()).filter(|_| shard_opp2p::discv5::public(&bind))) }))
 }
 
 /// Asks Ethereum whether the key the chain's blocks are signed with is the chain's: before anything is taken, and every
@@ -2011,7 +2052,7 @@ fn watch_signer(mut now: impl FnMut() -> Result<(Word, String), String> + Send +
 }
 
 pub fn run(a: &Args) {
-    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
+    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--listen 0.0.0.0:PORT [--at IP]] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
     flags_ok(a).unwrap_or_else(|e| crate::die(&format!("part: {e} (docs/part.md)")));
     crate::run::stop_on_signals();
     let (feed, op) = (a.get("--chain").and_then(nitro::chain_of), a.get("--chain").and_then(gossip::chain_of));
@@ -2077,7 +2118,7 @@ pub fn run(a: &Args) {
     if known.is_none() && agree >= fars.len() {
         crate::die(&format!("--agree {agree}: that many beside one must have a block, and there are {} JSON-RPCs in all", fars.len()));
     }
-    let mut feeds = Vec::new();
+    let (mut feeds, mut net) = (Vec::new(), None);
     match (&feed, &op) {
         (Some(c), _) => {
             let given = a.all("--feed");
@@ -2089,7 +2130,7 @@ pub fn run(a: &Args) {
         }
         (None, Some(c)) => {
             println!("{} (chain {}): heads from its network's gossip, signed by 0x{} (Ethereum's {} says so)", c.name, c.id, hex(&c.signer), c.config);
-            gossip::listen(c.clone(), a.num("--want", 8).clamp(1, 32) as usize, heads.clone(), &STOP);
+            net = Some(gossip::listen(c.clone(), a.num("--want", 8).clamp(1, 32) as usize, heads.clone(), opens(a).unwrap_or_else(|e| crate::die(&e)), &STOP));
         }
         (None, None) => {
             let whose = if fars.len() == 1 { crate::web::shown(&fars[0]) } else { format!("{} of the {} JSON-RPCs", agree + 1, fars.len()) };
@@ -2138,19 +2179,21 @@ pub fn run(a: &Args) {
         soon: Mutex::default(),
         aside: Default::default(),
         feeds,
+        gossip: net,
         reached: AtomicU64::new(if ahead { 0 } else { u64::MAX }),
     });
     if feed.is_none() && op.is_none() {
         agreed::listen(&fars, &node.manners, heads.clone(), agree, Duration::from_millis(a.num("--poll", 500)), &STOP);
     }
     let sides = fars.iter().zip(&node.manners).map(|(f, m)| (crate::web::shown(f), m.clone())).collect();
-    let turns = Turns::new(sides, list.clone(), floor, Duration::from_millis(a.num("--lag", 500)), Instant::now());
+    let mut turns = Turns::new(sides, list.clone(), floor, Duration::from_millis(a.num("--lag", 500)), Instant::now());
+    turns.by_root = op.is_some();
     let ring = a.get("--ring").map(|p| Writer::create(Path::new(p), (a.num("--ring-mb", 16) as usize) << 20).unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))));
     let explain = a.get("--explain").map(|p| std::fs::File::create(p).unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))));
     let mut f = Follower {
         node: node.clone(),
         fars: fars.iter().map(|u| Some(Far::new(u).unwrap_or_else(|e| crate::die(&e)))).collect(),
-        counted: vec![[0; 4]; fars.len()],
+        counted: vec![[0; 6]; fars.len()],
         looks: channel(),
         turns,
         list,
@@ -2225,7 +2268,7 @@ mod tests {
     use shard_state::Account;
 
     fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
-        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), fars, lines: Mutex::default(), send, sent: Mutex::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), size: Default::default() })
+        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), send, sent: Mutex::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), size: Default::default() })
     }
 
     /// Each far side was seen to have the blocks as soon as they are heard; `floor`: how far apart the views are at the least.
@@ -2233,7 +2276,7 @@ mod tests {
         let sides = node.fars.iter().zip(&node.manners).map(|(f, m)| (crate::web::shown(f), m.clone())).collect();
         let mut turns = Turns::new(sides, list.clone(), floor, Duration::ZERO, Instant::now());
         (0..node.fars.len()).for_each(|i| turns.looked(i, Ok(vec![(Duration::ZERO, Has::It)]), 1.0, Instant::now()));
-        Follower { fars: node.fars.iter().map(|u| Some(Far::new(u).unwrap())).collect(), counted: vec![[0; 4]; node.fars.len()], looks: channel(), turns, node, list, forget: Duration::from_secs(600), ring: None, listed: false, list_text: String::new(), manager: [0; 20], tokens: Tokens::default(), told: Told::default(), ahead: false, explain: None, near: 0, idle: Duration::ZERO, brought: HashMap::new(), swept: Instant::now(), left: LEFT, less: Wanted::new(), short: Default::default() }
+        Follower { fars: node.fars.iter().map(|u| Some(Far::new(u).unwrap())).collect(), counted: vec![[0; 6]; node.fars.len()], looks: channel(), turns, node, list, forget: Duration::from_secs(600), ring: None, listed: false, list_text: String::new(), manager: [0; 20], tokens: Tokens::default(), told: Told::default(), ahead: false, explain: None, near: 0, idle: Duration::ZERO, brought: HashMap::new(), swept: Instant::now(), left: LEFT, less: Wanted::new(), short: Default::default() }
     }
 
     fn follower(node: Arc<Node>, list: Vec<Address>) -> Follower {
@@ -2288,7 +2331,9 @@ mod tests {
         read.iter().for_each(|f| assert!(VALUED.contains(f) || SWITCHES.contains(f), "{f}"));
         let of = |w: &str| flags_ok(&Args::of(format!("part {w}").split_whitespace().map(str::to_string)));
         assert_eq!(of("--chain base --every 500 --no-ahead --far 127.0.0.1:1 --far 127.0.0.1:2 --ethereum URL --attested --trust 0x00"), Ok(()));
-        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them")] {
+        let open = |w: &str| opens(&Args::of(format!("part --chain base {w}").split_whitespace().map(str::to_string))).unwrap().map(|o| (o.bind.to_string(), o.ip.map(|ip| ip.to_string())));
+        assert_eq!([open(""), open("--listen 0.0.0.0:9222"), open("--listen 0.0.0.0:9222 --at 9.9.9.9"), open("--listen 9.9.9.9:9222")], [None, Some(("0.0.0.0:9222".into(), None)), Some(("0.0.0.0:9222".into(), Some("9.9.9.9".into()))), Some(("9.9.9.9:9222".into(), Some("9.9.9.9".into())))]);
+        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --at 1.2.3.4", "with --listen"), ("--chain arbitrum --listen 0.0.0.0:9222", "whose blocks are gossiped"), ("--chain base --listen 9222", "an IPv4 address of this machine and a port"), ("--chain base --listen 0.0.0.0:80", "1024 or above"), ("--chain base --listen 0.0.0.0:9222 --at here", "the IPv4 address")] {
             assert!(of(w).is_err_and(|e| e.contains(why)), "{w}");
         }
     }
@@ -3358,6 +3403,47 @@ mod tests {
         }
         let s = &f.turns.sides[0];
         assert!(s.old >= 1 && s.failed == 0 && s.lag <= Duration::from_millis(300), "{}", f.say());
+    }
+
+    /// The same where the blocks' maker signs the state after each, and they come so fast that a question that names one is too late:
+    /// such a one is asked for whichever is its newest, though the word of that one comes here only when it is not that any more.
+    #[test]
+    fn where_the_state_is_signed_such_a_side_is_asked_for_whichever_block_is_its_newest() {
+        let (chain, mut w, heads) = (Arc::new(Mutex::new(Chain { newest_only: true, ..Chain::default() })), world(), Arc::new(Heads::default()));
+        let node = node(vec![serve(chain.clone())], heads.clone(), vec![]);
+        node.wanted.lock().unwrap().insert([1; 20], [n(7)].into());
+        let mut f = follower(node.clone(), vec![[1; 20]]);
+        f.turns.by_root = true;
+        let (over, began) = (AtomicBool::new(false), Instant::now());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // (a block each 60 ms, and the word of it 80 ms after it)
+                let mut words = std::collections::VecDeque::new();
+                for number in 100.. {
+                    w.contracts.get_mut(&[1; 20]).unwrap().1.insert(n(7), n(number + 7));
+                    let mut c = chain.lock().unwrap();
+                    c.add(w.clone());
+                    words.push_back((Instant::now(), c.said().pop().unwrap()));
+                    drop(c);
+                    for _ in 0..6 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        while words.front().is_some_and(|x| x.0.elapsed() > Duration::from_millis(80)) {
+                            heads.say(Said { heard: shard_base::now_ns(), ..words.pop_front().unwrap().1 });
+                        }
+                    }
+                    if over.load(Relaxed) || began.elapsed() > Duration::from_secs(20) {
+                        break;
+                    }
+                }
+            });
+            while f.told.views < 12 && began.elapsed() < Duration::from_secs(20) {
+                f.step();
+            }
+            over.store(true, Relaxed);
+        });
+        let (v, s, said) = (node.newest().expect("a view"), &f.turns.sides[0], f.say());
+        assert_eq!((v.slot(&[1; 20], &n(7)), f.told.views), (Some(n(v.number() + 7)), 12), "{said}");
+        assert!(s.newest && s.old >= 2 && s.failed == 0 && said.contains("\"newest\":{\"is\":true,\"asked\":"), "{said}");
     }
 
     /// What a call sees of prices: of the most that is offered the base fee and the tip, and on a Nitro chain that takes no

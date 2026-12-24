@@ -5,7 +5,7 @@
 //!               --status FILE --rpc 127.0.0.1:8547
 //!     the node: the contracts held and kept true for as long as it runs; every change on a ring, a door that
 //!     answers as a node does for what is held, its state in a file and read back at the next start
-//! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH]
+//! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH] [--listen 0.0.0.0:PORT]
 //!     a node for chosen slots where no peer hands out state: the sequencer's signed blocks (feed or gossip), any JSON-RPC's proofs held
 //!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on
 //! evm-shard attest --heads RING [--network 1] [--trust 0xROOT | --trust-file FILE] [--status FILE]
@@ -65,6 +65,8 @@ mod args;
 mod attest;
 mod bals;
 mod beacon;
+mod beat;
+mod callers;
 mod chain;
 mod check;
 mod crew;

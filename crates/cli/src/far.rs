@@ -4,8 +4,14 @@
 //! again or left for another; it cannot make a thing up.
 //!
 //! What it is asked in one breath goes in one body (a JSON-RPC batch) over a connection kept open.
+//!
+//! It is asked for the state after one block, named by its hash. But a node of the commonest kind (reth as it comes: its
+//! proof window at 0) proves the state after its newest block and no other, and where blocks are 200 ms apart that one is an
+//! older one before the question is there. Such a one is asked for whichever is its newest ([`Far::newest`]): the proofs
+//! themselves say by the root they begin with after which block that is.
 
 use crate::chain::{self, Block};
+use crate::heads::Said;
 use crate::hex::hex;
 use crate::web::Kept;
 use shard_base::json::Val;
@@ -99,6 +105,20 @@ pub struct Far {
     lost: HashMap<String, u32>,
     /// Of which contracts alone the last answer said to have no such block, or its state no more, giving others at that block.
     pub but: BTreeSet<[u8; 20]>,
+    /// How often it was asked for its newest block, and how often all of the answer was of one.
+    pub latest: (u64, u64),
+}
+
+/// Which block has one of these roots after it, the newest of them, if one is that is wanted: that may take until then.
+pub type Which<'a> = &'a dyn Fn(&[[u8; 32]], Instant) -> Option<Said>;
+
+/// What was proved of its newest block: which that is; its header, if that came with it; what of each contract, or why not, or
+/// nothing where that was proved of another block; and the codes that were asked for.
+pub struct Newest {
+    pub said: Said,
+    pub head: Option<Head>,
+    pub got: Vec<Option<Result<Proved, Miss>>>,
+    pub codes: Given<Vec<u8>>,
 }
 
 /// How it is with a block at a far side: it proves its state, it has not the block (yet), or not its state any more.
@@ -248,6 +268,37 @@ fn proof(v: &Val<'_>, address: &[u8; 20], root: &[u8; 32], slots: usize, into: &
     }
 }
 
+fn bad() -> Miss {
+    Miss::Broken("a result that does not read".into())
+}
+
+/// The calls it takes to ask for all these slots, `each` in one at the most: whose each is, and which of its slots.
+fn parts(asks: &[Ask], each: usize) -> Vec<(usize, Range<usize>)> {
+    let of = |(i, a): (usize, &Ask)| (0..a.slots.len().div_ceil(each).max(1)).map(move |k| (i, k * each..a.slots.len().min((k + 1) * each))).collect::<Vec<_>>();
+    asks.iter().enumerate().flat_map(of).collect()
+}
+
+/// One of them, at the block that `at` says.
+fn part_of(asks: &[Ask], (i, some): &(usize, Range<usize>), at: &str) -> (&'static str, String) {
+    ("eth_getProof", format!("\"0x{}\",[{}],{at}", hex(&asks[*i].address), asks[*i].slots[some.clone()].iter().map(word).collect::<Vec<_>>().join(",")))
+}
+
+/// Codes, as they came.
+fn codes_of(came: Vec<Result<String, Miss>>) -> Given<Vec<u8>> {
+    let one = |text: Result<String, Miss>| {
+        let (text, mut code) = (text?, Vec::new());
+        Val::parse(text.as_bytes()).filter(|(v, _)| v.hex(&mut code)).ok_or_else(bad)?;
+        Ok(code)
+    };
+    came.into_iter().map(one).collect()
+}
+
+/// The state root that an `eth_getProof` answer leads to, true or not: the hash of the first node on the account's way.
+fn root_of(v: &Val<'_>) -> Option<[u8; 32]> {
+    let (mut b, first) = (Vec::new(), v.get("accountProof").filter(|l| l.is_array())?.items().next()?);
+    (first.0.len() <= 2 * NODE.end() + 4 && first.hex(&mut b)).then(|| keccak256(&b))
+}
+
 /// Whether an error says of the thing `what` that it is not available. (Said of a method, it is a plain refusal.)
 fn not_available(m: &str, what: &str) -> bool {
     m.contains("not available") && m.contains(what) && !m.contains("method")
@@ -267,10 +318,11 @@ fn less_often(message: &str) -> bool {
 }
 
 /// Whether it says that the block is too far back for it: reth proves as many blocks back as it is told to (none, by
-/// itself), geth and Nitro forget old states, Erigon prunes.
+/// itself), geth and Nitro forget old states, Erigon prunes. (PublicNode calls every block an archive's that is not one of its
+/// last: on Base one that was its newest until just now.)
 fn too_old(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
-    not_available(&m, "state") || ["proof window", "missing trie node", "historical state", "block is too old", "due to pruning"].iter().any(|w| m.contains(w))
+    not_available(&m, "state") || ["proof window", "missing trie node", "historical state", "block is too old", "due to pruning", "archive requests"].iter().any(|w| m.contains(w))
 }
 
 /// How many calls a body may have, where the refusal of one that had `had` is of that: the number it says ("Batch of more
@@ -351,7 +403,7 @@ fn body(line: &mut Kept, calls: &[(&str, String)], until: Instant) -> Result<Vec
 
 impl Far {
     pub fn new(addr: &str) -> Result<Far, String> {
-        Ok(Far { lines: vec![Kept::new(addr)?], bodies: 0, calls: 0, slower: 0, batch: BODY, said: Instant::now(), slots: SLOTS, fewer: Instant::now(), lost: HashMap::new(), but: BTreeSet::new() })
+        Ok(Far { lines: vec![Kept::new(addr)?], bodies: 0, calls: 0, slower: 0, batch: BODY, said: Instant::now(), slots: SLOTS, fewer: Instant::now(), lost: HashMap::new(), but: BTreeSet::new(), latest: (0, 0) })
     }
 
     pub fn addr(&self) -> &str {
@@ -482,10 +534,9 @@ impl Far {
         }
         if !gone.is_empty() && others.iter().any(|i| proof(i) && got[*i].is_ok()) {
             self.but = gone.iter().filter_map(|a| crate::hex::unhex(a.trim_matches('"'))).collect();
-            if self.lost.len() > 1000 {
-                self.lost.clear();
+            for a in &gone {
+                self.loses(a);
             }
-            gone.iter().for_each(|a| *self.lost.entry(a.to_string()).or_default() += 1);
             for i in all.filter(|i| !header(i)) {
                 if let Some(m) = got[i].as_ref().err().filter(|_| of_block(&got[i]) && self.lost[whose(i)] >= LOST) {
                     got[i] = Err(Miss::Refused(m.to_string()));
@@ -493,6 +544,16 @@ impl Far {
             }
         }
         Ok(got)
+    }
+
+    /// Once more the state of this contract was not there, and others' was: whether the node has lost it.
+    fn loses(&mut self, whose: &str) -> bool {
+        if self.lost.len() > 1000 {
+            self.lost.clear();
+        }
+        let n = self.lost.entry(whose.to_string()).or_default();
+        *n += 1;
+        *n >= LOST
     }
 
     /// The contracts of `asks` as they are after the block `hash`, each proved, or why not. The block's header is asked for
@@ -504,10 +565,8 @@ impl Far {
         if self.slots < SLOTS && self.fewer.elapsed() > SAID {
             self.slots = SLOTS;
         }
-        let each = self.slots;
-        let parts = |(i, a): (usize, &Ask)| (0..a.slots.len().div_ceil(each).max(1)).map(move |k| (i, k * each..a.slots.len().min((k + 1) * each))).collect::<Vec<_>>();
-        let whose: Vec<(usize, Range<usize>)> = asks.iter().enumerate().flat_map(parts).collect();
-        let of = |(i, some): &(usize, Range<usize>)| ("eth_getProof", format!("\"0x{}\",[{}],{}", hex(&asks[*i].address), asks[*i].slots[some.clone()].iter().map(word).collect::<Vec<_>>().join(","), at(hash)));
+        let whose = parts(asks, self.slots);
+        let of = |x: &(usize, Range<usize>)| part_of(asks, x, &at(hash));
         let mut calls: Vec<(&str, String)> = Vec::new();
         if head.is_none() {
             calls.push(("eth_getBlockByHash", format!("{},false", word(hash))));
@@ -549,7 +608,6 @@ impl Far {
         if let Some(m) = all.filter_map(|r| r.as_ref().err()).find(|m| matches!(m, Miss::NoBlock | Miss::TooOld | Miss::Slower)) {
             return Err(m.clone());
         }
-        let bad = || Miss::Broken("a result that does not read".into());
         let known = head.is_some();
         let head = match head {
             Some(h) => h.clone(),
@@ -577,12 +635,68 @@ impl Far {
         for p in out.iter_mut().filter(|p| matches!(p, Err(Miss::NoBlock))) {
             *p = Err(Miss::Refused("null for its proof".into()));
         }
-        let given = codes.into_iter().map(|text| {
-            let (text, mut code) = (text?, Vec::new());
-            Val::parse(text.as_bytes()).filter(|(v, _)| v.hex(&mut code)).ok_or_else(bad)?;
-            Ok(code)
-        });
-        Ok((head, out, given.collect()))
+        Ok((head, out, codes_of(codes)))
+    }
+
+    /// The same as [`Far::prove`], of whichever block is its newest. All is asked in one breath, and the header with it; but its
+    /// newest block may be one for the first of these calls and the next one for the last. So each proof is taken for what it
+    /// leads to, and of the blocks these are the newest that `which` knows is the one. What was proved of another is to be asked
+    /// for again, by that block's hash: it has just come, and is the newest for a moment yet.
+    pub fn newest(&mut self, asks: &[Ask], codes: &[[u8; 20]], wait: Duration, which: Which) -> Result<Newest, Miss> {
+        self.but.clear();
+        let (until, batch) = (Instant::now() + wait, self.batch);
+        if self.slots < SLOTS && self.fewer.elapsed() > SAID {
+            self.slots = SLOTS;
+        }
+        let (whose, latest) = (parts(asks, self.slots), "\"latest\"");
+        let mut calls: Vec<(&str, String)> = whose.iter().map(|x| part_of(asks, x, latest)).collect();
+        calls.extend(codes.iter().map(|a| ("eth_getCode", format!("\"0x{}\",{latest}", hex(a)))));
+        // (the header last: a block that comes meanwhile is the newest from then on)
+        calls.push(("eth_getBlockByNumber", format!("{latest},false")));
+        let mut got = self.ask(&calls, wait)?;
+        let (head, codes) = (got.pop().unwrap(), got.split_off(whose.len()));
+        // (what is refused for many slots at once may be given for fewer)
+        if let Some(most) = whose.iter().zip(&got).filter(|((_, some), r)| some.len() > FEW && matches!(r, Err(Miss::Refused(_)))).map(|x| x.0 .1.len()).max() {
+            (self.slots, self.batch, self.fewer) = (most.div_ceil(2), batch, Instant::now());
+        }
+        let read = |r: &Result<String, Miss>| match Val::parse(r.as_ref().map_err(Miss::clone)?.as_bytes()).ok_or_else(bad)?.0 {
+            v if v.is_null() => Err(Miss::NoBlock),
+            v => root_of(&v).ok_or_else(bad),
+        };
+        let of: Vec<Result<[u8; 32], Miss>> = got.iter().map(read).collect();
+        let mut roots: Vec<[u8; 32]> = Vec::new();
+        of.iter().flatten().for_each(|r| if !roots.contains(r) { roots.push(*r) });
+        if let Some(m) = of.iter().find_map(|r| r.as_ref().err()).filter(|_| roots.is_empty()) {
+            return Err(m.clone());
+        }
+        self.latest = (self.latest.0 + 1, self.latest.1 + (roots.len() == 1) as u64);
+        // (none that is wanted: its newest is one that was had already, or none that anybody signed)
+        let said = which(&roots, until).ok_or(Miss::NoBlock)?;
+        let root = said.state_root.ok_or(Miss::NoBlock)?;
+        let mut out: Vec<Option<Result<Proved, Miss>>> = asks.iter().map(|_| Some(Ok(Proved { account: Account::default(), nodes: Nodes::default() }))).collect();
+        for ((i, some), (of, text)) in whose.into_iter().zip(of.into_iter().zip(got)) {
+            let a = &asks[i].address;
+            match of {
+                Ok(r) if r == root => {
+                    self.lost.remove(&format!("\"0x{}\"", hex(a)));
+                    let Some(Ok(p)) = &mut out[i] else { continue };
+                    let text = text.unwrap_or_default();
+                    match proof(&Val::parse(text.as_bytes()).ok_or_else(bad)?.0, a, &root, some.len(), &mut p.nodes) {
+                        Ok(account) => p.account = account,
+                        Err(m) => out[i] = Some(Err(m)),
+                    }
+                }
+                // (of another block; or it was too much in one call)
+                Ok(_) => out[i] = None,
+                Err(Miss::Refused(_)) if some.len() > FEW => out[i] = None,
+                // (the next block came while it was being looked for. But the same one each time is lost: see `whole`)
+                Err(m @ (Miss::NoBlock | Miss::TooOld)) => out[i] = self.loses(&format!("\"0x{}\"", hex(a))).then(|| Err(Miss::Refused(m.to_string()))),
+                Err(m) => out[i] = out[i].take().map(|_| Err(m)),
+            }
+        }
+        // (another block's header is of no use: this one's is asked for by its hash)
+        let head = head.ok().and_then(|text| header(&Val::parse(text.as_bytes())?.0, &said.hash).ok());
+        Ok(Newest { said, head, got: out, codes: codes_of(codes) })
     }
 
     /// Of which of these blocks (the oldest first) it proves the state, by the smallest question of that kind: an account that
@@ -625,7 +739,7 @@ impl Far {
 
     fn named(&mut self, which: String, wait: Duration) -> Result<Head, Miss> {
         let text = self.one("eth_getBlockByNumber", format!("{which},false"), wait)?;
-        let v = Val::parse(text.as_bytes()).ok_or(Miss::Broken("a result that does not read".into()))?.0;
+        let v = Val::parse(text.as_bytes()).ok_or_else(bad)?.0;
         let mut h = Vec::new();
         let hash: [u8; 32] = v.get("hash").filter(|x| x.hex(&mut h)).and_then(|_| h.try_into().ok()).ok_or(Miss::NoBlock)?;
         header(&v, &hash)
@@ -639,7 +753,7 @@ pub mod testing {
     use super::*;
     use shard_state::contract::slot_rlp;
     use shard_trie::Trie;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -707,6 +821,8 @@ pub mod testing {
         pub no: Option<(&'static str, &'static str)>,
         /// It proves the state of its newest block and of no other.
         pub newest_only: bool,
+        /// The blocks to come: each after so many calls more, be it in the middle of a body.
+        pub next: VecDeque<(usize, World)>,
         /// One contract that it refuses to prove, or (true) whose code it says wrong (all that begin so, if the rest of it is
         /// nothing); and how often it refuses (0: always).
         pub bad: Option<([u8; 20], bool)>,
@@ -721,6 +837,13 @@ pub mod testing {
             let (json, hash) = w.block(n, parent);
             self.blocks.push((n, hash, w, json));
             hash
+        }
+
+        /// Its blocks as their maker says them, if that one signs the state after each.
+        pub fn said(&self) -> Vec<Said> {
+            let root = |json: &str| json.find("stateRoot").and_then(|i| crate::hex::unhex(&json[i + 12..i + 78]));
+            let one = |(number, hash, _, json): &(u64, [u8; 32], World, String)| Said { number: *number, hash: *hash, parent: None, state_root: root(json), time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: Vec::new() };
+            self.blocks.iter().map(one).collect()
         }
 
         fn answer(&self, method: &str, params: &str) -> String {
@@ -791,6 +914,10 @@ pub mod testing {
                             let m = |k: &str| crate::rpc::member(b, k).unwrap().to_string();
                             let (id, method, params) = (m("id"), m("method"), m("params"));
                             c.asked.push(format!("{} {params}", method.trim_matches('"')));
+                            if let Some((_, w)) = c.next.pop_front_if(|x| x.0 == 0) {
+                                c.add(w);
+                            }
+                            c.next.iter_mut().take(1).for_each(|x| x.0 = x.0.saturating_sub(1));
                             let last = if c.blind.contains(&0) { c.blocks.pop() } else { None };
                             c.blind = c.blind.iter().filter(|n| **n > 0).map(|n| n - 1).collect();
                             let text = c.answer(method.trim_matches('"'), &params[1..params.len() - 1]);
@@ -975,7 +1102,7 @@ mod tests {
         assert_eq!((of("Batch of more than 3 requests are not allowed on free plan"), of("batch too large"), of("limit 100"), of("maximum batch size is 0")), (Some(3), Some(50), None, None));
         assert_eq!((of("Batch size 100 exceeds the limit of 20"), of("response too large"), of("batch size exceeded: 100"), of("execution reverted")), (Some(20), Some(50), Some(50), None));
         assert!(no_block("requested block ahead of current block and the hash is not currently canonical") && no_block("Unknown block") && !no_block("the method is not allowed"));
-        for old in ["distance to target block exceeds maximum proof window", "missing trie node 5c1f (path ) state 0x5c1f is not available, not found", "required historical state unavailable (reexec=128)", "historical state 0x5c1f is not available"] {
+        for old in ["distance to target block exceeds maximum proof window", "Archive requests require a personal token. Get one at: https://www.allnodes.com/publicnode", "missing trie node 5c1f (path ) state 0x5c1f is not available, not found", "required historical state unavailable (reexec=128)", "historical state 0x5c1f is not available"] {
             assert!(too_old(old) && !no_block(old), "{old}");
         }
         assert!(!too_old("header not found") && !too_old("unknown block") && no_block("block 0x5 is not available"));
@@ -1146,6 +1273,51 @@ mod tests {
         assert_eq!([ask(&[1, 2, 3, 4]), ask(&[1, 2, 3, 4])], [(Err(Miss::NoBlock), vec![2], 7), (Err(Miss::NoBlock), vec![2], 7)]);
         assert_eq!(ask(&[1, 2, 3, 4]), (Ok(vec![Ok(1), gone, Ok(3), Err(Miss::Refused("not this one".into()))]), vec![2], 7));
         assert_eq!(ask(&[2, 4]), (Err(Miss::NoBlock), vec![], 3), "nothing at all was given at that block");
+    }
+
+    /// A node that proves the state after its newest block and after no other, and gets the next one in the middle of an answer:
+    /// what is proved of the newest that was heard of is taken, and the rest named that is to be asked for again.
+    #[test]
+    fn of_the_newest_block_each_proof_says_itself_which_it_is_of() {
+        let mut w = World::default();
+        for a in 1..=4u8 {
+            w.contracts.insert([a; 20], (Account { nonce: a as u64, ..Account::default() }, [(w32(&[1]), w32(&[a]))].into(), vec![0x60, a]));
+        }
+        let mut c = Chain { newest_only: true, ..Chain::default() };
+        c.add(w.clone());
+        let chain = Arc::new(Mutex::new(c));
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let asks: Vec<Ask> = (1..=3).map(|a| Ask { address: [a; 20], slots: vec![w32(&[1])] }).collect();
+        // (three proofs, two codes, a header. `heard`: up to which block the word of them has come; `after`: how many calls are
+        // answered before the next block is there)
+        let mut ask = |heard: u64, after: Option<usize>| {
+            w.contracts.get_mut(&[1; 20]).unwrap().0.nonce += 1;
+            chain.lock().unwrap().next = after.map(|n| (n, w.clone())).into_iter().collect();
+            let which = |roots: &[[u8; 32]], _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| b.number <= heard && roots.contains(&b.state_root.unwrap()));
+            let got = far.newest(&asks, &[[1; 20], [2; 20]], T, &which);
+            let nonces = |n: &Newest| n.got.iter().map(|p| p.as_ref().map(|p| p.as_ref().unwrap().account.nonce)).collect::<Vec<_>>();
+            (got.map(|n| (n.said.number, n.head.as_ref().map(|h| h.block.number), nonces(&n), n.codes.iter().filter(|c| c.is_ok()).count())), far.latest)
+        };
+        assert_eq!(ask(100, None), (Ok((100, Some(100), vec![Some(1), Some(2), Some(3)], 2)), (1, 1)));
+        assert_eq!(ask(101, Some(2)), (Ok((101, Some(101), vec![None, None, Some(3)], 2)), (2, 1)));
+        // (it is here before its block is heard; the header is the next one's; nothing of it is any that was heard)
+        assert_eq!(ask(101, Some(1)), (Ok((101, None, vec![Some(3), None, None], 2)), (3, 1)));
+        assert_eq!(ask(103, Some(4)), (Ok((102, None, vec![Some(4), Some(2), Some(3)], 2)), (4, 2)));
+        assert_eq!(ask(102, None), (Err(Miss::NoBlock), (5, 3)));
+        // what came of another block is given of this one, by its hash
+        let [before, hash] = [102, 103].map(|n| chain.lock().unwrap().blocks[n - 100].1);
+        let (_, got, _) = far.prove(&hash, None, &asks[..2], &[], T).unwrap();
+        assert_eq!(got.into_iter().map(|p| p.unwrap().account.nonce).collect::<Vec<_>>(), [5, 2]);
+        assert_eq!(far.prove(&before, None, &asks, &[], T).err(), Some(Miss::TooOld));
+        // one contract of which the state is gone each time is lost; and where it is so of all, that is said of the node
+        chain.lock().unwrap().lost = Some([2; 20]);
+        let which = |roots: &[[u8; 32]], _: Instant| chain.lock().unwrap().said().into_iter().rev().find(|b| roots.contains(&b.state_root.unwrap()));
+        let mut lost = |asks: &[Ask]| far.newest(asks, &[], T, &which).map(|n| n.got.into_iter().map(|p| p.map(|p| p.map(|p| p.account.nonce))).collect::<Vec<_>>());
+        for _ in 0..2 {
+            assert_eq!(lost(&asks).unwrap(), [Some(Ok(5)), None, Some(Ok(3))]);
+        }
+        assert!(matches!(&lost(&asks).unwrap()[..], [Some(Ok(5)), Some(Err(Miss::Refused(_))), Some(Ok(3))]));
+        assert_eq!(lost(&asks[1..2]).err(), Some(Miss::TooOld));
     }
 
     /// Many slots of one contract are asked for in as few calls as it takes, and in as few as it took the last time.
