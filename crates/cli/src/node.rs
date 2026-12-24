@@ -3485,23 +3485,19 @@ mod tests {
         let asked = |f: &Follower| f.fars[0].as_ref().map_or(f.counted[0], counted)[4];
         std::thread::scope(|s| {
             s.spawn(|| {
-                // (a block each 60 ms, and the word of it 80 ms after it)
-                let mut words = std::collections::VecDeque::new();
+                // (a block each 60 ms, and the word of it when the next one is there already, however slow this machine is)
+                let mut last = None;
                 for number in 100.. {
                     w.contracts.get_mut(&[1; 20]).unwrap().1.insert(n(7), n(number + 7));
                     let mut c = chain.lock().unwrap();
                     c.add(w.clone());
-                    words.push_back((Instant::now(), c.said().pop().unwrap()));
+                    let this = c.said().pop();
                     drop(c);
-                    for _ in 0..6 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        while words.front().is_some_and(|x| x.0.elapsed() > Duration::from_millis(80)) {
-                            let word = words.pop_front().unwrap().1;
-                            if !silent.load(Relaxed) {
-                                heads.say(Said { heard: shard_base::now_ns(), ..word });
-                            }
-                        }
+                    std::thread::sleep(Duration::from_millis(20));
+                    if let Some(word) = std::mem::replace(&mut last, this).filter(|_| !silent.load(Relaxed)) {
+                        heads.say(Said { heard: shard_base::now_ns(), ..word });
                     }
+                    std::thread::sleep(Duration::from_millis(40));
                     if over.load(Relaxed) || began.elapsed() > Duration::from_secs(20) {
                         break;
                     }
