@@ -109,8 +109,10 @@ bytes is an older writer's, with no base fee.
 * BLOCK `flags` bit 0: the block was learned from the consensus layer's gossip. Bit 1: it is NOT the child of its
   base -- blocks between were not followed one by one (filled in by their access lists, or walked over), or the
   chain turned (blocks it left taken back). What is held is this block's all the same: the SLOT records before it
-  say every slot that differs from the base. Bit 2: followed by its access list (from Glamsterdam on; bit 1 set
-  too if blocks between were filled in by theirs). Bit 3: the block came whole from the consensus layer's gossip --
+  say every slot that differs from the base. (Where a chain is held by its peers alone, its number may then be lower
+  than its base's: the held block turned out to be none of the chain's.) Bit 2: followed by its access list (from
+  Glamsterdam on; bit 1 set too if blocks between were filled in by theirs). Bit 3: the block came whole from the
+  consensus layer's gossip --
   a builder's envelope (`execution_payload`), its list with it: nothing was asked of a node but the proofs.
 * ACCOUNT: a held contract's account after the block (its storage root is the root the block's slots bring it to);
   CODE: its code changed (the ACCOUNT record names the new code's hash).
