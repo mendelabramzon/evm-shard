@@ -22,6 +22,7 @@ use crate::few::Few;
 use crate::heads::{Heads, Said};
 use crate::gossip;
 use crate::hex::{hex, short, unhex};
+use crate::ladder::{Climb, Ethereum, Ladder};
 use crate::lp::text_of;
 use crate::nitro;
 use crate::part::{bring, Address, Cost, Left, Moved, Of, StateOf, View, Wanted, Word, Written};
@@ -105,6 +106,8 @@ pub struct Node {
     /// The feeds the blocks are heard from, where it is feeds; or the network that gossips them.
     feeds: Vec<Arc<nitro::Line>>,
     gossip: Option<Arc<gossip::Net>>,
+    /// What Ethereum says of the chain's blocks, where that is looked at.
+    ladder: Option<Arc<Ladder>>,
 }
 
 /// What a call returned; anything else it came to is a refusal.
@@ -1351,6 +1354,10 @@ impl Node {
             "shard_tips" => self.tips_paid(r),
             "shard_sendIf" => self.send_if(r, until),
             "shard_ifPrice" => self.if_price(r),
+            "shard_ladder" => match &self.ladder {
+                Some(l) => Ok(l.json(&self.heads)),
+                None => refuse(-32601, "shard_ladder: this node does not look at Ethereum for it (--ladder)"),
+            },
             "shard_status" => Ok(Some(self.status.read().unwrap().clone()).filter(|s| !s.is_empty()).unwrap_or("null".into())),
             "shard_held" => {
                 let v = self.view(None)?;
@@ -1851,8 +1858,9 @@ impl Follower {
         let feed = |l: &Arc<nitro::Line>| format!("{{\"url\":{},\"up\":{},\"told\":{},\"first\":{}}}", text(&crate::web::shown(&l.url)), l.up.load(Relaxed), l.told.load(Relaxed), l.first.load(Relaxed));
         let feeds: Vec<String> = self.node.feeds.iter().map(feed).collect();
         let gossip = self.node.gossip.as_ref().map_or(String::new(), |g| format!(",\"gossip\":{}", g.json()));
+        let ladder = self.node.ladder.as_ref().map_or(String::new(), |l| format!(",\"ladder\":{}", l.short()));
         format!(
-            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}]{gossip},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now},\"send\":[{}]}}",
+            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}]{gossip},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now},\"send\":[{}]{ladder}}}",
             self.node.chain,
             v.as_ref().map_or(0, |v| v.number()),
             v.as_ref().map_or("null".into(), |v| data(&v.hash())),
@@ -1953,10 +1961,10 @@ fn same_chain(fars: &[String], chain: u64) {
 }
 
 /// The flags of `part` that take a value, and the switches.
-const VALUED: [&str; 34] = [
-    "--listen", "--at", "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--warm", "--ring", "--ring-mb", "--status", "--ethereum", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
+const VALUED: [&str; 35] = [
+    "--listen", "--at", "--chain", "--chain-id", "--far", "--agree", "--poll", "--feed", "--archive", "--want", "--list", "--contract", "--tokens", "--manager", "--window", "--rpc", "--pass", "--send-to", "--warm", "--ring", "--ring-mb", "--status", "--ethereum", "--events", "--trust", "--trust-file", "--beacon", "--every", "--lag", "--idle", "--keep", "--forget", "--near", "--explain", "--seconds",
 ];
-const SWITCHES: [&str; 2] = ["--attested", "--no-ahead"];
+const SWITCHES: [&str; 3] = ["--attested", "--ladder", "--no-ahead"];
 
 /// Whether these flags can stand together: what would check nothing where somebody counts on it is refused, not passed over.
 fn flags_ok(a: &Args) -> Result<(), String> {
@@ -1966,6 +1974,12 @@ fn flags_ok(a: &Args) -> Result<(), String> {
     }
     if let Some(f) = ["--trust", "--trust-file", "--beacon"].iter().find(|f| a.has(f) && !a.has("--attested")) {
         return Err(format!("{f}: with --attested (and --ethereum URL): without it the word of that JSON-RPC is taken as it is"));
+    }
+    if a.has("--ladder") && !(a.has("--ethereum") && a.has("--chain")) {
+        return Err("--ladder: with --chain and --ethereum URL: its upper rungs are Ethereum's (and with --attested they are proved)".into());
+    }
+    if a.has("--events") && !(a.has("--ladder") && a.get("--chain").and_then(nitro::chain_of).is_some()) {
+        return Err("--events: with --ladder and a chain whose assertions are told in Ethereum's events (--chain arbitrum, robinhood)".into());
     }
     if a.has("--chain") && a.has("--chain-id") {
         return Err("--chain and --chain-id: one of them".into());
@@ -2032,7 +2046,7 @@ fn watch_signer(mut now: impl FnMut() -> Result<(Word, String), String> + Send +
 }
 
 pub fn run(a: &Args) {
-    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--warm 2] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--listen 0.0.0.0:PORT [--at IP]] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
+    let usage = "part --chain arbitrum|robinhood|base|optimism|unichain|ink|world [--far URL ..] | --chain-id N --far URL [--far URL ..] [--agree 1]; --list FILE [--contract 0xADDRESS ..] [--tokens FILE] [--manager 0xPOOLMANAGER] [--window 300] [--rpc 127.0.0.1:8557] [--ring PATH] [--status FILE] [--send-to URL ..] [--warm 2] [--ethereum URL [--attested [--trust 0xROOT | --trust-file FILE] [--beacon URL ..]] [--ladder [--events URL ..]]] [--pass URL] [--every 500] [--idle 0] [--keep 64] [--forget 600] [--near 40] [--no-ahead] [--explain FILE] [--feed URL ..] [--archive URL|none] [--want 8] [--listen 0.0.0.0:PORT [--at IP]] [--poll 500] [--lag 500] [--ring-mb 16] [--seconds N]";
     flags_ok(a).unwrap_or_else(|e| crate::die(&format!("part: {e} (docs/part.md)")));
     crate::run::stop_on_signals();
     let (feed, op) = (a.get("--chain").and_then(nitro::chain_of), a.get("--chain").and_then(gossip::chain_of));
@@ -2078,6 +2092,7 @@ pub fn run(a: &Args) {
     }
     same_chain(&fars, chain);
     let heads = Arc::new(Heads::default());
+    let mut ethereum = None;
     if let Some(e) = a.get("--ethereum") {
         let (contract, slot, want) = match (&feed, &op) {
             (Some(c), _) => (c.inbox, nitro::poster_slot(&c.signer), word(&[1])),
@@ -2085,15 +2100,22 @@ pub fn run(a: &Args) {
             _ => crate::die("--ethereum: with --chain: it says whose key signs its blocks"),
         };
         let (url, whose) = (e.to_string(), contract.to_string());
+        let mut newest = None;
         if a.has("--attested") {
             // the URL gives proofs and is not believed: they are held to a block Ethereum's validators signed
-            let mut asked = crate::attest::Asked::new(a, e).unwrap_or_else(|e| crate::die(&format!("--attested: {e}")));
-            let (at, net) = (unhex(contract).unwrap(), shard_beacon::Net::of(1).unwrap());
-            watch_signer(move || asked.slot(at, slot, net.slot_at(shard_base::now_ns())).map(|(w, n)| (w, format!("proved from block {n}, which its validators signed"))), whose, want, heads.clone());
+            let asked = Arc::new(Mutex::new(crate::attest::Asked::new(a, e).unwrap_or_else(|e| crate::die(&format!("--attested: {e}")))));
+            let (at, net, same) = (unhex(contract).unwrap(), shard_beacon::Net::of(1).unwrap(), asked.clone());
+            watch_signer(move || asked.lock().unwrap().slot(at, slot, net.slot_at(shard_base::now_ns())).map(|(w, n)| (w, format!("proved from block {n}, which its validators signed"))), whose, want, heads.clone());
+            newest = Some(Box::new(move || same.lock().unwrap().newest(net.slot_at(shard_base::now_ns()))) as crate::ladder::Newest);
         } else {
             watch_signer(move || said(&url, &whose, &slot).map(|w| (w, format!("by the word of {}", crate::web::shown(&url)))), contract.to_string(), want, heads.clone());
         }
+        if a.has("--ladder") {
+            let events: Vec<String> = Some(a.all("--events")).filter(|x| !x.is_empty()).unwrap_or(crate::ladder::EVENTS.to_vec()).iter().map(|x| x.to_string()).collect();
+            ethereum = Some(Ethereum::new(e, newest, &events).unwrap_or_else(|e| crate::die(&format!("--ladder: {e}"))));
+        }
     }
+    let ladder = ethereum.as_ref().map(|_| Arc::new(Ladder::new(chain, a.get("--ethereum").filter(|_| !a.has("--attested")).map(crate::web::shown))));
     let agree = a.num("--agree", (fars.len() > 1) as u64) as usize;
     if known.is_none() && agree >= fars.len() {
         crate::die(&format!("--agree {agree}: that many beside one must have a block, and there are {} JSON-RPCs in all", fars.len()));
@@ -2161,6 +2183,7 @@ pub fn run(a: &Args) {
         aside: Default::default(),
         feeds,
         gossip: net,
+        ladder: ladder.clone(),
         reached: AtomicU64::new(if ahead { 0 } else { u64::MAX }),
     });
     if feed.is_none() && op.is_none() {
@@ -2203,6 +2226,14 @@ pub fn run(a: &Args) {
     }
     if node.nitro {
         node.watch_switches();
+    }
+    if let (Some(e), Some(l), Some(contracts)) = (ethereum, ladder, crate::rungs::of(chain)) {
+        let (of, views) = (heads.clone(), node.clone());
+        if op.is_some() {
+            heads.remember(crate::ladder::LONG);
+        }
+        let proved = Box::new(move || views.newest().map(|v| v.head.clone()));
+        Climb::new(l, contracts, of, proved, &fars, e).unwrap_or_else(|e| crate::die(&format!("--ladder: {e}"))).climb(&STOP);
     }
     let (t0, seconds) = (Instant::now(), a.num("--seconds", u64::MAX));
     let (mut said_at, mut first, mut whole, mut deaf, mut blind) = (None::<Instant>, true, false, false, false);
@@ -2252,7 +2283,7 @@ mod tests {
     use shard_state::Account;
 
     pub(super) fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
-        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), runs: Few::new(RUNS), size: Default::default() })
+        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), runs: Few::new(RUNS), size: Default::default(), ladder: None })
     }
 
     /// Each far side was seen to have the blocks as soon as they are heard; `floor`: how far apart the views are at the least.
@@ -2317,10 +2348,30 @@ mod tests {
         assert_eq!(of("--chain base --every 500 --no-ahead --far 127.0.0.1:1 --far 127.0.0.1:2 --ethereum URL --attested --trust 0x00"), Ok(()));
         let open = |w: &str| opens(&Args::of(format!("part --chain base {w}").split_whitespace().map(str::to_string))).unwrap().map(|o| (o.bind.to_string(), o.ip.map(|ip| ip.to_string())));
         assert_eq!([open(""), open("--listen 0.0.0.0:9222"), open("--listen 0.0.0.0:9222 --at 9.9.9.9"), open("--listen 9.9.9.9:9222")], [None, Some(("0.0.0.0:9222".into(), None)), Some(("0.0.0.0:9222".into(), Some("9.9.9.9".into()))), Some(("9.9.9.9:9222".into(), Some("9.9.9.9".into())))]);
-        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --archive none", "whose sequencer has a feed"), ("--chain-id 5 --feed URL", "whose sequencer has a feed"), ("--chain robinhood --want 3", "are gossiped"), ("--chain base --at 1.2.3.4", "with --listen"), ("--chain arbitrum --listen 0.0.0.0:9222", "whose blocks are gossiped"), ("--chain base --listen 9222", "an IPv4 address of this machine and a port"), ("--chain base --listen 0.0.0.0:80", "1024 or above"), ("--chain base --listen 0.0.0.0:9222 --at here", "the IPv4 address")] {
+        for (w, why) in [("--every-ms 5000", "not a flag of part's"), ("--no-ahead false", "takes no value"), ("--every --no-ahead", "a value is asked for"), ("--chain base --ladder", "with --chain and --ethereum"), ("--chain-id 5 --ethereum URL --ladder", "with --chain and --ethereum"), ("--chain base --ethereum URL --ladder --events URL", "told in Ethereum's events"), ("--chain robinhood --ethereum URL --events URL", "with --ladder"), ("--attested", "with --ethereum"), ("--ethereum URL --trust 0x00", "with --attested"), ("--chain base --agree 1", "with --chain-id"), ("--chain base --chain-id 8453", "one of them"), ("--chain base --archive none", "whose sequencer has a feed"), ("--chain-id 5 --feed URL", "whose sequencer has a feed"), ("--chain robinhood --want 3", "are gossiped"), ("--chain base --at 1.2.3.4", "with --listen"), ("--chain arbitrum --listen 0.0.0.0:9222", "whose blocks are gossiped"), ("--chain base --listen 9222", "an IPv4 address of this machine and a port"), ("--chain base --listen 0.0.0.0:80", "1024 or above"), ("--chain base --listen 0.0.0.0:9222 --at here", "the IPv4 address")] {
             assert!(of(w).is_err_and(|e| e.contains(why)), "{w}");
         }
         assert_eq!((of("--chain arbitrum --feed URL --feed URL --archive none"), of("--chain base --want 3")), (Ok(()), Ok(())));
+        assert_eq!((of("--chain arbitrum --ethereum URL --attested --ladder --events URL --events URL"), of("--chain world --ethereum URL --ladder")), (Ok(()), Ok(())));
+    }
+
+    #[test]
+    fn the_ladder_is_told_at_the_door_and_in_the_status_only_where_it_is_kept() {
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        chain.lock().unwrap().add(world());
+        let heads = Arc::new(Heads::default());
+        let ask = |node: &Node, method: &str| rpc::reply(&format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[]}}"), node);
+        let without = node(vec![serve(chain.clone())], heads.clone(), vec![]);
+        assert!(ask(&without, "shard_ladder").contains("\"code\":-32601,\"message\":\"shard_ladder: this node does not look at Ethereum for it (--ladder)\""));
+        let mut with = Arc::into_inner(node(vec![serve(chain.clone())], heads.clone(), vec![])).unwrap();
+        with.ladder = Some(Arc::new(Ladder::new(4663, None)));
+        let with = Arc::new(with);
+        assert!(ask(&with, "shard_ladder").contains("\"result\":{\"chain\":4663,\"ethereum\":null,\"signed\":null,\"asserted\":null,"));
+        // the status is as it was, and with the ladder it has one more member at its end
+        let (a, b) = (follower(without, vec![[3; 20]]), follower(with, vec![[3; 20]]));
+        let (a, b) = (a.say(), b.say());
+        assert!(a.ends_with("\"send\":[]}") && !a.contains("ladder"), "{a}");
+        assert!(b.contains("\"send\":[],\"ladder\":{\"asserted\":null,\"age_s\":null,") && b.ends_with("}}") && Val::parse(b.as_bytes()).is_some(), "{b}");
     }
 
     #[test]

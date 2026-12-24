@@ -96,6 +96,7 @@ mod heal;
 mod history;
 mod hex;
 mod keep;
+mod ladder;
 mod lp;
 #[cfg(test)]
 mod madeup;
@@ -111,6 +112,7 @@ mod relay;
 mod replay;
 mod rpc;
 mod run;
+mod rungs;
 mod send;
 mod sent;
 mod sizes;
