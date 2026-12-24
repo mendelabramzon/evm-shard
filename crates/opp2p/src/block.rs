@@ -97,6 +97,24 @@ pub fn parse_payload(p: &[u8]) -> Option<Block<'_>> {
     })
 }
 
+/// Whether a message's data, snappy undone, is written as the sequencer writes it and the network's nodes pass it on: the layout is
+/// that of the topic's version, the recovery id 0 or 1, and `s` the lower of the two that a signature can have. (What is written
+/// otherwise can be the same block, as signed as ever: but their nodes hold it against whoever sends it.)
+pub fn usual(plain: &[u8], version: u32) -> bool {
+    let fixed = plain.get(if version >= 2 { 97.. } else { 65.. }).and_then(|p| u32_at(p, 436));
+    let layout = match version {
+        0 => fixed == Some(508),
+        1 => fixed == Some(512),
+        2 => fixed == Some(528),
+        3 => fixed == Some(560),
+        _ => fixed > Some(560),
+    };
+    let Some(Ok(sig)) = plain.get(..64).map(secp256k1::ecdsa::Signature::from_compact) else { return false };
+    let mut low = sig;
+    low.normalize_s();
+    layout && plain[64] < 2 && low == sig
+}
+
 /// Who signed a message's block (its address), the signature recovered over the OP Stack's block-signing hash.
 pub fn signer(plain: &[u8], chain: u64) -> Option<[u8; 20]> {
     let (sig, body) = (plain.get(..65)?, plain.get(65..)?);
@@ -198,5 +216,34 @@ mod tests {
         assert_eq!(signer(&msg, 8453), Some(addr));
         assert_ne!(signer(&msg, 10), Some(addr), "another chain's hash");
         assert_eq!(signer(&msg[..40], 8453), None);
+    }
+
+    /// The same signature can be written in four ways, and one payload be sent under several topics: all of them read, and one is
+    /// as the network writes it.
+    #[test]
+    fn a_block_has_one_usual_form_among_those_that_read() {
+        let sk = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        for (version, fixed) in [(0u32, 508usize), (1, 512), (2, 528), (3, 560), (4, 600)] {
+            let mut body = if version >= 2 { vec![5u8; 32] } else { Vec::new() };
+            body.extend(payload(fixed, 9, &[b"\x02\x01"]));
+            let mut input = [0u8; 96];
+            input[56..64].copy_from_slice(&8453u64.to_be_bytes());
+            input[64..].copy_from_slice(&keccak256(&body));
+            let (id, compact) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(keccak256(&input)), &sk).serialize_compact();
+            let form = |high: bool, v: u8| {
+                let mut sig = compact;
+                if high {
+                    let s = SecretKey::from_slice(&sig[32..]).unwrap().negate();
+                    sig[32..].copy_from_slice(&s.secret_bytes());
+                }
+                [&sig[..], &[v + (id.to_i32() as u8 ^ high as u8)], &body].concat()
+            };
+            let all = [form(false, 0), form(true, 0), form(false, 27), form(true, 27)];
+            assert!(all.iter().all(|m| signer(m, 8453) == signer(&all[0], 8453) && signer(m, 8453).is_some() && parse(m, version).unwrap().number == 9));
+            assert_eq!(all.each_ref().map(|m| usual(m, version)), [true, false, false, false], "{version}");
+            let others: Vec<u32> = (0..8).filter(|v| (*v >= 2) == (version >= 2) && usual(&all[0], *v)).collect();
+            assert_eq!(others, if version < 4 { vec![version] } else { vec![4, 5, 6, 7] });
+            assert!((0..500).step_by(61).all(|n| !usual(&all[0][..n], version)), "cut short it is none");
+        }
     }
 }
