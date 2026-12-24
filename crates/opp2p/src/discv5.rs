@@ -28,7 +28,7 @@ use shard_base::keccak::keccak256;
 use hmac::{Hmac, Mac};
 use secp256k1::{ecdh, Message, PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,6 +56,11 @@ const OF_ALL: u32 = 2000;
 /// The same of an address that something was asked of just now, beside the others: or whoever sends enough, under whatever address,
 /// would see to it that no answer is ever read.
 const OF_ASKED: u32 = 2000;
+/// So many packets in a second are fetched as fast as they come. Beyond that it is a flood: after each hundred the socket is left alone for a
+/// moment, and what nobody fetches the system drops, for less than it costs here. (Twenty thousand a second cost a tenth of a processor,
+/// and a line brings ten times as many. Answers to this node are lost with the rest then; but no blocks come this way.)
+const FLOOD: u32 = 10_000;
+const LULL: Duration = Duration::from_millis(10);
 /// Challenges sent to one address in a second; bytes of other nodes' records told in a second, to one address and to all (a question
 /// of a hundred bytes may be answered with five thousand).
 const CHALLENGES: u32 = 10;
@@ -907,9 +912,10 @@ impl Node {
             }
             FINDNODE => {
                 st.stats.findnodes += 1;
-                let ds: Vec<u16> = match items.get(1) {
+                // (each distance once: who names one eight times is not told eight times)
+                let ds: BTreeSet<u16> = match items.get(1) {
                     Some(&(true, d)) => rlp_items(d).unwrap_or_default().iter().filter_map(|&(l, v)| if l { None } else { be_u64(v) }).filter(|d| *d <= 256).take(8).map(|d| d as u16).collect(),
-                    _ => Vec::new(),
+                    _ => BTreeSet::new(),
                 };
                 let mut recs: Vec<Vec<u8>> = Vec::new();
                 for d in ds {
@@ -989,9 +995,19 @@ impl Node {
     }
 }
 
+/// Whether the socket is to be left alone for a moment after this packet. `many`: the current second, and how many came in it.
+fn floods(many: &mut (Instant, u32), now: Instant) -> bool {
+    if now.duration_since(many.0) >= Duration::from_secs(1) {
+        *many = (now, 0);
+    }
+    many.1 += 1;
+    many.1 > FLOOD && many.1 % 100 == 0
+}
+
 fn serve(w: Weak<Node>) {
     let mut buf = [0u8; 1500];
     let mut pruned = Instant::now();
+    let mut many = (Instant::now(), 0);
     loop {
         let Some(n) = w.upgrade() else { return };
         match n.sock.recv_from(&mut buf) {
@@ -999,6 +1015,9 @@ fn serve(w: Weak<Node>) {
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+        if floods(&mut many, Instant::now()) {
+            std::thread::sleep(LULL);
         }
         if pruned.elapsed() >= Duration::from_secs(10) {
             pruned = Instant::now();
@@ -1350,7 +1369,21 @@ mod tests {
         st.second = (Instant::now() + Duration::from_secs(60), 0);
         st.came.entry(Ipv4Addr::LOCALHOST).or_default().told = TOLD.0;
         drop(st);
-        assert_eq!(ask(&[d, 0]), 1);
+        assert_eq!(ask(&[d, 0, 0, 0, 0]), 1, "and once, however often he asks for it");
+    }
+
+    /// Packets that come one after another without a pause are not all looked at; and below ten thousand a second none waits.
+    #[test]
+    fn a_flood_is_mostly_left_to_the_system() {
+        let t0 = Instant::now();
+        let (mut many, mut now, mut read) = ((t0, 0), t0, 0);
+        while now < t0 + Duration::from_secs(10) {
+            (read, now) = (read + 1, now + Duration::from_micros(5));
+            now += if floods(&mut many, now) { LULL } else { Duration::ZERO };
+        }
+        assert!((100_000..200_000).contains(&read), "{read} of two million");
+        let mut many = (t0, 0);
+        assert!(!(0..50_000).any(|i| floods(&mut many, t0 + Duration::from_micros(110) * i)));
     }
 
     #[test]
