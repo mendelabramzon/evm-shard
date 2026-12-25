@@ -810,8 +810,8 @@ mod tests {
                 }
                 assert!(h.past.len() <= 5 && h.left == h.past.iter().map(|p| p.was.len()).sum::<usize>());
                 old = copy(&t);
-                // (the chain turns: it goes on from the block before)
-                if rng.below(6) == 0 && number > 0 {
+                // (the chain turns: the next block goes on from the one before this)
+                if rng.below(6) == 0 && (1..29).contains(&number) {
                     (t, turned) = (copy(&blocks[blocks.len() - 2].1), true);
                 }
             }

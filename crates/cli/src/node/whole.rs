@@ -324,7 +324,6 @@ mod tests {
         // (the copy may stand at the block before the view's: the next one has it at its own)
         t.block(Some(&[]));
         t.asked("");
-        let slots_asked = |t: &Trial| t.chain.lock().unwrap().asked.iter().filter(|q| q.starts_with("eth_getProof") && !q.contains(",[],")).count();
         for i in 0..6u64 {
             // three are written, one is put back to nothing, and one is new
             let told = [(A, n(i), n(900 + i)), (A, n(100 + i), n(1 << 40)), (A, n(200 + i), n(0)), (A, n(MANY + 5 + i), n(i + 1))];
@@ -333,13 +332,15 @@ mod tests {
             assert_eq!(t.right(&v, &A, (0..MANY + 20).map(n)), 0);
         }
         assert_eq!([t.count("views", "alone") >= 6, t.count("views", "open") == 0, t.count("walks", "walks") == 0], [true; 3], "{:?}", t.wholes.json(true));
-        // a call that reads three thousand slots, a slot that nobody named before, and one that is known to be nothing
+        // a call that reads three thousand slots, a slot that nobody named before, and one that is known to be nothing: no slot is asked for
+        assert_eq!(t.asked("debug_"), 0);
+        t.asked("");
         let sum: u64 = t.w.contracts[&A].1.iter().filter(|(k, _)| **k < n(MANY)).map(|(_, v)| u64::from_be_bytes(v[24..].try_into().unwrap())).sum();
         let a = hex(&A);
         assert!(ask(&t.node, "eth_call", &format!("{{\"to\":\"0x{a}\"}},\"latest\"")).contains(&hex(&n(sum))));
         assert!(ask(&t.node, "eth_getStorageAt", &format!("\"0x{a}\",\"0x4d2\"")).contains(&hex(&n(3 * 0x4d2 + 1))));
         assert!(ask(&t.node, "eth_getStorageAt", &format!("\"0x{a}\",\"0xffffffff\"")).contains(&hex(&n(0))));
-        assert_eq!((slots_asked(&t), t.asked("debug_")), (0, 0));
+        assert!(t.chain.lock().unwrap().asked.iter().all(|q| q.starts_with("eth_getProof") && q.contains(",[],") || q.starts_with("eth_getCode")), "{:?}", t.chain.lock().unwrap().asked);
         // what such a call read is not followed slot by slot from now on; what was asked for by its number is, as it always was
         let wanted = t.node.wanted.lock().unwrap().get(&A).cloned().unwrap_or_default();
         assert!(wanted.iter().all(|k| [n(0x4d2), n(0xffffffff)].contains(k)), "{} slots", wanted.len());
