@@ -366,9 +366,18 @@ impl InTurn {
         InTurn { addr: addr.to_string(), conn: None }
     }
 
-    /// Whether the next call goes over a connection that has carried another.
+    /// Whether the next call goes over a connection that was made before: it may have ended since.
     pub fn stands(&self) -> bool {
         self.conn.is_some()
+    }
+
+    /// The connection for the next call, made now if there is none. (That may take seconds: so something can be looked at between that and the call.)
+    pub fn ready(&mut self, deadline: Duration) -> Result<(), String> {
+        if self.conn.is_none() {
+            let made = parse(&self.addr).and_then(|url| reach(&url, Instant::now() + deadline, &mut None));
+            self.conn = Some(made.map_err(|e| format!("{}: {e}", shown(&self.addr)))?.0);
+        }
+        Ok(())
     }
 
     /// `body` POSTed, with more lines in the request's head, each of which ends as a line there does; its answer, as [`post`] gives it.

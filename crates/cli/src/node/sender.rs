@@ -1240,10 +1240,14 @@ mod tests {
         let (to, asked) = sequencer(&[(200, &refuses(-32000, "insufficient funds for gas * price + value: have 77")), (200, TAKES)]);
         let (node, ..) = sending(to);
         let one = |method: &str, params: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{params}]}}");
-        let list = format!("[{},{}]", one("shard_tx", &format!("{},1500", data(&[3; 32]))), one("eth_sendRawTransaction", &data(&tx(4663, 5))));
+        let list = format!("[{},{}]", one("shard_tx", &format!("{},3000", data(&[3; 32]))), one("eth_sendRawTransaction", &data(&tx(4663, 5))));
         std::thread::scope(|s| {
             let list = s.spawn(|| rpc::reply(&list, &*node));
-            std::thread::sleep(Duration::from_millis(300));
+            let t = Instant::now();
+            while node.waiting.load(Relaxed) == 0 {
+                assert!(t.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(2));
+            }
             assert!(code(&sends(&node, &tx(4663, 5))) == "-32000" && !list.is_finished());
             let told = list.join().unwrap();
             assert_eq!(code(rpc::elements(&told)[1]), "-32010", "{told}");

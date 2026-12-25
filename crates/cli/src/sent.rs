@@ -44,7 +44,7 @@ pub(crate) struct Sent {
     /// after the other. None: its signature does not read.
     uses: Vec<(Address, u64)>,
     /// When it went, and until when it is counted for that: each time that was not refused for certain, the last one last. (Of those whose
-    /// time is over only the last is kept.)
+    /// time is over, and that nobody waits for an answer to any more, only the last is kept.)
     went: Vec<(u64, u64)>,
     /// When it went the last of those times that are kept no more: nobody refused them for certain. 0: there are none.
     once: u64,
@@ -102,10 +102,11 @@ impl Book {
         let s = self.0.entry(hash).or_insert_with(|| Sent { at: now, took_ms: None, uses: Vec::new(), went: Vec::new(), once: 0, there: false });
         (s.uses, s.there) = (uses, false);
         // (of those whose time is over the last one is enough. That there were others is remembered: what is said of that one, and of those
-        // to come, is not said of them)
+        // to come, is not said of them. But one may be refused for certain after its time was over, while whoever sent it waits)
         let last = s.last();
-        s.once = s.went.iter().filter(|w| w.1 <= now && w.0 != last).map(|w| w.0).fold(s.once, u64::max);
-        s.went.retain(|w| w.1 > now || w.0 == last);
+        let young = |w: &(u64, u64)| w.1 > now || w.0 == last || w.0 + 2 * LONGEST.as_nanos() as u64 > now;
+        s.once = s.went.iter().filter(|w| !young(w)).map(|w| w.0).fold(s.once, u64::max);
+        s.went.retain(young);
         s.went.push((now, now + lasts.as_nanos() as u64));
         s.went.len() > 1 || s.once > 0
     }
@@ -203,12 +204,14 @@ impl Book {
 /// Where transactions go from here, and which did.
 pub(crate) struct Out {
     pub to: Vec<Arc<Warm>>,
+    /// Since when that is remembered (seconds since 1970): since this process began.
+    pub since: u64,
     book: Mutex<Book>,
 }
 
 impl Out {
     pub fn new(to: &[String]) -> Out {
-        Out { to: to.iter().map(|a| Arc::new(Warm::new(a))).collect(), book: Mutex::default() }
+        Out { to: to.iter().map(|a| Arc::new(Warm::new(a))).collect(), since: shard_base::now_ns() / 1_000_000_000, book: Mutex::default() }
     }
 
     pub fn book(&self) -> MutexGuard<'_, Book> {
@@ -300,6 +303,22 @@ mod tests {
         assert_eq!([100, 200].map(|t| went(&mut b, t)), [false, true]);
         assert_eq!([100, 200].map(|t| b.refused(&h, t * S)), [false, true]);
         assert!(b.ends(&h) && !went(&mut b, 300));
+    }
+
+    /// (Found by a review: its time was over before the server said no. Nobody had it, and it was told as not known for good.)
+    #[test]
+    fn a_coming_may_be_refused_after_its_time_was_over() {
+        let (h, lasts) = ([5; 32], times(true).0);
+        for order in [[100, 110, 120], [110, 120, 100], [120, 100, 110], [120, 110, 100]] {
+            let mut b = Book::default();
+            assert_eq!([100, 110, 120].map(|t| b.goes(h, vec![], lasts, t * S)), [false, true, true]);
+            assert_eq!(order.map(|t| b.refused(&h, t * S)), [false, false, true], "{order:?}");
+            assert!(b.of(&h).is_none() && !b.goes(h, vec![], lasts, 200 * S));
+        }
+        // (an answer that comes later than anybody waits for is none, and it is not kept for one)
+        let mut b = Book::default();
+        assert_eq!([100, 110, 180, 200].map(|t| b.goes(h, vec![], lasts, t * S)), [false, true, true, true]);
+        assert_eq!(b.of(&h).map(|s| (s.went.iter().map(|w| w.0 / S).collect::<Vec<_>>(), s.once / S)), Some((vec![180, 200], 110)));
     }
 
     /// (Found by a review: whoever is told that it is refused may have sent it before and given up waiting, and that one went after it.)
