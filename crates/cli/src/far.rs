@@ -174,6 +174,9 @@ const WAY: usize = 64;
 /// they are refused.
 pub const SLOTS: usize = 400;
 const FEW: usize = 50;
+/// Slots that one body asks for at the most, of all contracts together: a slot's proof is up to 7 KB as text (in Uniswap's v4 manager on
+/// Base), and an answer has its bound ([`MAX`]).
+const A_BODY: usize = 4000;
 /// Connections to one far side at the most, where it takes fewer calls a body than are asked.
 const LINES: usize = 4;
 
@@ -378,6 +381,26 @@ fn room((method, params): &(&str, String)) -> usize {
     }
 }
 
+/// The slots that a call asks for proofs of: each is written as 68 bytes and a comma.
+fn slots_in((method, params): &(&str, String)) -> usize {
+    if *method == "eth_getProof" { params.len() / 69 } else { 0 }
+}
+
+/// These calls cut into bodies: none has more than `most`, nor asks for more slots than its answer has room for.
+fn cut<'a, 'b>(calls: &'a [(&'b str, String)], most: usize) -> Vec<&'a [(&'b str, String)]> {
+    let (mut out, mut from, mut slots) = (Vec::new(), 0, 0);
+    for (i, c) in calls.iter().enumerate() {
+        let more = slots_in(c);
+        if i > from && (i - from == most || slots + more > A_BODY) {
+            out.push(&calls[from..i]);
+            (from, slots) = (i, 0);
+        }
+        slots += more;
+    }
+    out.extend((from < calls.len()).then(|| &calls[from..]));
+    out
+}
+
 /// One request: its calls' answers, in their order.
 fn body(line: &mut Kept, calls: &[(&str, String)], until: Instant) -> Result<Vec<Result<String, Miss>>, Miss> {
     let one = |i: usize, (m, p): &(&str, String)| format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"{m}\",\"params\":[{p}]}}");
@@ -482,11 +505,11 @@ impl Far {
     }
 
     fn bodies(&mut self, calls: &[(&str, String)], until: Instant) -> Result<Vec<Result<String, Miss>>, Miss> {
-        if calls.len() <= self.batch {
+        let bodies = cut(calls, self.batch);
+        if bodies.len() <= 1 {
             return self.count(calls.len(), 1, |lines| body(&mut lines[0], calls, until));
         }
         // several: each on a connection of its own, at the same time
-        let bodies: Vec<&[(&str, String)]> = calls.chunks(self.batch).collect();
         let (each, all) = (bodies.len().div_ceil(LINES), until.saturating_duration_since(Instant::now()));
         self.count(calls.len(), bodies.len(), |lines| {
             std::thread::scope(|s| {
@@ -1533,6 +1556,24 @@ mod tests {
         assert_eq!(ask().1, 6);
         far.fewer = Instant::now().checked_sub(SAID * 2).unwrap();
         assert_eq!(far.prove(&hash, None, &asks, &[], T).unwrap().1.len() as u64 + far.calls, 2 + 9 + 6 + 14 + 6 + 3, "after a while as many as at first");
+    }
+
+    /// (Found by a review: where a block was missed all that is held was asked for in one body, and what came of it was more than is taken, each time
+    /// again: there was no view any more.)
+    #[test]
+    fn a_body_asks_for_no_more_slots_than_its_answer_has_room_for() {
+        let of = |n: usize| ("eth_getProof", format!("\"0x{}\",[{}],{}", "06".repeat(20), vec![word(&[7; 32]); n].join(","), at(&[9; 32])));
+        let bodies = |n: usize, calls: usize| cut(&vec![of(n); calls], BODY).iter().map(|b| b.len()).collect::<Vec<_>>();
+        assert_eq!([bodies(0, 250), bodies(400, 9), bodies(400, 12), bodies(50, 250), bodies(5000, 2), bodies(1, 0)], [vec![100, 100, 50], vec![9], vec![9, 3], vec![78, 78, 78, 16], vec![1, 1], vec![]]);
+        assert_eq!(cut(&vec![("eth_getCode", "0".repeat(1 << 20)); 3], 2).len(), 2, "what is no slot does not count");
+        let (chain, mut w) = (Arc::new(Mutex::new(Chain::default())), World::default());
+        w.contracts.insert([6; 20], (Account { nonce: 1, ..Account::default() }, (0..100u64).map(|i| (w32(&i.to_be_bytes()), w32(&[7]))).collect(), vec![1]));
+        let hash = chain.lock().unwrap().add(w);
+        let mut far = Far::new(&serve(chain)).unwrap();
+        let ask = Ask { address: [6; 20], slots: (0..5000u64).map(|i| w32(&i.to_be_bytes())).collect() };
+        let got = far.prove(&hash, None, &[ask.clone()], &[], T).unwrap().1;
+        let words = got[0].as_ref().unwrap().words(&ask.slots).unwrap();
+        assert_eq!((words.iter().filter(|x| **x == w32(&[7])).count(), far.bodies, far.calls), (100, 2, 14));
     }
 
     #[test]

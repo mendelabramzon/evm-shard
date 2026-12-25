@@ -576,6 +576,71 @@ mod tests {
         }
     }
 
+    /// (Found by a review: the list has a v4 pool whose hooks set its fee under the fee that it had when the list was made.) No log says that they set
+    /// it: so the word with it is asked for each time, for no pool without hooks has that id.
+    #[test]
+    fn the_first_word_of_a_v4_pool_that_may_have_hooks_is_asked_for_with_each_view() {
+        let mut b = Base::new(false);
+        let id = v4_id(&[0xaa; 20], &[0xbb; 20], 0x80_0000, 10, &[0x99; 20]);
+        let text = format!("{}\nv4:0x{}=v4-A-B-500-k{}", b.f.list_text, hex(&id), hex(&id[..4]));
+        let v = b.newest();
+        let pools = Pools::of_list(&text, MANAGER, &b.f.tokens, &|a| v.code(a).map(|c| c.to_vec()));
+        let words = pools.defs.last().filter(|d| d.id == id && d.fee == 500).unwrap().words;
+        let mut first = b.pools[2].all[&b.pools[2].d.words[0]];
+        // (it is held in the words of the one that is on no list)
+        b.pools[4].all.extend([(words[0], first), (words[1], n(1)), (words[2], n(1)), (words[3], n(7))]);
+        let pools = Arc::new((pools, b.f.tokens.clone()));
+        b.touched.watch(pools.clone(), &|a| v.code(a));
+        *b.node.pools.write().unwrap() = Some(pools);
+        b.f.list_text = text;
+        let t = Instant::now();
+        while {
+            b.block(&[], &[]);
+            b.view();
+            b.lacks() || b.newest().slot(&MANAGER, &words[0]) != Some(first)
+        } {
+            assert!(t.elapsed() < T, "{}", b.f.say());
+        }
+        for fee in 1..5 {
+            first[4] = fee;
+            b.pools[4].all.insert(words[0], first);
+            b.asked();
+            b.block(&[], &[]);
+            assert_eq!(b.view().slot(&MANAGER, &words[0]), Some(first));
+            let asked = b.asked();
+            assert!(names(&asked, &MANAGER) && !names(&asked, &V3) && asked.iter().filter(|c| c.contains(&hex(&words[0]))).all(|c| !c.contains(&hex(&words[1]))), "{asked:?}");
+        }
+        assert_eq!(b.touched.told().unsaid, 0);
+    }
+
+    /// (Found by a review: thousands of proofs were asked for, more than anybody gives in one answer, and there was no view until the block was
+    /// forgotten.) Whoever likes has a v3 pool say thousands of times that somebody was paid nothing, for what he never had. Then what is
+    /// held of the pool is asked for, and no more; and what a swap beside that left is told as ever.
+    #[test]
+    fn a_pool_that_is_made_to_log_thousands_of_things_is_asked_for_by_what_is_held_of_it() {
+        let name = keccak256(b"Collect(address,address,int24,int24,uint128,uint128)");
+        let int = |x: i32| crate::uni::int_word(x as i64);
+        let paid = |many: i32| -> Vec<Says> { (0..many).map(|i| (V3, vec![name, [0x66; 32], int(-10 * (i + 1)), int(10 * (i + 1))], [[0x66; 32], [0; 32], [0; 32]].concat())).collect() };
+        for many in [3, 300, 4000] {
+            let mut b = Base::new(false);
+            let held = b.newest().pieces[&V3].len();
+            let to = b.pools[0].tick + 1;
+            b.pools[0].swap(9, to, true);
+            b.asked();
+            let said = b.block(&[], &paid(many));
+            assert!(b.give(&said));
+            let pending = rpc::reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shard_pools\",\"params\":[\"pending\"]}", &*b.node);
+            assert!(pending.contains(&format!("\"tick\":{to},")) && pending.contains(&format!("\"swapped\":{}}}", said.number)), "{pending}");
+            b.view();
+            let of: Vec<String> = b.asked().into_iter().filter(|c| c.starts_with("eth_getProof") && c.contains(&hex(&V3))).collect();
+            let slots: usize = of.iter().map(|c| c.matches("\"0x").count() - 2).sum();
+            // (five words of each position that is named, where they are few; or the words that are held)
+            assert!(if many == 3 { slots < 30 } else { slots <= held + 8 }, "{many}: {slots} of {held}");
+            let t = b.touched.told();
+            assert_eq!((t.touched, t.unsaid), (1, 0));
+        }
+    }
+
     /// Thousands of slots that are held one by one are not proved again as often as a few: so many in a second and no more.
     #[test]
     fn the_more_slots_are_held_one_by_one_the_longer_each_waits_to_be_proved_again() {

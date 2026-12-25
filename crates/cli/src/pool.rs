@@ -721,7 +721,7 @@ impl Pool {
                     Fail::OtherNetwork(_) => "another network".to_string(),
                     Fail::NoEth => "no eth".to_string(),
                     Fail::Protocol(why) if self.greet.is_some() => why.to_string(),
-                    Fail::Protocol(_) => "protocol".to_string(),
+                    Fail::Protocol(_) | Fail::Large => "protocol".to_string(),
                 };
                 self.note(&kind);
                 None

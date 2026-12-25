@@ -73,6 +73,9 @@ const ANSWER: Duration = Duration::from_millis(1500);
 /// Blocks whose receipts are kept (some 20 KB each on Base), and for how long: no longer than the blocks themselves are remembered
 /// ([`crate::touched`]).
 const KEPT: (usize, Duration) = (256, Duration::from_secs(240));
+/// And all of them together have no more bytes than these: past that the oldest are let go. (They have some 5 MB. But whoever pays for the gas
+/// makes a block log four million noughts, and the next one too.)
+const ROOM: usize = 48 << 20;
 /// One that nobody gave in that time is asked for again when so much more has gone by: whoever makes the views does not need it any
 /// more, but somebody may ask what was logged in it.
 const MORE: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(20), Duration::from_secs(60)];
@@ -166,6 +169,8 @@ struct Asked {
     /// Who was asked, and how many of them are at it.
     who: HashSet<u64>,
     open: usize,
+    /// Somebody says that they are longer than is taken ([`LARGEST`]).
+    long: bool,
 }
 
 /// What came of the asking.
@@ -210,6 +215,8 @@ type Hears = Box<dyn Fn(&Word, &[u8]) + Send + Sync>;
 #[derive(Default)]
 pub struct Receipts {
     inner: Mutex<Inner>,
+    /// Lists are held to their roots one after another: one of the smallest logs, as many as go into it, takes ten times its size for that.
+    check: Mutex<()>,
     news: Condvar,
     hears: OnceLock<Hears>,
 }
@@ -233,7 +240,7 @@ impl Receipts {
             return;
         }
         g.told.asked += 1;
-        g.blocks.push_back(Asked { of: Block { hash, root, many, heard, again: 0 }, at: heard, is: Got::Waits, who: HashSet::new(), open: 0 });
+        g.blocks.push_back(Asked { of: Block { hash, root, many, heard, again: 0 }, at: heard, is: Got::Waits, who: HashSet::new(), open: 0, long: false });
         while g.blocks.len() > KEPT.0 || g.blocks.front().is_some_and(|b| heard.saturating_sub(b.at) > KEPT.1.as_nanos() as u64) {
             g.blocks.pop_front();
         }
@@ -278,7 +285,10 @@ impl Receipts {
     /// Receipts that somebody says are this block's: whether they are.
     fn came(&self, of: &Block, id: u64, list: Vec<u8>) -> bool {
         // (counted first: held to the root each is made to three hundred bytes at the least, and one of five bytes is one too)
-        let so = receipts::count(&list) == Some(of.many) && are(&list, &of.root);
+        let so = receipts::count(&list) == Some(of.many) && {
+            let _one = self.check.lock().unwrap_or_else(|e| e.into_inner());
+            are(&list, &of.root)
+        };
         let mut g = self.inner.lock().unwrap();
         g.told.not_so += !so as u64;
         if !so {
@@ -301,6 +311,16 @@ impl Receipts {
         if let Some(i) = waits(&mut g) {
             g.blocks[i].is = Got::Here(Arc::new(list));
             g.told.came += 1;
+            let long = |b: &Asked| if let Got::Here(l) = &b.is { l.len() } else { 0 };
+            let mut all: usize = g.blocks.iter().map(long).sum();
+            // (what the pools logged in them was read, and is kept elsewhere: it is only the logs that somebody may ask for)
+            for b in g.blocks.iter_mut().filter(|b| b.of.hash != of.hash && long(b) > 0) {
+                if all <= ROOM {
+                    break;
+                }
+                all -= long(b);
+                (b.is, b.of.again) = (Got::Not, MORE.len());
+            }
             g.after.extend((of.again == 0).then_some(ms));
             if g.after.len() > 500 {
                 g.after.pop_front();
@@ -338,6 +358,8 @@ impl Receipts {
                     }
                 } else if old > PATIENCE && b.open == 0 {
                     (b.is, over) = (Got::Not, over + (b.of.again == 0) as u64);
+                    // (they will be as long the next time)
+                    b.of.again = if b.long { MORE.len() } else { b.of.again };
                 } else if next.is_none() && old <= PATIENCE && (b.who.is_empty() || old > OTHERS && b.who.len() < all) {
                     next = Some((b.of, b.who.clone()));
                 }
@@ -414,6 +436,19 @@ impl Receipts {
                         x.dry
                     });
                     break dry < 3;
+                }
+                // it says that they are longer than is taken: that is nothing against it, unless another gives them
+                Err(Fail::Large) => {
+                    if let Some(b) = self.inner.lock().unwrap().blocks.iter_mut().find(|b| b.of.hash == of.hash) {
+                        b.long = true;
+                    }
+                    break loop {
+                        match self.of(&of.hash) {
+                            Got::Waits if heard_ago() < PATIENCE && s.idle(AGAIN).is_ok() => {}
+                            Got::Waits if heard_ago() < PATIENCE => break false,
+                            is => break !matches!(is, Got::Here(_)),
+                        }
+                    };
                 }
                 Err(_) => break false,
             }
@@ -511,7 +546,7 @@ fn ask<S: Gives>(rec: &Arc<Receipts>, heads: &Arc<Heads>, crew: &Crew<S>, stop: 
                 rec.counted(id, s.came());
                 match got {
                     Ok(Some((header, body))) => block(number, &hash, header, &body).map(|b| heads.say(b)).is_some(),
-                    Ok(None) | Err(Fail::Timeout) => true,
+                    Ok(None) | Err(Fail::Timeout | Fail::Large) => true,
                     Err(_) => false,
                 }
             });
@@ -724,6 +759,8 @@ mod tests {
         blocks: HashMap<Word, (Vec<u8>, Vec<u8>)>,
         /// Receipts that it came to have since.
         more: Arc<Mutex<HashMap<Word, Vec<u8>>>>,
+        /// A block of which it says that they are longer than is taken.
+        long: Option<Word>,
         asked: Arc<AtomicUsize>,
     }
 
@@ -742,6 +779,9 @@ mod tests {
         fn receipts(&mut self, block: &Word, _: u64, _: Duration) -> Result<Option<Vec<u8>>, Fail> {
             self.asked.fetch_add(1, Relaxed);
             std::thread::sleep(Duration::from_millis(2));
+            if self.long == Some(*block) {
+                return Err(Fail::Large);
+            }
             let more = self.more.lock().unwrap().get(block).cloned();
             Ok(self.receipts.get(block).filter(|x| x.0.is_none_or(|t| t <= Instant::now())).map(|x| x.1.clone()).or(more))
         }
@@ -773,6 +813,29 @@ mod tests {
 
     fn soon(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
+    }
+
+    /// (Found by a review: a hundred blocks whose receipts have four megabytes each are more than the process may have. The gas of one is 0.0002 ETH.)
+    #[test]
+    fn of_long_receipts_only_the_newest_are_kept() {
+        let list = |items: &[u8]| {
+            let mut out = Vec::new();
+            shard_base::rlp::put_list(items, &mut out);
+            out
+        };
+        let log = list(&[&[0x94][..], &[0x33; 20], &[0xc0, 0xba, 0x20, 0, 0], &vec![7; 2 << 20]].concat());
+        let long = list(&[&[2, 1, 0x82, 0x52, 0x08][..], &list(&log)].concat());
+        let (root, _) = testing::sums(&long).unwrap();
+        let (rec, now) = (Receipts::of_sessions(1), shard_base::now_ns());
+        let here = |i: &u8| matches!(rec.of(&[*i; 32]), Got::Here(_));
+        for i in 0..30 {
+            rec.want([i; 32], root, 1, now);
+            assert!(rec.give(&[i; 32], &long) && here(&i));
+        }
+        assert_eq!((0..30).filter(here).collect::<Vec<_>>(), (7..30).collect::<Vec<_>>());
+        // what was let go is asked of nobody again
+        assert!(rec.next(1, Duration::ZERO).is_none() && rec.of(&[0; 32]) == Got::Not);
+        assert_eq!(rec.told(), Told { asked: 30, came: 30, sessions: 1, ..Told::default() });
     }
 
     /// The receipts of two real blocks are those that their headers have the root of, and no others are.
@@ -833,6 +896,43 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!((rec.usual(), rec.told().asked, rec.told().came), (usual, 4, 3));
+    }
+
+    /// (Found by a review: for 0.0002 ETH of gas a block has receipts that are longer than is taken, and it cost every session there was, four
+    /// times over.) Who says so of a block is not left, and nobody is asked for it again: if another gives them it was not so, and he is.
+    #[test]
+    fn a_block_whose_receipts_are_longer_than_is_taken_costs_no_session() {
+        let ((a, list_a), (b, list_b)) = (base(74_720_634), base(74_720_961));
+        let has = |after: u64| HashMap::from([(a.hash, (Some(soon(after)), list_a.to_vec())), (b.hash, (None, list_b.to_vec()))]);
+        let fakes = [("first", 0), ("second", 0), ("third", 600)].map(|(name, after)| Fake { name, receipts: has(after), long: Some(if after > 0 { [9; 32] } else { a.hash }), ..Fake::default() });
+        for (both, sessions) in [(true, 2), (false, 1)] {
+            let some: Vec<Fake> = if both { fakes[..2].to_vec() } else { fakes[1..].to_vec() };
+            let rec = asks(some.clone(), &Arc::default());
+            while rec.told().sessions < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let asked = || some.iter().map(|f| f.asked.load(Relaxed)).sum::<usize>();
+            let before = asked();
+            rec.want(a.hash, root(&a), many(&a), shard_base::now_ns());
+            // (both of the first two say that they are too long; of the last two one says so, and the other has them a while later)
+            let got = rec.wait(&a.hash, soon(5000));
+            assert_eq!(got, if both { Got::Not } else { Got::Here(Arc::new(list_a.to_vec())) });
+            assert!(!both || asked() == before + 2, "each once");
+            let t = Instant::now();
+            while rec.told().sessions != sessions {
+                assert!(t.elapsed() < Duration::from_secs(5), "{}", rec.json());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!rec.json().contains("second") || both, "{}", rec.json());
+            if both {
+                // nor after five seconds; and they give what is not too long as ever
+                std::thread::sleep(MORE[0] + Duration::from_millis(300));
+                assert_eq!((asked(), rec.of(&a.hash)), (before + 2, Got::Not));
+            }
+            rec.want(b.hash, root(&b), many(&b), shard_base::now_ns());
+            assert_eq!(rec.wait(&b.hash, soon(5000)), Got::Here(Arc::new(list_b.to_vec())));
+            assert_eq!(rec.told().sessions, sessions);
+        }
     }
 
     /// As many as the block has transactions are taken, and it is known how many those are: so an answer of a million small ones is let go

@@ -80,6 +80,11 @@ pub fn parse_within(frame: &[u8], compressed: bool, max: usize) -> Option<(u64, 
     Some((id, snap::raw::Decoder::new().decompress_vec(rest).ok()?))
 }
 
+/// How many bytes a compressed frame's data has once decompressed, by its own header's word.
+pub fn unpacked(frame: &[u8]) -> Option<usize> {
+    snap::raw::decompress_len(rlp::item(frame)?.1).ok()
+}
+
 /// Hello's data: the base protocol's version 5, who we are, the capabilities, no listening port, our node id.
 pub fn hello(client: &str, eth_versions: &[u64], node: &[u8; 64]) -> Vec<u8> {
     let (mut caps, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new());
