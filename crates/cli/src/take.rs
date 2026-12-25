@@ -6,7 +6,7 @@
 //! * **Then pages** (`debug_storageRangeAt`), from whoever gives them: the slots in the order of their keys, some 220 bytes each, 70 to 120 as
 //!   they travel. A page is of the state BEFORE a transaction of a block; so what is after block N is asked for at the block that follows,
 //!   before its first. Few far sides know the method. One that does not is not asked for a page again for an hour, nor is one whose page is
-//!   not what the root says.
+//!   not what the root says. Whoever gives none leaves what pages can bring to one who does, for as long as that one only rests for a while.
 //! * **Proofs** for what nobody gives so, and for what changed meanwhile: a key that begins with an open place shows the node there, whether
 //!   there is such a slot or not. That is 3 to 4 kilobytes a slot, and as it travels 300 bytes from who compresses and 2 kilobytes from who does
 //!   not; some hundred keys a question, one question at a time to each far side, all of them beside each other. Keys for places of up to
@@ -16,7 +16,7 @@
 //!   too old for the one that is asked, the question is put at the newest, with what changes often among its keys: what was taken stays,
 //!   and what changed is open again. One that proves its newest block and no other is asked for that, whichever it is.
 //! * **Who yields**: a take is what matters the least of all that a far side is asked for ([`For::Whole`]). It pays with what the
-//!   forecast has to spare of its calls, and at the first "less often" it is the one that waits.
+//!   forecast has to spare of its calls, and at the first "less often" it is the one that waits. Several takes ask a far side in turns.
 
 use crate::args::Args;
 use crate::far::{Ask, Far, Head, Miss, Proved};
@@ -36,7 +36,7 @@ use shard_state::bal::word;
 use shard_trie::nibbles::span;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const fn ms(n: u64) -> Duration {
@@ -57,13 +57,16 @@ struct Times {
     /// After so long a place that is being asked for is asked of another as well; and after so long if there is nothing else to ask.
     busy: Duration,
     again: Duration,
+    /// So long after pages were last asked for whoever gives none begins with proofs, if one who gave some is to be asked again within half of it. (Proofs
+    /// are ten to thirty times the bytes.)
+    leave: Duration,
     /// How long one that failed is left alone the first time, and at the most (each time twice as long).
     rest: (Duration, Duration),
     /// How long keys are gathered that are looked for one by one.
     gather: Duration,
 }
 
-const TIMES: Times = Times { ask: ms(10_000), first: ms(1500), lag: ms(300), young: ms(4000), pages: ms(6000), busy: ms(6000), again: ms(1500), rest: (ms(500), ms(30_000)), gather: ms(2000) };
+const TIMES: Times = Times { ask: ms(10_000), first: ms(1500), lag: ms(300), young: ms(4000), pages: ms(6000), busy: ms(6000), again: ms(1500), leave: ms(60_000), rest: (ms(500), ms(30_000)), gather: ms(2000) };
 
 /// Keys of the first question; and of a second one, where the first cannot tell whether the contract is too large.
 const CENSUS: (usize, usize) = (64, 960);
@@ -79,6 +82,8 @@ const FEW: f64 = 300.0;
 /// For so long nobody is asked for pages who does not know the method, or lied; and who only failed at it so many times in a row.
 const HOUR: Duration = Duration::from_secs(3600);
 const FAILS: (u32, Duration) = (3, Duration::from_secs(600));
+/// A take that found a far side busy with another's question has the next turn, if it comes for it within this time.
+const TURN: Duration = ms(400);
 /// How long the word of a block is waited for that is here already.
 const HEARD: Duration = Duration::from_secs(2);
 /// After a take that received so many bytes the memory that it is done with goes back to the machine.
@@ -166,6 +171,8 @@ struct Side {
     manners: Arc<Mutex<Manners>>,
     /// (One question at a time, whatever is taken: whoever asks has it.)
     far: Mutex<Far>,
+    /// The take, by its contract, that found it busy last, and when.
+    waits: Mutex<Option<(Address, Instant)>>,
     ways: Mutex<Ways>,
 }
 
@@ -209,6 +216,8 @@ struct State {
     /// Places that are being asked for, since when; and when the last question was put.
     busy: BTreeMap<Place, Instant>,
     put: Instant,
+    /// When pages were last asked for.
+    paged: Instant,
     /// The numbers that the pool's layout names, by their keys; when they were worked out, how long that took, of how many slots held.
     names: BTreeMap<Word, Word>,
     named: Option<(Instant, Duration, usize)>,
@@ -270,7 +279,7 @@ impl Taker {
         apart();
         let now = Instant::now();
         let ways = || Ways { pages: if pages { now } else { now + HOUR * 24 * 365 * 100 }, page: PAGE, barren: 0, gave: false, keys: KEYS.1, lag: times.lag, old: 0, olds: 0, newest: false, fails: 0, after: now, quick: Duration::ZERO };
-        let side = |(url, manners): (String, Arc<Mutex<Manners>>)| Ok(Side { name: crate::web::shown(&url), manners, far: Mutex::new(Far::new(&url)?), ways: Mutex::new(ways()) });
+        let side = |(url, manners): (String, Arc<Mutex<Manners>>)| Ok(Side { name: crate::web::shown(&url), manners, far: Mutex::new(Far::new(&url)?), waits: Mutex::default(), ways: Mutex::new(ways()) });
         Ok(Taker { heads, sides: sides.into_iter().map(side).collect::<Result<_, String>>()?, ground: Ground::begin(table), most, times })
     }
 
@@ -308,6 +317,7 @@ impl Taker {
             about,
             busy: BTreeMap::new(),
             put: now,
+            paged: now,
             names: BTreeMap::new(),
             named: None,
             stuck: None,
@@ -356,10 +366,16 @@ impl Taker {
     /// One far side's part in a take: a question after the other.
     fn work(&self, i: usize, w: &Work) {
         let mut st = w.state.lock().unwrap();
+        // (whether there was something to ask of it the last time: only then others wait for this)
+        let mut wants = true;
         while st.end.is_none() {
             let wait = self.rests(i, Instant::now());
-            let far = if wait.is_zero() { self.sides[i].far.try_lock().ok() } else { None };
-            let job = far.and_then(|far| Some((far, self.next(i, w, &mut st, &w.held.lock().unwrap())?)));
+            let far = if wait.is_zero() { self.turn(i, &w.address, wants) } else { None };
+            let job = far.and_then(|far| {
+                let job = self.next(i, w, &mut st, &w.held.lock().unwrap());
+                wants = job.is_some();
+                Some((far, job?))
+            });
             let Some((mut far, job)) = job else {
                 // (somebody else's answer may make something to ask for; or a while has passed)
                 let tick = if st.laid && !st.stale { ms(200) } else { ms(20) };
@@ -394,6 +410,19 @@ impl Taker {
         }
     }
 
+    /// The far side, if nobody asks it anything now, and no other take has waited for that. (`wants`: whether this one is to have the next turn if not.)
+    fn turn(&self, i: usize, who: &Address, wants: bool) -> Option<MutexGuard<'_, Far>> {
+        let mut waits = self.sides[i].waits.lock().unwrap();
+        if waits.is_some_and(|(other, since)| other != *who && since.elapsed() < TURN) {
+            return None;
+        }
+        let far = self.sides[i].far.try_lock().ok();
+        if far.is_some() || wants {
+            *waits = far.is_none().then(|| (*who, Instant::now()));
+        }
+        far
+    }
+
     /// Whether the side is asked for pages now, or would be if there were any to ask for.
     fn gives(&self, i: usize, now: Instant) -> bool {
         self.sides[i].ways.lock().unwrap().pages <= now
@@ -412,6 +441,11 @@ impl Taker {
     /// Whether there is one who gives pages, or was never asked for any, and is free soon.
     fn somebody(&self, now: Instant) -> bool {
         (0..self.sides.len()).any(|i| self.gives(i, now) && self.rests(i, now) <= ms(1000))
+    }
+
+    /// Whether there is one who gave pages, and is to be asked again within so long.
+    fn back(&self, now: Instant, within: Duration) -> bool {
+        (0..self.sides.len()).any(|i| self.gives(i, now) && self.sides[i].ways.lock().unwrap().gave && self.rests(i, now) <= within)
     }
 
     /// The number of a slot whose key begins with `place`. (None: not yet, if it is looked for.)
@@ -490,8 +524,11 @@ impl Taker {
         let ripe = self.heads.first_above(at.number).is_some_and(|t| now_ns().saturating_sub(t) >= lag.as_nanos() as u64);
         let newer = self.heads.newest().is_some_and(|n| n.0 > at.number + 1);
         let good = at.number > old && (age(&at) < times.pages || !newer);
-        // (whoever gives none waits for a while for one who does)
-        let pages = if gives { child.is_some() || age(&at) < HEARD } else { now < st.put + times.young && self.somebody(now) };
+        // (whoever gives none waits for a while for one who does; and for longer for one who gave some, and was told to ask less often)
+        let pages = match gives {
+            true => child.is_some() || age(&at) < HEARD,
+            false => now < st.put + times.young && self.somebody(now) || now < st.paged + times.leave && self.back(now, times.leave / 2),
+        };
         if pages {
             let bare: Vec<Place> = held.tops().into_iter().filter(|p| free(st, p, times.busy) && held.below(p) == 0).collect();
             let left: f64 = bare.iter().map(|p| st.about / 16f64.powi(p.len() as i32)).sum();
@@ -500,7 +537,7 @@ impl Taker {
                     Some(child) if good => {
                         let spans = spans(&bare, st.about, page);
                         st.busy.extend(spans.iter().flat_map(|s| &s.places).map(|p| (p.clone(), now)));
-                        st.put = now;
+                        (st.put, st.paged) = (now, now);
                         Some(Job::Pages { at, child, spans })
                     }
                     // (first a newer block)
@@ -880,7 +917,7 @@ fn give_back() {
 
 /// The times of the tests: their servers answer at once.
 #[cfg(test)]
-const FAST: Times = Times { ask: ms(4000), first: ms(400), lag: ms(0), young: ms(400), pages: ms(600), busy: ms(1500), again: ms(300), rest: (ms(20), ms(200)), gather: ms(30) };
+const FAST: Times = Times { ask: ms(4000), first: ms(400), lag: ms(0), young: ms(400), pages: ms(600), busy: ms(1500), again: ms(300), leave: ms(4000), rest: (ms(20), ms(200)), gather: ms(30) };
 
 /// One that is as quick as that, for the tests of whoever has contracts taken.
 #[cfg(test)]
@@ -1124,6 +1161,43 @@ mod tests {
         }
         assert!([0, 2].iter().all(|i| t.asked(*i, "debug_") <= 2) && t.asked(1, "debug_") >= 4);
         assert!(told.json().contains("\"is\":\"whole\"") && shard_base::json::valid(told.json().as_bytes()), "{}", told.json());
+    }
+
+    /// One that gave pages and is to be asked less often is waited for, if that is not long: by proofs the same would be ten to thirty times the bytes.
+    #[test]
+    fn one_who_gives_pages_and_rests_for_a_while_is_waited_for() {
+        let w = world(2600);
+        let t = Trial::new(&w, vec![paged(|_| {}), plain()], 10_000);
+        assert_eq!(t.blocks(&w, || t.take(Held::new(A), 0, LONG)).1, End::Whole);
+        for (rest, waited) in [(ms(900), true), (ms(20_000), false)] {
+            t.taker.sides[0].manners.lock().unwrap().rest[For::Whole as usize] = Some((Instant::now() + rest, rest));
+            let (mut held, end) = t.blocks(&w, || t.take(Held::new(A), 60_000, LONG));
+            assert_eq!(end, End::Whole, "{:?}", t.told());
+            right(&t, &mut held, &A);
+            let told = t.told();
+            assert!(if waited { told.by_pages > 2300 && told.took > rest / 2 } else { told.by_pages == 0 && told.took < rest }, "{told:?}");
+        }
+    }
+
+    #[test]
+    fn two_takes_have_a_far_side_in_turns() {
+        let t = Trial::new(&world(1), vec![plain()], 10);
+        let (a, b, of) = (A, [0xcc; 20], |who: &Address, wants: bool| t.taker.turn(0, who, wants));
+        let far = of(&a, true).unwrap();
+        assert!(of(&b, true).is_none(), "it is asked something");
+        drop(far);
+        assert!(of(&a, true).is_none(), "the other one waited");
+        assert!(of(&b, true).is_some() && of(&a, true).is_some());
+        // one that had nothing to ask, or does not come for it, is not waited for
+        let far = of(&a, true).unwrap();
+        assert!(of(&b, false).is_none());
+        drop(far);
+        let far = of(&a, true).unwrap();
+        assert!(of(&b, true).is_none());
+        drop(far);
+        assert!(of(&a, true).is_none());
+        std::thread::sleep(TURN);
+        assert!(of(&a, true).is_some());
     }
 
     #[test]

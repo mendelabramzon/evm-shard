@@ -48,7 +48,9 @@ of memory (`docs/peers-only.md`).
 **Rollups too** (2026-12-22): `evm-shard part` keeps chosen slots of Arbitrum One, Robinhood Chain, Base and other OP
 Stack chains, where no peer hands out state. It hears each block signed by whoever makes it, takes the slots from any
 JSON-RPC with their proofs, runs the blocks' transactions ahead of the proofs, answers `eth_call`, and sends
-(`docs/part.md`). Which chains work by what means, and what is proposed next: `docs/other-chains.md`.
+(`docs/part.md`). Pools that it is told to (`--whole`) it holds with every slot there too: taken in seconds where a JSON-RPC gives a
+contract's slots in pages, and proved whole again by each block's root. Which chains work by what means, and what is proposed next:
+`docs/other-chains.md`.
 
 ```sh
 evm-shard run --network 1 --tree all.mainnet.ethdisco.net --contracts data/pools-ethereum.txt \
@@ -296,7 +298,7 @@ node" of May 2025.)
 |---|---|---|---|---|
 | Ethereum mainnet | beacon gossip (cochain has it) | `snap` (measured) | trie nodes now (measured); access lists from the fork | works today; sessions are scarce (below) |
 | Hoodi, Sepolia | same | `snap` (measured) | access lists (measured) | works today |
-| Arbitrum, Robinhood | the sequencer's feed, each block's hash signed (measured) | no peer network at all: slots by `eth_getProof` of any JSON-RPC (measured) | the block's transactions run here, then proofs (measured); no access lists, by design | **works: `evm-shard part`** |
+| Arbitrum, Robinhood | the sequencer's feed, each block's hash signed (measured) | no peer network at all: slots by `eth_getProof` of any JSON-RPC (measured); whole v3 pools in pages from dRPC, held to the root (measured) | the block's transactions run here, then proofs (measured); no access lists, by design | **works: `evm-shard part`** |
 | Base, OP Mainnet, Unichain, Ink, World Chain | the chain's gossip, each block signed whole (measured on Base) | **no `snap` anywhere**: op-geth is ended, op-reth refuses it, none of ~385 nodes offered it; slots as above | as above; on Base only where a block touched them, by its receipts, which its peers give (measured); only World Chain streams access lists | **works: `evm-shard part`**; on Base the forecast is worth little yet, and the first minutes are uneven |
 | Polygon | its nodes' own gossip, each block signed by its producer; final by milestones of 2/3 of the stake, proved (measured) | `snap/1`: 857,000 slots, 44 MB, in 5.9 s (measured) | trie nodes (measured); a root's state is kept 128 blocks, 3.2 min | **works: `evm-shard run --network 137`** |
 | BSC | its nodes' own gossip, each block sealed by a validator; final 0.9 s later by the votes of two thirds of them, proved (measured) | `snap/1`: 860,000 slots, 47 MB, in 27 s, the node 134 ms away (measured) | trie nodes (measured); a root's state is kept 128 blocks, 58 s | **works: `evm-shard run --network 56`** |
@@ -358,9 +360,9 @@ crates/polygon shard-polygon who makes Polygon's blocks and which are final: a p
 crates/bsc     shard-bsc     who makes BNB Smart Chain's blocks and which are final: a validator's seal, the votes in the headers
 crates/cli     evm-shard     the node (run: the follow loop, the door, the ring, the snapshot; ask, tail), the
                              Uniswap pools held (uni: their words, ticks, depth), the LP board (lp) and its checks
-                             (check-swaps, check-fees), the keeper (keep), the node for a rollup's slots (part), who
-                             signed Ethereum's newest blocks (attest), and the probes it grew from (peers, watch,
-                             pools, relay, bals, size)
+                             (check-swaps, check-fees), the keeper (keep), the node for a rollup's slots (part) and the
+                             contracts it holds whole (whole, take, wholes), who signed Ethereum's newest blocks (attest),
+                             and the probes it grew from (peers, watch, pools, relay, bals, size)
 data/                        the stablecoins looked for (a registry's list, with its date), the pools found, the
                              tokens' decimals and pegs
 docs/interface.md            what a user of the node is given: the door, the ring's records, the status, the snapshot

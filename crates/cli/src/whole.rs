@@ -274,9 +274,11 @@ impl Held {
             }
         }
         for (key, value) in writes {
-            // (what was read above it says how it was before that)
-            for d in 0..=64 {
-                self.seen.remove(&span(key, 0, d));
+            // (what was read above it says how it was before that. Where nothing is open none of that is remembered)
+            if !self.seen.is_empty() {
+                for d in 0..=64 {
+                    self.seen.remove(&span(key, 0, d));
+                }
             }
             if value.is_empty() { self.cut(*key) } else { self.set(*key, value) }
         }
