@@ -57,8 +57,8 @@ struct Times {
     /// After so long a place that is being asked for is asked of another as well; and after so long if there is nothing else to ask.
     busy: Duration,
     again: Duration,
-    /// So long after pages were last asked for whoever gives none begins with proofs, if one who gave some is to be asked again within half of it. (Proofs
-    /// are ten to thirty times the bytes.)
+    /// So long after pages were last asked for whoever gives none begins with proofs, if one who does, or may, is to be asked again within half of it.
+    /// (Proofs are ten to thirty times the bytes.)
     leave: Duration,
     /// How long one that failed is left alone the first time, and at the most (each time twice as long).
     rest: (Duration, Duration),
@@ -438,14 +438,14 @@ impl Taker {
         until.saturating_duration_since(now).max(thin)
     }
 
-    /// Whether there is one who gives pages, or was never asked for any, and is free soon.
-    fn somebody(&self, now: Instant) -> bool {
-        (0..self.sides.len()).any(|i| self.gives(i, now) && self.rests(i, now) <= ms(1000))
+    /// Whether there is one who gives pages, or was never asked for any, and is to be asked again within so long.
+    fn back(&self, now: Instant, within: Duration) -> bool {
+        (0..self.sides.len()).any(|i| self.gives(i, now) && self.rests(i, now) <= within)
     }
 
-    /// Whether there is one who gave pages, and is to be asked again within so long.
-    fn back(&self, now: Instant, within: Duration) -> bool {
-        (0..self.sides.len()).any(|i| self.gives(i, now) && self.sides[i].ways.lock().unwrap().gave && self.rests(i, now) <= within)
+    /// The same, and it is free soon.
+    fn somebody(&self, now: Instant) -> bool {
+        self.back(now, ms(1000))
     }
 
     /// The number of a slot whose key begins with `place`. (None: not yet, if it is looked for.)
@@ -524,7 +524,7 @@ impl Taker {
         let ripe = self.heads.first_above(at.number).is_some_and(|t| now_ns().saturating_sub(t) >= lag.as_nanos() as u64);
         let newer = self.heads.newest().is_some_and(|n| n.0 > at.number + 1);
         let good = at.number > old && (age(&at) < times.pages || !newer);
-        // (whoever gives none waits for a while for one who does; and for longer for one who gave some, and was told to ask less often)
+        // (whoever gives none waits for a while for one who does; and for longer for one who said "less often", and may be asked again before long)
         let pages = match gives {
             true => child.is_some() || age(&at) < HEARD,
             false => now < st.put + times.young && self.somebody(now) || now < st.paged + times.leave && self.back(now, times.leave / 2),
@@ -1163,13 +1163,12 @@ mod tests {
         assert!(told.json().contains("\"is\":\"whole\"") && shard_base::json::valid(told.json().as_bytes()), "{}", told.json());
     }
 
-    /// One that gave pages and is to be asked less often is waited for, if that is not long: by proofs the same would be ten to thirty times the bytes.
+    /// One that gives pages and is to be asked less often is waited for, if that is not long: by proofs the same would be ten to thirty times the bytes.
     #[test]
     fn one_who_gives_pages_and_rests_for_a_while_is_waited_for() {
         let w = world(2600);
-        let t = Trial::new(&w, vec![paged(|_| {}), plain()], 10_000);
-        assert_eq!(t.blocks(&w, || t.take(Held::new(A), 0, LONG)).1, End::Whole);
         for (rest, waited) in [(ms(900), true), (ms(20_000), false)] {
+            let t = Trial::new(&w, vec![paged(|_| {}), plain()], 10_000);
             t.taker.sides[0].manners.lock().unwrap().rest[For::Whole as usize] = Some((Instant::now() + rest, rest));
             let (mut held, end) = t.blocks(&w, || t.take(Held::new(A), 60_000, LONG));
             assert_eq!(end, End::Whole, "{:?}", t.told());
