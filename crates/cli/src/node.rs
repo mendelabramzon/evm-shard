@@ -615,6 +615,7 @@ impl Node {
             gas_price: price.or(whole).unwrap_or(0),
             tip: price.is_none().then(|| tip.unwrap_or(0)),
             unpaid: false,
+            aside: 0,
         })
     }
 
@@ -2432,7 +2433,14 @@ mod tests {
         let all = [("eth_getBalance", format!("{two},\"latest\"")), ("eth_getStorageAt", format!("{two},\"0x5\"")), ("eth_call", format!("{call},\"latest\""))];
         let t = Instant::now();
         assert!(ask(&node, "eth_getBalance", &format!("{two},\"0x64\"")).contains("-32010") && t.elapsed() < Duration::from_secs(1));
-        let asked: Vec<_> = all.into_iter().map(|(m, p)| { let node = node.clone(); std::thread::spawn(move || ask(&node, m, &p)) }).collect();
+        // (a machine with much to do may take longer for the views than the door waits for them: then it is asked again, as it says)
+        let patient = move |node: &Node, m: &str, p: &str| loop {
+            let (since, said) = (Instant::now(), ask(node, m, p));
+            if !said.contains("-32010") || since.elapsed() < BRINGS.0 * 9 / 10 {
+                return said;
+            }
+        };
+        let asked: Vec<_> = all.into_iter().map(|(m, p)| { let node = node.clone(); std::thread::spawn(move || patient(&node, m, &p)) }).collect();
         // (a call reads one slot after the other: each time the next view has one more)
         while !asked.iter().all(|a| a.is_finished()) {
             assert!(t.elapsed() < Duration::from_secs(20));

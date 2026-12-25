@@ -111,6 +111,9 @@ pub struct Call {
     /// A transaction run without its payment: what it reads of prices is what it is, but nobody's balance is charged
     /// (or asked for, unless it sends some).
     pub unpaid: bool,
+    /// Gas that the chain takes off the limit before it runs anything (a Nitro chain: for keeping its bytes). It is used as well,
+    /// nothing of it is given back, and what the data costs at the least is held against the run and this together.
+    pub aside: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,8 +306,13 @@ impl<S: State + ?Sized> Database for Db<'_, S> {
 pub fn run<S: State + ?Sized>(state: &S, env: &Env, call: &Call) -> Result<Ran, String> {
     let question = call.gas_price == 0;
     let free = question || call.unpaid;
+    // (what the data costs at the least, where that is held against more than the run)
+    let floor = if env.floor && call.aside > 0 { least(env.amsterdam, &call.from, call.to.as_ref(), &call.value, &call.data, (0, 0), 0).floor } else { 0 };
+    if call.gas < floor {
+        return Err(format!("gas floor ({floor}) exceeds the gas limit ({})", call.gas));
+    }
     let mut cfg = CfgEnv::new_with_spec(if env.amsterdam { SpecId::AMSTERDAM } else { SpecId::OSAKA }).with_chain_id(env.chain);
-    cfg.disable_eip7623 = !env.floor;
+    cfg.disable_eip7623 = !env.floor || call.aside > 0;
     cfg.disable_nonce_check = true;
     cfg.disable_eip3607 = true;
     cfg.disable_block_gas_limit = true;
@@ -331,7 +339,7 @@ pub fn run<S: State + ?Sized>(state: &S, env: &Env, call: &Call) -> Result<Ran, 
         .kind(call.to.map_or(TxKind::Create, |t| TxKind::Call(Address::from(t))))
         .data(Bytes::copy_from_slice(&call.data))
         .value(U256::from_be_bytes(call.value))
-        .gas_limit(call.gas)
+        .gas_limit(call.gas.saturating_sub(call.aside))
         .gas_price(call.gas_price)
         .gas_priority_fee(if env.tips { call.tip } else { Some(0) })
         .chain_id(Some(env.chain))
@@ -369,7 +377,7 @@ pub fn run<S: State + ?Sized>(state: &S, env: &Env, call: &Call) -> Result<Ran, 
         }
     }
     let told = |logs: Vec<revm::primitives::Log>| logs.into_iter().map(|l| Log { address: l.address.into_array(), topics: l.data.topics().iter().map(|t| t.0).collect(), data: l.data.data.to_vec() }).collect();
-    let gas = done.result.tx_gas_used();
+    let gas = done.result.tx_gas_used().saturating_add(call.aside).max(floor);
     let (out, logs) = match done.result {
         ExecutionResult::Success { output, logs, .. } => (Out::Returned(match output { Output::Call(b) | Output::Create(b, _) => b.to_vec() }), told(logs)),
         ExecutionResult::Revert { output, logs, .. } => (Out::Reverted(output.to_vec()), told(logs)),
@@ -490,6 +498,10 @@ mod tests {
         // a limit under that floor is no transaction there, and one here
         let small = Call { from: me, to: Some(c), data: vec![1; 10_000], gas: 200_000, ..Default::default() };
         assert!(run(&m, &env, &small).is_ok() && run(&m, &Env { floor: true, ..env.clone() }, &small).is_err());
+        // what the chain takes off the limit first is used as well, and that floor is held against both together
+        let aside = |floor: bool, gas: u64, aside: u64| run(&m, &Env { floor, ..env.clone() }, &Call { gas, aside, ..small.clone() }).ok().map(|r| r.gas);
+        assert_eq!((aside(false, 200_000, 19_000), aside(false, 200_000, 19_001)), (Some(200_000), None));
+        assert_eq!([(421_000, 1), (421_000, 240_000), (421_000, 240_001), (420_999, 1), (500_000, 300_000)].map(|(g, a)| aside(true, g, a)), [Some(421_000), Some(421_000), None, None, Some(481_000)]);
         // a slot written that held nothing: 20,000 gas and 2,100 for coming to it; from Amsterdam on 64 bytes of state
         // at 1,530 gas each, and more to write it (EIPs 8037, 8038), while a call to a contract begins cheaper (EIP-2780)
         m.accounts.insert(c, code(&[0x60, 1, 0x5f, 0x55, 0x00]));

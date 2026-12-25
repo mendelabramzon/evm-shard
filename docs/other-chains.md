@@ -174,8 +174,8 @@ block that two thirds of Ethereum's sync committee signed (2026-12-24; `docs/par
 |---|---|---|
 | signed | the sequencer said so | not at all |
 | the signer is the chain's | Ethereum's state names this key | (asked every 5 minutes) |
-| asserted | somebody put this block's hash on Ethereum, with money at stake (on Robinhood only two named validators may) | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.8 to 1.7 on Base, up to 1.5 on the others and 12 on Ink |
-| confirmed | nobody showed it to be wrong in time | 6.4 days on Arbitrum's two, 5 on Base, 7 on the others |
+| asserted | somebody put this block's hash on Ethereum, with money at stake (on Robinhood only two named validators may) | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.7 to 1.7 on Base, up to 1.5 on the others and 12 on Ink |
+| confirmed | nobody showed it to be wrong in time | 6.4 to 6.5 days on Arbitrum's two, 5 on Base, 7 on the others |
 
 * **That the rungs are of one ladder** is proved too: each of these chains keeps the hashes of its own last blocks in
   a contract, so one slot says whether the asserted block is in the chain that is signed now. It was on all seven

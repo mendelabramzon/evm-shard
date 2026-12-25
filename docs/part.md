@@ -388,8 +388,8 @@ the chain's blocks, and `shard_ladder` tells it as three rungs:
 | rung | who says that the block is the chain's | how old the newest such block is |
 |---|---|---|
 | `signed` | the sequencer | no older than a block takes |
-| `asserted` | somebody who loses money on Ethereum if it is shown to be wrong | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.8 to 1.7 on Base, 0.3 to 1.5 on OP Mainnet, Unichain and World Chain, up to 12 on Ink |
-| `confirmed` | nobody showed it to be wrong in the time there is for that | 6.4 days on Arbitrum One and Robinhood, 5 on Base, 7 or somewhat more on the others |
+| `asserted` | somebody who loses money on Ethereum if it is shown to be wrong | 1 to 2.1 hours on Arbitrum One, 0.6 to 1.3 on Robinhood, 0.7 to 1.7 on Base, 0.3 to 1.5 on OP Mainnet, Unichain and World Chain, up to 12 on Ink |
+| `confirmed` | nobody showed it to be wrong in the time there is for that | 6.4 to 6.5 days on Arbitrum One and Robinhood, 5 on Base, 7 or somewhat more on the others |
 
 So whoever takes a payment can choose how much of Ethereum he wants behind the block that it is in: that block is as sure
 as the highest rung that is not below it and whose `in_chain` is true.
@@ -440,9 +440,9 @@ chains' own registry names as the last that held.
 
 | | of Ethereum's side: the first look, each one after | of the chain's |
 |---|---|---|
-| Arbitrum One | 22 or 23 calls with 510 to 570 KB, 2 with 30 to 32 KB | 3 with 8 KB, 1 with 6 KB |
-| Robinhood | 28 or 29 with 0.9 to 1 MB, 2 with 28 to 30 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
-| Base | 8 with 48 to 54 KB, 4 to 6 with 20 to 28 KB | 8 or 9 with 28 to 34 KB (three steps), 1 or 2 with 6 to 8 KB |
+| Arbitrum One | 22 to 26 calls with 510 to 570 KB, 2 with 30 to 36 KB | 3 with 8 KB, 1 or 2 with 6 to 7 KB |
+| Robinhood | 28 or 29 with 0.9 to 1 MB, 2 with 28 to 34 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
+| Base | 8 or 9 with 48 to 54 KB, 4 to 6 with 20 to 28 KB | 5 to 9 with 18 to 34 KB (two or three steps), 1 or 2 with 6 to 8 KB |
 | World Chain, Unichain | 8 with 44 to 46 KB | 3 with 8 to 17 KB |
 | Ink | 8 with 49 KB | 11 with 82 KB (five steps) |
 
@@ -458,8 +458,9 @@ that lacked something is made again after a minute, five times at the most, and 
 * **Old events**: the last confirmed assertion is a week old, and most who are asked for nothing give no events of that
   time. Where none of those that are asked does, or none in time, the newest is told all the same; `disputed` and what
   links the confirmed one stay `null`, `lacks` says what each of them answered, and they are asked again at the next two
-  looks and then every ten minutes. (One of three starts on Arbitrum One met that.)
-* **On Base** a claim's block is 50 to 100 minutes old and the chain remembers 27. Its own JSON-RPC proves a state of 27
+  looks and then every ten minutes. (One of three starts on Arbitrum One met that, and one
+  on Robinhood, which had them a minute later.)
+* **On Base** a claim's block is 40 to 100 minutes old and the chain remembers 27. Its own JSON-RPC proves a state of 27
   minutes ago, if the block is named by its number, and none of 33: that is two steps, 54 minutes, and seldom enough. So
   after a start the link takes another JSON-RPC, one that has older states (`--far https://base.drpc.org` did on
   2026-12-24), or an hour or two of hearing; then it is `heard`. (That way was tried in the tests alone, not yet on the
@@ -564,7 +565,7 @@ place, and pays twice if the first was taken after all.
 | answer | says |
 |---|---|
 | its hash | a sequencer took it, or has it from before (`already known`: that comes written as a refusal, and is none), or a block has it. **That it is in a block is told by the signed feed** (`shard_tx`): a sequencer may answer before it has run it |
-| `-32000` | refused for certain: each sequencer that it went to said so of its first coming, in words that Nitro, Geth or Reth have for that; or a block that was heard has another transaction of its sender's with its number. The words come first. After them, and as JSON in `data`: the number the account's next transaction needs, and its number, its balance and the base fee after it as they were proved last |
+| `-32000` | refused for certain: each sequencer that it went to said so of its first coming from here, in words that Nitro, Geth or Reth have for that, and its number is not used (by those words, or by the newest proof: it may have gone before this process began, or another way); or a block that was heard has another transaction of its sender's with its number. The words come first. After them, and as JSON in `data`: the number the account's next transaction needs, and its number, its balance and the base fee after it as they were proved last |
 | `-32007` | **not known: it may have been taken.** There was no answer; or a failure of the sequencer's own, its time that was over, or words that are not known here (with the code of a refusal Arbitrum's say as well that they could not pass it on, and that they broke); or a refusal of what went before, however long ago, whatever the reason (they look at its price before its number: too low a price now says nothing of whether it ran); or its number is used, and it may have been by itself. `shard_tx` tells when a block has it; if no block that was heard does, its receipt |
 
 A transaction whose number is proved to be used is not passed on, and answered at once. What was sent is remembered for as long as
@@ -665,6 +666,9 @@ For a measure, on 2026-12-24 about 12:50 UTC, in wei a unit (the base fee was 20
   limit it does not fail at, `limit` its own. If it `fails` it costs all the same. Whether its sender can pay is not looked at.
   On Arbitrum's chains the gas for the bytes is taken off the limit before anything is run: where that is enough for the run and not
   for both, `fails` says so. (Reckoned with the most that the bytes can cost: one whose limit is short by a little may go through.)
+  Where data has its least price (EIP-7623: on Robinhood), that is held against both together. If it is more, it is what they cost,
+  and `used` is what the bytes leave of it. (Three of 198 transactions of Robinhood's of 2026-12-24 cost just that, and the 129 units
+  for their bytes were in it.)
   (`eth_estimateGas` and `eth_call` run a call as in the block itself, as every node does, and that is not always the same. Of 50
   transactions that were the first of their block, run on the state before it as in the block before, three went otherwise than in
   their own: one traded in a new second with a pool of Uniswap v3, which writes its price down once a second, for some 5,900 units
@@ -684,7 +688,8 @@ For a measure, on 2026-12-24 about 12:50 UTC, in wei a unit (the base fee was 20
   nothing. Of 50 real transactions none cost more; half were within 4% of it, and the one that was furthest off cost a fifth. But
   bytes are little of the whole there: on 2026-12-24, at 2,009,544 wei a unit, the whole cost came out right to 0.4% for nine of ten
   and to 1.4% for all. (At the price of two days before, fourteen times that, the same ones' would have to 5% and to 19%.) The price
-  moves: on Robinhood it was 0 up to 2026-12-22 -- then the answer is exact -- and between 0.6 and 5 million wei in the two days after.
+  moves: on Robinhood it was 0 up to 2026-12-22 -- then the answer is exact --, up to 5 million wei in the two days after, and 0 again
+  in the night to 2026-12-25.
 * A call has no signature yet: it is reckoned with one that no compressor makes shorter, as everybody's is, and is right to some
   bytes. On a chain of neither kind `bytes` is null: what it takes for them, if anything, is not known here, nor in `all`.
 
@@ -693,7 +698,9 @@ Robinhood, 24 of Base --, each asked of the state before its block, all came out
 kind without the part for the bytes), with their base fee and price, and failed or did not as was said. The whole was right to 0.02%
 on Base; on Arbitrum One it was 0.6% too much at the most and on Robinhood 1.6% (in two runs before that: 1.4% and 10%). Two more on Base were refused: one read more than a free
 JSON-RPC gave in time, one needs a contract of Base's own. What comes later in a block finds what those before it left, and that is
-not known here. It takes a millisecond where all that is read is held, and a second or two where nothing is.
+not known here. It takes a millisecond where all that is read is held, and a second or two where nothing is. Once more on
+2026-12-25, just after midnight UTC (30, 30 and 14 blocks; six more were refused): all 74 as before, the whole to the wei on
+Robinhood, where bytes cost nothing just then, and on Base, and 0.5% too much at the most on Arbitrum One.
 
 ## Only while a price holds
 
@@ -763,7 +770,9 @@ could enter a block has been sent: that needs its owner's word.
   left it. On Base that is the millisecond that its contract `BaseTime` tells, and every 12 seconds or so Ethereum's prices.
 * **The forecast leaves some transactions out**: those that give accounts code (EIP-7702's kind, 4), those that make a
   contract, those that name nothing held and went through a contract not met before. The next proof shows what they did.
-  In the first minutes after a start it knows few of the contracts around the pools, and is right less often.
+  In the first minutes after a start it knows few of the contracts around the pools, and is right less often. On Arbitrum's
+  chains it runs each with its whole limit, though the chain takes the gas for the bytes off that first: one whose limit is so
+  tight fails there and not here.
 * **Whole contracts** are not taken this way: about 2 KB a slot on the wire. Fine for a pool's window, wrong for all of
   the PoolManager.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
