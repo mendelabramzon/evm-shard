@@ -2309,13 +2309,14 @@ pub fn run(a: &Args) {
     }
     // (whose own node it is, asked for a view as often as it likes, may be asked for the rest as well)
     let manners: Vec<Arc<Mutex<Manners>>> = fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0 * if floor.is_zero() { 25.0 } else { 1.0 })))).collect();
+    // (where there is a view of every block, more of them for as long a time)
+    let keep = a.num("--keep", if touched.is_some() { 256 } else { 64 }).max(1) as usize;
     let node = Arc::new(Node {
         chain,
         nitro,
         heads: heads.clone(),
         views: RwLock::default(),
-        // (where there is a view of every block, more of them for as long a time)
-        keep: a.num("--keep", if touched.is_some() { 256 } else { 64 }).max(1) as usize,
+        keep,
         wanted: Mutex::default(),
         used: Mutex::default(),
         uses: Mutex::default(),
@@ -2332,7 +2333,7 @@ pub fn run(a: &Args) {
         forecast: Mutex::default(),
         beliefs: Mutex::default(),
         pass: a.get("--pass").map(str::to_string),
-        wholes: whole::begin(a, &list_text, &manager, &tokens, &heads, fars.iter().cloned().zip(manners.iter().cloned()).collect()),
+        wholes: whole::begin(a, &list_text, &manager, &tokens, &heads, keep, fars.iter().cloned().zip(manners.iter().cloned()).collect()),
         manners,
         turn: AtomicUsize::new(0),
         failed: Mutex::default(),
@@ -2354,7 +2355,8 @@ pub fn run(a: &Args) {
     }
     let sides = fars.iter().zip(&node.manners).map(|(f, m)| (crate::web::shown(f), m.clone())).collect();
     let mut turns = Turns::new(sides, list.clone(), floor, Duration::from_millis(a.num("--lag", 500)), Instant::now());
-    (turns.by_root, turns.saves) = (op.is_some(), touched.is_some());
+    let saves = touched.is_some();
+    (turns.by_root, turns.saves) = (op.is_some(), saves);
     let ring = a.get("--ring").map(|p| Writer::create(Path::new(p), (a.num("--ring-mb", 16) as usize) << 20).unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))));
     let explain = a.get("--explain").map(|p| std::fs::File::create(p).unwrap_or_else(|e| crate::die(&format!("{p}: {e}"))));
     let mut f = Follower {
@@ -2364,7 +2366,8 @@ pub fn run(a: &Args) {
         looks: channel(),
         turns,
         list,
-        forget: Duration::from_secs(a.num("--forget", 600)),
+        // (where most views cost no question at all, each of them does for as long as something is held of which no log tells)
+        forget: Duration::from_secs(a.num("--forget", if saves { 60 } else { 600 })),
         ring,
         listed: false,
         list_text,

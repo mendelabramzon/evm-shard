@@ -538,7 +538,8 @@ impl Touched {
         }
         let Some(span) = span else { return known };
         for (a, p) in &v.pieces {
-            let get = |k: &Word| p.slot(k);
+            // (of a pool that is held whole beside the views all of its bitmap is known, and so each tick that a swap crossed)
+            let get = |k: &Word| p.slot(k).or_else(|| v.copied(a, k));
             // the slots that the blocks between wrote of a pool; None: any may be
             let of = |i: usize| {
                 let d = &pools.defs[i];
@@ -852,7 +853,8 @@ pub mod testing {
             (0..4).filter(|_| !self.d.v4).map(|i| after(&map_slot(&key, &self.at[2]), i)).collect()
         }
 
-        fn range(&mut self, time: u64, lower: i32, upper: i32, more: bool) {
+        /// Somebody puts liquidity between two ticks, or takes it from there.
+        pub fn range(&mut self, time: u64, lower: i32, upper: i32, more: bool) {
             self.end(lower, more);
             self.end(upper, more);
             self.position(lower, upper).into_iter().for_each(|w| self.bump(w));

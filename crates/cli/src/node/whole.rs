@@ -63,8 +63,9 @@ pub(super) fn listed(a: &Args, list: &mut String) {
     }
 }
 
-/// Those of `--whole`, to be taken as soon as there is a view. `sides`: who is asked, and how each is to be asked.
-pub(super) fn begin(a: &Args, list: &str, manager: &Address, tokens: &Tokens, heads: &Arc<Heads>, sides: Vec<(String, Arc<Mutex<Manners>>)>) -> Option<Arc<Wholes>> {
+/// Those of `--whole`, to be taken as soon as there is a view. `keep`: at how many of the last blocks they stay known, as many as there are views.
+/// `sides`: who is asked, and how each is to be asked.
+pub(super) fn begin(a: &Args, list: &str, manager: &Address, tokens: &Tokens, heads: &Arc<Heads>, keep: usize, sides: Vec<(String, Arc<Mutex<Manners>>)>) -> Option<Arc<Wholes>> {
     let all = named(a).unwrap_or_default();
     if all.is_empty() {
         return None;
@@ -82,7 +83,7 @@ pub(super) fn begin(a: &Args, list: &str, manager: &Address, tokens: &Tokens, he
         }
     }
     let taker = (!contracts.is_empty()).then(|| Taker::new(heads.clone(), sides, a.num("--whole-most", 300_000) as usize, true).unwrap_or_else(|e| die(e)));
-    let wholes = Arc::new(Wholes::new(heads.clone(), taker, contracts, pools, a.num("--keep", 64).max(1) as usize));
+    let wholes = Arc::new(Wholes::new(heads.clone(), taker, contracts, pools, keep));
     wholes.begin(&STOP);
     Some(wholes)
 }
@@ -234,6 +235,11 @@ mod tests {
     impl Trial {
         /// The first view is there, of a list of these lines, and nothing is taken yet of the contracts that are to be held whole.
         fn new(w: World, list: &str, whole: &[What], side: Chain, most: usize) -> Trial {
+            Trial::with(w, list, whole, side, most, Duration::from_secs(300))
+        }
+
+        /// The same, and for a number whose key leads to a place that lies too deep is waited so long and no longer.
+        fn with(w: World, list: &str, whole: &[What], side: Chain, most: usize, patience: Duration) -> Trial {
             let (chain, heads) = (Arc::new(Mutex::new(side)), Arc::new(Heads::default()));
             let mut of = Arc::into_inner(node(vec![serve(chain.clone())], heads.clone(), vec![])).unwrap();
             of.manners = vec![Arc::new(Mutex::new(Manners::new(PURSE.0 * 25.0)))];
@@ -242,7 +248,7 @@ mod tests {
             let contracts = whole.iter().filter_map(|x| if let What::Contract(a) = x { Some((*a, String::new(), pool(x))) } else { None }).collect();
             let pools = whole.iter().filter_map(|x| if let What::Pool(id) = x { Some(*id) } else { None }).collect();
             let mut wholes = Wholes::new(heads.clone(), Some(taker), contracts, pools, of.keep);
-            wholes.pause = Duration::from_millis(50);
+            (wholes.patience, wholes.pause) = (patience, Duration::from_millis(50));
             let wholes = Arc::new(wholes);
             of.wholes = Some(wholes.clone());
             let node = Arc::new(of);
@@ -376,7 +382,8 @@ mod tests {
         t.asked("");
         let v = t.block(Some(&[(A, n(78), n(6666))]));
         let not = t.right(&v, &A, (0..MANY).map(n));
-        assert!((2..MANY as usize).contains(&not) && v.slot(&A, &n(77)).is_none() && v.slot(&A, &n(78)).is_none(), "{not} are not known");
+        // (what is said to be written the view asks for itself, and what came for that the copy has as well)
+        assert!((2..MANY as usize).contains(&not) && v.slot(&A, &n(77)).is_none() && v.slot(&A, &n(78)) == Some(n(3 * 78 + 1)), "{not} are not known");
         // the door has it all the same: with its proof, as any slot that is not held. And the block before as it was
         let at = |t: &Trial, k: u64, tag: &str| ask(&t.node, "eth_getStorageAt", &format!("\"0x{}\",\"0x{k:x}\",\"{tag}\"", hex(&A)));
         assert!(at(&t, 77, "latest").contains(&hex(&n(5555))) && at(&t, 78, "latest").contains(&hex(&n(3 * 78 + 1))));
@@ -390,6 +397,74 @@ mod tests {
         t.set(A, n(77), n(5556));
         let (open, v) = (t.count("views", "open"), t.block(None));
         assert_eq!((t.right(&v, &A, (0..MANY).map(n)), t.count("views", "open")), (0, open), "{:?}", t.wholes.json(true));
+    }
+
+    /// Where nobody gives pages a place stays open that no number is found for. It costs a view nothing, and no walk: only what lies there is not known.
+    #[test]
+    fn a_place_that_no_number_is_found_for_stays_open_and_the_copy_goes_with_the_views_all_the_same() {
+        const MANY: u64 = 300;
+        // two slots whose keys part after eight nibbles
+        let mut seen: std::collections::HashMap<[u8; 4], u64> = Default::default();
+        let (a, b) = (1u64 << 40..).find_map(|i| seen.insert(keccak256(&n(i))[..4].try_into().unwrap(), i).map(|j| (n(j), n(i)))).unwrap();
+        let mut all = slots(MANY);
+        all.extend([(a, n(5)), (b, n(6))]);
+        let mut t = Trial::with(world(vec![(A, all, vec![0])]), "", &[What::Contract(A)], Chain::default(), 10_000, Duration::from_millis(200));
+        t.follow(A, 10, 1);
+        assert!(t.wholes.first(0, &GO));
+        t.block(None);
+        let (known, same) = (|t: &Trial, v: &View| (t.right(v, &A, (0..MANY).map(n)), t.right(v, &A, [a, b].into_iter())), t.count("views", "same"));
+        for i in 0..6u64 {
+            // nothing was written; and then one of the slots that the views hold
+            let v = t.block(None);
+            assert_eq!(known(&t, &v), (0, 2));
+            t.set(A, n(i), n(900 + i));
+            let v = t.block(None);
+            assert_eq!(known(&t, &v), (0, 2), "{i}: {:?}", t.wholes.json(true));
+        }
+        assert_eq!([t.count("views", "same") - same, t.count("views", "alone") + t.count("views", "shown"), t.count("views", "open")], [6, 6, 0], "{:?}", t.wholes.json(true));
+        assert_eq!(t.walk(), Some(End::TooDeep(1)));
+        let all = t.wholes.json(false).remove(0);
+        assert!(all.contains("\"is\":\"open\",\"slots\":300,") && all.contains(",\"open\":1,\"whole_at\":0,"), "{all}");
+        // what lies there the door has with its proof, as any slot that is not held. The view follows it from then on, and by that proof the copy has both:
+        // leaves as small as these are written into the node above them
+        assert!(ask(&t.node, "eth_getStorageAt", &format!("\"0x{0}\",\"0x{1}\"", hex(&A), hex(&a))).contains(&hex(&n(5))));
+        t.block(None);
+        let v = t.block(None);
+        assert_eq!((known(&t, &v), v.slot(&A, &a), v.copied(&A, &a)), ((0, 0), Some(n(5)), Some(n(5))), "{:?}", t.wholes.json(true));
+    }
+
+    /// Whoever takes a contract has its copy for long at a time, while much comes. No view waits for that, nor whoever reads a slot or asks how it stands.
+    #[test]
+    fn a_view_does_not_wait_for_a_copy_that_is_still_being_taken() {
+        const MANY: u64 = 300;
+        let mut t = Trial::new(world(vec![(A, slots(MANY), vec![0])]), "", &[What::Contract(A)], pages(), 10_000);
+        assert!(t.wholes.first(0, &GO));
+        let before = t.block(None);
+        let (copy, has, over, long) = (t.wholes.taking(0), AtomicBool::new(false), AtomicBool::new(false), Duration::from_secs(20));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _copy = copy.lock().unwrap();
+                has.store(true, Relaxed);
+                let since = Instant::now();
+                while !over.load(Relaxed) && since.elapsed() < long {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            while !has.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let since = Instant::now();
+            let (v, said) = (t.block(None), t.wholes.json(true).remove(0));
+            // (it was not there for that block, so it tells nothing of it; and nothing of the one before while it is not to be had)
+            let not = [&v, &before].map(|v| t.right(v, &A, (0..MANY).map(n)));
+            let took = since.elapsed();
+            over.store(true, Relaxed);
+            assert!(took < long && said.contains("\"is\":\"taking\",\"slots\":300,"), "{took:?}: {said}");
+            assert_eq!(not, [MANY as usize; 2]);
+        });
+        assert_eq!(t.right(&before, &A, (0..MANY).map(n)), 0);
+        let v = t.block(None);
+        assert_eq!(t.right(&v, &A, (0..MANY).map(n)), 0);
     }
 
     /// Whatever the forecast says, be it nothing, half of it or wrong, and whoever walks meanwhile.

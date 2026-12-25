@@ -19,13 +19,16 @@ struct Again {
     /// slot. One that waits for twice as long is asked for by itself.
     contracts: Duration,
     slots: Duration,
+    /// Where these are so many that it would be more than this in a second, their time is longer: a v4 pool of which every tick is held has
+    /// thousands, and hardly any of them ever moves.
+    pace: f64,
     /// So many of each at a time, those that wait the longest first.
     most: usize,
     /// How often it is written down which the newest view is, to know which one there was so long ago.
     mark: Duration,
 }
 
-const AGAIN: Again = Again { contracts: Duration::from_secs(60), slots: Duration::from_secs(300), most: 8, mark: Duration::from_secs(5) };
+const AGAIN: Again = Again { contracts: Duration::from_secs(60), slots: Duration::from_secs(300), pace: 2.0, most: 8, mark: Duration::from_secs(5) };
 /// How often it is looked at whether the pools' windows lack slots, while they do and nobody gave them.
 const LACKING: Duration = Duration::from_millis(500);
 /// How long nobody is asked for what is wanted beside what is held, after there was nothing in it to ask for.
@@ -35,6 +38,14 @@ const NEWS: Duration = Duration::from_millis(5);
 /// A block that did not come is asked for as soon as one after it did ([`crate::receipts`]), and waited for so long: what it did is not
 /// known without it, and all would have to be asked for.
 const LOST: Duration = Duration::from_millis(200);
+
+impl Again {
+    /// The time of the slots that a view holds one by one.
+    fn slots(&self, v: &View) -> Duration {
+        let many: usize = v.pieces.values().filter(|p| p.is_loose()).map(|p| p.len()).sum();
+        self.slots.max(Duration::from_secs_f64(many as f64 / self.pace))
+    }
+}
 
 pub(super) struct Light {
     pub touched: Arc<Touched>,
@@ -120,7 +131,7 @@ impl Light {
             all.sort_unstable();
             out.extend(all.into_iter().take(again.most).map(|x| (x.1, Vec::new())));
         }
-        if let Some(n) = self.then(again.slots * times) {
+        if let Some(n) = self.then(again.slots(v) * times) {
             out.extend(v.pieces.values().map(|p| (p.address, p.eldest(n, again.most))).filter(|x| !x.1.is_empty()));
         }
         out
@@ -148,7 +159,8 @@ impl Follower {
         let Some(l) = &mut self.light else { return false };
         if l.marks.back().is_none_or(|m| now - m.0 >= l.again.mark) {
             l.marks.push_back((now, v.number()));
-            l.marks.retain(|m| now - m.0 < 2 * (l.again.slots.max(l.again.contracts) + l.again.mark));
+            let long = 2 * (l.again.slots(v).max(l.again.contracts) + l.again.mark);
+            l.marks.retain(|m| now - m.0 < long);
         }
         if l.hold.is_some_and(|t| now < t) {
             return false;
@@ -222,6 +234,7 @@ mod tests {
     use crate::far::testing::{serve, Chain, World};
     use crate::pools::v4_id;
     use crate::receipts::Receipts;
+    use crate::take::{quick, End};
     use crate::touched::likeness;
     use crate::touched::testing::{receipts, Dice, Made, Says};
     use shard_net::receipts::Mark;
@@ -232,7 +245,8 @@ mod tests {
     const MANAGER: Address = [9; 20];
     /// (one that has no way to write)
     const QUOTER: Address = [5; 20];
-    const T: Duration = Duration::from_secs(20);
+    const T: Duration = Duration::from_secs(120);
+    static GO: AtomicBool = AtomicBool::new(false);
 
     /// A code like that of all pools of one maker, with this one's address in it.
     fn code(kind: u8, of: &Address) -> Vec<u8> {
@@ -257,6 +271,11 @@ mod tests {
     impl Base {
         /// `newest`: its far side proves the state after its newest block and after no other.
         fn new(newest: bool) -> Base {
+            Base::with(newest, &[])
+        }
+
+        /// The same with contracts that are to be held whole beside the views. (Nobody takes them yet.)
+        fn with(newest: bool, whole: &[Address]) -> Base {
             let tokens = Tokens::read_text(&format!("A 0x{} 18 USD\nB 0x{} 18 USD\n", "aa".repeat(20), "bb".repeat(20))).unwrap();
             let id = |fee: u32| hex(&v4_id(&[0xaa; 20], &[0xbb; 20], fee, 10, &[0; 20]));
             let v4 = |fee: u32| format!("v4:0x{}=v4-A-B-{fee}-10", id(fee));
@@ -269,7 +288,13 @@ mod tests {
             let (chain, heads) = (Arc::new(Mutex::new(Chain { newest_only: newest, ..Chain::default() })), Arc::new(Heads::default()));
             let receipts = Receipts::of_sessions(1);
             let touched = Touched::with(receipts.clone(), vec![likeness(&code(1, &V3)), likeness(&code(2, &MANAGER))]);
-            let node = Arc::new(Node { touched: Some(touched.clone()), keep: 64, ..Arc::into_inner(node(vec![serve(chain.clone())], heads.clone(), vec![])).unwrap() });
+            let mut of = Node { touched: Some(touched.clone()), keep: 64, ..Arc::into_inner(node(vec![serve(chain.clone())], heads.clone(), vec![])).unwrap() };
+            of.wholes = (!whole.is_empty()).then(|| {
+                let taker = quick(heads.clone(), vec![(of.fars[0].clone(), Arc::new(Mutex::new(Manners::new(PURSE.0 * 25.0))))], 10_000);
+                let pool = |a: &Address| pools.iter().find(|m| m.d.holder == *a).map(|m| m.d.clone());
+                Arc::new(Wholes::new(heads.clone(), Some(taker), whole.iter().map(|a| (*a, String::new(), pool(a))).collect(), vec![], of.keep))
+            });
+            let node = Arc::new(of);
             let mut f = follower(node.clone(), vec![V3, PANCAKE, MANAGER, QUOTER]);
             (f.list_text, f.manager, f.tokens, f.light) = (list.join("\n"), MANAGER, tokens, Some(Light::new(touched.clone())));
             (f.turns.by_root, f.turns.sides[0].newest) = (newest, newest);
@@ -344,6 +369,27 @@ mod tests {
             v
         }
 
+        /// What a view of the newest block says of the slots that a contract has, and of some that it has not, is what is there, or nothing. How many it
+        /// does not know.
+        fn unknown(&self, v: &View, a: &Address) -> usize {
+            let is = &self.w.contracts[a].1;
+            let not = |k: &Word| {
+                let told = v.slot(a, k);
+                assert!(told.is_none_or(|x| x == is.get(k).copied().unwrap_or_default()), "slot {} of {} in block {}", hex(k), hex(a), v.number());
+                told.is_none()
+            };
+            is.keys().copied().chain((0..20).map(|i| n(1000 + i))).filter(not).count()
+        }
+
+        /// What is open of the contracts that are held whole is asked for until nothing is. (A far side whose answer did not come in time is left alone for
+        /// a while: a walk then ends with nothing done.)
+        fn walk(&self) {
+            let (w, t) = (self.node.wholes.as_ref().unwrap(), Instant::now());
+            while (0..2).any(|k| w.walk(k, &GO).is_some_and(|end| end != End::Whole)) {
+                assert!(t.elapsed() < T, "{:?}", w.json(true));
+            }
+        }
+
         fn view_anyhow(&mut self) -> Arc<View> {
             let (t, number) = (Instant::now(), self.heads.newest().unwrap().0);
             while self.node.newest().is_none_or(|v| v.number() != number || self.heads.dead(number, &v.hash())) {
@@ -410,6 +456,64 @@ mod tests {
         }
     }
 
+    /// Pools that are held whole beside views for which nobody is asked but for what the logs say was written: whatever is done to them, near the
+    /// price or far from it, every slot is proved with the view of its block, and nobody is asked for anything for the copies' sake. Where the
+    /// receipts do not come, or a log does not say what was written, a walk shows the rest.
+    #[test]
+    fn a_pool_that_is_held_whole_goes_with_the_views_by_what_its_logs_say_it_wrote() {
+        for newest in [false, true] {
+            let mut b = Base::with(newest, &[V3, PANCAKE]);
+            // (nothing is proved again only because a while has passed)
+            b.f.light.as_mut().unwrap().again = Again { contracts: Duration::from_secs(3600), slots: Duration::from_secs(3600), ..AGAIN };
+            // (its ticks from 4000 on are in a word of the bitmap that no window has while the price is where it is)
+            b.pools[0].range(9, 4000, 6000, true);
+            let said = b.block(&[], &[]);
+            b.give(&said);
+            b.view();
+            let w = b.node.wholes.clone().unwrap();
+            assert!(w.first(0, &GO) && w.first(1, &GO));
+            b.block(&[], &[]);
+            let v = b.view();
+            // (one may have been taken as it was before the newest block, and with that something was written)
+            b.walk();
+            assert_eq!([V3, PANCAKE].map(|a| b.unknown(&v, &a)), [0, 0], "{:?}", w.json(true));
+            let more = keccak256(b"IncreaseObservationCardinalityNext(uint16,uint16)");
+            let (mut still, mut told, mut open) = (0, 0, 0);
+            for i in 0..160 {
+                let to: Vec<usize> = (0..5).filter(|_| b.dice.below(6) == 0).collect();
+                let lacks = b.lacks();
+                b.asked();
+                match i {
+                    100 => b.pools[0].swap(9, 5000, true),
+                    110 => b.pools[0].swap(9, 7, false),
+                    _ => {}
+                }
+                let said = b.block(if [100, 110].contains(&i) { &[] } else { &to }, &[]);
+                let known = b.dice.below(12) > 0 || [100, 110].contains(&i);
+                if known {
+                    b.give(&said);
+                } else {
+                    b.receipts.none(&said.hash);
+                }
+                let of = |a: Address| b.said[1].iter().any(|l| l.0 == a);
+                let quiet = !lacks && ![V3, PANCAKE, MANAGER].iter().any(|a| of(*a));
+                let sure = known && !b.said[1].iter().any(|l| l.1[0] == more);
+                let v = b.view();
+                assert!(!quiet || b.asked().is_empty());
+                let not = b.unknown(&v, &V3) + b.unknown(&v, &PANCAKE);
+                assert!(not == 0 || !sure, "{i}: {not} slots are not known after {:?}: {:?}", b.said[1], w.json(true));
+                (still, told) = (still + quiet as u32, told + (sure && !quiet) as u32);
+                if not > 0 {
+                    open += 1;
+                    b.walk();
+                    assert_eq!([V3, PANCAKE].map(|a| b.unknown(&v, &a)), [0, 0], "{i}: {:?}", w.json(true));
+                }
+            }
+            assert!(still > 25 && told > 50 && open > 0 && open < 30, "{still} {told} {open}: {:?}", w.json(true));
+            assert_eq!(b.touched.told().unsaid, 0);
+        }
+    }
+
     /// The bloom says of a pool that it may have been touched, and it was not: who makes the views waits for the block's receipts for as
     /// long as they usually take, and asks nobody.
     #[test]
@@ -447,7 +551,7 @@ mod tests {
     fn what_changed_without_a_word_is_found_and_that_pool_is_believed_no_more() {
         for (pool, holder) in [(3, MANAGER), (0, V3)] {
             let mut b = Base::new(false);
-            b.f.light.as_mut().unwrap().again = Again { contracts: Duration::from_millis(100), slots: Duration::from_millis(100), most: 8, mark: Duration::from_millis(5) };
+            b.f.light.as_mut().unwrap().again = Again { contracts: Duration::from_millis(100), slots: Duration::from_millis(100), pace: f64::INFINITY, most: 8, mark: Duration::from_millis(5) };
             let slot = b.pools[pool].d.words[1];
             b.pools[pool].all.insert(slot, n(5));
             b.block(&[], &[]);
@@ -468,6 +572,16 @@ mod tests {
             }
             let t = b.touched.told();
             assert!(t.unsaid == 1 && t.checked > 0, "{t:?}");
+        }
+    }
+
+    /// Thousands of slots that are held one by one are not proved again as often as a few: so many in a second and no more.
+    #[test]
+    fn the_more_slots_are_held_one_by_one_the_longer_each_waits_to_be_proved_again() {
+        let v = Base::new(false).newest();
+        let many = v.pieces[&MANAGER].len() as f64;
+        for (pace, secs) in [(many, 300.0), (many / 1200.0, 1200.0)] {
+            assert!((Again { pace, ..AGAIN }.slots(&v).as_secs_f64() - secs).abs() < 1e-3);
         }
     }
 

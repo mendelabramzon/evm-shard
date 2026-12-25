@@ -274,6 +274,9 @@ pub struct Cost {
 pub struct Moved {
     pub address: Address,
     pub slots: Vec<(Word, Word)>,
+    /// The nodes of the proofs that came for it: they show slots that the view does not hold as well, where these were asked for
+    /// because they were written ([`Known::moves`]).
+    pub nodes: Nodes,
 }
 
 /// What is known of the blocks after a view before anybody is asked for the next one.
@@ -816,14 +819,14 @@ pub fn bring_known<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>
     left.of(&jobs)?;
     left.out = jobs.iter_mut().filter_map(|j| Some((j.old.address, j.ill.take()?))).collect();
     let (mut pieces, mut moved, mut since) = (BTreeMap::new(), Vec::new(), BTreeMap::new());
-    for j in jobs.into_iter().filter(|j| !left.out.contains_key(&j.old.address)) {
-        let p = j.done.unwrap();
+    for mut j in jobs.into_iter().filter(|j| !left.out.contains_key(&j.old.address)) {
+        let (p, nodes) = (j.done.unwrap(), std::mem::take(&mut j.nodes));
         if let Some(v) = from.filter(|_| j.still) {
             since.insert(p.address, v.proved(&p.address));
         }
         p.habit.lock().unwrap().owed.clear();
         if !j.changes.is_empty() || !j.changed.is_empty() || p.account != j.old.account || p.numbers.is_empty() && !old.contains_key(&p.address) {
-            moved.push(Moved { address: p.address, slots: j.changes.iter().map(|c| (c.key, value(&c.new))).chain(j.changed).collect() });
+            moved.push(Moved { address: p.address, slots: j.changes.iter().map(|c| (c.key, value(&c.new))).chain(j.changed).collect(), nodes });
         }
         pieces.insert(p.address, p);
     }
