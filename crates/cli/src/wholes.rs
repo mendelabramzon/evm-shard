@@ -15,9 +15,9 @@
 //!   older value is never told as a newer one, and what a call reads is all of its own block.
 //! * **Where the chain turned, or a feed stopped** for a while, the next view's root is laid over the copy like any other: what differs is open, and
 //!   is walked. There is nothing to go back to first.
-//! * **After a restart** a contract is taken again; it is kept in no file. By pages that is half a second for some hundred slots, 7 to 20 seconds for forty to a hundred
-//!   thousand and 11 megabytes at the most: a file would save that where the program was away for minutes, and after a day next to nothing of what changes would be
-//!   as it was. (Where nobody gives pages it is one to two minutes and up to 180 megabytes for the largest. That is the one case for a file.)
+//! * **After a restart** a contract is taken again; it is kept in no file. By pages that is half a second for some hundred slots and 7 to 28 seconds for a hundred to
+//!   two hundred thousand, and 13 megabytes at the most: not worth a file that has to be kept as well. (Where nobody gives pages it is one to two minutes, and up to
+//!   180 megabytes for a hundred thousand. That is the one case for a file.)
 
 use crate::heads::Heads;
 use crate::hex::{hex, size};
