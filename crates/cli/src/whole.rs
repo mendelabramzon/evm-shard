@@ -243,6 +243,11 @@ impl Held {
         all
     }
 
+    /// The open places that this one lies in, the nearest first.
+    pub fn around(&self, place: &[u8]) -> Vec<Place> {
+        (0..place.len()).rev().map(|n| &place[..n]).filter(|p| self.open.contains_key(*p)).map(<[u8]>::to_vec).collect()
+    }
+
     /// How many slots are held below a place.
     pub fn below(&self, place: &[u8]) -> usize {
         self.c.storage.keys_under(place).len()

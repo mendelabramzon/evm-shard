@@ -255,13 +255,13 @@ the log and `shard_whole` say so. (The PoolManager that `--manager` names is ref
 4,000 slots, from whichever JSON-RPC knows `debug_storageRangeAt`. A page brings no proof and needs none: with its slots the trie
 comes to the hashes that are proved further up, or it does not, and then it is seen where. Few JSON-RPCs know the method: dRPC's
 free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. While the one that knows it rests, for
-it said "less often", the others wait. (For one that gave no page yet, and may be one that has none, they wait through its first
-rest, 15 seconds, and no longer.) Only where nobody knows it, or that one wants its rest for longer than half a minute, the
-slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open, because
-no slot's number is found whose hash leads there. What lies in these is told as not known. (Who does not pack away what proofs have in
-common is asked for them only while nobody can be who does. And the numbers are looked for by one thread of the lowest priority: for
-each place with all of a processor for three to five minutes, then with a quarter of one, and for none longer than an hour or so. Two
-contracts with some 300 such places each kept a processor busy for nine minutes.)
+it said "less often", the others wait. (For one that was not asked for a page yet, and may be one that has none, they wait through
+its first rest, 15 seconds, and no longer.) Only where nobody knows it, or that one wants its rest for longer than half a minute,
+the slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open,
+because no slot's number is found whose hash leads there. What lies in these is told as not known. (Who does not pack away what
+proofs have in common is asked for them only while nobody can be who does. And the numbers are looked for by one thread of the lowest
+priority: for each place with all of a processor for three to five minutes, then with a quarter of one, and for none longer than an
+hour or so. Two contracts with some 300 such places each kept a processor busy for nine minutes.)
 
 Three contracts are taken at a time, however many are named; the others wait for their turn. What all of them together may take of
 the memory is told at the start: each as many slots as `--whole-most` allows, of 290 bytes. Nothing else holds them to less.
@@ -273,9 +273,12 @@ and just these places are asked for: a walk of a few questions, two seconds afte
 after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
 
 Some contracts are never whole: in every block something changes that nobody foresees, and whenever such a one is looked at
-something is open. It is held all the same, and all that is not open is told. But a walk ends after eight answers then, and each
-such walk comes twice as long after the last one as that did, a minute at the most; what is open meanwhile is fetched when
-somebody asks for it. `shard_whole` says `open` of it, and `whole_at` stays where it was.
+something is open. (Where no transactions are run, with `--chain-id` or `--no-ahead`, that is each one that every block writes to.)
+It is held all the same, and all that is not open is told. But a walk ends after eight answers then, and each such walk comes twice as
+long after the last one as that did, a minute at the most; what is open meanwhile is fetched when somebody asks for it. `shard_whole`
+says `open` of it, and `whole_at` stays where it was. Nor do the walks of one contract bring more than 50 kB a second over time, which
+is 4 GB a day, whether they leave something open or not: where each is large the next one comes the later. (20 MB may come at once,
+for much may have changed while a feed was silent.)
 
 **What is told is of one block.** What a view has is told as the view has it. The copy tells a slot only as what it is after the
 very block that is asked about, by that block's hash: the one that it stands at, or one of the last `--keep` before that. Where
@@ -300,8 +303,9 @@ or `too large`; its `slots`; the `block` that the copy stands at, how many place
 none was (`whole_at`). Of the `views` since it was taken: how many found its root unchanged (`same`), closed with what was known
 to be written (`alone`) or with the nodes that the view had besides (`shown`), left something `open`, or came when the copy was a
 block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost, and what the first take did
-(`taken`): requests, bytes that came (`received`), time; in `shard_whole` more of that. Of a v4 pool: its `slots`, and how many of
-these it `lacks` at the newest view.
+(`taken`): requests, bytes that came (`received`), time; in `shard_whole` more of that. (A first take that was broken off after two
+minutes, for others waited, is counted among the walks.) Of a v4 pool: its `slots`, and how many of these it `lacks` at the newest
+view.
 
 **What it costs**, measured on 2026-12-25 on a machine of two small processors, beside the views and out of the same free
 JSON-RPCs, dRPC's among them:
@@ -1030,9 +1034,10 @@ could enter a block has been sent: that needs its owner's word.
   and Robinhood, and nothing says for how long, or how much it bears: it said "less often" three times in the 94 seconds and 43
   megabytes of one large pool. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare
   time, in which slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so
-  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. A PoolManager is too
-  large for either. And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do,
-  as without it.
+  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. While they are, the
+  copy's own root is not the contract's, so whatever changes in it takes a walk, also where the forecast knew all of it. A
+  PoolManager is too large for either. And until all but a fiftieth of a contract is taken, after each start, its copy tells
+  nothing: the views do, as without it.
 * **On Base a call sees a pool's own ETH as it was proved the last time**, a minute or two ago at the most: that somebody sent
   it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
   logs, a token that a call read, say, makes every view cost a question for as long as it is held.
