@@ -4,7 +4,7 @@
 //! passed over, a redirect refused, never followed), its body by its one length, in chunks (to the trailers' end), or to
 //! a clean close; each step bounded -- the name's lookup, the TLS handshake, every read and write -- and the whole
 //! within a deadline. [`post`] makes a connection a call; [`Kept`] keeps one for call after call, and takes answers
-//! compressed.
+//! compressed; [`InTurn`] keeps one while there is something to send, and puts nothing twice.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -213,14 +213,6 @@ pub fn get(addr: &str, path: &str, accept: &str, deadline: Duration, max: usize)
     answer.map_err(|e| format!("{}: {e}", shown(addr)))
 }
 
-/// [`post`], with more lines in the request's head: each ends as a line there does.
-pub fn post_with(addr: &str, body: &str, lines: &str, deadline: Duration, max: usize) -> Result<Answer, String> {
-    let url = parse(addr)?;
-    let answer = once(&url, &request(&url, body, &format!("{lines}connection: close\r\n")), deadline, max);
-    let read = answer.and_then(|r| Ok(Answer { status: r.status, body: String::from_utf8(r.body).map_err(|_| "an answer that is not text")? }));
-    read.map_err(|e| format!("{}: {e}", shown(addr)))
-}
-
 /// One request on a connection of its own.
 fn once(url: &Url, request: &str, deadline: Duration, max: usize) -> Result<Raw, String> {
     let until = Instant::now() + deadline;
@@ -359,6 +351,41 @@ impl Kept {
         let body = if raw.gzip { gunzip(&raw.body, max).ok_or_else(|| format!("{}: a compressed answer that does not read", shown(&self.addr)))? } else { raw.body };
         let body = String::from_utf8(body).map_err(|_| format!("{}: an answer that is not text", shown(&self.addr)))?;
         Ok(Answer { status: raw.status, body })
+    }
+}
+
+/// Calls to one server, one right after the other, over one connection for as long as he keeps it. None is put twice, as [`Kept`] does
+/// with a question: whether one that had no answer was read is for him to judge who sends it.
+pub struct InTurn {
+    addr: String,
+    conn: Option<Box<dyn Conn>>,
+}
+
+impl InTurn {
+    pub fn new(addr: &str) -> InTurn {
+        InTurn { addr: addr.to_string(), conn: None }
+    }
+
+    /// Whether the next call goes over a connection that has carried another.
+    pub fn stands(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// `body` POSTed, with more lines in the request's head, each of which ends as a line there does; its answer, as [`post`] gives it.
+    pub fn post(&mut self, body: &str, lines: &str, deadline: Duration, max: usize) -> Result<Answer, String> {
+        let (url, until) = (parse(&self.addr)?, Instant::now() + deadline);
+        let mut put = || {
+            let mut conn = match self.conn.take() {
+                Some(c) => c,
+                None => reach(&url, until, &mut None)?.0,
+            };
+            let raw = exchange(&mut *conn, request(&url, body, lines).as_bytes(), until, max)?;
+            if raw.keep {
+                self.conn = Some(conn);
+            }
+            raw.text()
+        };
+        put().map_err(|e| format!("{}: {e}", shown(&self.addr)))
     }
 }
 

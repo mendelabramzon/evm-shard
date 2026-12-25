@@ -56,15 +56,15 @@ fn verdict(to: &str, answer: Result<web::Answer, String>) -> Verdict {
         Ok((status, Err(rpc::Failure::Rpc(e)))) => (status, e),
     };
     let said = text_of(rpc::member(&e, "message").unwrap_or(&e));
-    // (an "unknown transaction type" is no known transaction)
-    let (why, low) = (format!("{}: {}", web::shown(to), web::words(to, &said, usize::MAX)), said.to_ascii_lowercase().replace("unknown", ""));
+    let (why, low, all) = (format!("{}: {}", web::shown(to), web::words(to, &said, usize::MAX)), txs::words_of(&said), txs::words_of(&e));
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
     if has(&["already known", "known transaction", "already imported"]) {
         return Verdict::Known(why);
     }
     let code = rpc::member(&e, "code").map_or("", str::trim);
-    // its own failure, or its own time that was over: where the transaction was by then it does not say
-    let not_said = code == "-32603" || has(&["deadline exceeded", "timeout", "timed out", "canceled", "cancelled"]);
+    // its own failure, or its own time that was over: where the transaction was by then it does not say. (A used number that its message
+    // tells of is judged by whoever asked; one that only its `data` tells of is not seen there)
+    let not_said = code == "-32603" || txs::MAY_HAVE.iter().any(|w| all.contains(w) && !(*w == "nonce too low" && low.contains(w)));
     // (that the question does not read, or was one too many, is said before anything is done with it)
     let not_read = status == 429 || ["-32700", "-32600", "-32601", "-32602"].contains(&code);
     if !not_said && (not_read || has(&txs::REFUSALS)) { Verdict::Refused(why) } else { Verdict::Unsure(why) }
@@ -226,7 +226,7 @@ impl Node {
         if again || !alone || self.out.book().of(&s.hash).is_some() {
             let Some(t) = passed() else {
                 // (what they said stands apart: programs look for words in an error's message, and sign another where they find some)
-                let said = format!("{{\"hash\":{},\"said\":{}}}", data(&s.hash), text(&why));
+                let said = format!("{{\"hash\":{},\"said\":{}}}", data(&s.hash), text(&txs::quiet(&why)));
                 return Err(Refusal { code: -32007, why: format!("it may have been taken all the same: shard_tx tells when a block has {}", data(&s.hash)), data: Some(said) });
             };
             why = format!("nonce too low: a block has another transaction of its sender's with number {} ({why})", t.nonce);
@@ -258,7 +258,7 @@ impl Node {
             (-32000, format!("nonce too low: it has number {}, which another transaction of its sender's has used ({here})", t.nonce))
         } else {
             // (in no words that programs know: by those they would sign another)
-            (-32007, format!("its number, {}, is used, and whether by this very one is not known here: the receipt of {} tells ({here})", t.nonce, data(&t.hash)))
+            (-32007, format!("its number, {}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {} or by having none ({here})", t.nonce, data(&t.hash)))
         };
         Err(Refusal { code, why, data: Some(json) })
     }
@@ -728,7 +728,7 @@ mod tests {
         // one whose number is proved to be used does not go; what the next one is, is told. Whether it used it itself is not known here
         // (it never went from here, or that was before a start), and that is what is said, until another one is heard that did
         let said = sends(&node, &tx(4663, 4));
-        assert!(of(&said, &["error", "message"]).starts_with(&format!("\"its number, 4, is used, and whether by this very one is not known here: the receipt of {} tells (its account's next number is 7; proved at block 100: number 5, ", hash(4).replace('"', "\\\""))), "{said}");
+        assert!(of(&said, &["error", "message"]).starts_with(&format!("\"its number, 4, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {} or by having none (its account's next number is 7; proved at block 100: number 5, ", hash(4).replace('"', "\\\""))), "{said}");
         assert_eq!((code(&said), of(&said, &["error", "data", "next_nonce"])), ("-32007", "7"));
         heard(&heads, &chain, 101, vec![other(4)]);
         let said = sends(&node, &tx(4663, 4));
@@ -740,7 +740,7 @@ mod tests {
         // it is sent again, and they have it: that is a yes; and once more: what is said against that is not said of the first
         assert!(of(&sends(&node, &tx(4663, 7)), &["result"]) == hash(7) && count(&node, "pending") == "\"0x8\"");
         let (t, said) = (Instant::now(), sends(&node, &tx(4663, 7)));
-        assert!(code(&said) == "-32007" && of(&said, &["error", "data", "said"]).contains("nonce too low: next 8") && t.elapsed() >= SHOWS && count(&node, "pending") == "\"0x8\"", "{said}");
+        assert!(code(&said) == "-32007" && of(&said, &["error", "data", "said"]).contains("its number is used: next 8") && t.elapsed() >= SHOWS && count(&node, "pending") == "\"0x8\"", "{said}");
         // a block has them: the count goes by that, and who sends one of them again is told that it was taken
         heard(&heads, &chain, 102, vec![tx(4663, 5), tx(4663, 6)]);
         assert_eq!(count(&node, "pending"), "\"0x8\"");
@@ -895,6 +895,11 @@ mod tests {
         // a refusal that comes with a status of its own, and one of a question too many; a server that broke, or waited too long, with
         // whatever it says; no answer
         assert!(matches!(says(400, &refuses(-32602, "no")), Verdict::Refused(_)) && matches!(says(429, &refuses(-32005, "too often")), Verdict::Refused(_)));
+        // what is the matter some say beside the message
+        for (with, no) in [("nonce too low", false), ("already known", false), ("rlp: too few elements", true)] {
+            let said = refuses(-32602, "Invalid params").replace("\"Invalid params\"", &format!("\"Invalid params\",\"data\":\"{with}\""));
+            assert!(said.contains(with) && matches!(says(200, &said), Verdict::Refused(_)) == no, "{said}");
+        }
         let low = refuses(-32000, "nonce too low");
         assert!(matches!(says(403, &low), Verdict::Refused(_)) && matches!(says(403, &refuses(-32000, "no")), Verdict::Unsure(_)));
         for (status, body) in [(400, "<html>"), (429, "<html>"), (502, &low[..]), (408, &low), (499, &low), (200, "{}")] {

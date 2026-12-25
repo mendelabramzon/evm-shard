@@ -21,6 +21,43 @@ pub struct Tx {
     pub sets_code: bool,
 }
 
+/// What somebody said of a transaction that may have been taken all the same, as it is handed on: without the words by which programs
+/// take one for dead and sign another with a later number. (Some search all of an error for them, its `data` too: ethers, web3.py and
+/// alloy write that into the text of what they throw.)
+pub fn quiet(said: &str) -> String {
+    const FROM: &str = "nonce too low";
+    const TO: &str = "its number is used";
+    // (in whatever letters it is written. Only ASCII is changed by this: so the places are the same in both)
+    let (low, mut out, mut at) = (said.to_ascii_lowercase(), String::with_capacity(said.len()), 0);
+    while let Some(i) = low[at..].find(FROM) {
+        out.push_str(&said[at..at + i]);
+        out.push_str(TO);
+        at += i + FROM.len();
+    }
+    out + &said[at..]
+}
+
+/// An answer's words as they are compared here. (An "unknown transaction type" is no known transaction.)
+pub fn words_of(said: &str) -> String {
+    said.to_ascii_lowercase().replace("unknown", "")
+}
+
+/// Whoever says one of these may have the transaction, or a block may, or his time was over and he does not know. A no beside them is not
+/// certain, wherever in his answer they stand: some tell in an error's `data` what was the matter, and in its message only that
+/// something was.
+pub const MAY_HAVE: [&str; 10] = [
+    "nonce too low",
+    "already known",
+    "known transaction",
+    "already imported",
+    "same hash",
+    "deadline exceeded",
+    "timeout",
+    "timed out",
+    "canceled",
+    "cancelled",
+];
+
 /// The words by which Nitro, Geth and Reth say that they looked at a transaction and do not take it; and that they take none now, or
 /// none of this sender's. No others are believed to say that: with the same code (-32000) Nitro tells that it reached none of those
 /// to whom it passes transactions on, that one of them ended the connection, that it broke, and that one should try again.
@@ -67,7 +104,7 @@ pub const REFUSALS: [&str; 45] = [
     // it was run, and is not kept because it failed
     "execution reverted",
     // there is no place for it
-    "pool is full",
+    "txpool is full",
     "queue is full",
     "already reserved",
     "in-flight transaction limit",

@@ -121,7 +121,7 @@ Limits: one day; only txs first heard that day; the dumpster also takes commerci
 | Who | Endpoint | Methods | Notes |
 |---|---|---|---|
 | Titan | `https://rpc.titanbuilder.xyz`, better `us.` `eu.` `ap.rpc.titanbuilder.xyz` | `eth_sendRawTransaction`, `eth_sendPrivateTransaction`, `eth_sendBundle` | 50 req/s; us-east-1, eu-central-1, ap-northeast-1 |
-| BuilderNet | `https://rpc.buildernet.org`, `direct-us.` `direct-eu.` `direct-ap.buildernet.org` | `eth_sendRawTransaction`, `eth_sendBundle` | `X-Flashbots-Signature` by any key; 100 req/s; kept until the nonce moves; bundles can target slots and logs |
+| BuilderNet | `https://rpc.buildernet.org`, `direct-us.` `direct-eu.` `direct-ap.buildernet.org` | `eth_sendRawTransaction`, `eth_sendBundle` | `X-Flashbots-Signature` by any key; 1,000 requests in 10 s, ten NEW connections a second, ten at once ([its page](https://buildernet.org/docs/send-orderflow), read 2026-12-25); kept until the nonce moves; bundles can target slots and logs |
 | Quasar | `https://rpc.quasar.win` | | from flashbots/dowg `builder-registrations.json` |
 | Eureka | `https://rpc.eurekabuilder.xyz` | | same list |
 | Flashbots Protect | `https://rpc.flashbots.net`, `/fast` | `eth_sendRawTransaction` | tries 25 blocks; `/fast` shares with all registered builders |
