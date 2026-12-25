@@ -654,7 +654,7 @@ impl Taker {
             if some {
                 places.extend(held.named(&p).map(|name| (p, name)));
             } else if p.len() > depth {
-                // no key leads there. But what it lies in may be open as well, for something changed: be it all of the contract, any key that begins so shows that
+                // no key leads there. But what it lies in may be open as well, for something changed since: that is shown by any key that begins so
                 let around = held.around(&p);
                 match around.iter().find_map(|q| Some((q.clone(), self.number(st, held, q)?))) {
                     Some((q, _)) if shown(st, &q) || places.iter().any(|x| x.0.starts_with(&q)) => {}
