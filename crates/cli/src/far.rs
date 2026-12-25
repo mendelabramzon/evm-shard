@@ -1030,6 +1030,7 @@ pub mod testing {
 
     /// Serves the chain at an address of its own, for as long as the process lives.
     pub fn serve(chain: Arc<Mutex<Chain>>) -> String {
+        crate::madeup::many_files();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         std::thread::spawn(move || {
