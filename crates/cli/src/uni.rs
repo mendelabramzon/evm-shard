@@ -221,6 +221,11 @@ impl Def {
         }
     }
 
+    /// The slots that [`Def::state`] reads: its words, and where PancakeSwap's have the protocol's share.
+    pub fn stated(&self) -> Vec<[u8; 32]> {
+        self.words.into_iter().chain(self.pancake.then(|| word(&[1]))).collect()
+    }
+
     pub fn state(&self, c: &Contract) -> State {
         let w = c.slot(&self.words[0]);
         let (lp_fee, protocol_fee) = match self.v4 {
@@ -313,12 +318,9 @@ impl Def {
     /// bitmap's words there and every word of the ticks they mark (v3: with the protocol's fees and the oracle's place,
     /// which a swap writes). `get` says what is held. The price moves, ticks come and go: asked again after every block.
     pub fn window(&self, get: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>, width: i32) -> Vec<[u8; 32]> {
-        let mut need: Vec<[u8; 32]> = self.words.to_vec();
+        let mut need = self.stated();
         if !self.v4 {
             need.push(v3_word(V3_EARNED, self.pancake));
-        }
-        if self.pancake {
-            need.push(word(&[1]));
         }
         if let (Some(w), Some(s)) = (get(&self.words[0]), self.spacing.get().copied().filter(|_| get(&self.words[0]).is_some_and(|w| w != [0; 32]))) {
             if !self.v4 {
@@ -388,6 +390,14 @@ impl Def {
     /// Its tick spacing said by whoever knows it (a v3 pool of a fee outside the first deployment's table).
     pub fn set_spacing(&self, s: i32) {
         let _ = self.spacing.set(s);
+    }
+
+    /// The same by its name, where that says it after the fee (`v3-A-B-FEE-SPACING`) and nothing better does: whoever wrote the list is taken at his word.
+    pub fn by_name(&self) {
+        let said = self.name.split('-').nth(4).and_then(|s| s.parse().ok());
+        if let Some(s) = said.filter(|s| (1..=MAX_SPACING).contains(s)) {
+            self.set_spacing(s);
+        }
     }
 
     /// The spacing if it is known: it is not looked for (that takes the whole of the pool's ticks).

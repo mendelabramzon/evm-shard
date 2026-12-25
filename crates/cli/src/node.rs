@@ -700,9 +700,9 @@ impl Node {
     /// held is not told as nothing).
     fn pool(&self, view: &View, next: Option<&Next>, d: &Def) -> Option<Contract> {
         let mut c = Contract::new(d.holder);
-        for k in &d.words {
-            let v = next.and_then(|n| n.over.sure(&d.holder, k)).or_else(|| view.slot(&d.holder, k))?;
-            c.set_slot(k, &v);
+        for k in d.stated() {
+            let v = next.and_then(|n| n.over.sure(&d.holder, &k)).or_else(|| view.slot(&d.holder, &k))?;
+            c.set_slot(&k, &v);
         }
         Some(c)
     }
@@ -1749,11 +1749,7 @@ impl Follower {
         if before.as_ref().is_none_or(|b| self.list.iter().any(|a| v.pieces.contains_key(a) && !b.pieces.contains_key(a))) {
             // the list's pools, their tokens proved by the codes now held (once, unless the list comes in parts)
             let pools = Pools::of_list(&self.list_text, self.manager, &self.tokens, &|a| v.code(a).map(|c| c.to_vec()));
-            for d in &pools.defs {
-                if let Some(s) = d.name.split('-').nth(4).and_then(|s| s.parse::<i32>().ok()).filter(|s| (1..=crate::uni::MAX_SPACING).contains(s)) {
-                    d.set_spacing(s);
-                }
-            }
+            pools.defs.iter().for_each(Def::by_name);
             if has == self.list.len() {
                 println!("{}", pools.said());
             } else {
