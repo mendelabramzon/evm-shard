@@ -24,6 +24,8 @@ RestartSec=10
 TimeoutStopSec=30
 MemoryMax=500M
 TasksMax=256
+# (one processor at the most, where a node takes 4 to 14% of one: whoever calls `base` chooses how much there is to do)
+CPUQuota=100%
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

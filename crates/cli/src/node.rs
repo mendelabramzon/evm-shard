@@ -35,7 +35,7 @@ use shard_base::json::Val;
 use shard_base::keccak::keccak256;
 use shard_base::rec::shard as rec;
 use shard_base::ring::Writer;
-use shard_evm::{Call, Keys, Out};
+use shard_evm::{Call, Keys, Out, TX_GAS};
 use shard_state::bal::word;
 use shard_state::Contract;
 use std::cell::Cell;
@@ -577,8 +577,8 @@ impl Node {
         self.next_fee_by(v, until).map(|x| x.0)
     }
 
-    /// A call as it is asked for.
-    pub(crate) fn call_of(r: &Request) -> Result<Call, Refusal> {
+    /// A call as it is asked for, on this chain; `most`: the gas it has if it names none, and at the most.
+    pub(crate) fn call_of(r: &Request, chain: u64, most: u64) -> Result<Call, Refusal> {
         let bad = |w: &str| Refusal::from((-32602, w.to_string()));
         let o = r.params.first().filter(|p| p.starts_with('{')).ok_or_else(|| bad("a call is asked for: {to, data, ..}"))?;
         // (what is not looked at would be an answer to another question)
@@ -599,12 +599,16 @@ impl Node {
         };
         let number = |k: &str| -> Result<Option<Word>, Refusal> { field(k).map(|v| word_of(v).ok_or_else(|| bad(k))).transpose() };
         let small = |w: Word| if w[..16] == [0; 16] { u128::from_be_bytes(w[16..].try_into().unwrap()) } else { u128::MAX };
+        // (whoever names a chain asks that one)
+        if let Some(c) = number("chainId")?.map(small).filter(|c| *c != chain as u128) {
+            return refuse(-32000, format!("chainId does not match node's (have={c}, want={chain})"));
+        }
         // (as Geth has it: a price of the old kind, or the most and the tip, each 0 if it is not said)
-        let (price, most, tip) = (number("gasPrice")?.map(small), number("maxFeePerGas")?.map(small), number("maxPriorityFeePerGas")?.map(small));
-        if price.is_some() && (most.is_some() || tip.is_some()) {
+        let (price, whole, tip) = (number("gasPrice")?.map(small), number("maxFeePerGas")?.map(small), number("maxPriorityFeePerGas")?.map(small));
+        if price.is_some() && (whole.is_some() || tip.is_some()) {
             return Err(bad("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) are given"));
         }
-        if tip.unwrap_or(0) > most.unwrap_or(0) {
+        if tip.unwrap_or(0) > whole.unwrap_or(0) {
             return refuse(-32000, "max priority fee per gas higher than max fee per gas");
         }
         Ok(Call {
@@ -612,16 +616,17 @@ impl Node {
             to: field("to").map(|t| unhex(t).ok_or_else(|| bad("to"))).transpose()?,
             data: field("input").or(field("data")).map_or(Some(Vec::new()), bytes).ok_or_else(|| bad("data"))?,
             value: number("value")?.unwrap_or([0; 32]),
-            gas: number("gas")?.map_or(CALL_GAS, |g| small(g).min(CALL_GAS as u128) as u64),
-            gas_price: price.or(most).unwrap_or(0),
+            gas: number("gas")?.map_or(most, |g| small(g).min(most as u128) as u64),
+            gas_price: price.or(whole).unwrap_or(0),
             tip: price.is_none().then(|| tip.unwrap_or(0)),
             unpaid: false,
+            aside: 0,
         })
     }
 
     /// A call as it is asked for, and what it is to be run on.
     fn asked_call(&self, r: &Request) -> Result<(Call, Arc<View>, Option<Arc<Next>>), Refusal> {
-        let call = Self::call_of(r)?;
+        let call = Self::call_of(r, self.chain, CALL_GAS)?;
         if self.nitro && call.to.is_some_and(|a| nitro::NODE_INTERFACE.contains(&a)) {
             return refuse(-32005, "NodeInterface is no contract of the chain: only Arbitrum's own nodes answer for it");
         }
@@ -639,20 +644,29 @@ impl Node {
 
     fn answer_call(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
         let (call, view, next) = self.asked_call(r)?;
-        Ok(data(&returned(self.call(&view, next.as_deref(), &call, until)?.0.out)?))
+        let out = self.call(&view, next.as_deref(), &call, until)?.0.out;
+        // (where it ended by the bound of this node, and not by its own, that says nothing of the call)
+        if call.gas == CALL_GAS && out.out_of_gas() {
+            return refuse(-32005, format!("the call ran out of gas: here one has {CALL_GAS} at the most"));
+        }
+        Ok(data(&returned(out)?))
     }
 
     /// The gas a transaction needs: the least limit it does not fail at, to 1.5%, looked for by running it; and on a
     /// Nitro chain, where that is paid in gas too, what its bytes cost at the most (as if they did not compress).
     fn estimate(&self, r: &Request, until: Instant) -> Result<u64, Refusal> {
         let (mut call, view, next) = self.asked_call(r)?;
+        // (EIP-7825 bounds a transaction's gas on the OP Stack as on Ethereum, and not on Nitro. From Amsterdam on that is not all it may
+        // have, and what it is there nobody knows yet)
+        let most = if self.nitro || view.env(self.chain, false).amsterdam { CALL_GAS } else { TX_GAS };
+        call.gas = call.gas.min(most);
         if call.gas_price > 0 {
             self.state(&view, call.from, None, until)?;
             let has = next.as_ref().and_then(|n| n.over.sure_account(&call.from)).map(|x| x.1).or_else(|| view.account(&call.from).map(|x| word(&x.balance))).unwrap_or_default();
             Self::afford(&mut call, &has)?;
         }
         let run = |gas: u64| self.call(&view, next.as_deref(), &Call { gas, ..call.clone() }, until).map(|x| x.0);
-        let least = Self::least_gas(&call, &run, &self.codeless(&view))?;
+        let least = Self::least_gas(&call, most, &run, &self.codeless(&view))?;
         if !self.nitro {
             return Ok(least);
         }
@@ -675,13 +689,16 @@ impl Node {
         Ok(())
     }
 
-    /// The least limit a call does not fail at, to 1.5% (`run`: the call with such a limit; `codeless`: whether an account it
-    /// read has no code, and money sent there costs what it costs).
-    pub(crate) fn least_gas(call: &Call, run: &dyn Fn(u64) -> Result<shard_evm::Ran, Refusal>, codeless: &dyn Fn(&Address) -> bool) -> Result<u64, Refusal> {
+    /// The least limit a call does not fail at, to 1.5% (`most`: what any may have; `run`: the call with such a limit; `codeless`:
+    /// whether an account it read has no code, and money sent there costs what it costs).
+    pub(crate) fn least_gas(call: &Call, most: u64, run: &dyn Fn(u64) -> Result<shard_evm::Ran, Refusal>, codeless: &dyn Fn(&Address) -> bool) -> Result<u64, Refusal> {
         let ran = match run(call.gas) {
-            Err(Refusal { code: -32000, why, .. }) if call.gas < CALL_GAS => return refuse(-32000, format!("{why} (with a limit of {} gas: what was asked for, or what the sender can pay for)", call.gas)),
+            Err(Refusal { code: -32000, why, .. }) if call.gas < most => return refuse(-32000, format!("{why} (with a limit of {} gas: what was asked for, or what the sender can pay for)", call.gas)),
             ran => ran?,
         };
+        if ran.out.out_of_gas() {
+            return refuse(-32000, format!("gas required exceeds allowance ({})", call.gas));
+        }
         returned(ran.out)?;
         Self::least_from(call, ran.gas, run, codeless)
     }
@@ -2034,22 +2051,30 @@ fn of_nitros_kind(fars: &[String], need: usize) -> Option<bool> {
 }
 
 /// A far side of another chain is a mistake in how the program was started: nothing it says would ever be taken, and nobody be told
-/// why. So each is asked for its chain's number, beside all else; one that does not say it is left alone.
-fn same_chain(fars: &[String], chain: u64) {
-    for addr in fars.to_vec() {
+/// why. So each is asked for its chain's number, beside all else; one that does not say it is left alone. Where the blocks are
+/// `signed` one that is wrong is no reason to go without the others: only if all of them are there is an `end`. Else what they agree
+/// on is the chain.
+fn same_chain(fars: &[String], chain: u64, signed: bool, end: impl Fn(&str) + Clone + Send + 'static) -> Vec<std::thread::JoinHandle<()>> {
+    let left = Arc::new(AtomicUsize::new(if signed { fars.len() } else { 1 }));
+    let ask = |addr: &String| {
+        let (addr, left, end) = (addr.clone(), left.clone(), end.clone());
         std::thread::spawn(move || {
             for _ in 0..3 {
                 let said = Far::new(&addr).ok().and_then(|mut f| f.one("eth_chainId", String::new(), WAIT).ok());
                 if let Some(n) = said.and_then(|x| u64::from_str_radix(x.trim_matches('"').strip_prefix("0x")?, 16).ok()) {
-                    if n != chain {
-                        crate::die(&format!("{} is a JSON-RPC of chain {n}, and this is chain {chain}", crate::web::shown(&addr)));
+                    let why = format!("{} is a JSON-RPC of chain {n}, and this is chain {chain}", crate::web::shown(&addr));
+                    match n == chain || left.fetch_sub(1, Relaxed) > 1 {
+                        false => end(&why),
+                        true if n != chain => eprintln!("{why}: nothing of what it says will be taken"),
+                        true => {}
                     }
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(10));
             }
-        });
-    }
+        })
+    };
+    fars.iter().map(ask).collect()
 }
 
 /// The flags of `part` that take a value, and the switches.
@@ -2201,7 +2226,7 @@ pub fn run(a: &Args) {
     if a.num("--idle", 0) > 0 && !ahead {
         println!("--idle changes nothing here: which blocks may have reached what is held is known only where their transactions are heard and run");
     }
-    same_chain(&fars, chain);
+    same_chain(&fars, chain, known.is_some(), |why: &str| crate::die(why));
     let heads = Arc::new(Heads::default());
     let mut ethereum = None;
     if let Some(e) = a.get("--ethereum") {
@@ -2521,7 +2546,14 @@ mod tests {
         let all = [("eth_getBalance", format!("{two},\"latest\"")), ("eth_getStorageAt", format!("{two},\"0x5\"")), ("eth_call", format!("{call},\"latest\""))];
         let t = Instant::now();
         assert!(ask(&node, "eth_getBalance", &format!("{two},\"0x64\"")).contains("-32010") && t.elapsed() < Duration::from_secs(1));
-        let asked: Vec<_> = all.into_iter().map(|(m, p)| { let node = node.clone(); std::thread::spawn(move || ask(&node, m, &p)) }).collect();
+        // (a machine with much to do may take longer for the views than the door waits for them: then it is asked again, as it says)
+        let patient = move |node: &Node, m: &str, p: &str| loop {
+            let (since, said) = (Instant::now(), ask(node, m, p));
+            if !said.contains("-32010") || since.elapsed() < BRINGS.0 * 9 / 10 {
+                return said;
+            }
+        };
+        let asked: Vec<_> = all.into_iter().map(|(m, p)| { let node = node.clone(); std::thread::spawn(move || patient(&node, m, &p)) }).collect();
         // (a call reads one slot after the other: each time the next view has one more)
         while !asked.iter().all(|a| a.is_finished()) {
             assert!(t.elapsed() < Duration::from_secs(20));
@@ -3724,9 +3756,41 @@ mod tests {
             assert!(call(7, &format!("{most},\"gasPrice\":\"0x3938700\"")).contains("-32602"));
             assert!(call(7, tip).contains("max priority fee per gas higher than max fee per gas"));
             assert!(call(7, ",\"maxFeePerGas\":\"0x1\"").contains("-32000"), "under the base fee");
+            // (the chain it names, if it names one)
+            assert!(call(7, ",\"chainId\":\"0x1237\"").contains("\"result\"") && call(7, ",\"chainId\":\"0x1\"").contains("(have=1, want=4663)"));
             let said = call(8, "");
             assert!(blob.map_or_else(|code| said.contains(code), |x| said.contains(&hex(&n(x)))), "{excess:?}: {said}");
             assert_eq!(said.contains("BLOBBASEFEE"), excess == Some(5), "{said}");
+        }
+    }
+
+    /// (Found by a review of `run`: code of any length, and gas without a bound. What each chain allows its public nodes said.)
+    #[test]
+    fn a_contract_is_as_long_and_a_transaction_has_as_much_gas_as_its_chain_allows() {
+        let mut w = World::default();
+        w.contracts.insert(nitro::ARBOS, (Account { nonce: 1, ..Account::default() }, [(nitro::arbos_slot(nitro::NEXT_BASE_FEE), n(20_000_000))].into(), vec![]));
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        chain.lock().unwrap().add(w);
+        for (id, on_nitro) in [(8453, false), (42161, true), (4663, true)] {
+            let heads = Arc::new(Heads::default());
+            let mut node = node(vec![serve(chain.clone())], heads.clone(), vec![]);
+            let set = Arc::get_mut(&mut node).unwrap();
+            (set.chain, set.nitro) = (id, on_nitro);
+            let mut f = follower(node.clone(), vec![nitro::ARBOS]);
+            heads.say(said(&chain, vec![]));
+            while !f.step() {}
+            let ask = |method: &str, what: &str| rpc::reply(&format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{{\"data\":\"0x{what}\"}}]}}"), &*node);
+            // code of 24,576 zeros, and of one more
+            assert!(ask("eth_estimateGas", "6160005ff3").contains("\"result\":\"0x4c7"), "{id}");
+            let long = ask("eth_estimateGas", "6160015ff3");
+            assert_eq!((long.contains("CreateContractSizeLimit"), long.contains("\"result\"")), (id != 4663, id == 4663), "{long}");
+            // a million turns of 26 gas; and what goes on for ever
+            let turns = "620f42405b600190038060045700";
+            let much = ask("eth_estimateGas", turns);
+            assert_eq!((much.contains("gas required exceeds allowance (16777216)"), much.contains("\"result\"")), (!on_nitro, on_nitro), "{much}");
+            assert!(ask("eth_call", turns).contains("\"result\":\"0x\""));
+            let ever = ask("eth_call", "5b5f56");
+            assert!(ever.contains("-32005") && ever.contains("here one has 100000000 at the most"), "{ever}");
         }
     }
 

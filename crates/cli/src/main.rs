@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! evm-shard run --tree .. --network 1 --snap 1 --contracts FILE --heads RING --snapshot FILE --ring PATH
-//!               --status FILE --rpc 127.0.0.1:8547 [--calls] [--send [--send-to URL ..]]
+//!               --status FILE --rpc 127.0.0.1:8547 [--attest [--trust-file FILE]] [--calls] [--send [--send-to URL ..]]
 //!     the node: the contracts held and kept true for as long as it runs; every change on a ring, a door that
-//!     answers as a node does for what is held, its state in a file and read back at the next start (--calls: eth_call,
-//!     eth_estimateGas and any other account at the door too, what is not held fetched from the peers with its proof;
-//!     --send: signed transactions passed on to the peers, and to the builders named, and followed into their block)
+//!     answers as a node does for what is held, its state in a file and read back at the next start (--attest: a gossiped
+//!     block that the validator whose turn it was did not sign is not followed, and the door says which ones the others
+//!     signed; --calls: eth_call, eth_estimateGas and any other account at the door too, what is not held fetched from the
+//!     peers with its proof; --send: signed transactions passed on to the peers, and to the builders named, and followed
+//!     into their block)
 //! evm-shard run --network 137 --contracts FILE [--trust HEIGHT:0xHASH] [--trust-file FILE] [--heimdall URL ..] [--named 2] ..
 //!     the same for Polygon PoS, by its own nodes and no ring: its blocks as they tell each other of them, each held to the
 //!     seal of the producer whose turn it is, and to what Heimdall's validators signed as final

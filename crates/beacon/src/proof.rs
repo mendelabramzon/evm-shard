@@ -65,6 +65,17 @@ impl Plan {
         }
         (made.get(&1) == Some(root)).then_some(all)
     }
+
+    /// A proof made up for a test: the given nodes as `node` says them, and the root of the tree that they are of.
+    #[cfg(test)]
+    pub(crate) fn made_up(&self, node: impl Fn(u64) -> Root) -> (Vec<Root>, Root) {
+        let given: Vec<(u64, Root)> = self.order.iter().filter(|(_, is)| *is).map(|(g, _)| (*g, node(*g))).collect();
+        let mut made: BTreeMap<u64, Root> = given.iter().copied().collect();
+        for (g, _) in self.order.iter().rev().filter(|(_, is)| !*is) {
+            made.insert(*g, pair(&made[&(2 * g)], &made[&(2 * g + 1)]));
+        }
+        (given.into_iter().map(|(_, r)| r).collect(), made[&1])
+    }
 }
 
 #[cfg(test)]

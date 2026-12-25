@@ -55,13 +55,18 @@ pub(crate) fn parts<'a>(b: &'a [u8], fixed: usize, at: &[usize]) -> Option<Vec<&
     Some(out)
 }
 
-/// A list of variable-size items (SSZ): the offsets of the items first, each item to the next one's offset.
+/// Transactions in a block at the most: whatever has more is not read. Its gas allows far fewer: each costs 12,000 at the least,
+/// so many would cost 1.6 billion. (One may be a byte long, and becomes a hundred where all are held to their root: anybody can
+/// put millions of such into sixteen megabytes.)
+pub(crate) const TRANSACTIONS: usize = 1 << 17;
+
+/// A block's transactions as SSZ lists them: the offsets of the items first, each item to the next one's offset.
 fn items(b: &[u8]) -> Option<Vec<&[u8]>> {
     if b.is_empty() {
         return Some(Vec::new());
     }
     let first = u32_at(b, 0)?;
-    if first % 4 != 0 || first == 0 || first > b.len() {
+    if first % 4 != 0 || first == 0 || first > b.len() || first / 4 > TRANSACTIONS {
         return None;
     }
     let at: Vec<usize> = (0..first / 4).map(|k| k * 4).collect();
@@ -495,6 +500,12 @@ mod tests {
         // offsets that fall back or pass the end
         assert_eq!(requests_hash(&[12u32.to_le_bytes(), 8u32.to_le_bytes(), 12u32.to_le_bytes()].concat(), 3), None);
         assert_eq!(requests_hash(&[12u32.to_le_bytes(), 12u32.to_le_bytes(), 99u32.to_le_bytes()].concat(), 3), None);
+    }
+
+    #[test]
+    fn a_list_of_more_transactions_than_a_block_can_have_is_not_read() {
+        let list = |n: usize| [(0..n).flat_map(|k| ((n * 4 + k) as u32).to_le_bytes()).collect(), vec![1; n]].concat();
+        assert_eq!([3, TRANSACTIONS, TRANSACTIONS + 1].map(|n| items(&list(n)).map(|x| x.len())), [Some(3), Some(TRANSACTIONS), None]);
     }
 
     #[test]

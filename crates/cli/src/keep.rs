@@ -1716,7 +1716,7 @@ fn keep(a: &Args) -> Result<(), Halt> {
     if c.send_to != c.rpc {
         let theirs = call(&c.send_to, "eth_chainId", &[]).ok().and_then(|r| num_of(&r));
         if theirs != Some(want as u128) {
-            return Err(format!("--send-to {}: its chain is {theirs:?}, not {want}", c.send_to).into());
+            return Err(format!("--send-to {}: its chain is {theirs:?}, not {want}", crate::web::shown(&c.send_to)).into());
         }
     }
     let pool = pool_of(&c, unhex::<20>(a.get("--pool").ok_or("--pool 0xPOOL")?).ok_or("--pool: an address")?)?;

@@ -97,12 +97,30 @@ fn after_id(msg: &[u8]) -> Option<&[u8]> {
     Some(f)
 }
 
-/// A list of byte strings.
-fn strings(it: rlp::Item) -> Option<Vec<Vec<u8>>> {
-    let (mut f, mut out) = (it.list.then_some(it.body)?, Vec::new());
-    while !f.is_empty() {
-        out.push(rlp::take(&mut f)?.bytes()?.to_vec());
+/// Nodes of a proof at the most: it leads to both ends of a run, and a way there has a node for each half byte of a key.
+const PROOF: usize = 256;
+
+/// Takes the items of a list one after the other, `most` at the most: one that has more does not read. (An item may be a byte
+/// long, and what is kept of each is dozens: whoever answers with more of them than he was asked for would have this side hold
+/// many times what he sent.)
+fn each(it: rlp::Item, most: usize, mut take: impl FnMut(rlp::Item) -> Option<()>) -> Option<()> {
+    let mut f = it.list.then_some(it.body)?;
+    for _ in 0..most {
+        if f.is_empty() {
+            return Some(());
+        }
+        take(rlp::take(&mut f)?)?;
     }
+    f.is_empty().then_some(())
+}
+
+/// A list of byte strings.
+fn strings(it: rlp::Item, most: usize) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    each(it, most, |s| {
+        out.push(s.bytes()?.to_vec());
+        Some(())
+    })?;
     Some(out)
 }
 
@@ -129,34 +147,31 @@ pub struct Run {
 
 pub fn read_account_range(msg: &[u8]) -> Option<Run> {
     let mut f = after_id(msg)?;
-    Some(Run { items: pairs(rlp::take(&mut f)?)?, proof: strings(rlp::take(&mut f)?)? })
+    Some(Run { items: pairs(rlp::take(&mut f)?)?, proof: strings(rlp::take(&mut f)?, PROOF)? })
 }
 
-/// `StorageRanges`: a run for each account asked (fewer when the answer was cut), and the proof of the last.
-pub fn read_storage_ranges(msg: &[u8]) -> Option<(Vec<Vec<([u8; 32], Vec<u8>)>>, Vec<Vec<u8>>)> {
+/// `StorageRanges`: a run for each of the `asked` accounts (fewer when the answer was cut), and the proof of the last.
+pub fn read_storage_ranges(msg: &[u8], asked: usize) -> Option<(Vec<Vec<([u8; 32], Vec<u8>)>>, Vec<Vec<u8>>)> {
+    let (mut f, mut runs) = (after_id(msg)?, Vec::new());
+    each(rlp::take(&mut f)?, asked, |run| {
+        runs.push(pairs(run)?);
+        Some(())
+    })?;
+    Some((runs, strings(rlp::take(&mut f)?, PROOF)?))
+}
+
+/// `ByteCodes` and `TrieNodes`: the strings, in the order asked (those the peer lacks left out, or empty). `asked`: how many
+/// were asked for.
+pub fn read_strings(msg: &[u8], asked: usize) -> Option<Vec<Vec<u8>>> {
     let mut f = after_id(msg)?;
-    let all = rlp::take(&mut f)?;
-    let (mut a, mut runs) = (all.list.then_some(all.body)?, Vec::new());
-    while !a.is_empty() {
-        runs.push(pairs(rlp::take(&mut a)?)?);
-    }
-    Some((runs, strings(rlp::take(&mut f)?)?))
+    strings(rlp::take(&mut f)?, asked)
 }
 
-/// `ByteCodes` and `TrieNodes`: the strings, in the order asked (those the peer lacks left out, or empty).
-pub fn read_strings(msg: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut f = after_id(msg)?;
-    strings(rlp::take(&mut f)?)
-}
-
-/// `BlockAccessLists` (of `eth/71` or `snap/2`): for each block asked, its access list as it is hashed -- the RLP of
+/// `BlockAccessLists` (of `eth/71` or `snap/2`): for each of the `asked` blocks its access list as it is hashed -- the RLP of
 /// the list -- or `None` where the peer has none (an empty string in its place).
-pub fn read_access_lists(msg: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
-    let mut f = after_id(msg)?;
-    let all = rlp::take(&mut f)?;
-    let (mut a, mut out) = (all.list.then_some(all.body)?, Vec::new());
-    while !a.is_empty() {
-        let it = rlp::take(&mut a)?;
+pub fn read_access_lists(msg: &[u8], asked: usize) -> Option<Vec<Option<Vec<u8>>>> {
+    let (mut f, mut out) = (after_id(msg)?, Vec::new());
+    each(rlp::take(&mut f)?, asked, |it| {
         // the list itself, or (a client that wraps it) a string holding the list's RLP
         out.push(if it.list {
             Some(it.raw.to_vec())
@@ -165,7 +180,8 @@ pub fn read_access_lists(msg: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
         } else {
             Some(it.body.to_vec())
         });
-    }
+        Some(())
+    })?;
     Some(out)
 }
 
@@ -239,25 +255,48 @@ mod tests {
         rlp::put_list(&[], &mut runs);
         rlp::put_list(&runs, &mut rest);
         rest.push(0xc0);
-        let (got, proof) = read_storage_ranges(&with_id(9, &rest)).unwrap();
+        let (got, proof) = read_storage_ranges(&with_id(9, &rest), 2).unwrap();
         assert_eq!(got, [vec![(b, vec![0x83, 0x01, 0x02, 0x03])], vec![]]);
         assert!(proof.is_empty());
+        assert_eq!(read_storage_ranges(&with_id(9, &rest), 1), None, "two accounts' where one's was asked for");
 
         // strings; access lists -- a list as it is, a wrapped one unwrapped, a missing one
         let mut codes = Vec::new();
         rlp::put_bytes(&[0x60, 0x80], &mut codes);
         rlp::put_bytes(&[], &mut codes);
-        assert_eq!(read_strings(&with_id(1, &list(&codes))), Some(vec![vec![0x60, 0x80], vec![]]));
+        assert_eq!(read_strings(&with_id(1, &list(&codes)), 2), Some(vec![vec![0x60, 0x80], vec![]]));
         let bal = list(&list(&[0x94; 21]));
         let mut lists = bal.clone();
         rlp::put_bytes(&bal, &mut lists);
         lists.push(0x80);
-        assert_eq!(read_access_lists(&with_id(1, &list(&lists))), Some(vec![Some(bal.clone()), Some(bal), None]));
+        assert_eq!(read_access_lists(&with_id(1, &list(&lists)), 3), Some(vec![Some(bal.clone()), Some(bal), None]));
         for r in [GET_ACCOUNT_RANGE, GET_STORAGE_RANGES, GET_BYTE_CODES, GET_TRIE_NODES, GET_ACCESS_LISTS] {
             let (answer, rest) = empty_answer(r).unwrap();
             assert_eq!(answer, r + 1);
             assert!(rlp::item(&with_id(3, rest)).unwrap().0.count().is_some());
         }
         assert_eq!(empty_answer(ACCOUNT_RANGE), None);
+    }
+
+    /// (Found by a review: sixteen megabytes of one-byte items became nine hundred here before anybody looked at them.)
+    #[test]
+    fn an_answer_of_more_than_was_asked_for_is_none() {
+        let ones = |n: usize| list(&vec![0x01; n]);
+        let with = |parts: &[Vec<u8>]| with_id(1, &parts.concat());
+        assert_eq!([2, 3].map(|n| read_strings(&with(&[ones(n)]), 2).map(|x| x.len())), [Some(2), None]);
+        assert_eq!([2, 3].map(|n| read_access_lists(&with(&[ones(n)]), 2).map(|x| x.len())), [Some(2), None]);
+        let nothing = |n: usize| list(&vec![0xc0; n]);
+        assert_eq!([2, 3].map(|n| read_storage_ranges(&with(&[nothing(n), ones(1)]), 2).map(|x| (x.0.len(), x.1.len()))), [Some((2, 1)), None]);
+        // a proof is no longer than two ways to a leaf are
+        for (n, reads) in [(130, true), (PROOF, true), (PROOF + 1, false)] {
+            assert_eq!((read_account_range(&with(&[nothing(0), ones(n)])).is_some(), read_storage_ranges(&with(&[nothing(0), ones(n)]), 1).is_some()), (reads, reads), "{n}");
+        }
+        // it is known before the first that is too many is taken, however many follow
+        let (long, mut taken) = (ones(1 << 20), 0);
+        let all = each(rlp::item(&long).unwrap().0, 100, |_| {
+            taken += 1;
+            Some(())
+        });
+        assert_eq!((all, taken), (None, 100));
     }
 }
