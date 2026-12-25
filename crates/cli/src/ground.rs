@@ -14,7 +14,8 @@
 //!   server of today, [`shard_base::lanes`]; 1.4 million with [`shard_base::keccak`]) one of six nibbles takes 2 seconds, one of seven half a minute, one of
 //!   eight nine minutes.
 //!
-//! One thread does it, of the lowest priority there is: beside a service it takes what is left. It rests when nothing is wanted, and no
+//! One thread does it, of the lowest priority there is: beside a service it takes what is left. That counts among the service's own threads, and for others on
+//! the same machine it is one more that wants all of a processor: so after [`EAGER`] it takes a quarter of its time. It rests when nothing is wanted, and no
 //! place is worth more than [`TRIES`]: whoever wants two slots of a contract to part as deep as he likes can have that made for little.
 
 use crate::part::Word;
@@ -30,8 +31,13 @@ pub const TABLE: usize = 5;
 const GO: u64 = 1 << 16;
 /// A deeper place that was not asked for again for so long is not looked for any more.
 const WANTED: Duration = Duration::from_secs(10);
-/// So many hashes are made for a deeper place at the most: 8.6 billion, which finds six of seven that have eight nibbles, and takes 12 to 18 minutes.
-/// One that none was found for then is given up.
+/// So many hashes are made for a deeper place with all the time that the thread gets: 2.1 billion, 3 to 5 minutes. That finds every one of seven nibbles, and two
+/// of five that have eight. The few that are left are of two slots each, and nobody waits for them.
+const EAGER: u64 = 1 << 31;
+/// After that it rests for so many times as long as it tried.
+const REST: u32 = 3;
+/// So many hashes are made for one at the most: 8.6 billion, which finds six of seven that have eight nibbles, in 40 minutes to an hour. One that none was
+/// found for then is given up.
 const TRIES: u64 = 1 << 33;
 /// Deeper places remembered at the most.
 const FOUND: usize = 100_000;
@@ -46,7 +52,8 @@ pub struct Ground {
     left: AtomicUsize,
     /// Of which beginnings of the table's a deeper place is wanted: a bit each. (So a hash is looked up only if it may be one.)
     maybe: Vec<AtomicU64>,
-    /// Hashes made for a deeper place at the most.
+    /// Hashes made for a deeper place before it is no hurry any more, and at the most.
+    eager: u64,
     tries: u64,
     deep: Mutex<Deep>,
     news: Condvar,
@@ -76,16 +83,17 @@ fn word(n: u64) -> Word {
 impl Ground {
     /// With a table of `depth` nibbles ([`TABLE`]; fewer to try it), which is begun at once.
     pub fn begin(depth: usize) -> Arc<Ground> {
-        Ground::with(depth, TRIES)
+        Ground::with(depth, EAGER, TRIES)
     }
 
-    fn with(depth: usize, tries: u64) -> Arc<Ground> {
+    fn with(depth: usize, eager: u64, tries: u64) -> Arc<Ground> {
         let n = 1usize << (4 * depth);
         let g = Arc::new(Ground {
             depth,
             table: (0..n).map(|_| AtomicU32::new(0)).collect(),
             left: AtomicUsize::new(n),
             maybe: (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            eager,
             tries,
             deep: Mutex::default(),
             news: Condvar::new(),
@@ -152,14 +160,15 @@ impl Ground {
         (bits >> (64 - 4 * self.depth)) as usize
     }
 
-    /// Whether a deeper place is wanted, and how many hashes were made for each that is: so many more now. (What nobody asked for again is not, nor
-    /// what was given up.)
-    fn wanted(&self, deep: &mut Deep, more: u64) -> bool {
-        let mut any = false;
-        for w in deep.wanted.values_mut().filter(|w| w.1 < self.tries && w.0.elapsed() < WANTED) {
-            (any, w.1) = (true, w.1 + more);
-        }
-        any
+    /// So many hashes more are to be made for each deeper place that is wanted. How many were made before for the one that has had the fewest; None: none is
+    /// wanted. (What nobody asked for again is not, nor what was given up.)
+    fn wanted(&self, deep: &mut Deep, more: u64) -> Option<u64> {
+        let all = deep.wanted.values_mut().filter(|w| w.1 < self.tries && w.0.elapsed() < WANTED);
+        all.map(|w| {
+            w.1 += more;
+            w.1 - more
+        })
+        .min()
     }
 
     /// Tries the numbers from `from` on.
@@ -194,7 +203,8 @@ fn grind(ground: &Weak<Ground>) {
     let mut from = 1;
     while let Some(g) = ground.upgrade() {
         let mut deep = g.deep.lock().unwrap();
-        if !g.wanted(&mut deep, GO) && g.left.load(Relaxed) == 0 {
+        let (fewest, full) = (g.wanted(&mut deep, GO), g.left.load(Relaxed) == 0);
+        if fewest.is_none() && full {
             g.maybe.iter().for_each(|m| m.store(0, Relaxed));
             // (not for long: whoever has it may be done with it)
             drop(g.news.wait_timeout(deep, Duration::from_millis(500)));
@@ -204,8 +214,13 @@ fn grind(ground: &Weak<Ground>) {
         let t = Instant::now();
         g.go(from);
         from += GO;
+        let took = t.elapsed();
         g.hashes.fetch_add(GO, Relaxed);
-        g.spent.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        g.spent.fetch_add(took.as_nanos() as u64, Relaxed);
+        if full && fewest.is_some_and(|n| n >= g.eager) {
+            drop(g);
+            std::thread::sleep(took * REST);
+        }
     }
 }
 
@@ -255,8 +270,8 @@ mod tests {
         until("work", || !still(&g));
         // not asked for again it is let go
         g.deep.lock().unwrap().wanted.values_mut().for_each(|w| w.0 = w.0.checked_sub(WANTED * 2).unwrap());
-        until("rest again", || still(&g));
-        assert!(g.maybe.iter().all(|m| m.load(Relaxed) == 0));
+        // (where the machine has much to do one go may take longer than that is looked at)
+        until("rest again", || still(&g) && g.maybe.iter().all(|m| m.load(Relaxed) == 0));
         assert_eq!((g.seeks(&[9; 16]), g.key(&[9; 16])), (true, None));
         until("work again", || !still(&g));
         // and with whoever had it goes the thread
@@ -265,9 +280,27 @@ mod tests {
         until("the end", || weak.upgrade().is_none());
     }
 
+    /// What was not found with so many tries is no hurry: the machine is not only for this. What is wanted for the first time is.
+    #[test]
+    fn what_was_looked_for_for_long_is_looked_for_slowly_from_then_on() {
+        let g = Ground::with(2, GO * 4, u64::MAX);
+        until("the table", || g.left.load(Relaxed) == 0);
+        let fewest = |g: &Ground| g.wanted(&mut g.deep.lock().unwrap(), 0);
+        assert_eq!((fewest(&g), g.key(&[9; 16])), (None, None));
+        let tried = |n: u64| until("the tries", || g.key(&[9; 16]).is_none() && fewest(&g).is_some_and(|had| had >= GO * n));
+        tried(6);
+        let (t, before) = (Instant::now(), g.told().1);
+        tried(26);
+        let (all, spent) = (t.elapsed(), g.told().1 - before);
+        assert!(spent * 3 < all, "{spent:?} of {all:?}");
+        assert_eq!(g.key(&[8; 16]), None);
+        let had = |place: &[u8]| g.deep.lock().unwrap().wanted[&start(place)].1;
+        assert!(fewest(&g).unwrap() <= had(&[9; 16]) - GO * 20 && had(&[8; 16]) + GO * 20 <= had(&[9; 16]));
+    }
+
     #[test]
     fn a_place_that_is_too_deep_is_given_up_after_so_many_tries() {
-        let g = Ground::with(2, GO * 20);
+        let g = Ground::with(2, GO * 20, GO * 20);
         until("the table", || g.left.load(Relaxed) == 0);
         // (four nibbles take one go; sixteen nobody finds)
         assert_eq!((g.key(&[4; 4]), g.key(&[9; 16]), g.seeks(&[9; 16])), (None, None, true));
