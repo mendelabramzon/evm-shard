@@ -823,7 +823,9 @@ place, and pays twice if the first was taken after all.
 | `-32007` | **not known: it may have been taken.** There was no answer; or a failure of the sequencer's own, its time that was over, or words that are not known here (with the code of a refusal Arbitrum's say as well that they could not pass it on, and that they broke); or a refusal of what went before, however long ago, whatever the reason (they look at its price before its number: too low a price now says nothing of whether it ran); or its number is used, and it may have been by itself, or nothing shows just then that it is not used. `shard_tx` tells when a block has it. If its number is used and no block that was heard has it, its receipt tells: the fourth rule below. Where `data` names `next_nonce` it was not passed on this time. Where `data` is `{"hash", "said"}` a sequencer was given these bytes just now, and it may be these that used the number. (Sent again some seconds later, when that is proved here, `data` names both) |
 
 A transaction whose number is proved to be used is not passed on, and answered at once. What was sent is remembered for as long as
-the process runs: after a start nothing is, so that a transaction is not known here does not say that it never went.
+the process runs, and once 10,000 are, for an hour after it last went: after a start nothing is, so that a transaction is not known here
+does not say that it never went. What is refused with `-32000` goes to nobody from then on, unless it is sent anew: not for an earlier
+question with the same bytes either that waits here still, behind others in its list. That one is answered with `-32010`, ask again.
 
 Programs look for words in an error's message (ethers and viem take "nonce too low" for a reason to sign another), so there are none
 of these in the message of a `-32007`. What the sequencers said is beside it, in `data`: `{"hash", "said"}` (that phrase in other
@@ -842,7 +844,10 @@ that is proved here to be used `data` has the same as with `-32000`. Go by the c
    was signed for it before may be in a block or come into one: only one of them can ever run.
 3. **It has a later number, the `next_nonce` of `data`, only where none of those before it can come into a block any more**: each was
    refused with `-32000` or `-32006` each time that it was sent, and was sent nowhere but here; or its number was used by one that is
-   none of them (`used_by`). If one of them used it, that was the payment, and its receipt tells whether it went well.
+   none of them (`used_by`). If one of them used it, that was the payment, and its receipt tells whether it went well. A question that
+   you had no answer to is no refusal. Send the same bytes once more: if they are refused then, that holds for the earlier question
+   too, for as long as the same process runs, and if that question had come to the door by then. A tunnel or a proxy between may
+   hold one back and hand it over later: that is a new one to this node, and goes on.
 4. **Where the number is used, and not known by which**, ask a JSON-RPC that has receipts (this door has none of its own, and hands on what
    `--pass` says) for those of all that you signed for this payment. There is one: that one ran. That there is none says nothing before a minute has gone by since that
    JSON-RPC itself named the `block` of `data`, or a later one, as its newest (`eth_blockNumber`): a machine behind its address may not

@@ -140,8 +140,15 @@ impl Node {
             self.not_used(t)?;
         }
         // (known from before it goes: a block may have it before anybody answers)
-        let (uses, went) = (self.uses(s), shard_base::now_ns());
-        let before = self.out.book().goes(s.hash, uses, lasts, went);
+        let uses = self.uses(s);
+        let (went, before) = {
+            let (mut book, went) = (self.out.book(), shard_base::now_ns());
+            // (whoever was told so may have signed another by now)
+            if book.refused_since(&s.hash, rpc::came(until)) {
+                return refuse(-32010, "it was refused a moment ago where it was sent, for another who sent the same: ask again");
+            }
+            (went, book.goes(s.hash, uses, lasts, went))
+        };
         let body: Arc<str> = rpc::call_body(method, params).into();
         let (mut why, mut asked, mut unsure, mut looked) = (Vec::new(), 0, false, false);
         let (tell, told) = channel();
@@ -224,7 +231,7 @@ impl Node {
         let alone = !unsure && !doubt && self.out.book().refused(&s.hash, went);
         // (what is told of its sender may have to be fetched. After that it is looked once more whether the same went again meanwhile)
         let mut here = s.tx.as_ref().filter(|_| alone && !again).and_then(|t| self.known(t, until));
-        if again || !alone || self.out.book().of(&s.hash).is_some() {
+        if again || !alone || !self.out.book().ends(&s.hash) {
             let Some(t) = passed() else {
                 // (what they said stands apart: programs look for words in an error's message, and sign another where they find some)
                 let said = format!("{{\"hash\":{},\"said\":{}}}", data(&s.hash), text(&txs::quiet(&why)));
@@ -233,6 +240,7 @@ impl Node {
             why = format!("nonce too low: a block has another transaction of its sender's with number {} ({why})", t.nonce);
             self.out.book().refused(&s.hash, went);
             here = self.known(t, until);
+            self.out.book().end(&s.hash);
         }
         match here {
             None => refuse(-32000, why),
@@ -262,6 +270,7 @@ impl Node {
         }
         let (here, json) = self.known_at(&v, t, Instant::now()).unwrap_or_default();
         let (code, why) = if self.passed_by(t).is_some() {
+            self.out.book().end(&t.hash);
             (-32000, format!("nonce too low: it has number {}, which another transaction of its sender's has used ({here})", t.nonce))
         } else {
             // (in no words that programs know: by those they would sign another. A node that stands still has no receipt however long it is asked: so by
@@ -1222,6 +1231,26 @@ mod tests {
             let said = sends(&node, &tx(4663, 5));
             assert!(code(&said) == "-32007" && count(&node, "pending") == "\"0x6\"", "{held}: {said}");
         }
+    }
+
+    /// (Found by a review: whoever is told that it is refused may have sent it before, in a list, and given up waiting for that. When its turn
+    /// had come the sequencer was given it.)
+    #[test]
+    fn what_was_refused_while_the_same_waited_in_a_list_does_not_go_after_that() {
+        let (to, asked) = sequencer(&[(200, &refuses(-32000, "insufficient funds for gas * price + value: have 77")), (200, TAKES)]);
+        let (node, ..) = sending(to);
+        let one = |method: &str, params: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":[{params}]}}");
+        let list = format!("[{},{}]", one("shard_tx", &format!("{},1500", data(&[3; 32]))), one("eth_sendRawTransaction", &data(&tx(4663, 5))));
+        std::thread::scope(|s| {
+            let list = s.spawn(|| rpc::reply(&list, &*node));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(code(&sends(&node, &tx(4663, 5))) == "-32000" && !list.is_finished());
+            let told = list.join().unwrap();
+            assert_eq!(code(rpc::elements(&told)[1]), "-32010", "{told}");
+        });
+        assert_eq!((asked.lock().unwrap().len(), count(&node, "pending")), (1, "\"0x5\"".into()));
+        // (sent anew it goes)
+        assert_eq!(of(&sends(&node, &tx(4663, 5)), &["result"]), data(&keccak256(&tx(4663, 5))));
     }
 
     /// Nobody proves its account's number at this moment, so it is told as not known. But everybody refused it: it counts for nothing.
