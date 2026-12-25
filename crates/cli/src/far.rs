@@ -448,6 +448,11 @@ impl Far {
         self.lines.iter().map(|l| l.received).sum()
     }
 
+    /// The bytes of the texts that these were: as many, or more where they were packed.
+    pub fn text(&self) -> u64 {
+        self.lines.iter().map(|l| l.text).sum()
+    }
+
     /// Several calls in as few bodies as it takes: their answers, in the calls' order -- each the result as written, or
     /// why there is none; all within `wait`. Calls the far side leaves out are broken, and so are those of a body that came to
     /// nothing while another was answered; one that says "too often" of any says it of all.
@@ -886,6 +891,8 @@ pub mod testing {
         pub still: bool,
         /// Slots it proves in one call at the most (0: any number).
         pub slots: usize,
+        /// It packs its answers (gzip).
+        pub packs: bool,
         /// Which of the next calls (0: the first) are answered by a machine that has not the newest block yet.
         pub blind: Vec<usize>,
         /// The status it gives a body that names something, if it does: (what, the status).
@@ -1012,6 +1019,15 @@ pub mod testing {
         (known.iter().max_by_key(|b| b.number).filter(|b| b.number > above).map(|b| (*b).clone()), known.len() < roots.len())
     }
 
+    /// A gzip member as a server writes it. (Its checksum is not looked at.)
+    fn gzip(text: &[u8]) -> Vec<u8> {
+        let mut z = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        z.extend(miniz_oxide::deflate::compress_to_vec(text, 6));
+        z.extend([0; 4]);
+        z.extend((text.len() as u32).to_le_bytes());
+        z
+    }
+
     /// Serves the chain at an address of its own, for as long as the process lives.
     pub fn serve(chain: Arc<Mutex<Chain>>) -> String {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1068,15 +1084,16 @@ pub mod testing {
                         c.left = Some((if left < 0.0 { left + calls as f64 } else { left }, now));
                         let status = if let Some(no) = c.no.filter(|n| body.contains(n.0)) { no.1 } else if c.too_often || many || bears > 0.0 && left < 0.0 { "429 Too Many Requests" } else { "200 OK" };
                         let out = if status.starts_with('5') { "<html>no answer from behind</html>".into() } else { out };
-                        let (holds, halts) = (c.holds, c.halts);
+                        let (holds, halts, packs) = (c.holds, c.halts, c.packs);
                         drop(c);
                         if status.starts_with("429") {
                             std::thread::sleep(holds);
                         }
-                        let text = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{out}", out.len());
+                        let (body, how) = if packs { (gzip(out.as_bytes()), "content-encoding: gzip\r\n") } else { (out.into_bytes(), "") };
+                        let text = [format!("HTTP/1.1 {status}\r\n{how}content-length: {}\r\n\r\n", body.len()).into_bytes(), body].concat();
                         let (some, rest) = text.split_at(if halts.is_zero() { text.len() } else { text.len() / 2 });
                         for (part, wait) in [(some, halts), (rest, Duration::ZERO)] {
-                            if s.write_all(part.as_bytes()).is_err() {
+                            if s.write_all(part).is_err() {
                                 return;
                             }
                             std::thread::sleep(wait);

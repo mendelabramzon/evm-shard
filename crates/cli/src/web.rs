@@ -290,14 +290,15 @@ pub struct Kept {
     /// The address that answered the last time; and one that did not.
     to: Option<SocketAddr>,
     not: Option<SocketAddr>,
-    /// Bytes of answers as they travelled, and connections made.
+    /// Bytes of answers as they travelled, and of the texts that these were; and connections made.
     pub received: u64,
+    pub text: u64,
     pub connects: u64,
 }
 
 impl Kept {
     pub fn new(addr: &str) -> Result<Kept, String> {
-        Ok(Kept { addr: addr.to_string(), url: parse(addr)?, conn: None, to: None, not: None, received: 0, connects: 0 })
+        Ok(Kept { addr: addr.to_string(), url: parse(addr)?, conn: None, to: None, not: None, received: 0, text: 0, connects: 0 })
     }
 
     pub fn addr(&self) -> &str {
@@ -349,6 +350,7 @@ impl Kept {
         };
         self.received += raw.body.len() as u64;
         let body = if raw.gzip { gunzip(&raw.body, max).ok_or_else(|| format!("{}: a compressed answer that does not read", shown(&self.addr)))? } else { raw.body };
+        self.text += body.len() as u64;
         let body = String::from_utf8(body).map_err(|_| format!("{}: an answer that is not text", shown(&self.addr)))?;
         Ok(Answer { status: raw.status, body })
     }
@@ -746,7 +748,7 @@ mod tests {
             }
             let a = k.post(&format!("{{\"n\":{i}}}"), Duration::from_secs(5), 1 << 20).unwrap();
             assert_eq!((a.status, a.body.as_str()), (200, text.as_str()));
-            assert_eq!((k.connects, k.received), ([1, 1, 2, 3][i as usize - 1], i * packed as u64));
+            assert_eq!((k.connects, k.received, k.text), ([1, 1, 2, 3][i as usize - 1], i * packed as u64, i * text.len() as u64));
             std::thread::sleep(Duration::from_millis(30));
         }
         let calls = served.join().unwrap();
