@@ -101,9 +101,12 @@ sessions are being won: only one call in 25 to 60 finds a peer with room (run). 
 * **Be called, too: built** (2026-12-24, `--listen 0.0.0.0:PORT`; `docs/part.md`, "Called by others"). Peers that are full for a
   stranger still call others themselves. In three times 15 minutes two, five and three callers brought blocks, once three of
   them within 30 s; most who call are full themselves and hang up at once (run). It wants a port that is open to the world.
-* **Ask only when something moved.** Base's execution peers are open to strangers (209 of 789 answered) and hand out a
-  block's receipts, which hash to the receipts root the sequencer signed (found). So which pools a block touched is known
-  from peers, with proof; then one proof for those. About 600 lines on `crates/p2p`.
+* **Ask only when something moved: built** (2026-12-24, on for Base; `docs/part.md`, "Asked only where something
+  moved"). The header of each block, made again from what was signed, has the bloom of its logs. And Base's execution
+  peers, open to strangers (209 of 789 answered: found), hand out its receipts some 25 ms after the block is heard
+  (run). So which pools a block touched is known before a proof is asked for, and only those are proved. In ten minutes
+  three free JSON-RPCs were asked 1,106 times and not 7,708, for 29 MB and not 374, and nearly every block had its view,
+  1 ms old in the median, instead of every second one, 262 ms old (run).
 * **Ask for the newest block as such: built** (the same day, there: "The newest block as such"). A node of the common kind
   (reth, its proof window left at 0) proves only the block that is its newest, and that lasts 200 ms. Asked for `latest`, all
   in one batch, it gives a view of whichever block it is, held to the root the sequencer signed. That gave less than was hoped:

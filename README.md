@@ -290,7 +290,7 @@ node" of May 2025.)
 | Ethereum mainnet | beacon gossip (cochain has it) | `snap` (measured) | trie nodes now (measured); access lists from the fork | works today; sessions are scarce (below) |
 | Hoodi, Sepolia | same | `snap` (measured) | access lists (measured) | works today |
 | Arbitrum, Robinhood | the sequencer's feed, each block's hash signed (measured) | no peer network at all: slots by `eth_getProof` of any JSON-RPC (measured) | the block's transactions run here, then proofs (measured); no access lists, by design | **works: `evm-shard part`** |
-| Base, OP Mainnet, Unichain, Ink, World Chain | the chain's gossip, each block signed whole (measured on Base) | **no `snap` anywhere**: op-geth is ended, op-reth refuses it, none of ~385 nodes offered it; slots as above | as above; Base's peers also give receipts; only World Chain streams access lists | **works: `evm-shard part`**; on Base the forecast is worth little yet, and the first minutes are uneven |
+| Base, OP Mainnet, Unichain, Ink, World Chain | the chain's gossip, each block signed whole (measured on Base) | **no `snap` anywhere**: op-geth is ended, op-reth refuses it, none of ~385 nodes offered it; slots as above | as above; on Base only where a block touched them, by its receipts, which its peers give (measured); only World Chain streams access lists | **works: `evm-shard part`**; on Base the forecast is worth little yet, and the first minutes are uneven |
 | Polygon | its nodes' own gossip, each block signed by its producer; final by milestones of 2/3 of the stake, proved (measured) | `snap/1`: 857,000 slots, 44 MB, in 5.9 s (measured) | trie nodes (measured); a root's state is kept 128 blocks, 3.2 min | **works: `evm-shard run --network 137`** |
 | BSC | its nodes' own gossip, each block sealed by a validator; final 0.9 s later by the votes of two thirds of them, proved (measured) | `snap/1`: 860,000 slots, 47 MB, in 27 s, the node 134 ms away (measured) | trie nodes (measured); a root's state is kept 128 blocks, 58 s | **works: `evm-shard run --network 56`** |
 | Gnosis | beacon chain, as Ethereum | `snap/1` from 2 of 2 | trie nodes | the same; hardly any trade |
@@ -341,7 +341,7 @@ crates/p2p     shard-p2p     the RLPx transport, eth's wire, DNS lists and discv
 crates/trie    shard-trie    proofs of one key and of a run of keys; a whole trie in memory whose root follows its changes;
                              a part of one (some keys, and the hashes on their ways) brought from root to root by proofs
 crates/state   shard-state   an account; a block's access list (EIP-7928) read in place; a watched contract
-crates/net     shard-net     a devp2p session that asks: headers, accounts, storage runs, code, trie nodes, access lists
+crates/net     shard-net     a devp2p session that asks: headers, bodies, receipts, accounts, storage runs, code, trie nodes, access lists
 crates/evm     shard-evm     a call run over state that may have holes: its answer, or what it lacked (revm)
 crates/opp2p   shard-opp2p   an OP Stack network's gossip, as one of its peers (cochain's files, copied)
 crates/beacon  shard-beacon  Ethereum's consensus as far as signatures prove it: the sync committee and its votes, a block's

@@ -581,6 +581,27 @@ held of it was proved.
   that run of five and a half minutes 406 calls were let in, real peers' among them: that is what the limits leave. The node took
   5 to 8% of one processor (3 to 4% otherwise), 30 threads and 54 MB at the most, kept its sessions, and missed none of 1,628
   blocks. But while that goes on hardly any other caller finds a place.
+* **Base, asked only where something moved** (the night after, `--every 500 --no-ahead`, the pools of `data/pools-base.txt`: some
+  890 slots of four contracts). With it, and with `--no-receipts`, one run after the other:
+
+  | | three JSON-RPCs (the chain's own, PublicNode's, Blast's), ten minutes | the same, `--no-receipts` | PublicNode's alone, four minutes | the same, `--no-receipts` |
+  |---|---|---|---|---|
+  | blocks heard; those that touched a pool | 2,954; 633 | 2,779; not known | 1,261; 39 | 1,092; not known |
+  | views; those that nobody was asked for | 2,864; 2,200 | 1,300; none | 1,246; 1,195 | 248; none |
+  | their age: median, 90%, 99% | 1, 150, 252 ms | 262, 478, 886 ms | 0, 1, 106 ms | 188, 300, 396 ms |
+  | from the time that a block bears until `latest` is that block or a later one: median, 90% | -81, 135 ms | 311, 849 ms | -86, -65 ms | 485, 1,019 ms |
+  | the same of the blocks that touched a pool | 81, 267 ms | not known | 12, 76 ms | not known |
+  | the same at `pending`, by the swaps' logs: median | -47 ms | none | -44 ms | none |
+  | asked of the JSON-RPCs | 1,106 calls, 29 MB | 7,708 calls, 374 MB | 141 calls, 3.6 MB | 2,172 calls, 85 MB |
+  | receipts from Base's nodes: how long after the block was heard, median and 90% | 698 blocks, 9.4 MB: 26, 56 ms | none | 57 blocks, 1 MB: 23, 49 ms | none |
+  | slots held against the chain's own JSON-RPC, every 20 s | 24,274: all equal | 24,711: all equal | 8,780: all equal | 9,006: all equal |
+
+  (Less than nought is no mistake: Base's blocks are heard some 90 ms before the time that they bear.) How much is saved goes by
+  how much is traded: in the runs of that evening 2 to 21 in a hundred blocks touched a pool, and the more do, the more often
+  somebody is asked. Of the contracts that were proved again though they were known to be as they were none had changed (`unsaid`
+  0 in every run). It costs memory and threads, not the processor: 85 MB at the most and 30 threads after ten minutes, against 49
+  to 76 MB and 14; 5% of one processor either way. `eth_getLogs` of the list's pools in the last 130 blocks, asked every 20 s, was
+  answered from the receipts from the third time on (before that some of these blocks had been heard before there was a session).
 
 ## Sending
 
