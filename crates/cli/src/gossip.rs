@@ -1528,7 +1528,8 @@ mod tests {
         let block = |n: u64| pack(&signed(&key, 8453, n, now_ms(), &[n as u8; 3000]));
         let first = a.call(0x41, at, stay);
         a.say(block(1));
-        until("the first block", || net.heads.newest().is_some_and(|b| b.0 == 1));
+        // (he is counted a moment after his block is told)
+        until("the first block", || net.heads.newest().is_some_and(|b| b.0 == 1) && net.told().stayed == 1);
         assert!(matches!(net.told(), Told { sessions: 1, callers: 1, called: 1, stayed: 1, .. }), "{:?}", net.told());
         // (the only place in the mesh is taken: the second is told no when he asks for one)
         let second = b.call(0x42, at, stay);
