@@ -251,9 +251,13 @@ blocks since the last view wrote, and what the view itself proved, is put into t
 slot of it is proved at the view's block, and nobody was asked for that. If not, the hashes in the trie show where the two part,
 and just these places are asked for: a walk of a few questions, two seconds after the last one at the soonest. It is the same
 after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
-A walk is what matters the least of all that the JSON-RPCs are asked for. While each of them is left alone, for it said "less
-often", it waits, and `shard_whole` says so and for how long that is (`last`, with the `walks`). Else a quarter of the calls that
-one bears is for the takes and walks, even if the forecast wants all of them.
+
+A walk may wait, and `shard_whole` says for what (`last`, with the `walks`). It matters the least of all that the JSON-RPCs are asked
+for: while each of them is left alone, for it said "less often", nobody is asked. (Else a quarter of the calls that one bears is for
+the takes and walks, even if the forecast wants all of them.) Where much lacks, it waits for who gives pages, as the first take
+does. And a slot whose key parts from another's only after the fifth nibble (9 of 100 do in a contract of 100,000 slots, 17 in one of
+200,000) is asked for by a number that leads there, if the pool's layout does not name it: that is looked for by hashing, some
+seconds of one processor, or a page of just that place shows it.
 
 Some contracts are never whole: in every block something changes that nobody foresees, and whenever such a one is looked at
 something is open. (Where no transactions are run, with `--chain-id` or `--no-ahead`, that is each one that every block writes to.)
@@ -304,30 +308,34 @@ JSON-RPCs, dRPC's among them:
 | Arbitrum One: WBTC/USDT 0.3% | 7,650 | 0.7 s | 5 | 0.5 MB |
 | WETH/USDC 0.05%, with `--whole-most 1000000` | 585,219 | 94 s | 113 | 43 MB |
 
-(To the last dRPC said "less often" three times. By an earlier build, whose others did not wait for it, 284 s and 120 MB. Robinhood's
-three again two hours later: 27 s for all of them and 18.7 MB instead of 20 s and 19.7.)
+(To the last dRPC said "less often" three times. By an earlier build, whose others did not wait for it, 284 s and 120 MB.)
+
+How long it takes is for the one to say who gives the pages. Of eight starts of that day with three pools each five had all of them
+after 20 to 32 s; the other three, begun right after something else had asked the same JSON-RPCs from the same address, after 86 to
+112 s. The bytes were the same each time: 19 to 20 MB on Robinhood, 27 on Arbitrum One.
 
 * **By proofs alone**, where nobody gives pages, each contract with nothing beside it (2026-12-24): on Robinhood 40,915 slots in
   45 s and 11.6 MB, 5 places left open, and 97,706 in 94 s and 34 MB, 26 open; on Arbitrum One, whose JSON-RPCs compress less,
   96,845 in 129 s and 183 MB, 32 open; on Base 75,349 in 44 s and 30 MB, 89 open.
-* **Memory**: 290 bytes a slot, 29 MB for 100,000. The whole process, with what else it holds, had 131 MB after four and a half
-  minutes with the three pools of Robinhood (181,967 slots), 166 MB after five and a half with the three of Arbitrum One (397,286)
-  and a v4 pool, and 171 MB after three with WETH/USDC.
-* **To go with the blocks costs next to nothing.** In seven and a half minutes on Robinhood a view found a root changed 318
-  times, in nine on Arbitrum One 35 times. All but once what the forecast and the view knew was all, and nobody was asked for
-  anything; that once a walk of three questions and 26 KB closed the copy again within three views. (In a trial before, two changes
-  on Arbitrum One were not known: two walks, five questions, 90 KB.) A view waits for a copy 0.01 to 0.09 ms in the mean and 35
-  at the most (once 144, for one that was still being taken).
+* **Memory**: 290 bytes a slot, 29 MB for 100,000. The whole process, with what else it holds, had 115 to 131 MB after three to five
+  minutes with the three pools of Robinhood (182,000 slots), 166 to 217 MB after five to seven with the three of Arbitrum One
+  (397,000) and a v4 pool, and 171 MB after three with WETH/USDC.
+* **To go with the blocks costs next to nothing.** With the three pools of each, in 14 minutes on Robinhood and 25 on Arbitrum One,
+  views found a root changed and had with what the forecast and they themselves knew all of it 616 and 315 times: nobody was asked for
+  anything. Else a walk brought what lacked, mostly within a few seconds: 5 of these on Robinhood, 14 questions and 0.2 MB in all, and
+  11 on Arbitrum One, 18 questions and 0.9 MB. (Twice a copy stood open for a minute. The build of then left the walks nothing for as
+  long as the forecast wanted all that the JSON-RPCs bear.) A view waits for a copy 0.01 to 0.5 ms in the mean and 35 at the most, and
+  up to 144 while a contract is being taken or just was.
 * **A v4 pool costs more**: all its slots are proved with the views, and each view that is kept has a table of its own of them.
   SPY/USDG on Robinhood, whose ticks are 1 apart: 7,104 slots for 56 ticks in use, 2.7 MB a view, which is 170 MB for 64 of them; 1.9
   rounds a view instead of 1.4, and views 284 ms old in the median instead of 175. (`--keep 16` makes the memory a quarter.)
   ETH/USDC on Arbitrum One, whose ticks are 10 apart: 3,776 slots for 1,026 ticks, which is no burden.
 
-**Held against public JSON-RPCs** at the same blocks, on both chains (2026-12-25, 33 comparisons in sixteen minutes): 11,228 slots,
+**Held against public JSON-RPCs** at the same blocks, on both chains (2026-12-25, 87 comparisons in forty minutes): 29,518 slots,
 those taken at random as well as the words of the bitmap and the ticks around the price, were the same, and none was another.
-`shard_pool` told the ticks that are marked there and no others (167 to 720 a pool). What it says that moving the price by 1, 5, 25
+`shard_pool` told the ticks that are marked there and no others (167 to 727 a pool). What it says that moving the price by 1, 5, 25
 and 100 bp takes, paid into the pool by the pool's own code (Uniswap's QuoterV2, run here and there), moved it by that to within
-0.00001 bp. Swaps five times as large as the largest of these crossed up to 111 ticks: in 2 to 8 ms here, and with the same
+0.00002 bp. Swaps five times as large as the largest of these crossed up to 132 ticks: in 2 to 30 ms here, and with the same
 outcome there.
 
 **It is kept in no file.** After a restart it is taken again, which is seconds where somebody gives pages. A file would spare most
