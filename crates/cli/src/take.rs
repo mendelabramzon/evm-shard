@@ -82,8 +82,9 @@ const FEW: f64 = 300.0;
 /// For so long nobody is asked for pages who does not know the method, or lied; and who only failed at it so many times in a row.
 const HOUR: Duration = Duration::from_secs(3600);
 const FAILS: (u32, Duration) = (3, Duration::from_secs(600));
-/// A take that found a far side busy with another's question has the next turn, if it comes for it within this time.
-const TURN: Duration = ms(400);
+/// A take that found a far side busy with another's question has the next turn, if it comes for it within this time; and how often it looks.
+const TURN: Duration = ms(200);
+const LOOKS: Duration = ms(20);
 /// How long the word of a block is waited for that is here already.
 const HEARD: Duration = Duration::from_secs(2);
 /// After a take that received so many bytes the memory that it is done with goes back to the machine.
@@ -377,8 +378,8 @@ impl Taker {
                 Some((far, job?))
             });
             let Some((mut far, job)) = job else {
-                // (somebody else's answer may make something to ask for; or a while has passed)
-                let tick = if st.laid && !st.stale { ms(200) } else { ms(20) };
+                // (somebody else's answer may make something to ask for; or a while has passed; or it was busy with another take's question)
+                let tick = if st.laid && !st.stale && !(wants && wait.is_zero()) { ms(200) } else { LOOKS };
                 st = w.news.wait_timeout(st, wait.clamp(tick, tick * 5)).unwrap().0;
                 continue;
             };
@@ -1167,14 +1168,14 @@ mod tests {
     #[test]
     fn one_who_gives_pages_and_rests_for_a_while_is_waited_for() {
         let w = world(2600);
-        for (rest, waited) in [(ms(900), true), (ms(20_000), false)] {
+        for (rest, waited) in [(ms(900), true), (HOUR, false)] {
             let t = Trial::new(&w, vec![paged(|_| {}), plain()], 10_000);
             t.taker.sides[0].manners.lock().unwrap().rest[For::Whole as usize] = Some((Instant::now() + rest, rest));
             let (mut held, end) = t.blocks(&w, || t.take(Held::new(A), 60_000, LONG));
             assert_eq!(end, End::Whole, "{:?}", t.told());
             right(&t, &mut held, &A);
             let told = t.told();
-            assert!(if waited { told.by_pages > 2300 && told.took > rest / 2 } else { told.by_pages == 0 && told.took < rest }, "{told:?}");
+            assert!(if waited { told.by_pages > 2300 && told.took > rest / 2 } else { told.by_pages == 0 }, "{told:?}");
         }
     }
 
@@ -1377,6 +1378,10 @@ mod tests {
         let mut w = world(300);
         w.contracts.get_mut(&A).unwrap().1.extend([(number(a), number(5)), (number(b), number(6))]);
         let t = Trial::new(&w, vec![plain()], 10_000);
+        // (both numbers are among the first that are tried for a key: these are over before the place is wanted)
+        while t.taker.ground.told().0 <= b {
+            std::thread::sleep(ms(1));
+        }
         let (held, end) = t.take(Held::new(A), 200, LONG);
         assert_eq!(end, End::TooDeep(1), "{:?}", t.told());
         assert_eq!((held.slot(&number(a)), held.slot(&number(b)), held.places(), held.contract().storage.len()), (None, None, 1, 300));

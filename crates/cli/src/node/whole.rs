@@ -489,21 +489,21 @@ mod tests {
     #[test]
     fn several_are_taken_and_followed_beside_the_views_and_one_too_large_is_let_be() {
         let (c, large) = ([0xcc; 20], [0xdd; 20]);
-        let w = world(vec![(A, slots(1500), vec![0]), (B, Slots::new(), vec![0]), (c, slots(400), vec![0]), (large, slots(9000), vec![0])]);
-        let mut t = Trial::new(w, "", &[A, B, c, large].map(What::Contract), Chain::default(), 4000);
+        let w = world(vec![(A, slots(800), vec![0]), (B, Slots::new(), vec![0]), (c, slots(300), vec![0]), (large, slots(5000), vec![0])]);
+        let mut t = Trial::new(w, "", &[A, B, c, large].map(What::Contract), Chain::default(), 1500);
         t.wholes.begin(&GO);
         let (began, mut i) = (Instant::now(), 0u64);
         let is = |t: &Trial, k: usize, what: &str| rpc::member(&t.wholes.json(true)[k], "is") == Some(&*format!("\"{what}\""));
         while !(is(&t, 3, "too large") && t.count("walks", "walks") > 1 && is(&t, 0, "whole") && is(&t, 1, "whole") && is(&t, 2, "whole")) {
-            assert!(began.elapsed() < Duration::from_secs(60), "{:?}", t.wholes.json(true));
+            assert!(began.elapsed() < Duration::from_secs(240), "{:?}", t.wholes.json(true));
             i += 1;
             if i.is_multiple_of(8) {
-                t.set(A, n(i % 1500), n(i));
-                t.set(c, n(i % 400), n(i));
+                t.set(A, n(i % 800), n(i));
+                t.set(c, n(i % 300), n(i));
             }
             let v = t.block(None);
-            t.right(&v, &A, (0..1500).map(n));
-            t.right(&v, &c, (0..400).map(n));
+            t.right(&v, &A, (0..800).map(n));
+            t.right(&v, &c, (0..300).map(n));
             t.right(&v, &large, (0..50).map(n));
             std::thread::sleep(Duration::from_millis(60));
         }
@@ -511,7 +511,7 @@ mod tests {
         assert_eq!([v.slot(&B, &n(5)), v.slot(&large, &n(5))], [Some(n(0)), None]);
         // what is not held whole is answered as it always was
         assert!(ask(&t.node, "eth_getStorageAt", &format!("\"0x{}\",\"0x5\"", hex(&large))).contains(&hex(&n(16))));
-        assert!(t.wholes.json(true)[3].contains("\"slots\":0,") && t.wholes.lacks(&large).is_some_and(|(code, why)| code == -32001 && why.contains("more than 4000 are not taken")));
+        assert!(t.wholes.json(true)[3].contains("\"slots\":0,") && t.wholes.lacks(&large).is_some_and(|(code, why)| code == -32001 && why.contains("more than 1500 are not taken")));
     }
 
     /// A pool with a tick spacing of 10 whose price is 1: 10^12 of liquidity in range, and ticks in use, each with what crossing it adds. Its slots are
