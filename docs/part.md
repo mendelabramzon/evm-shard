@@ -74,6 +74,7 @@ JSON-RPC over HTTP, single or in batches of up to 100.
 | `shard_sendIf` (signed transaction, conditions), `shard_ifPrice` (pool, lowest price, highest, blocks) | on Base alone: a transaction that is run only while the conditions hold; and the usual condition, written out: "Only while a price holds" |
 | `shard_status`, `shard_held`, `shard_slots` (address, block) | how it stands; what is held |
 | `shard_pools` (block) | every Uniswap v3 and v4 pool of the list: price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
+| `shard_pool` (pool, ticks), `shard_whole` | with `--whole` alone: one pool that is held whole, the ticks in use that many ticks either side of its price (2,000), and what moving its price 1, 5, 25 and 100 bp takes; how what is held whole stands: "Contracts held whole" |
 | anything else | refused; or, with `--pass URL`, asked of that JSON-RPC and handed on UNPROVED (receipts, logs) |
 
 Block tags: `latest`, `pending`, a kept block's number or hash. At `pending` a slot that is not held is told as the last
@@ -90,7 +91,7 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 |---|---|
 | `3` | the call reverted: its data is there |
 | `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction for certain, in its words, or its number is proved to be used: what is known here of its sender is told with it, in words and in `data` |
-| `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list; a code that is not held at this moment |
+| `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list, `shard_pool` of one that is not held whole; a code that is not held at this moment |
 | `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
 | `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
 | `-32006`, `-32007` | nowhere to send it; sent, and it is not known whether it was taken: it may have been (`shard_tx` tells) |
@@ -207,6 +208,7 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--ethereum URL` | an Ethereum JSON-RPC: asked at the start and every five minutes whether the signing key is still the chain's. If not, nothing more is taken; no answer at the start ends the program (exit 2), later it changes nothing and is asked for again in a minute. Its word is taken: name one that proves what it says (`evm-shard run`, holding the contract named below) -- or add `--attested` |
 | `--attested` | with `--ethereum`: that JSON-RPC, any at all, is asked for a PROOF, which is held to a block that two thirds of Ethereum's sync committee signed. What is trusted is then one root: `--trust 0xROOT`, `--trust-file FILE` (kept fresh by the program, and taken before `--trust` unless it is older than two weeks), or what four of five public servers call final (`docs/attest.md`; `--beacon URL` for other beacon nodes) |
 | `--ring PATH`, `--status FILE` | every change on a ring, and how the node stands as a line of JSON: below |
+| `--whole 0xADDRESS` or `v4:0xPOOLID` (several), `--whole-most N` (300,000) | every slot of these contracts, every tick of these v4 pools, beside the slots that are followed; a contract with more slots than N is not taken: "Contracts held whole" |
 | `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
 | `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest`, `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
@@ -256,7 +258,7 @@ The ring's records are those of `run` (`docs/interface.md`), read by the same ru
 * START says block 0: nothing was held before it, and names the contracts of the list that the first view has. The listing
   of every pool (POOL, bit 8) comes once, with the first block that finds the words of all of them held, some views later;
   a pool whose contract one JSON-RPC refused three times is not waited for (it is told when it comes).
-* No CODE records; the door has neither `shard_pool` nor `shard_attested`.
+* No CODE records; the door has `shard_pool` only for what `--whole` names, and no `shard_attested`.
 
 The status (`--status FILE`, `shard_status`) beside what its names say: `old_s` is how old the newest proved block is by its
 own time, in seconds (the one number that tells whether `latest` is the present: `behind`, the blocks heard and not proved

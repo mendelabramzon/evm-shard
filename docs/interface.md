@@ -3,7 +3,7 @@
 (This is `evm-shard run`, for Ethereum. On Polygon, `--network 137`, all of it holds but for how the newest block is
 known, and `shard_attested` says other things: `docs/peers-only.md`. For chosen slots of a rollup there is `evm-shard
 part`: `docs/part.md`; its ring has these records but CODE, and one more, for slots it holds no longer; its door answers
-more, but neither `shard_pool` nor `shard_attested`.)
+more, but `shard_pool` only for what it is told to hold whole, and no `shard_attested`.)
 
 evm-shard is a process that holds a part of an EVM chain's state -- the contracts it is told to watch, whole -- keeps
 that part true block after block, and gives it to whoever asks. This is what it gives, and how to take it. cochain
