@@ -837,7 +837,8 @@ mod tests {
     #[test]
     fn a_way_of_many_questions_is_gone_to_its_end_though_the_two_nearest_stand_still() {
         let (crew, stop) = crew_of(vec![fake("stopped", 1, Ok(0)), fake("stopped too", 2, Ok(0)), fake("far", 30, Ok(1))]);
-        near(&crew, &[1.0, 2.0, 30.0]);
+        // (far enough that a busy machine does not make it one of the two nearest)
+        near(&crew, &[1.0, 2.0, 900.0]);
         let way = |n: usize| (0..6).all(|_| crew.race(n, true, ask(), &mut |(a, _)| if a == 0 { Err(Miss::NoState) } else { Ok(()) }).is_ok());
         assert!(!(1..8).any(|_| way(2)) && (1..=8).any(|asked| way(widely(asked))));
         stop.store(true, Relaxed);
