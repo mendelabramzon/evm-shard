@@ -834,19 +834,23 @@ pub fn bring_known<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>
 }
 
 /// What is known now of the blocks up to the view's own: what is held as it was and was touched after all is asked for, and so are
-/// slots of one held slot by slot that were not proved at this block.
+/// slots of one held slot by slot that were not proved at this block. Of such a one a question may be open still that was made before
+/// it was known which block the view is of: that one lacks what the blocks since did, and no root would show it. So it is made anew too.
 fn again_by(jobs: &mut [Job], known: &Known, asked: u64) {
-    for j in jobs.iter_mut().filter(|j| j.done.is_some() && (j.still || j.old.loose.is_some())) {
+    for j in jobs.iter_mut().filter(|j| j.still || j.old.loose.is_some()) {
         let moves = known.moves.get(&j.old.address);
-        let ask: Vec<Word> = if j.old.loose.is_some() {
-            j.old.lacks(moves, &j.had).collect()
+        let ask: BTreeSet<Word> = if j.old.loose.is_some() {
+            // (what is open stays asked for: slots that are new here are among it)
+            let open = j.ask.iter().filter(|_| j.done.is_none()).copied();
+            j.old.lacks(moves, &j.had).chain(open).collect()
         } else {
             moves.map_or_else(|| j.old.first(&j.old.hot(asked)).collect(), |m| m.iter().copied().collect())
         };
-        if moves.is_some_and(|m| m.is_empty()) || j.old.loose.is_some() && ask.is_empty() {
+        // (nothing lacks; or its account alone was asked for, and did not come yet)
+        if ask.is_empty() && (j.done.is_none() || j.old.loose.is_some() || moves.is_some()) {
             continue;
         }
-        (j.done, j.still, j.ask) = (None, false, ask);
+        (j.done, j.still, j.ask) = (None, false, ask.into_iter().collect());
     }
 }
 
@@ -1332,21 +1336,23 @@ mod tests {
 
     /// It is known of some contracts what the blocks wrote, of one nothing, and one is held slot by slot, since its storage moves with
     /// every block for the sake of others. Whatever was asked for, and of whichever block, each view is as the chain is; and nobody
-    /// was asked for what is known to be as it was.
+    /// was asked for what is known to be as it was. (That one is once the last call of a question and once the first: a block that
+    /// comes in between leaves the first behind.)
     #[test]
     fn what_is_known_to_be_as_it_was_is_not_asked_for_and_each_view_is_true() {
         let of = |a: u8| [a; 20];
-        let (known, open, loose) = ([5, 6, 7, 9], of(8), of(9));
-        for newest_only in [false, true] {
+        for (newest_only, last_of_all) in [(false, true), (true, true), (true, false)] {
+            let l = if last_of_all { 9 } else { 1 };
+            let (known, open, loose) = ([5, 6, 7, l], of(8), of(l));
             let (mut r, mut w) = (Rng(88172645463325252), World::default());
-            for a in 5..=9u8 {
+            for a in [5, 6, 7, 8, l] {
                 let slots = (0..200).map(|i| (n(i), n(r.below(1 << 40) + 1))).collect();
                 w.contracts.insert(of(a), (Account { nonce: 1, balance: vec![a], ..Account::default() }, slots, vec![0x60, a]));
             }
             let chain = Arc::new(Mutex::new(Chain { newest_only, ..Chain::default() }));
             chain.lock().unwrap().add(w.clone());
             let mut far = Far::new(&serve(chain.clone())).unwrap();
-            let mut more: Wanted = (5..=9).map(|a| (of(a), (0..60).map(n).collect())).collect();
+            let mut more: Wanted = [5, 6, 7, 8, l].map(|a| (of(a), (0..60).map(n).collect())).into();
             let none = BTreeSet::new();
             let (mut worlds, mut wrote): (Vec<World>, BTreeMap<u64, Wanted>) = (vec![w.clone()], BTreeMap::new());
             let (mut v, mut asked_at) = (None::<View>, BTreeMap::<Address, u64>::new());
@@ -1362,9 +1368,9 @@ mod tests {
                     write(&mut w, 7, r.below(60));
                 }
                 write(&mut w, 8, r.below(90));
-                (0..3).for_each(|_| write(&mut w, 9, 60 + r.below(100)));
+                (0..3).for_each(|_| write(&mut w, l, 60 + r.below(100)));
                 if r.below(5) == 0 {
-                    write(&mut w, 9, r.below(60));
+                    write(&mut w, l, r.below(60));
                 }
                 wrote.insert(block, now);
                 worlds.push(w.clone());
@@ -1382,7 +1388,7 @@ mod tests {
                 let knows = |to: Option<&Said>| {
                     let to = to.map_or(heard, |s| s.number);
                     // (of the one that is held slot by slot, those that are held)
-                    let all = |a: u8| (above + 1..=to).filter_map(|b| wrote[&b].get(&of(a))).flatten().filter(|s| a != 9 || s[31] < 60).copied().collect::<BTreeSet<Word>>();
+                    let all = |a: u8| (above + 1..=to).filter_map(|b| wrote[&b].get(&of(a))).flatten().filter(|s| a != l || s[31] < 60).copied().collect::<BTreeSet<Word>>();
                     let moves = if above == 0 { BTreeMap::new() } else { known.iter().map(|a| (of(*a), all(*a))).collect() };
                     let check = if block % 10 == 0 { [(of(5), vec![]), (loose, vec![n(1), n(2)])].into() } else { BTreeMap::new() };
                     Known { moves, check, loose: [loose].into() }
@@ -1425,7 +1431,7 @@ mod tests {
                     Err(m) => panic!("block {block}: {m}"),
                 }
             }
-            println!("{views} views, {late} too late, {spared} times one was not asked for, {slots} slots");
+            println!("the loose one at {l}: {views} views, {late} too late, {spared} times one was not asked for, {slots} slots");
             assert!(views > 120 && spared > views && slots as usize / views < 80, "{views} views, {late} too late, {spared} times one was not asked for, {slots} slots");
             // a block that touched nothing: the view after it is made of the one before and its header; and what is let go is held no more
             let v = v.unwrap();

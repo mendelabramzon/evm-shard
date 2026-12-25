@@ -15,8 +15,9 @@ use std::cell::RefCell;
 
 /// How soon it is proved again what is known to be as it was.
 struct Again {
-    /// A contract that was not proved for so long is with the next question; the same of the slots of one that is held slot by
-    /// slot. One that waits for twice as long is asked for by itself.
+    /// A contract that was not proved for so long is with the next question (its account, so what it has of the chain's coin; and all
+    /// its slots, if it is not held slot by slot); the same of the slots of one that is. One that waits for twice as long is asked for
+    /// by itself.
     contracts: Duration,
     slots: Duration,
     /// Where these are so many that it would be more than this in a second, their time is longer: a v4 pool of which every tick is held has
@@ -127,7 +128,7 @@ impl Light {
     fn old(&self, v: &View, times: u32) -> BTreeMap<Address, Vec<Word>> {
         let (mut out, again) = (BTreeMap::new(), &self.again);
         if let Some(n) = self.then(again.contracts * times) {
-            let mut all: Vec<(u64, Address)> = v.since.iter().filter(|(a, was)| **was <= n && v.pieces.get(*a).is_some_and(|p| !p.is_loose())).map(|(a, was)| (*was, *a)).collect();
+            let mut all: Vec<(u64, Address)> = v.since.iter().filter(|(a, was)| **was <= n && v.pieces.contains_key(*a)).map(|(a, was)| (*was, *a)).collect();
             all.sort_unstable();
             out.extend(all.into_iter().take(again.most).map(|x| (x.1, Vec::new())));
         }
@@ -609,14 +610,22 @@ mod tests {
             let (v, asked) = (b.view(), b.asked());
             assert!(v.slot(&[0x44; 20], &n(2)) == Some(n(30 + i)) && names(&asked, &[0x44; 20]) && !names(&asked, &V3), "{asked:?}");
         }
-        // another block at the height of the last one, in which something else was done to a pool
+        // another block at the height of the last one, in which something else was done to a pool. (Who asks what was logged in the one
+        // that it came in the place of, by its hash, is not told what was logged in this one: also while its view is still there)
         for _ in 0..3 {
+            let last = b.newest().hash();
+            let logs = |b: &Base, hash: &Word| ask(b, "eth_getLogs", format!("{{\"blockHash\":{},\"address\":\"0x{}\"}}", data(hash), hex(&PANCAKE)));
+            assert!(logs(&b, &last).contains("\"result\":["), "{}", logs(&b, &last));
             b.chain.lock().unwrap().blocks.pop();
-            let to = b.pools[2].tick + 1;
-            b.pools[2].swap(9, to, true);
+            for k in [1, 2] {
+                let to = b.pools[k].tick + 1;
+                b.pools[k].swap(9, to, true);
+            }
             let said = b.block(&[1], &[]);
             b.give(&said);
+            assert!(b.node.view(Some(&format!("0x{}", hex(&last)))).is_ok() && logs(&b, &last).contains("-32601"), "{}", logs(&b, &last));
             assert_eq!(b.view().hash(), said.hash);
+            assert!(logs(&b, &last).contains("-32601") && logs(&b, &said.hash).contains(&hex(&said.hash)));
         }
         assert_eq!(b.touched.told().unsaid, 0);
     }
@@ -655,6 +664,26 @@ mod tests {
         let of = b.asked().iter().filter(|c| c.starts_with("eth_getProof") && c.contains(&hex(&PANCAKE))).count();
         assert!(of <= 12, "{of}: {}", b.f.say());
         assert!(b.f.light.as_ref().unwrap().hold.is_none() && b.touched.told().unsaid == 0);
+    }
+
+    /// Money that is sent to a contract is in no log. So of each contract it is asked again what it has when a while has passed, also of the one
+    /// that has all the v4 pools, whose slots are proved again one by one and each much later: what a call reads of it is no older than that.
+    #[test]
+    fn what_a_contract_has_of_the_chains_coin_is_proved_again_after_a_while_whatever_it_is() {
+        let mut b = Base::new(false);
+        let ms = Duration::from_millis;
+        b.f.light.as_mut().unwrap().again = Again { contracts: ms(100), slots: Duration::from_secs(3600), pace: f64::INFINITY, most: 8, mark: ms(5) };
+        for a in [V3, PANCAKE, MANAGER, QUOTER] {
+            b.w.contracts.get_mut(&a).unwrap().0.balance = vec![77];
+        }
+        let t = Instant::now();
+        while !b.newest().pieces.values().all(|p| p.account.balance == [77]) {
+            assert!(t.elapsed() < Duration::from_secs(20), "{:?}", b.newest().pieces.values().map(|p| (hex(&p.address), p.account.balance.clone())).collect::<Vec<_>>());
+            b.block(&[], &[]);
+            b.view();
+            std::thread::sleep(ms(3));
+        }
+        assert_eq!(b.touched.told().unsaid, 0);
     }
 
     /// A block did not come: what it did is not known, so all is asked for with the next view, and that is true. Once it is there, late,
@@ -788,7 +817,7 @@ mod tests {
         }
     }
 
-    /// `pending` says of a pool what the last swap in it left as soon as the logs of its block are here, before a view has it: marked for what
+    /// `pending` says of a pool what was done in it since, as soon as the logs of that block are here, before a view has it: marked for what
     /// it is. `latest` is the view's, and says where the pool was proved the last time.
     #[test]
     fn the_door_says_what_a_swap_left_before_it_is_proved_and_that_it_is_not() {
@@ -815,9 +844,30 @@ mod tests {
             assert!(!of(&latest, name).contains(&tick) && !of(&latest, name).contains("swapped"), "{latest}");
         }
         assert!(!of(&pending, "pancake3-A-B-500").contains("swapped") && Val::parse(pending.as_bytes()).is_some());
+        // liquidity is put in where the price is, and taken out where it is not, in the block after it: no swap says that
+        for k in [0, 1, 2] {
+            let at = b.pools[k].tick.div_euclid(10) * 10;
+            b.pools[k].range(9, at - 10, at + 20, true);
+            b.pools[k].range(9, 300, 400, true);
+            b.pools[k].range(9, 300, 400, false);
+        }
+        let more = b.block(&[], &[]);
+        assert!(b.give(&more));
+        let (pending, latest) = (ask(&b, "pending"), ask(&b, "latest"));
+        assert!(pending.contains(&format!(",\"logs\":{{\"block\":{}}},", more.number)), "{pending}");
+        for (k, name) in [(0, "v3-A-B-500"), (1, "pancake3-A-B-500"), (2, "v4-A-B-500-10")] {
+            let (one, liquidity) = (of(&pending, name), format!("\"liquidity\":\"{}\"", b.pools[k].liquidity));
+            let swapped = if k == 1 { String::new() } else { format!(",\"swapped\":{}", said.number) };
+            assert!(one.contains(&liquidity) && one.contains(&format!("{swapped},\"modified\":{}}}", more.number)), "{liquidity}: {one}");
+            assert!(!of(&latest, name).contains(&liquidity) && !of(&latest, name).contains("modified"), "{latest}");
+        }
         // and then it is proved
-        assert_eq!(b.view().number(), said.number);
-        assert!(of(&ask(&b, "latest"), "v3-A-B-500").contains(&format!(",\"proved\":{}}}", said.number)) && !ask(&b, "pending").contains("swapped"));
+        let v = b.view();
+        assert_eq!(v.number(), more.number);
+        for (k, name) in [(0, "v3-A-B-500"), (1, "pancake3-A-B-500"), (2, "v4-A-B-500-10")] {
+            assert!(of(&ask(&b, "latest"), name).contains(&format!("\"liquidity\":\"{}\"", b.pools[k].liquidity)), "{name}");
+        }
+        assert!(of(&ask(&b, "latest"), "v3-A-B-500").contains(&format!(",\"proved\":{}}}", more.number)) && !ask(&b, "pending").contains("swapped"));
         let held = rpc::reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shard_held\",\"params\":[]}", &*b.node);
         assert_eq!(held.matches(",\"proved\":").count(), 4, "{held}");
     }
