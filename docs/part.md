@@ -266,8 +266,9 @@ bitmap has 694 words where the ticks are 10 apart, and 6,932 where they are 1 ap
 or `too large`; its `slots`; the `block` that the copy stands at, how many places are `open` there, and the last block at which
 none was (`whole_at`). Of the `views` since it was taken: how many found its root unchanged (`same`), closed with what was known
 to be written (`alone`) or with the nodes that the view had besides (`shown`), left something `open`, or came when the copy was a
-block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost. In `shard_whole` also how it was
-`taken`. Of a v4 pool: its `slots`, and how many of these it `lacks` at the newest view.
+block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost, and what the first take did
+(`taken`): requests, bytes that came (`received`), time; in `shard_whole` more of that. Of a v4 pool: its `slots`, and how many of
+these it `lacks` at the newest view.
 
 **What it costs**, measured on 2026-12-25 on a machine of two small processors, beside the views and out of the same free
 JSON-RPCs, dRPC's among them:

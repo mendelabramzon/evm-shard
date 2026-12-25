@@ -652,7 +652,7 @@ mod tests {
         // with it there is one member more at the end of the status, and one method that says all
         let t = Trial::new(w, "", &[What::Contract(A)], pages(), 10_000);
         let (short, all) = (t.f.say(), ask(&t.node, "shard_whole", ""));
-        assert!(short.contains("\"send\":[],\"whole\":[{\"address\":\"0xaaaa") && short.contains("\"is\":\"taking\",\"slots\":0,\"block\":0,\"open\":0,\"whole_at\":0,\"views\":{\"same\":0,") && short.ends_with("}]}"), "{short}");
+        assert!(short.contains("\"send\":[],\"whole\":[{\"address\":\"0xaaaa") && short.contains("\"is\":\"taking\",\"slots\":0,\"block\":0,\"open\":0,\"whole_at\":0,\"views\":{\"same\":0,") && short.ends_with(",\"taken\":{\"requests\":0,\"received\":0,\"took_ms\":0}}]}"), "{short}");
         assert!(all.contains("\"root\":\"0x") && all.contains("\"taken\":{\"address\":\"0xaaaa"), "{all}");
         assert!([&short, &all].iter().all(|j| Val::parse(j.as_bytes()).is_some()));
     }
