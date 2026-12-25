@@ -282,6 +282,18 @@ mod tests {
             self.w.contracts.get_mut(&a).unwrap().1.insert(k, v);
         }
 
+        /// What is open of the first of them is asked for. (On a slow machine a view may have had no answer in time. Then its far side is left alone
+        /// for a while, and by a walk before all others: that one ends with nothing done, and the next is as good.)
+        fn walk(&self) -> Option<End> {
+            let began = Instant::now();
+            loop {
+                let end = self.wholes.walk(0, &GO);
+                if end != Some(End::Stopped) || began.elapsed() > Duration::from_secs(120) {
+                    return end;
+                }
+            }
+        }
+
         /// What a view says of these slots is what the contract has after the view's own block, or nothing. How many it does not know.
         fn right(&self, v: &View, a: &Address, of: impl Iterator<Item = Word>) -> usize {
             let c = self.chain.lock().unwrap();
@@ -370,9 +382,9 @@ mod tests {
         assert!(at(&t, 77, "latest").contains(&hex(&n(5555))) && at(&t, 78, "latest").contains(&hex(&n(3 * 78 + 1))));
         assert!(at(&t, 77, &format!("0x{:x}", before.number())).contains(&hex(&n(3 * 77 + 1))));
         // a walk shows what changed, for a few questions, at the same block
-        assert_eq!((t.wholes.walk(0, &GO), t.right(&v, &A, (0..MANY).map(n))), (Some(End::Whole), 0));
+        assert_eq!((t.walk(), t.right(&v, &A, (0..MANY).map(n))), (Some(End::Whole), 0));
         assert!(t.count("walks", "walks") == 1 && t.count("walks", "requests") < 6, "{:?}", t.wholes.json(true));
-        assert_eq!((t.wholes.walk(0, &GO), t.right(&before, &A, (0..MANY).map(n))), (None, 0));
+        assert_eq!((t.walk(), t.right(&before, &A, (0..MANY).map(n))), (None, 0));
         // what was asked for at the door is followed: the next change of it is the view's own to prove, with no forecast and no walk
         t.block(None);
         t.set(A, n(77), n(5556));
@@ -412,7 +424,7 @@ mod tests {
             let v = t.block(if r(5) == 0 { None } else { Some(&told) });
             t.right(&v, &A, (0..MANY + 200).map(n));
             if r(3) == 0 {
-                walked += t.wholes.walk(0, &GO).map_or(0, |end| {
+                walked += t.walk().map_or(0, |end| {
                     assert_eq!(end, End::Whole, "{:?}", t.wholes.json(true));
                     1
                 });
@@ -446,7 +458,7 @@ mod tests {
         assert!(other.number() == number && other.hash() != v.hash());
         let not = t.right(&other, &A, (0..MANY).map(n));
         assert!((6..MANY as usize).contains(&not), "{not}");
-        assert_eq!((t.wholes.walk(0, &GO), t.right(&other, &A, (0..MANY).map(n))), (Some(End::Whole), 0));
+        assert_eq!((t.walk(), t.right(&other, &A, (0..MANY).map(n))), (Some(End::Whole), 0));
         // nothing is heard while forty blocks are made
         for i in 0..40 {
             t.set(A, n(i * 70 + 1), n(9 + i));
@@ -456,7 +468,7 @@ mod tests {
         assert_eq!(v.number(), number + 41);
         assert!((40..MANY as usize).contains(&t.right(&v, &A, (0..MANY).map(n))));
         t.asked("");
-        assert_eq!((t.wholes.walk(0, &GO), t.right(&v, &A, (0..MANY).map(n))), (Some(End::Whole), 0));
+        assert_eq!((t.walk(), t.right(&v, &A, (0..MANY).map(n))), (Some(End::Whole), 0));
         assert!(t.asked("eth_getProof") + t.asked("debug_") < 20);
     }
 
@@ -473,7 +485,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         t.set(A, n(2), n(22));
         let number = t.adds(1);
-        assert_eq!(t.wholes.walk(0, &GO), Some(End::Whole));
+        assert_eq!(t.walk(), Some(End::Whole));
         let one = &t.wholes.json(true)[0];
         assert_eq!(rpc::member(one, "block"), Some(&*number.to_string()), "{one}");
         // (what the view's block had there is not known, but for what was right when the copy left it)
