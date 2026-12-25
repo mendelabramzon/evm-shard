@@ -254,14 +254,16 @@ tells about how many slots it has. One with more than `--whole-most` (300,000) i
 the log and `shard_whole` say so. (The PoolManager that `--manager` names is refused at the start.) The rest comes in pages of
 4,000 slots, from whichever JSON-RPC knows `debug_storageRangeAt`. A page brings no proof and needs none: with its slots the trie
 comes to the hashes that are proved further up, or it does not, and then it is seen where. Few JSON-RPCs know the method: dRPC's
-free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. While the one that knows it rests, for
+free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. (Do not count on it: dRPC
+[wrote in 2025](https://blog.drpc.org/upcoming-changes-to-drpcs-free-plan-effective-june-1-2025/) that `debug` methods are switched
+off for whoever does not pay. On the day that they are, proofs take their place.) While the one that knows it rests, for
 it said "less often", the others wait. (For one that was not asked for a page yet, and may be one that has none, they wait through
 its first rest, 15 seconds, and no longer.) Only where nobody knows it, or that one wants its rest for longer than half a minute,
 the slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open,
 because no slot's number is found whose hash leads there. What lies in these is told as not known. (Who does not pack away what
 proofs have in common is asked for them only while nobody can be who does. And the numbers are looked for by one thread of the lowest
-priority: for each place with all of a processor for three to five minutes, then with a quarter of one, and for none longer than an
-hour or so. Two contracts with some 300 such places each kept a processor busy for nine minutes.)
+priority: for each place with two thirds of a processor for five to eight minutes, then with a quarter of one, and for none longer than
+an hour or so. For two contracts with some 300 such places each it had hurried enough after 435 seconds of a processor's time.)
 
 Three contracts are taken at a time, however many are named; the others wait for their turn. What all of them together may take of
 the memory is told at the start: each as many slots as `--whole-most` allows, of 290 bytes. Nothing else holds them to less.
@@ -271,9 +273,13 @@ blocks since the last view wrote, and what the view itself proved, is put into t
 slot of it is proved at the view's block, and nobody was asked for that. If not, the hashes in the trie show where the two part,
 and just these places are asked for: a walk of a few questions, two seconds after the last one at the soonest. It is the same
 after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
-A walk is what matters the least of all that the JSON-RPCs are asked for. While each of them is left alone, for it said "less
-often", it waits, and `shard_whole` says so and for how long that is (`last`, with the `walks`). Else a quarter of the calls that
-one bears is for the takes and walks, even if the forecast wants all of them.
+
+A walk may wait, and `shard_whole` says for what (`last`, with the `walks`). It matters the least of all that the JSON-RPCs are asked
+for: while each of them is left alone, for it said "less often", nobody is asked. (Else a quarter of the calls that one bears is for
+the takes and walks, even if the forecast wants all of them.) Where much lacks, it waits for who gives pages, as the first take
+does. And a slot whose key parts from another's only after the fifth nibble (9 of 100 do in a contract of 100,000 slots, 17 in one of
+200,000) is asked for by a number that leads there, if the pool's layout does not name it: that is looked for by hashing, some
+seconds of one processor, or a page of just that place shows it.
 
 Some contracts are never whole: in every block something changes that nobody foresees, and whenever such a one is looked at
 something is open. (Where no transactions are run, with `--chain-id` or `--no-ahead`, that is each one that every block writes to.)
@@ -324,30 +330,34 @@ JSON-RPCs, dRPC's among them:
 | Arbitrum One: WBTC/USDT 0.3% | 7,650 | 0.7 s | 5 | 0.5 MB |
 | WETH/USDC 0.05%, with `--whole-most 1000000` | 585,219 | 94 s | 113 | 43 MB |
 
-(To the last dRPC said "less often" three times. By an earlier build, whose others did not wait for it, 284 s and 120 MB. Robinhood's
-three again two hours later: 27 s for all of them and 18.7 MB instead of 20 s and 19.7.)
+(To the last dRPC said "less often" three times. By an earlier build, whose others did not wait for it, 284 s and 120 MB.)
+
+How long it takes is for the one to say who gives the pages. Of ten starts of that day with three pools each seven had all of them
+after 20 to 32 s; the other three, before which the same JSON-RPCs had been asked for some minutes from the same address, after 86 to
+112 s, for dRPC wanted its rest. The bytes were the same each time: 19 to 20 MB on Robinhood, 27 on Arbitrum One.
 
 * **By proofs alone**, where nobody gives pages, each contract with nothing beside it (2026-12-24): on Robinhood 40,915 slots in
   45 s and 11.6 MB, 5 places left open, and 97,706 in 94 s and 34 MB, 26 open; on Arbitrum One, whose JSON-RPCs compress less,
   96,845 in 129 s and 183 MB, 32 open; on Base 75,349 in 44 s and 30 MB, 89 open.
-* **Memory**: 290 bytes a slot, 29 MB for 100,000. The whole process, with what else it holds, had 131 MB after four and a half
-  minutes with the three pools of Robinhood (181,967 slots), 166 MB after five and a half with the three of Arbitrum One (397,286)
-  and a v4 pool, and 171 MB after three with WETH/USDC.
-* **To go with the blocks costs next to nothing.** In seven and a half minutes on Robinhood a view found a root changed 318
-  times, in nine on Arbitrum One 35 times. All but once what the forecast and the view knew was all, and nobody was asked for
-  anything; that once a walk of three questions and 26 KB closed the copy again within three views. (In a trial before, two changes
-  on Arbitrum One were not known: two walks, five questions, 90 KB.) A view waits for a copy 0.01 to 0.09 ms in the mean and 35
-  at the most (once 144, for one that was still being taken).
+* **Memory**: 290 bytes a slot, 29 MB for 100,000. The whole process, with what else it holds, had 115 to 131 MB after three to five
+  minutes with the three pools of Robinhood (182,000 slots), 166 to 217 MB after five to seven with the three of Arbitrum One
+  (397,000) and a v4 pool, and 171 MB after three with WETH/USDC.
+* **To go with the blocks costs next to nothing.** With the three pools of each, in 15 minutes on Robinhood and 28 on Arbitrum One,
+  views found a root changed and had with what the forecast and they themselves knew all of it 683 and 372 times: nobody was asked for
+  anything. Else a walk brought what lacked, mostly within a few seconds: 6 of these on Robinhood, 16 questions and 0.2 MB in all, and
+  15 on Arbitrum One, 26 questions and 1.0 MB. (Twice a copy stood open for a minute. The build of then left the walks nothing for as
+  long as the forecast wanted all that the JSON-RPCs bear.) A view waits for a copy 0.01 to 0.5 ms in the mean and 35 at the most, and
+  up to 144 while a contract is being taken or just was.
 * **A v4 pool costs more**: all its slots are proved with the views, and each view that is kept has a table of its own of them.
   SPY/USDG on Robinhood, whose ticks are 1 apart: 7,104 slots for 56 ticks in use, 2.7 MB a view, which is 170 MB for 64 of them; 1.9
   rounds a view instead of 1.4, and views 284 ms old in the median instead of 175. (`--keep 16` makes the memory a quarter.)
   ETH/USDC on Arbitrum One, whose ticks are 10 apart: 3,776 slots for 1,026 ticks, which is no burden.
 
-**Held against public JSON-RPCs** at the same blocks, on both chains (2026-12-25, 33 comparisons in sixteen minutes): 11,228 slots,
+**Held against public JSON-RPCs** at the same blocks, on both chains (2026-12-25, 105 comparisons in 47 minutes): 35,631 slots,
 those taken at random as well as the words of the bitmap and the ticks around the price, were the same, and none was another.
-`shard_pool` told the ticks that are marked there and no others (167 to 720 a pool). What it says that moving the price by 1, 5, 25
+`shard_pool` told the ticks that are marked there and no others (167 to 727 a pool). What it says that moving the price by 1, 5, 25
 and 100 bp takes, paid into the pool by the pool's own code (Uniswap's QuoterV2, run here and there), moved it by that to within
-0.00001 bp. Swaps five times as large as the largest of these crossed up to 111 ticks: in 2 to 8 ms here, and with the same
+0.00002 bp. Swaps five times as large as the largest of these crossed up to 157 ticks: in 2 to 30 ms here, and with the same
 outcome there.
 
 **It is kept in no file.** After a restart it is taken again, which is seconds where somebody gives pages. A file would spare most
@@ -451,7 +461,8 @@ until somebody has said what the missed ones touched. In a trial where blocks we
 that came to 134 MB instead of 25 to 36.
 
 In the last of these trials, ten minutes with `deploy/part-base.args` as it is on a machine of two small processors (2026-12-25, 10:31
-UTC), the node had 199 MB of memory at the most. The search for numbers took 435 seconds of a processor, and all else 135. There was a
+UTC), the node had 199 MB of memory at the most. The search for numbers took 435 seconds of a processor, and all else 135. (That was all
+there was for nine minutes, and the views stood still for it now and then. It leaves a third of the time to them since.) There was a
 view of 2,697 of 3,054 blocks, 1,595 of them without a question; half were there 15 ms after the block, and some 200 ms later while the
 door was asked for contracts of which no log tells. (Two and a half hours before it was 2,923 of 3,194, and half after 5 ms: 433 blocks
 touched a pool then, and now 791.) The questions for the views were 82 MB beside those for the copies. A view found one of the two
@@ -552,7 +563,8 @@ it named; `late`: how often it did not have a block yet, `too_old`: how often no
 often it said "less often" to the views, or nothing of use, `ahead_most`: how many calls a second the forecast may ask of it
 now: fewer than 64 where it was told "less often"; `newest`: whether it is asked for whichever block is its newest, how often
 it was, how often all of the answer was of one block, and how often of one that nobody had told of here), `aside` what was
-asked of them for the door and the forecast. `send` says
+asked of them for the door and the forecast. `started` is when this process began (seconds since 1970): it remembers what it sent since
+then. `send` says
 of each address that transactions go to how many connections stand `ready`, how many were `made`, found to be `over` and `used`,
 how long one may stand (`lasts_s`), and for how long yet they are kept if nobody asks for more (`wanted_s`; 0: nobody sends).
 `gossip`, on the OP Stack: the `sessions` whose peers bring blocks and how many of these are `callers`; where others reach this
@@ -595,7 +607,7 @@ tools/box.sh status                                # what each says of itself
   that is open to the world. "Called by others" says what a stranger can cost.
 * `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
 * It has 500 MB of memory at the most and one processor (a node takes 70 to 230 MB, and 4 to 14% of one). `base` holds four of its five
-  pools whole, two of them by proofs alone: for these it wanted all of the processor in the first nine minutes after a start, and wants a
+  pools whole, two of them by proofs alone: for these it wants two thirds of the processor for some ten minutes after a start, and a
   quarter of it until the last places are found or given up, which by the pace measured is within an hour or so.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
@@ -843,7 +855,9 @@ place, and pays twice if the first was taken after all.
 | `-32007` | **not known: it may have been taken.** There was no answer; or a failure of the sequencer's own, its time that was over, or words that are not known here (with the code of a refusal Arbitrum's say as well that they could not pass it on, and that they broke); or a refusal of what went before, however long ago, whatever the reason (they look at its price before its number: too low a price now says nothing of whether it ran); or its number is used, and it may have been by itself, or nothing shows just then that it is not used. `shard_tx` tells when a block has it. If its number is used and no block that was heard has it, its receipt tells: the fourth rule below. Where `data` names `next_nonce` it was not passed on this time. Where `data` is `{"hash", "said"}` a sequencer was given these bytes just now, and it may be these that used the number. (Sent again some seconds later, when that is proved here, `data` names both) |
 
 A transaction whose number is proved to be used is not passed on, and answered at once. What was sent is remembered for as long as
-the process runs: after a start nothing is, so that a transaction is not known here does not say that it never went.
+the process runs, and once 10,000 are, for an hour after it last went: after a start nothing is, so that a transaction is not known here
+does not say that it never went. What is refused with `-32000` goes to nobody from then on, unless it is sent anew: not for an earlier
+question with the same bytes either that waits here still, behind others in its list. That one is answered with `-32010`, ask again.
 
 Programs look for words in an error's message (ethers and viem take "nonce too low" for a reason to sign another), so there are none
 of these in the message of a `-32007`. What the sequencers said is beside it, in `data`: `{"hash", "said"}` (that phrase in other
@@ -862,7 +876,13 @@ that is proved here to be used `data` has the same as with `-32000`. Go by the c
    was signed for it before may be in a block or come into one: only one of them can ever run.
 3. **It has a later number, the `next_nonce` of `data`, only where none of those before it can come into a block any more**: each was
    refused with `-32000` or `-32006` each time that it was sent, and was sent nowhere but here; or its number was used by one that is
-   none of them (`used_by`). If one of them used it, that was the payment, and its receipt tells whether it went well.
+   none of them (`used_by`). If one of them used it, that was the payment, and its receipt tells whether it went well. A question that
+   you had no answer to is no refusal. Send the same bytes once more, within the hour: if they are refused then, that holds for the
+   earlier question too, if that had come to the door by then and the same process runs still (`started` in `shard_status`). After more
+   than an hour it does not (10,000 are remembered, and past that those of the last hour): then the second rule holds, and another for
+   the same payment keeps the number. A tunnel or a proxy between may hold one back and hand it over later: that is a new one to this
+   node, and goes on. (So is one that is written behind another over the same connection before that one is answered: it comes to the
+   door when the one before it is done.)
 4. **Where the number is used, and not known by which**, ask a JSON-RPC that has receipts (this door has none of its own, and hands on what
    `--pass` says) for those of all that you signed for this payment. There is one: that one ran. That there is none says nothing before a minute has gone by since that
    JSON-RPC itself named the `block` of `data`, or a later one, as its newest (`eth_blockNumber`): a machine behind its address may not

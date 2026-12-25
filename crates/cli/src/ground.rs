@@ -14,9 +14,10 @@
 //!   server of today, [`shard_base::lanes`]; 1.4 million with [`shard_base::keccak`]) one of six nibbles takes 2 seconds, one of seven half a minute, one of
 //!   eight nine minutes.
 //!
-//! One thread does it, of the lowest priority there is: beside a service it takes what is left. That counts among the service's own threads, and for others on
-//! the same machine it is one more that wants all of a processor: so after [`EAGER`] it takes a quarter of its time. It rests when nothing is wanted, and no
-//! place is worth more than [`TRIES`]: whoever wants two slots of a contract to part as deep as he likes can have that made for little.
+//! One thread does it, of the lowest priority there is: beside a service it takes what is left. That counts among the service's own threads. But a service that is
+//! given the time of one processor for all of its threads stands still as soon as that is used up, whoever used it: so this one takes two thirds of its time at the
+//! most; and after [`EAGER`] a quarter, for others on the same machine have something to do too. It rests when nothing is wanted, and no place is worth more than
+//! [`TRIES`]: whoever wants two slots of a contract to part as deep as he likes can have that made for little.
 
 use crate::part::Word;
 use shard_base::lanes::{begins, LANES};
@@ -31,11 +32,11 @@ pub const TABLE: usize = 5;
 const GO: u64 = 1 << 16;
 /// A deeper place that was not asked for again for so long is not looked for any more.
 const WANTED: Duration = Duration::from_secs(10);
-/// So many hashes are made for a deeper place with all the time that the thread gets: 2.1 billion, 3 to 5 minutes. That finds every one of seven nibbles, and two
-/// of five that have eight. The few that are left are of two slots each, and nobody waits for them.
+/// So many hashes are made for a deeper place as fast as may be: 2.1 billion, 5 to 8 minutes. That finds every one of seven nibbles, and two of five that have
+/// eight. The few that are left are of two slots each, and nobody waits for them.
 const EAGER: u64 = 1 << 31;
-/// After that it rests for so many times as long as it tried.
-const REST: u32 = 3;
+/// For how long it rests, of the time that it tried: until then, and from then on. (Not while the table is made, which takes some seconds.)
+const REST: [f64; 2] = [0.5, 3.0];
 /// So many hashes are made for one at the most: 8.6 billion, which finds six of seven that have eight nibbles, in 40 minutes to an hour. One that none was
 /// found for then is given up.
 const TRIES: u64 = 1 << 33;
@@ -217,9 +218,10 @@ fn grind(ground: &Weak<Ground>) {
         let took = t.elapsed();
         g.hashes.fetch_add(GO, Relaxed);
         g.spent.fetch_add(took.as_nanos() as u64, Relaxed);
-        if full && fewest.is_some_and(|n| n >= g.eager) {
+        if let Some(n) = fewest.filter(|_| full) {
+            let rest = REST[(n >= g.eager) as usize];
             drop(g);
-            std::thread::sleep(took * REST);
+            std::thread::sleep(took.mul_f64(rest));
         }
     }
 }
@@ -280,18 +282,25 @@ mod tests {
         until("the end", || weak.upgrade().is_none());
     }
 
-    /// What was not found with so many tries is no hurry: the machine is not only for this. What is wanted for the first time is.
+    /// What was not found with so many tries is no hurry: the machine is not only for this. What is wanted for the first time is; and even then something of
+    /// the time is left for the others.
     #[test]
     fn what_was_looked_for_for_long_is_looked_for_slowly_from_then_on() {
-        let g = Ground::with(2, GO * 4, u64::MAX);
+        let g = Ground::with(2, GO * 24, u64::MAX);
         until("the table", || g.left.load(Relaxed) == 0);
         let fewest = |g: &Ground| g.wanted(&mut g.deep.lock().unwrap(), 0);
         assert_eq!((fewest(&g), g.key(&[9; 16])), (None, None));
         let tried = |n: u64| until("the tries", || g.key(&[9; 16]).is_none() && fewest(&g).is_some_and(|had| had >= GO * n));
-        tried(6);
-        let (t, before) = (Instant::now(), g.told().1);
-        tried(26);
-        let (all, spent) = (t.elapsed(), g.told().1 - before);
+        // (the time spent, and all the time that went by: from the one count of tries to the other)
+        let pace = |from: u64, to: u64| {
+            tried(from);
+            let (t, before) = (Instant::now(), g.told().1);
+            tried(to);
+            (g.told().1 - before, t.elapsed())
+        };
+        let (spent, all) = pace(1, 21);
+        assert!(spent.mul_f64(1.35) < all, "{spent:?} of {all:?}");
+        let (spent, all) = pace(26, 46);
         assert!(spent * 3 < all, "{spent:?} of {all:?}");
         assert_eq!(g.key(&[8; 16]), None);
         let had = |place: &[u8]| g.deep.lock().unwrap().wanted[&start(place)].1;

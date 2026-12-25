@@ -10,14 +10,15 @@
 //! * once its time is over ([`QUEUE`], [`POOL`]): it may still be in no block, and will not come into one as it is;
 //! * and where the one before it is wanting: a number that is missing is the one to be signed next, whatever went after it.
 //!
-//! All this is remembered for as long as the process runs, and of very many the last hour's. So that one is not known here says
-//! nothing of whether it went.
+//! All this is remembered for as long as the process runs, and of very many those that went within the last hour. So that one is not
+//! known here says nothing of whether it went.
 
 use crate::part::{Address, Word};
+use crate::rpc::LONGEST;
 use crate::warm::Warm;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Arbitrum's sequencers let go of a transaction that they could not put into a block for twelve seconds. (And two for the way
 /// there and for the feed's word of the block.)
@@ -28,7 +29,7 @@ const HELD: Duration = Duration::from_millis(1500);
 /// An OP Stack chain's pool keeps one for hours. But what no block has taken for a minute no block will take at its price; and
 /// its number is the one that its sender needs, to put another in its place.
 const POOL: Duration = Duration::from_secs(60);
-/// So many are remembered, and past that those of the last hour.
+/// So many are remembered, and past that those that went within the last hour.
 const MANY: usize = 10_000;
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -42,8 +43,11 @@ pub(crate) struct Sent {
     /// The numbers that it uses, and whose: its sender's first, then those of the accounts that take on code by it (EIP-7702), one
     /// after the other. None: its signature does not read.
     uses: Vec<(Address, u64)>,
-    /// When it went, and until when it is counted for that: each time that was not refused for certain, the last one last.
+    /// When it went, and until when it is counted for that: each time that was not refused for certain, the last one last. (Of those whose
+    /// time is over, and that nobody waits for an answer to any more, only the last is kept.)
     went: Vec<(u64, u64)>,
+    /// When it went the last of those times that are kept no more: nobody refused them for certain. 0: there are none.
+    once: u64,
     /// A block has it ([`Book::in_blocks`]): what came of the authorizations in it, the blocks say.
     there: bool,
 }
@@ -60,26 +64,70 @@ impl Sent {
 
     /// When it last went.
     pub fn last(&self) -> u64 {
-        self.went.last().map_or(0, |w| w.0)
+        self.went.last().map_or(self.once, |w| w.0)
     }
 }
 
+/// Which transactions were told as refused for certain, or as not gone, and when. Whoever hears that signs another in its place. And the
+/// same one may have come to the door before that a first time, and wait there still: whoever sent it gave up waiting, and sent it
+/// again. That one is not to go out afterwards. (One that comes after that is sent anew by somebody who may know it.)
 #[derive(Default)]
-pub(crate) struct Book(HashMap<Word, Sent>);
+pub(crate) struct Told(HashMap<Word, Instant>);
+
+impl Told {
+    pub fn now(&mut self, hash: &Word) {
+        // (nothing waits at a door for longer than that)
+        if self.0.len() >= MANY {
+            self.0.retain(|_, t| t.elapsed() < 2 * LONGEST);
+        }
+        self.0.insert(*hash, Instant::now());
+    }
+
+    /// Whether that was told since one came to the door that came then.
+    pub fn since(&self, hash: &Word, came: Instant) -> bool {
+        self.0.get(hash).is_some_and(|t| *t >= came)
+    }
+}
+
+/// What went, by its hash; and what was refused.
+#[derive(Default)]
+pub(crate) struct Book(HashMap<Word, Sent>, Told);
 
 impl Book {
     /// It goes now, and is counted for so long. Whether it went before as well, and was not refused for certain then.
     pub fn goes(&mut self, hash: Word, uses: Vec<(Address, u64)>, lasts: Duration, now: u64) -> bool {
         if self.0.len() >= MANY {
-            self.0.retain(|_, s| s.at + HOUR.as_nanos() as u64 > now);
+            self.0.retain(|_, s| s.last() + HOUR.as_nanos() as u64 > now);
         }
-        let s = self.0.entry(hash).or_insert_with(|| Sent { at: now, took_ms: None, uses: Vec::new(), went: Vec::new(), there: false });
+        let s = self.0.entry(hash).or_insert_with(|| Sent { at: now, took_ms: None, uses: Vec::new(), went: Vec::new(), once: 0, there: false });
         (s.uses, s.there) = (uses, false);
-        // (of those whose time is over the last one is enough: that it went before is known by it)
+        // (of those whose time is over the last one is enough. That there were others is remembered: what is said of that one, and of those
+        // to come, is not said of them. But one may be refused for certain after its time was over, while whoever sent it waits)
         let last = s.last();
-        s.went.retain(|w| w.1 > now || w.0 == last);
+        let young = |w: &(u64, u64)| w.1 > now || w.0 == last || w.0 + 2 * LONGEST.as_nanos() as u64 > now;
+        s.once = s.went.iter().filter(|w| !young(w)).map(|w| w.0).fold(s.once, u64::max);
+        s.went.retain(young);
         s.went.push((now, now + lasts.as_nanos() as u64));
-        s.went.len() > 1
+        s.went.len() > 1 || s.once > 0
+    }
+
+    /// Whether one that came to the door then was told as refused since.
+    pub fn refused_since(&self, hash: &Word, came: Instant) -> bool {
+        self.1.since(hash, came)
+    }
+
+    /// It is told as refused for certain: no other of the same that waits at the door by now goes out after that.
+    pub fn end(&mut self, hash: &Word) {
+        self.1.now(hash);
+    }
+
+    /// The same, if nothing is left of it: whether that is so.
+    pub fn ends(&mut self, hash: &Word) -> bool {
+        let none = !self.0.contains_key(hash);
+        if none {
+            self.end(hash);
+        }
+        none
     }
 
     /// Somebody says that it is taken.
@@ -95,7 +143,7 @@ impl Book {
     pub fn refused(&mut self, hash: &Word, went: u64) -> bool {
         let Some(s) = self.0.get_mut(hash) else { return true };
         s.went.retain(|w| w.0 != went);
-        let none = s.went.is_empty();
+        let none = s.went.is_empty() && s.once == 0;
         if none {
             self.0.remove(hash);
         }
@@ -156,12 +204,14 @@ impl Book {
 /// Where transactions go from here, and which did.
 pub(crate) struct Out {
     pub to: Vec<Arc<Warm>>,
+    /// Since when that is remembered (seconds since 1970): since this process began.
+    pub since: u64,
     book: Mutex<Book>,
 }
 
 impl Out {
     pub fn new(to: &[String]) -> Out {
-        Out { to: to.iter().map(|a| Arc::new(Warm::new(a))).collect(), book: Mutex::default() }
+        Out { to: to.iter().map(|a| Arc::new(Warm::new(a))).collect(), since: shard_base::now_ns() / 1_000_000_000, book: Mutex::default() }
     }
 
     pub fn book(&self) -> MutexGuard<'_, Book> {
@@ -237,6 +287,60 @@ mod tests {
         }
     }
 
+    /// (Found by a review: once two later comings were refused nothing was known of the first any more, which nobody had refused.)
+    #[test]
+    fn a_coming_that_nobody_refused_is_remembered_whatever_becomes_of_the_later_ones() {
+        let (h, lasts) = ([5; 32], times(false).0);
+        let went = |b: &mut Book, t: u64| b.goes(h, vec![], lasts, t * S);
+        // it went, and nobody answered; more than a minute later it goes twice, the second time before the first is judged
+        let mut b = Book::default();
+        assert_eq!([100, 200, 201].map(|t| went(&mut b, t)), [false, true, true]);
+        assert_eq!([200, 201].map(|t| b.refused(&h, t * S)), [false, false]);
+        assert_eq!(b.of(&h).map(|s| (s.last(), s.counts(202 * S))), Some((100 * S, false)));
+        assert!(!b.ends(&h) && went(&mut b, 300) && !b.refused(&h, 300 * S) && !b.ends(&h));
+        // each of them refused, however late, nothing is left of it: also where the time of the last was over by then
+        let mut b = Book::default();
+        assert_eq!([100, 200].map(|t| went(&mut b, t)), [false, true]);
+        assert_eq!([100, 200].map(|t| b.refused(&h, t * S)), [false, true]);
+        assert!(b.ends(&h) && !went(&mut b, 300));
+    }
+
+    /// (Found by a review: its time was over before the server said no. Nobody had it, and it was told as not known for good.)
+    #[test]
+    fn a_coming_may_be_refused_after_its_time_was_over() {
+        let (h, lasts) = ([5; 32], times(true).0);
+        for order in [[100, 110, 120], [110, 120, 100], [120, 100, 110], [120, 110, 100]] {
+            let mut b = Book::default();
+            assert_eq!([100, 110, 120].map(|t| b.goes(h, vec![], lasts, t * S)), [false, true, true]);
+            assert_eq!(order.map(|t| b.refused(&h, t * S)), [false, false, true], "{order:?}");
+            assert!(b.of(&h).is_none() && !b.goes(h, vec![], lasts, 200 * S));
+        }
+        // (an answer that comes later than anybody waits for is none, and it is not kept for one)
+        let mut b = Book::default();
+        assert_eq!([100, 110, 180, 200].map(|t| b.goes(h, vec![], lasts, t * S)), [false, true, true, true]);
+        assert_eq!(b.of(&h).map(|s| (s.went.iter().map(|w| w.0 / S).collect::<Vec<_>>(), s.once / S)), Some((vec![180, 200], 110)));
+    }
+
+    /// (Found by a review: whoever is told that it is refused may have sent it before and given up waiting, and that one went after it.)
+    #[test]
+    fn what_was_refused_goes_no_more_for_whoever_came_before_that() {
+        let (h, mut b, came) = ([5; 32], Book::default(), Instant::now());
+        assert!(!b.refused_since(&h, came) && b.ends(&h));
+        assert!(b.refused_since(&h, came) && !b.refused_since(&[6; 32], came) && !b.refused_since(&h, Instant::now()));
+        // (it is told so only where nothing is left of it, or its number is used by another)
+        let came = Instant::now();
+        b.goes(h, vec![], QUEUE, S);
+        assert!(!b.ends(&h) && !b.refused_since(&h, came));
+        b.end(&h);
+        assert!(b.refused_since(&h, came));
+        // no longer than anything waits for
+        let mut t = Told::default();
+        let Some(old) = Instant::now().checked_sub(3 * LONGEST) else { return };
+        t.0 = (0..MANY as u64).map(|i| ([i.to_be_bytes(); 4].concat().try_into().unwrap(), old)).collect();
+        t.now(&h);
+        assert_eq!(t.0.len(), 1);
+    }
+
     /// Arbitrum's sequencers let one go after a second whose number is not the next: it does not count when the one before it
     /// comes later than that. An OP Stack chain's pool keeps it.
     #[test]
@@ -308,7 +412,12 @@ mod tests {
             hash[..8].copy_from_slice(&i.to_be_bytes());
             b.goes(hash, vec![], QUEUE, if i < 10 { S } else { 100 * S });
         }
-        b.goes([9; 32], vec![], QUEUE, 3602 * S);
-        assert_eq!(b.0.len(), MANY - 10 + 1);
+        // (found by a review: by when it went first, one that had just gone once more was forgotten)
+        let first = |b: &Book| b.0.iter().find(|(_, s)| s.at == S).map(|(h, _)| *h).unwrap();
+        let again = first(&b);
+        assert!(b.goes(again, vec![], QUEUE, 3600 * S));
+        assert!(!b.goes([9; 32], vec![], QUEUE, 3602 * S));
+        assert_eq!(b.0.len(), MANY - 9 + 1);
+        assert!(b.goes(again, vec![], QUEUE, 3603 * S));
     }
 }

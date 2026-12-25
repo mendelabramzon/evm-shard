@@ -340,8 +340,14 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
 const MAX_BATCH: usize = 100;
 /// What all the requests of a body may take together, waiting and running; the bytes of a batch's answers, after which
 /// the rest of it is refused (as many as there may be connections, each with so many, fit beside what a node holds).
-const LONGEST: Duration = Duration::from_secs(30);
+pub(crate) const LONGEST: Duration = Duration::from_secs(30);
 const MAX_ANSWERS: usize = 16 << 20;
+
+/// When a request came to the door, by until when it is answered. (All that wait inside came before they are begun: each behind those
+/// before it in its list.)
+pub(crate) fn came(until: Instant) -> Instant {
+    until.checked_sub(LONGEST).unwrap_or_else(Instant::now)
+}
 
 pub(crate) fn reply<A: Answers + ?Sized>(body: &str, who: &A) -> String {
     reply_until(body, who, Instant::now() + LONGEST, MAX_ANSWERS)
