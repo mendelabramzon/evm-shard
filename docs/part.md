@@ -262,8 +262,8 @@ its first rest, 15 seconds, and no longer.) Only where nobody knows it, or that 
 the slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open,
 because no slot's number is found whose hash leads there. What lies in these is told as not known. (Who does not pack away what
 proofs have in common is asked for them only while nobody can be who does. And the numbers are looked for by one thread of the lowest
-priority: for each place with all of a processor for three to five minutes, then with a quarter of one, and for none longer than an
-hour or so. Two contracts with some 300 such places each kept a processor busy for nine minutes.)
+priority: for each place with two thirds of a processor for five to eight minutes, then with a quarter of one, and for none longer than
+an hour or so. For two contracts with some 300 such places each it had hurried enough after 435 seconds of a processor's time.)
 
 Three contracts are taken at a time, however many are named; the others wait for their turn. What all of them together may take of
 the memory is told at the start: each as many slots as `--whole-most` allows, of 290 bytes. Nothing else holds them to less.
@@ -449,7 +449,8 @@ until somebody has said what the missed ones touched. In a trial where blocks we
 that came to 134 MB instead of 25 to 36.
 
 In the last of these trials, ten minutes with `deploy/part-base.args` as it is on a machine of two small processors (2026-12-25, 10:31
-UTC), the node had 199 MB of memory at the most. The search for numbers took 435 seconds of a processor, and all else 135. There was a
+UTC), the node had 199 MB of memory at the most. The search for numbers took 435 seconds of a processor, and all else 135. (That was all
+there was for nine minutes, and the views stood still for it now and then. It leaves a third of the time to them since.) There was a
 view of 2,697 of 3,054 blocks, 1,595 of them without a question; half were there 15 ms after the block, and some 200 ms later while the
 door was asked for contracts of which no log tells. (Two and a half hours before it was 2,923 of 3,194, and half after 5 ms: 433 blocks
 touched a pool then, and now 791.) The questions for the views were 82 MB beside those for the copies. A view found one of the two
@@ -592,7 +593,7 @@ tools/box.sh status                                # what each says of itself
   that is open to the world. "Called by others" says what a stranger can cost.
 * `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
 * It has 500 MB of memory at the most and one processor (a node takes 70 to 230 MB, and 4 to 14% of one). `base` holds four of its five
-  pools whole, two of them by proofs alone: for these it wanted all of the processor in the first nine minutes after a start, and wants a
+  pools whole, two of them by proofs alone: for these it wants two thirds of the processor for some ten minutes after a start, and a
   quarter of it until the last places are found or given up, which by the pace measured is within an hour or so.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
