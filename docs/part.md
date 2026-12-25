@@ -575,7 +575,7 @@ place, and pays twice if the first was taken after all.
 |---|---|
 | its hash | a sequencer took it, or has it from before (`already known`: that comes written as a refusal, and is none), or a block has it. **That it is in a block is told by the signed feed** (`shard_tx`): a sequencer may answer before it has run it |
 | `-32000` | refused for certain: each sequencer that it went to said so of its first coming from here, in words that Nitro, Geth or Reth have for that, and its number is not used (by the newest proof; or by those words, where there is no proof in a moment: it may have gone before this process began, or another way); or a block that was heard has another transaction of its sender's with its number. The words come first. After them, and as JSON in `data`: the number the account's next transaction needs, and its number, its balance and the base fee after it as they were proved last |
-| `-32007` | **not known: it may have been taken.** There was no answer; or a failure of the sequencer's own, its time that was over, or words that are not known here (with the code of a refusal Arbitrum's say as well that they could not pass it on, and that they broke); or a refusal of what went before, however long ago, whatever the reason (they look at its price before its number: too low a price now says nothing of whether it ran); or its number is used, and it may have been by itself, or nothing shows just then that it is not used. `shard_tx` tells when a block has it; if no block that was heard does, its receipt |
+| `-32007` | **not known: it may have been taken.** There was no answer; or a failure of the sequencer's own, its time that was over, or words that are not known here (with the code of a refusal Arbitrum's say as well that they could not pass it on, and that they broke); or a refusal of what went before, however long ago, whatever the reason (they look at its price before its number: too low a price now says nothing of whether it ran); or its number is used, and it may have been by itself, or nothing shows just then that it is not used. `shard_tx` tells when a block has it. If its number is used and no block that was heard has it, a JSON-RPC that has receipts tells, once its newest block is the one named in `data` or a later one: there is a receipt; or there is none, and then no block can have it any more. (Whoever gave these bytes to nobody before knows without that that it was another, and signs anew with the `next_nonce` of `data`) |
 
 A transaction whose number is proved to be used is not passed on, and answered at once. What was sent is remembered for as long as
 the process runs: after a start nothing is, so that a transaction is not known here does not say that it never went.
@@ -583,8 +583,9 @@ the process runs: after a start nothing is, so that a transaction is not known h
 **Whoever gets `-32007` signs none with a later number in its place** before he knows. The same signed bytes may be sent again as often
 as one likes, for they are one transaction; and so may another one with the same number, for only one of the two can ever run.
 Programs look for words in an error's message (ethers and viem take "nonce too low" for a reason to sign another), so there are none
-of these in the message of a `-32007`. What the sequencers said is beside it, in `data`: `{"hash", "said"}`; of a used number `data`
-has the same as with `-32000`.
+of these in the message of a `-32007`. What the sequencers said is beside it, in `data`: `{"hash", "said"}` (that phrase in other
+words there too, for ethers, web3.py and alloy write `data` into the text of what they throw); of a used number `data`
+has the same as with `-32000`. Go by the code.
 
 **Numbers are counted here.** Asked for `pending`, the sequencers count an account's transactions as for `latest`. So whoever
 sends the second before the first is in a block would have to count for himself; here `eth_getTransactionCount` at `pending`
