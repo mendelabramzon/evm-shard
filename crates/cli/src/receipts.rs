@@ -17,6 +17,7 @@ use crate::gossip::Nodes;
 use crate::heads::{Heads, Said};
 use crate::part::Word;
 use shard_base::header::Header;
+use shard_base::keccak::keccak256;
 use shard_net::peer::Start;
 use shard_net::{receipts, Fail, Peer};
 use shard_opp2p::discv5::{self, Entries, Record};
@@ -75,7 +76,9 @@ const KEPT: (usize, Duration) = (256, Duration::from_secs(240));
 /// One that nobody gave in that time is asked for again when so much more has gone by: whoever makes the views does not need it any
 /// more, but somebody may ask what was logged in it.
 const MORE: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(20), Duration::from_secs(60)];
-/// How often a block that did not come is asked for, each time of another: after so long, and each time after twice as long.
+/// How often a block that did not come is asked for, each time of another: after so long, and each time after twice as long. Who makes
+/// the views waits for it no longer than that; but until it is here all that is held is asked for with each of them, and the block
+/// before it, if that did not come either, is not even known by its hash. So it is asked for as often again as receipts are ([`MORE`]).
 const TRIES: usize = 5;
 const LOST: Duration = Duration::from_millis(100);
 /// How often it is looked whether one did not come.
@@ -88,31 +91,48 @@ const BEHIND: u64 = 300;
 /// A session is let go for another if it has blocks so many times later than the soonest, and so many ms; one at a time.
 const LATER: (f64, f64) = (2.0, 60.0);
 const LET_GO: Duration = Duration::from_secs(60);
-/// A node whose session ended rests for so long, longer each time that it did not hold; and while there is no session at all none
-/// for longer than so.
+/// A node whose session ended rests for so long, longer each time that it did not hold.
 const REST: Duration = Duration::from_secs(300);
-const HURRY: Duration = Duration::from_secs(30);
 const HELD: Duration = Duration::from_secs(120);
+/// While there is no session at all none rests for longer than a tenth of the time since there was one, within these. (Nodes that
+/// do not want this one have not to be called each half a minute for ever. The gossip does the same: [`crate::gossip`].)
+const HURRY: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(900));
+/// No block was heard for so long: then there is nothing to ask for, and nobody is called sooner or looked for because of it.
+const SILENT: Duration = Duration::from_secs(60);
+/// The discovery is walked again after the first of these while sessions lack, and twice as late each time that it finds hardly anybody
+/// new (fewer than so many), up to the second; where none lack, after the second.
+const WALKS: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(1800));
+const FRESH: usize = 10;
+/// The largest message that a node may send here: a block of Base has 18 KB in the mean, its receipts 20, and none of either was seen
+/// that has 700. (Of what is larger the views ask the far sides, as they do where nobody gives it.)
+const LARGEST: usize = 4 << 20;
+/// What it may send that nobody asked for: bytes at once, and as many more in each second. (They tell each other of transactions.)
+const UNASKED: (u64, u64) = (8 << 20, 128 << 10);
 
 /// A session that can be asked for receipts: with a node of the network, or a stand-in in a test.
 pub trait Gives: Session {
-    fn receipts(&mut self, block: &Word, wait: Duration) -> Result<Option<Vec<u8>>, Fail>;
-    /// A block's header and its transactions.
-    fn block(&mut self, hash: &Word, wait: Duration) -> Result<Option<(Vec<u8>, Vec<Vec<u8>>)>, Fail>;
-    /// All the bytes that came.
-    fn came(&self) -> u64;
+    /// The receipts of a block that has so many transactions.
+    fn receipts(&mut self, block: &Word, many: u64, wait: Duration) -> Result<Option<Vec<u8>>, Fail>;
+    /// A block's header, which hashes to that, and what is said to be its body.
+    fn block(&mut self, hash: &Word, wait: Duration) -> Result<Option<(Vec<u8>, Vec<u8>)>, Fail>;
+    /// All the bytes that came; and those of messages that nobody asked for.
+    fn came(&self) -> [u64; 2];
 }
 
 impl Gives for Peer {
-    fn receipts(&mut self, block: &Word, wait: Duration) -> Result<Option<Vec<u8>>, Fail> {
-        Peer::receipts(self, block, wait)
+    fn receipts(&mut self, block: &Word, many: u64, wait: Duration) -> Result<Option<Vec<u8>>, Fail> {
+        Peer::receipts(self, block, many, wait)
     }
-    fn block(&mut self, hash: &Word, wait: Duration) -> Result<Option<(Vec<u8>, Vec<Vec<u8>>)>, Fail> {
+    fn block(&mut self, hash: &Word, wait: Duration) -> Result<Option<(Vec<u8>, Vec<u8>)>, Fail> {
         let Some(header) = self.headers(Start::Hash(*hash), 1, false, wait)?.into_iter().next() else { return Ok(None) };
-        Ok(self.body(hash, wait)?.map(|txs| (header, txs)))
+        // (who says another one is not asked for a body, which may be large)
+        if keccak256(&header) != *hash {
+            return Err(Fail::Protocol("a header that is not the one asked for"));
+        }
+        Ok(self.body(hash, wait)?.map(|body| (header, body)))
     }
-    fn came(&self) -> u64 {
-        self.received
+    fn came(&self) -> [u64; 2] {
+        [self.received, self.unasked]
     }
 }
 
@@ -132,6 +152,8 @@ pub enum Got {
 struct Block {
     hash: Word,
     root: Word,
+    /// How many transactions it has: so many receipts it has too.
+    many: u64,
     heard: u64,
     again: usize,
 }
@@ -177,6 +199,8 @@ struct Side {
     since: Instant,
     /// How often in a row it had nothing in the time there was.
     dry: u32,
+    /// What came of it until it was last asked.
+    came: [u64; 2],
 }
 
 /// Who is told of a block's receipts as soon as they are here.
@@ -202,14 +226,14 @@ impl Receipts {
         let _ = self.hears.set(f);
     }
 
-    /// Somebody wants this block's receipts: they are asked for, once.
-    pub fn want(&self, hash: Word, root: Word, heard: u64) {
+    /// Somebody wants the receipts of this block, which has so many transactions: they are asked for, once.
+    pub fn want(&self, hash: Word, root: Word, many: u64, heard: u64) {
         let mut g = self.inner.lock().unwrap();
         if g.blocks.iter().any(|b| b.of.hash == hash) {
             return;
         }
         g.told.asked += 1;
-        g.blocks.push_back(Asked { of: Block { hash, root, heard, again: 0 }, at: heard, is: Got::Waits, who: HashSet::new(), open: 0 });
+        g.blocks.push_back(Asked { of: Block { hash, root, many, heard, again: 0 }, at: heard, is: Got::Waits, who: HashSet::new(), open: 0 });
         while g.blocks.len() > KEPT.0 || g.blocks.front().is_some_and(|b| heard.saturating_sub(b.at) > KEPT.1.as_nanos() as u64) {
             g.blocks.pop_front();
         }
@@ -253,7 +277,8 @@ impl Receipts {
 
     /// Receipts that somebody says are this block's: whether they are.
     fn came(&self, of: &Block, id: u64, list: Vec<u8>) -> bool {
-        let so = are(&list, &of.root);
+        // (counted first: held to the root each is made to three hundred bytes at the least, and one of five bytes is one too)
+        let so = receipts::count(&list) == Some(of.many) && are(&list, &of.root);
         let mut g = self.inner.lock().unwrap();
         g.told.not_so += !so as u64;
         if !so {
@@ -337,7 +362,10 @@ impl Receipts {
         let p = |q: f64| a.get(((a.len() as f64 - 1.0) * q).round().max(0.0) as usize).map_or("null".into(), |x| format!("{x:.0}"));
         let mut sides: Vec<&Side> = g.sides.values().collect();
         sides.sort_by(|a, b| a.after.unwrap_or(f64::MAX).total_cmp(&b.after.unwrap_or(f64::MAX)));
-        let side = |s: &&Side| format!("{{\"client\":{},\"after_ms\":{},\"for_s\":{}}}", crate::rpc::text(&s.client.chars().take(60).collect::<String>()), s.after.map_or("null".into(), |a| format!("{a:.0}")), s.since.elapsed().as_secs());
+        let side = |s: &&Side| {
+            let client = crate::rpc::text(&s.client.chars().take(60).collect::<String>());
+            format!("{{\"client\":{client},\"after_ms\":{},\"for_s\":{},\"mb\":{:.2},\"unasked_mb\":{:.2}}}", s.after.map_or("null".into(), |a| format!("{a:.0}")), s.since.elapsed().as_secs(), s.came[0] as f64 / 1e6, s.came[1] as f64 / 1e6)
+        };
         format!(
             "{{\"sessions\":{},\"known\":{},\"asked\":{},\"came\":{},\"none\":{},\"false\":{},\"mb\":{:.1},\"after_ms\":{{\"p50\":{},\"p90\":{},\"p99\":{}}},\"nodes\":[{}]}}",
             t.sessions,
@@ -358,12 +386,12 @@ impl Receipts {
     /// still good.
     fn turn<S: Gives>(&self, s: &mut S, id: u64, of: &Block, own: bool) -> bool {
         let heard_ago = || Duration::from_nanos(shard_base::now_ns().saturating_sub(of.heard));
-        let (before, mut again) = (s.came(), AGAIN);
+        let mut again = AGAIN;
         let good = loop {
             if !own && self.of(&of.hash) != Got::Waits {
                 break true;
             }
-            match s.receipts(&of.hash, ANSWER) {
+            match s.receipts(&of.hash, of.many, ANSWER) {
                 Ok(Some(list)) => break self.came(of, id, list),
                 Ok(None) if heard_ago() > PATIENCE => {
                     let mut g = self.inner.lock().unwrap();
@@ -390,16 +418,37 @@ impl Receipts {
                 Err(_) => break false,
             }
         };
-        self.inner.lock().unwrap().told.bytes += s.came() - before;
+        self.counted(id, s.came());
         good
+    }
+
+    /// So much came in a session until now: what it was asked for, and what came between.
+    fn counted(&self, id: u64, came: [u64; 2]) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(x) = g.sides.get_mut(&id) {
+            let more = came[0] - x.came[0];
+            x.came = came;
+            g.told.bytes += more;
+        }
     }
 }
 
 /// A block as the network's nodes gave it, if it is the one of this number and hash.
-fn block(number: u64, hash: &Word, header: Vec<u8>, txs: Vec<Vec<u8>>) -> Option<Said> {
+fn block(number: u64, hash: &Word, header: Vec<u8>, body: &[u8]) -> Option<Said> {
     let b = chain::read(&header).filter(|b| b.hash == *hash && b.number == number)?;
-    let root = Header::read(&header)?.fields.get(4)?.bytes()? == ordered_root(txs.iter().map(|t| &t[..]))?;
-    root.then(|| Said { number, hash: *hash, parent: Some(b.parent), state_root: Some(b.state_root), header: Some(Arc::new(header)), time: b.time, l1_block: 0, heard: shard_base::now_ns(), txs })
+    // (nothing is copied before all of them are held to the root)
+    let txs = receipts::transactions(body)?;
+    let root = Header::read(&header)?.fields.get(4)?.bytes()? == ordered_root(txs.iter().copied())?;
+    root.then(|| Said { number, hash: *hash, parent: Some(b.parent), state_root: Some(b.state_root), header: Some(Arc::new(header)), time: b.time, l1_block: 0, heard: shard_base::now_ns(), txs: txs.iter().map(|t| t.to_vec()).collect() })
+}
+
+/// How long after the last time a block that did not come is asked for once more that was asked for so many times. None: no more.
+fn again(times: usize) -> Option<Duration> {
+    match times {
+        0 => Some(Duration::ZERO),
+        1..TRIES => Some(LOST * (1 << (times - 1))),
+        _ => MORE.get(times - TRIES).copied(),
+    }
 }
 
 /// Whom to ask: the `TWO` that have a block the soonest, and whoever was not asked for any yet. (`all`: every one.)
@@ -435,7 +484,7 @@ fn ask<S: Gives>(rec: &Arc<Receipts>, heads: &Arc<Heads>, crew: &Crew<S>, stop: 
             let mut g = rec.inner.lock().unwrap();
             g.sides.retain(|id, _| seen.iter().any(|s| s.id == *id));
             for s in &seen {
-                g.sides.entry(s.id).or_insert_with(|| Side { client: s.tag.client.clone(), after: None, since: Instant::now(), dry: 0 });
+                g.sides.entry(s.id).or_insert_with(|| Side { client: s.tag.client.clone(), after: None, since: Instant::now(), dry: 0, came: [0; 2] });
             }
             g.told.sessions = seen.len();
             g.sides.iter().map(|(id, s)| (*id, s.after)).collect()
@@ -450,7 +499,7 @@ fn ask<S: Gives>(rec: &Arc<Receipts>, heads: &Arc<Heads>, crew: &Crew<S>, stop: 
         lost.retain(|h, _| gone.iter().any(|g| g.1 == *h));
         for (number, hash) in gone.into_iter().filter(|_| !sides.is_empty()) {
             let (times, last) = lost.entry(hash).or_insert((0, Instant::now()));
-            if *times > 0 && last.elapsed() < LOST * (1 << (*times - 1)) || *times >= TRIES {
+            if again(*times).is_none_or(|t| last.elapsed() < t) {
                 continue;
             }
             // (each time another, the soonest first)
@@ -458,11 +507,10 @@ fn ask<S: Gives>(rec: &Arc<Receipts>, heads: &Arc<Heads>, crew: &Crew<S>, stop: 
             (*times, *last) = (*times + 1, Instant::now());
             let (rec, heads) = (rec.clone(), heads.clone());
             crew.hand(id, move |s| {
-                let before = s.came();
                 let got = s.block(&hash, ANSWER);
-                rec.inner.lock().unwrap().told.bytes += s.came() - before;
+                rec.counted(id, s.came());
                 match got {
-                    Ok(Some((header, txs))) => block(number, &hash, header, txs).map(|b| heads.say(b)).is_some(),
+                    Ok(Some((header, body))) => block(number, &hash, header, &body).map(|b| heads.say(b)).is_some(),
                     Ok(None) | Err(Fail::Timeout) => true,
                     Err(_) => false,
                 }
@@ -489,23 +537,41 @@ fn ask<S: Gives>(rec: &Arc<Receipts>, heads: &Arc<Heads>, crew: &Crew<S>, stop: 
 }
 
 /// What is known of the network's nodes: whom to dial next, and with whom there is a session.
+#[derive(Default)]
 struct Known {
     nodes: Nodes,
     with: Vec<(Record, u32, Weak<()>, Instant)>,
     /// When the crew last wanted a session.
     wanted: Option<Instant>,
+    /// Since when there is none, though blocks are heard.
+    alone: Option<Instant>,
 }
 
 impl Known {
-    /// Those whose sessions ended rest.
-    fn tidy(&mut self) {
-        let now = Instant::now();
+    /// Those whose sessions ended rest. `heard`: there are blocks to ask for.
+    fn tidy(&mut self, now: Instant, heard: bool) {
         let ended: Vec<_> = self.with.extract_if(.., |w| w.2.strong_count() == 0).collect();
         for (r, fails, _, since) in ended {
             let fails = if now - since > HELD { 0 } else { fails + 1 };
             self.nodes.over(r, now, REST * (1 << fails.min(5)), fails, false);
         }
+        self.alone = if self.with.is_empty() && heard { self.alone.or(Some(now)) } else { None };
     }
+
+    /// While there is no session: no node rests for longer than this.
+    fn quiet(&self, now: Instant) -> Option<Duration> {
+        self.alone.map(|t| (now.duration_since(t) / 10).clamp(HURRY.0, HURRY.1))
+    }
+}
+
+/// How long after a walk of the discovery that found so many new nodes the next one is due while sessions lack, if this one was after `last`.
+fn pause(last: Duration, fresh: usize) -> Duration {
+    if fresh < FRESH { (last * 2).min(WALKS.1) } else { WALKS.0 }
+}
+
+/// Whether blocks are heard: only then there is something to ask for.
+fn heard(heads: &Heads) -> bool {
+    heads.newest().is_some_and(|b| shard_base::now_ns().saturating_sub(b.1) < SILENT.as_nanos() as u64)
 }
 
 /// Holds sessions with the network's nodes for as long as the process runs, and asks them for what is wanted.
@@ -514,12 +580,12 @@ pub fn listen(net: &'static Net, heads: Arc<Heads>, stop: &'static AtomicBool) -
     let boot: Vec<(SocketAddrV4, _)> = net.ports.iter().flat_map(|port| net.boot.iter().filter_map(move |e| from_enode(&format!("{e}:{port}")))).map(|n| (n.addr, n.key)).collect();
     let key = shard_p2p::ecies::new_key();
     let dht = discv5::Node::start_in(net.dht, key, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), Entries::default())?;
-    let known = Arc::new(Mutex::new(Known { nodes: Nodes::default(), with: Vec::new(), wanted: None }));
+    let known = Arc::new(Mutex::new(Known::default()));
     {
-        // the discovery: while there are fewer nodes than may be needed; of whatever fork, if those of the one that is known bring nothing
-        let (known, rec) = (known.clone(), rec.clone());
+        // the discovery: while sessions lack; of whatever fork, if those nodes of the one that is known bring nothing
+        let (known, rec, heads) = (known.clone(), rec.clone(), heads.clone());
         std::thread::Builder::new().name("receipts-dht".into()).spawn(move || {
-            let (mut came, mut since) = (0, Instant::now());
+            let (mut came, mut since, mut wait) = (0, Instant::now(), WALKS.0);
             while !stop.load(Relaxed) {
                 let now = rec.told().came;
                 if now != came {
@@ -533,8 +599,14 @@ pub fn listen(net: &'static Net, heads: Arc<Heads>, stop: &'static AtomicBool) -
                 let n = known.lock().unwrap().nodes.count();
                 rec.inner.lock().unwrap().told.known = n;
                 println!("receipts: discovery: {fresh} new nodes ({n} known)");
-                let (t, short) = (Instant::now(), || rec.told().sessions < WANT);
-                while !stop.load(Relaxed) && t.elapsed() < Duration::from_secs(if short() { 60 } else { 1800 }) {
+                wait = pause(wait, fresh);
+                let (mut t, short) = (Instant::now(), || rec.told().sessions < WANT);
+                while !stop.load(Relaxed) && t.elapsed() < if short() { wait } else { WALKS.1 } {
+                    // (while no blocks come nobody is needed; and once they do again it is as at the start: those that were known may
+                    // all be given up by then, for it may have been this machine's line that was down)
+                    if !heard(&heads) {
+                        (t, wait) = (Instant::now(), WALKS.0);
+                    }
                     std::thread::sleep(Duration::from_millis(500));
                 }
             }
@@ -546,11 +618,11 @@ pub fn listen(net: &'static Net, heads: Arc<Heads>, stop: &'static AtomicBool) -
         std::thread::Builder::new().name("receipts-dial".into()).spawn(move || {
             while !stop.load(Relaxed) {
                 let next = {
-                    let mut g = known.lock().unwrap();
-                    g.tidy();
+                    let (mut g, now) = (known.lock().unwrap(), Instant::now());
+                    g.tidy(now, heard(&heads));
                     let wanted = g.wanted.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-                    let quiet = g.with.is_empty().then_some(HURRY);
-                    if wanted { g.nodes.next(Instant::now(), quiet) } else { None }
+                    let quiet = g.quiet(now);
+                    if wanted { g.nodes.next(now, quiet) } else { None }
                 };
                 let Some((r, fails)) = next else {
                     std::thread::sleep(Duration::from_millis(100));
@@ -583,6 +655,7 @@ pub fn listen(net: &'static Net, heads: Arc<Heads>, stop: &'static AtomicBool) -
 fn greet(r: &Record, key: &secp256k1::SecretKey, chain: u64, heads: &Heads) -> Option<Peer> {
     let node = Node { key: r.key, addr: SocketAddrV4::new(r.ip?, r.tcp?), udp: r.udp.or(r.tcp)? };
     let mut p = Peer::dial_with(&node, key, "evm-shard", &[69, 70, 71], &[], Some(chain)).ok()?;
+    p.holds(LARGEST, UNASKED.0, UNASKED.1);
     p.idle(SETTLE).ok()?;
     let (its, newest) = (p.head().and_then(|h| h.1), heads.newest().map(|n| n.0));
     if its.zip(newest).is_some_and(|(its, newest)| its + BEHIND < newest) {
@@ -646,7 +719,8 @@ mod tests {
     struct Fake {
         name: &'static str,
         receipts: HashMap<Word, (Option<Instant>, Vec<u8>)>,
-        blocks: HashMap<Word, (Vec<u8>, Vec<Vec<u8>>)>,
+        /// Headers and bodies.
+        blocks: HashMap<Word, (Vec<u8>, Vec<u8>)>,
         /// Receipts that it came to have since.
         more: Arc<Mutex<HashMap<Word, Vec<u8>>>>,
         asked: Arc<AtomicUsize>,
@@ -664,17 +738,17 @@ mod tests {
     }
 
     impl Gives for Fake {
-        fn receipts(&mut self, block: &Word, _: Duration) -> Result<Option<Vec<u8>>, Fail> {
+        fn receipts(&mut self, block: &Word, _: u64, _: Duration) -> Result<Option<Vec<u8>>, Fail> {
             self.asked.fetch_add(1, Relaxed);
             std::thread::sleep(Duration::from_millis(2));
             let more = self.more.lock().unwrap().get(block).cloned();
             Ok(self.receipts.get(block).filter(|x| x.0.is_none_or(|t| t <= Instant::now())).map(|x| x.1.clone()).or(more))
         }
-        fn block(&mut self, hash: &Word, _: Duration) -> Result<Option<(Vec<u8>, Vec<Vec<u8>>)>, Fail> {
+        fn block(&mut self, hash: &Word, _: Duration) -> Result<Option<(Vec<u8>, Vec<u8>)>, Fail> {
             Ok(self.blocks.get(hash).cloned())
         }
-        fn came(&self) -> u64 {
-            100 * self.asked.load(Relaxed) as u64
+        fn came(&self) -> [u64; 2] {
+            [100 * self.asked.load(Relaxed) as u64, 7]
         }
     }
 
@@ -690,6 +764,10 @@ mod tests {
 
     fn root(b: &Said) -> Word {
         Header::read(b.header.as_ref().unwrap()).unwrap().word(5).unwrap()
+    }
+
+    fn many(b: &Said) -> u64 {
+        b.txs.len() as u64
     }
 
     fn soon(ms: u64) -> Instant {
@@ -728,24 +806,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let now = shard_base::now_ns;
-        (0..2).for_each(|_| rec.want(a.hash, root(&a), now()));
+        (0..2).for_each(|_| rec.want(a.hash, root(&a), many(&a), now()));
         assert!(rec.waits(&a.hash) && rec.of(&b.hash) == Got::Not);
         assert_eq!(rec.wait(&a.hash, soon(50)), Got::Waits);
         assert_eq!(rec.wait(&a.hash, soon(5000)), Got::Here(Arc::new(list_a.to_vec())));
         // (it is asked again and again until it has them, less and less often)
         assert!((4..40).contains(&late.asked.load(Relaxed)), "{}", late.asked.load(Relaxed));
         assert!(rec.usual().is_some_and(|ms| (100.0..2500.0).contains(&ms)), "{:?}", rec.usual());
-        rec.want(b.hash, root(&b), now());
+        rec.want(b.hash, root(&b), many(&b), now());
         assert_eq!(rec.wait(&b.hash, soon(5000)), Got::Here(Arc::new(list_b.to_vec())));
-        rec.want([9; 32], [9; 32], now());
+        rec.want([9; 32], [9; 32], 9, now());
         assert_eq!(rec.wait(&[9; 32], soon(20_000)), Got::Not);
         let t = rec.told();
         assert_eq!((t.asked, t.came, t.none, t.not_so, t.sessions, *told.lock().unwrap() == [a.hash, b.hash]), (3, 2, 1, 1, 1, true));
         assert!(rec.json().contains("\"sessions\":1,") && rec.json().contains("\"client\":\"late\""), "{}", rec.json());
+        // (100 bytes for each question, however many turns it took; and 0.00 MB that nobody asked for)
+        assert!(t.bytes >= 100 * late.asked.load(Relaxed) as u64 && t.bytes <= 100 * (late.asked.load(Relaxed) as u64 + 1), "{} {}", t.bytes, late.asked.load(Relaxed));
         // (one of a minute ago: its time is over at once. How long it took after that says nothing of how long they take)
         let (usual, t) = (rec.usual(), Instant::now());
         late.more.lock().unwrap().insert([8; 32], list_a.to_vec());
-        rec.want([8; 32], root(&a), now() - 60 * 1_000_000_000);
+        rec.want([8; 32], root(&a), many(&a), now() - 60 * 1_000_000_000);
         while !matches!(rec.of(&[8; 32]), Got::Here(_)) {
             assert!(t.elapsed() < Duration::from_secs(20), "{}", rec.json());
             std::thread::sleep(Duration::from_millis(20));
@@ -753,12 +833,76 @@ mod tests {
         assert_eq!((rec.usual(), rec.told().asked, rec.told().came), (usual, 4, 3));
     }
 
+    /// As many as the block has transactions are taken, and it is known how many those are: so an answer of a million small ones is let go
+    /// before anything is made of them. (Here the right ones are, of a block that is said to have one more or one less.)
+    #[test]
+    fn receipts_are_counted_before_they_are_read() {
+        let (b, list) = base(74_720_634);
+        for (more, so) in [(0, true), (1, false), (-1, false)] {
+            let rec = Receipts::of_sessions(1);
+            rec.want(b.hash, root(&b), many(&b).wrapping_add_signed(more), shard_base::now_ns());
+            assert_eq!((rec.give(&b.hash, list), rec.told().not_so), (so, !so as u64), "{more}");
+        }
+        let (rec, small) = (Receipts::of_sessions(1), [0xc4, 0x80, 0x80, 0x80, 0xc0].repeat(100_000));
+        rec.want(b.hash, root(&b), many(&b), shard_base::now_ns());
+        assert_eq!((receipts::count(&small), receipts::read(&small).map(|r| r.len()), rec.give(&b.hash, &small)), (Some(100_000), Some(100_000), false));
+    }
+
+    /// Nobody is hurried and nothing is asked for more often than there is hope: neither a block that did not come, nor nodes that do not want
+    /// this one, nor the discovery where it finds nobody new.
+    #[test]
+    fn what_brings_nothing_is_done_less_and_less_often() {
+        let s = |s: u64| Duration::from_secs(s);
+        let ms = |t: Option<Duration>| t.map(|t| t.as_millis());
+        assert_eq!((0..9).map(|k| ms(again(k))).collect::<Vec<_>>(), [Some(0), Some(100), Some(200), Some(400), Some(800), Some(5000), Some(20_000), Some(60_000), None]);
+        // the discovery: a minute after the first walk, which finds many; then later and later
+        let walks: Vec<u64> = [90, 3, 0, 9, 1, 2, 0, 0, 12, 0].into_iter().scan(WALKS.0, |last, fresh| { *last = pause(*last, fresh); Some(last.as_secs()) }).collect();
+        assert_eq!(walks, [60, 120, 240, 480, 960, 1800, 1800, 1800, 60, 120]);
+        // the nodes: while there is no session, though blocks are heard; from the first moment of that on
+        let (mut k, t) = (Known::default(), Instant::now());
+        let mut at = |after: u64, heard: bool| {
+            k.tidy(t + s(after), heard);
+            k.quiet(t + s(after)).map(|t| t.as_secs())
+        };
+        assert_eq!([at(0, false), at(100, true), at(130, true), at(700, true), at(8000, true), at(90_000, true)], [None, Some(30), Some(30), Some(60), Some(790), Some(900)]);
+        assert_eq!([at(90_001, false), at(90_100, true), at(90_700, true)], [None, Some(30), Some(60)], "no blocks: nobody is needed, and it begins anew");
+        let here = Arc::new(());
+        let r = Record { key: secp256k1::PublicKey::from_secret_key(shard_p2p::ecies::secp(), &shard_p2p::ecies::new_key()), ip: Some(Ipv4Addr::new(7, 7, 7, 7)), tcp: Some(30303), udp: Some(30303), opstack: None, eth: None, opel: None, eth2: None, cgc: None, seq: 1 };
+        k.with.push((r, 0, Arc::downgrade(&here), t));
+        k.tidy(t + s(91_000), true);
+        assert_eq!((k.quiet(t + s(91_000)), k.with.len()), (None, 1));
+        drop(here);
+        k.tidy(t + s(92_000), true);
+        assert_eq!((k.quiet(t + s(92_000)), k.with.len()), (Some(s(30)), 0));
+    }
+
+    /// A node that gives another header than the one it was asked for is not asked for the body, which may be large, and is left. One that
+    /// gives the header and another body is found out by that header.
+    #[test]
+    fn a_body_is_asked_for_only_where_the_header_is_the_blocks_own() {
+        use crate::madeup::{Asked, Chain, Lie, Node};
+        let (chain, txs) = (Arc::new(Mutex::new(Chain::default())), vec![vec![2, 0xc1, 7], vec![0xc2, 1, 2]]);
+        let b = chain.lock().unwrap().add_with(&Default::default(), None, &txs);
+        let node = Node::new(&chain);
+        let ask = |lie: Option<Lie>| {
+            *node.lies.lock().unwrap() = lie;
+            node.told();
+            let mut p = Peer::dial_with(&node.at, &shard_p2p::ecies::new_key(), "evm-shard/test", &[69], &[], Some(1)).unwrap();
+            let got = Gives::block(&mut p, &b.hash, Duration::from_secs(5));
+            (got.map(|x| x.and_then(|(header, body)| block(b.number, &b.hash, header, &body)).map(|b| b.txs)), node.told())
+        };
+        assert_eq!(ask(None), (Ok(Some(txs)), vec![Asked::Header, Asked::Body(b.hash)]));
+        assert_eq!(ask(Some(Lie::Body)), (Ok(None), vec![Asked::Header, Asked::Body(b.hash)]));
+        assert_eq!(ask(Some(Lie::Header)), (Err(Fail::Protocol("a header that is not the one asked for")), vec![Asked::Header]));
+    }
+
     /// A block that the gossip did not bring, asked for by the hash that the block after it says: taken only as that hash covers it.
     #[test]
     fn a_block_that_did_not_come_is_taken_from_the_networks_nodes_by_its_hash() {
         let (b, other) = (base(74_720_961).0, base(74_720_634).0);
-        let whole = (b.header.as_ref().unwrap().to_vec(), b.txs.clone());
-        for (given, comes) in [(whole.clone(), true), ((whole.0.clone(), other.txs.clone()), false), ((other.header.as_ref().unwrap().to_vec(), other.txs.clone()), false)] {
+        let whole = (b.header.as_ref().unwrap().to_vec(), crate::madeup::body(&b.txs, false));
+        let others = crate::madeup::body(&other.txs, false);
+        for (given, comes) in [(whole.clone(), true), ((whole.0.clone(), others.clone()), false), ((other.header.as_ref().unwrap().to_vec(), others), false)] {
             let heads = Arc::new(Heads::default());
             let near = |number: u64, hash: Word, parent: Option<Word>| Said { number, hash, parent, header: None, txs: vec![], heard: shard_base::now_ns(), ..b.clone() };
             heads.say(near(b.number - 1, b.parent.unwrap(), None));

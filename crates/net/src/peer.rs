@@ -62,12 +62,16 @@ fn io(e: std::io::Error) -> Fail {
     Fail::Io(e.kind().to_string())
 }
 
+/// So long is waited for the connection; and then for the first word, all of it.
 const CONNECT: Duration = Duration::from_secs(4);
 /// The handshake, Hello and Status together take no longer.
 const GREET: Duration = Duration::from_secs(8);
-/// A frame, and a message once inflated, larger than this ends the session (the nodes' own bound is 10 MiB).
-const MAX_FRAME: usize = 16 << 20;
+/// A frame, and a message once inflated, larger than this ends the session (the nodes' own bound is 10 MiB): unless its owner said
+/// less ([`Peer::holds`]); and until the greeting is over, in which nothing is large, no more than this is taken.
 const MAX_MESSAGE: usize = 16 << 20;
+const MAX_GREETING: usize = 1 << 20;
+/// What a message costs beside its bytes, as if it had so many more: there may be thousands of a few bytes.
+const EACH: usize = 1024;
 /// A Status is a couple of hundred bytes. One larger is not a Status, and is not said back.
 const MAX_STATUS: usize = 2048;
 /// No header is as long as this (of the chains known here the longest are those of BNB Smart Chain that name its validators: 2.3 KB,
@@ -286,6 +290,22 @@ fn put_tx(raw: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// What a node may send that nobody asked for, in bytes: so many at once, and so many more each second.
+struct Purse {
+    left: f64,
+    at: Instant,
+    most: f64,
+    each_second: f64,
+}
+
+impl Purse {
+    fn pays(&mut self, bytes: usize, now: Instant) -> bool {
+        let has = (self.left + now.duration_since(self.at).as_secs_f64() * self.each_second).min(self.most);
+        (self.left, self.at) = (has - bytes as f64, now);
+        self.left >= 0.0
+    }
+}
+
 pub struct Peer {
     s: TcpStream,
     frames: Frames,
@@ -310,6 +330,8 @@ pub struct Peer {
     /// Bytes sent and received (frames as they travel), requests answered, and the time the answers took.
     pub sent: u64,
     pub received: u64,
+    /// The bytes of the messages that answered nothing asked, unpacked.
+    pub unasked: u64,
     pub answered: u64,
     pub waited: Duration,
     pub relay: Relay,
@@ -320,6 +342,9 @@ pub struct Peer {
     /// How many bytes had come when that was last looked at, since when it is no more, and when the node was asked whether it is there.
     quiet: (u64, Instant, Option<Instant>),
     silence: Duration,
+    /// The largest message that is taken, packed or unpacked; and what may come that nobody asked for (None: whatever does).
+    largest: usize,
+    purse: Option<Purse>,
     /// Gone when the session is: whoever holds a `Weak` of it knows whether there still is one with this node.
     pub live: std::sync::Arc<()>,
     lookout: Option<Arc<Lookout>>,
@@ -360,8 +385,8 @@ impl Peer {
     pub fn dial_with(node: &Node, key: &SecretKey, client: &str, eths: &[u64], snaps: &[u64], network: Option<u64>) -> Result<Peer, Fail> {
         let addr = SocketAddr::V4(node.addr);
         let mut s = TcpStream::connect_timeout(&addr, CONNECT).map_err(io)?;
+        let (soon, until) = (Instant::now() + CONNECT, Instant::now() + GREET);
         let _ = s.set_nodelay(true);
-        let _ = s.set_read_timeout(Some(CONNECT));
         let _ = s.set_write_timeout(Some(CONNECT));
         // the handshake: auth out, ack back
         let (eph, mut nonce) = (new_key(), [0u8; 32]);
@@ -369,13 +394,13 @@ impl Peer {
         let auth = make_auth(key, &node.key, &eph, &nonce);
         s.write_all(&auth).map_err(io)?;
         let mut ack = vec![0u8; 2];
-        s.read_exact(&mut ack).map_err(io)?;
+        read_by(&mut s, &mut ack, soon)?;
         let size = size_of(&[ack[0], ack[1]]);
         if !(shard_p2p::ecies::OVERHEAD..=4096).contains(&size) {
             return Err(Fail::Handshake("an ack of no ack's size"));
         }
         ack.resize(2 + size, 0);
-        s.read_exact(&mut ack[2..]).map_err(io)?;
+        read_by(&mut s, &mut ack[2..], soon)?;
         let (remote_eph, remote_nonce) = read_ack(key, &ack).ok_or(Fail::Handshake("the ack does not open"))?;
         let frames = Frames::new(secrets(true, &eph, &remote_eph, &nonce, &remote_nonce, &auth, &ack));
         let mut p = Peer {
@@ -394,6 +419,7 @@ impl Peer {
             status: Vec::new(),
             sent: 0,
             received: 0,
+            unasked: 0,
             answered: 0,
             waited: Duration::ZERO,
             relay: Relay::default(),
@@ -402,15 +428,25 @@ impl Peer {
             ear_wanted: VecDeque::new(),
             quiet: (0, Instant::now(), None),
             silence: SILENCE,
+            largest: MAX_GREETING,
+            purse: None,
             live: Default::default(),
             lookout: None,
         };
-        p.greet(key, client, eths, snaps, network)?;
+        p.greet(key, client, eths, snaps, network, until)?;
+        p.largest = MAX_MESSAGE;
         Ok(p)
     }
 
-    fn greet(&mut self, key: &SecretKey, client: &str, eths: &[u64], snaps: &[u64], network: Option<u64>) -> Result<(), Fail> {
-        let until = Instant::now() + GREET;
+    /// From now on a message of more than `largest` bytes ends the session, and so does more of what nobody asked for than `saved`
+    /// bytes at once and `each_second` beside: for one who asks for little, of nodes that anybody may have put there. (An Ethereum
+    /// node tells of every transaction and every block that it hears of, and rightly.)
+    pub fn holds(&mut self, largest: usize, saved: u64, each_second: u64) {
+        self.largest = largest;
+        self.purse = Some(Purse { left: saved as f64, at: Instant::now(), most: saved as f64, each_second: each_second as f64 });
+    }
+
+    fn greet(&mut self, key: &SecretKey, client: &str, eths: &[u64], snaps: &[u64], network: Option<u64>, until: Instant) -> Result<(), Fail> {
         let me = pub64(&PublicKey::from_secret_key(secp(), key));
         self.send(wire::HELLO, &hello(client, eths, snaps, &me), false)?;
         loop {
@@ -516,7 +552,7 @@ impl Peer {
                 }
                 let head: [u8; 32] = self.buf[..32].try_into().unwrap();
                 let size = self.frames.read_header(&head).ok_or(Fail::Protocol("a frame's header does not authenticate"))?;
-                if size > MAX_FRAME {
+                if size > self.largest {
                     return Err(Fail::Protocol("a frame larger than is taken"));
                 }
                 self.buf.drain(..32);
@@ -528,10 +564,11 @@ impl Peer {
         if !self.fill(total, until)? {
             return Ok(None);
         }
-        let mut body: Vec<u8> = self.buf.drain(..total).collect();
+        // (it is all that was read: `fill` reads no further. So it is taken and not copied, and what a large one needed is not kept)
+        let mut body = std::mem::take(&mut self.buf);
         self.frame = None;
         let data = self.frames.read_body(&mut body, size).ok_or(Fail::Protocol("a frame does not authenticate"))?;
-        let mut parsed = wire::parse_within(data, self.said_hello, MAX_MESSAGE);
+        let mut parsed = wire::parse_within(data, self.said_hello, self.largest);
         if !self.said_hello {
             // before Hello nothing is compressed -- but a node that is full may say goodbye either way, and a
             // compressed goodbye reads, uncompressed, as a goodbye with another reason: the compressed reading is
@@ -559,6 +596,10 @@ impl Peer {
 
     /// A message that answers nothing asked.
     fn other(&mut self, id: u64, msg: &[u8]) -> Result<(), Fail> {
+        self.unasked += msg.len() as u64;
+        if self.purse.as_mut().is_some_and(|p| !p.pays(msg.len() + EACH, Instant::now())) {
+            return Err(Fail::Protocol("more that nobody asked for than is taken"));
+        }
         // whose id it is depends on the version of `eth` agreed: past its last id the ids are `snap`'s
         let base = self.snap_base();
         if id >= base {
@@ -779,7 +820,7 @@ impl Peer {
     pub fn headers_apart(&mut self, first: u64, step: u64, amount: u64, wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
         // (one that names a chain's validators is longer than others)
         let msg = self.ask(wire::GET_BLOCK_HEADERS, &get_headers_apart(Start::Number(first), amount, step.saturating_sub(1), false), wire::BLOCK_HEADERS, 4 * headers_size(amount), wait)?;
-        let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
+        let items = shard_base::header::first_items(&msg, amount as usize).ok_or(Fail::Protocol("headers do not read"))?;
         Ok(items.into_iter().map(|h| h.to_vec()).collect())
     }
 
@@ -863,11 +904,12 @@ impl Peer {
     pub fn headers(&mut self, from: Start, amount: u64, reverse: bool, wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
         let p = self.begin_headers(from, amount, reverse)?;
         let msg = self.finish(&[p], wait)?.pop().unwrap();
-        let items = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("headers do not read"))?;
+        // (an item may be a byte long: no more are kept than were asked for)
+        let items = shard_base::header::first_items(&msg, amount as usize).ok_or(Fail::Protocol("headers do not read"))?;
         Ok(items.into_iter().map(|h| h.to_vec()).collect())
     }
 
-    /// [`Peer::headers`]'s request, sent and not waited for: its answer is read by [`shard_base::header::answer_items`].
+    /// [`Peer::headers`]'s request, sent and not waited for: its answer is read by [`shard_base::header::first_items`].
     pub fn begin_headers(&mut self, from: Start, amount: u64, reverse: bool) -> Result<Pending, Fail> {
         self.begin(wire::GET_BLOCK_HEADERS, &get_headers(from, amount, reverse), wire::BLOCK_HEADERS, headers_size(amount))
     }
@@ -879,8 +921,9 @@ impl Peer {
     }
 
     /// The receipts of the block of this hash, as they travel: [`receipts::read`] reads them, and nobody has said yet that they
-    /// are the block's. None: the node has not that block, or not yet.
-    pub fn receipts(&mut self, block: &[u8; 32], wait: Duration) -> Result<Option<Vec<u8>>, Fail> {
+    /// are the block's. None: the node has not that block, or not yet. `most`: the block has so many transactions, and no more
+    /// receipts than that.
+    pub fn receipts(&mut self, block: &[u8; 32], most: u64, wait: Duration) -> Result<Option<Vec<u8>>, Fail> {
         if self.eth < 69 {
             return Err(Fail::Protocol("receipts of the old form are not read here"));
         }
@@ -888,28 +931,33 @@ impl Peer {
         loop {
             let left = until.saturating_duration_since(Instant::now());
             let msg = self.ask(wire::GET_RECEIPTS, &receipts::asks(self.eth, n, &[*block]), wire::RECEIPTS, RECEIPTS_ANSWER, left)?;
-            let (lists, whole) = receipts::answers(&msg, self.eth).ok_or(Fail::Protocol("receipts do not read"))?;
+            let (lists, whole) = receipts::answers(&msg, self.eth, 1).ok_or(Fail::Protocol("receipts do not read"))?;
             let Some(list) = lists.first() else { return Ok(None) };
+            let here = receipts::count(list).ok_or(Fail::Protocol("receipts do not read"))?;
+            n += here;
+            if n > most || all.len() + list.len() > MAX_MESSAGE {
+                return Err(Fail::Protocol("more receipts than the block has"));
+            }
             all.extend_from_slice(list);
             if whole {
                 return Ok(Some(all));
             }
             // (the rest of a large block's: from the next one on)
-            n += receipts::count(list).filter(|n| *n > 0).ok_or(Fail::Protocol("receipts that are said not to be all, and are none"))?;
-            if all.len() > MAX_MESSAGE {
-                return Err(Fail::Protocol("more receipts than a block has"));
+            if here == 0 {
+                return Err(Fail::Protocol("receipts that are said not to be all, and are none"));
             }
         }
     }
 
-    /// The transactions of the block of this hash, each as it is hashed. None: the node has not that block.
-    pub fn body(&mut self, block: &[u8; 32], wait: Duration) -> Result<Option<Vec<Vec<u8>>>, Fail> {
+    /// The body of the block of this hash as it came: [`receipts::transactions`] reads it, and nobody has said yet that it is the
+    /// block's. None: the node has not that block.
+    pub fn body(&mut self, block: &[u8; 32], wait: Duration) -> Result<Option<Vec<u8>>, Fail> {
         let (mut hash, mut rest) = (Vec::new(), Vec::new());
         rlp::put_bytes(block, &mut hash);
         rlp::put_list(&hash, &mut rest);
         let msg = self.ask(wire::GET_BLOCK_BODIES, &rest, wire::BLOCK_BODIES, MAX_MESSAGE, wait)?;
-        let bodies = shard_base::header::answer_items(&msg).ok_or(Fail::Protocol("bodies do not read"))?;
-        bodies.first().map(|b| receipts::transactions(b).ok_or(Fail::Protocol("a body does not read"))).transpose()
+        let bodies = shard_base::header::first_items(&msg, 1).ok_or(Fail::Protocol("bodies do not read"))?;
+        Ok(bodies.first().map(|b| b.to_vec()))
     }
 
     fn snap_ask(&mut self, id: u64, rest: &[u8], max: usize, wait: Duration) -> Result<Vec<u8>, Fail> {
@@ -1015,6 +1063,25 @@ impl Peer {
         };
         snap::read_access_lists(&msg, blocks.len()).ok_or(Fail::Protocol("access lists do not read"))
     }
+}
+
+/// Fills `to` before `until`. (The time of one read says nothing of all of them: a node that gives a byte every few seconds would hold
+/// whoever dialled it for hours.)
+fn read_by(s: &mut TcpStream, mut to: &mut [u8], until: Instant) -> Result<(), Fail> {
+    while !to.is_empty() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Fail::Timeout);
+        }
+        s.set_read_timeout(Some(left.max(Duration::from_millis(1)))).map_err(io)?;
+        match s.read(to) {
+            Ok(0) => return Err(io(std::io::ErrorKind::UnexpectedEof.into())),
+            Ok(n) => to = &mut to[n..],
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    Ok(())
 }
 
 /// An answer of headers that were asked for on an ear's behalf, `amount` of them at the most.
@@ -1601,6 +1668,10 @@ mod tests {
             asked([2; 32], 0, &|r| answer(r, false, &[]));
             asked([3; 32], 0, &|r| answer(r, false, &[vec![0xc0]]));
             asked([4; 32], 0, &|r| answer(r, true, &[vec![0xc0]]));
+            // and more of them than the block has transactions, at once and in two answers
+            asked([5; 32], 0, &|r| answer(r, false, &[list(&mine.concat())]));
+            asked([5; 32], 0, &|r| answer(r, true, &[list(&mine[..2].concat())]));
+            asked([5; 32], 2, &|r| answer(r, false, &[list(&mine[..2].concat())]));
             // a body: one transaction of the old form, one of a new one; and of a block that it has not
             let mut txs = vec![0xc2, 1, 2];
             rlp::put_bytes(&[2, 0xc1, 7], &mut txs);
@@ -1612,12 +1683,86 @@ mod tests {
         });
         let mut p = Peer::dial_with(&node, &my_key, "evm-shard/test", &[69, 70, 71], &[], Some(8453)).unwrap();
         let wait = Duration::from_secs(5);
-        assert_eq!(p.receipts(&[1; 32], wait), Ok(Some(all.concat())));
-        assert_eq!(p.receipts(&[2; 32], wait), Ok(None));
-        assert_eq!(p.receipts(&[3; 32], wait), Ok(Some(vec![])));
-        assert!(matches!(p.receipts(&[4; 32], wait), Err(Fail::Protocol(_))));
-        assert_eq!(p.body(&[1; 32], wait), Ok(Some(vec![vec![0xc2, 1, 2], vec![2, 0xc1, 7]])));
+        assert_eq!(p.receipts(&[1; 32], 3, wait), Ok(Some(all.concat())));
+        assert_eq!(p.receipts(&[2; 32], 3, wait), Ok(None));
+        assert_eq!(p.receipts(&[3; 32], 0, wait), Ok(Some(vec![])));
+        assert!(matches!(p.receipts(&[4; 32], 3, wait), Err(Fail::Protocol(_))));
+        for most in [2, 3] {
+            assert_eq!(p.receipts(&[5; 32], most, wait), Err(Fail::Protocol("more receipts than the block has")));
+        }
+        let body = p.body(&[1; 32], wait).unwrap().unwrap();
+        assert_eq!(receipts::transactions(&body), Some(vec![&[0xc2, 1, 2][..], &[2, 0xc1, 7]]));
         assert_eq!(p.body(&[2; 32], wait), Ok(None));
+        t.join().unwrap();
+    }
+
+    /// What a node sends that nobody asked for is bounded where the session's owner said so, and what was asked for does not count; nor is
+    /// one message larger than he said, packed or unpacked. Where he said nothing it may send what it likes.
+    #[test]
+    fn of_what_nobody_asked_for_no_more_is_taken_than_was_said() {
+        let mut noise = vec![0; 60_000];
+        random(&mut noise);
+        let (one, dull) = (list(&[1; 3000]), list(&[1; 60_000]));
+        let ends = [(vec![one.clone(); 2], "more that nobody asked for than is taken"), (vec![dull], "a message does not read"), (vec![noise], "a frame larger than is taken")];
+        for (bound, (then, why)) in ends.into_iter().map(|e| (true, e)).chain([(false, (vec![one.clone(); 50], ""))]) {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+            let node_key = new_key();
+            let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+            let one = one.clone();
+            let t = std::thread::spawn(move || {
+                let mut p = Node_::accept(l, node_key);
+                p.recv();
+                p.send(wire::HELLO, &caps_hello(&[("eth", 69)]));
+                p.hello = true;
+                p.send(wire::STATUS, &status69(8453, 9, [7; 32]));
+                p.recv();
+                // three that nobody asked for, and an answer that is larger than all of them
+                let (_, q) = p.recv();
+                (0..3).for_each(|_| p.send(wire::TRANSACTIONS, &one));
+                p.send(wire::BLOCK_HEADERS, &wire::reply_items(wire::request_id(&q).unwrap(), &[list(&[1; 40_000])]));
+                then.iter().for_each(|m| p.send(wire::TRANSACTIONS, m));
+                p
+            });
+            let mut p = Peer::dial_with(&node, &new_key(), "evm-shard/test", &[69], &[], Some(8453)).unwrap();
+            if bound {
+                // (enough for four of them)
+                p.holds(50_000, 4 * (3003 + EACH as u64), 0);
+            }
+            assert_eq!(p.headers(Start::Number(5), 1, false, Duration::from_secs(5)).map(|h| h[0].len()), Ok(40_003));
+            assert_eq!(p.unasked, 3 * 3003);
+            let (t0, mut last) = (Instant::now(), Ok(()));
+            while last.is_ok() && t0.elapsed() < Duration::from_secs(if bound { 5 } else { 1 }) {
+                last = p.idle(Duration::from_millis(20));
+            }
+            assert_eq!(last, if bound { Err(Fail::Protocol(why)) } else { Ok(()) });
+            assert!(bound || p.unasked == 53 * 3003, "{}", p.unasked);
+            t.join().unwrap();
+        }
+        // and as time goes on something more may come
+        let mut p = Purse { left: 10.0, at: Instant::now(), most: 10.0, each_second: 2.0 };
+        let at = |p: &Purse, s: u64| p.at + Duration::from_secs(s);
+        assert!(p.pays(10, p.at) && p.pays(4, at(&p, 2)) && !p.pays(1, p.at) && p.pays(10, at(&p, 100)) && !p.pays(1, p.at));
+    }
+
+    /// The first word has to be here within its time, all of it: not each byte.
+    #[test]
+    fn a_node_that_gives_its_first_word_byte_by_byte_holds_nobody() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let node_key = new_key();
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // (its size, which is right; then a byte of it every now and then for as long as somebody listens)
+            let (t0, _) = (Instant::now(), s.write_all(&[1, 200]));
+            while t0.elapsed() < Duration::from_secs(20) && s.write_all(&[7]).is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let t0 = Instant::now();
+        assert_eq!(Peer::dial(&node, &new_key(), "x", &[1], None).err(), Some(Fail::Timeout));
+        assert!((CONNECT..CONNECT * 2).contains(&t0.elapsed()), "{:?}", t0.elapsed());
         t.join().unwrap();
     }
 

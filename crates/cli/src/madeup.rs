@@ -562,7 +562,7 @@ fn status(eth: u64, head: &Block) -> Vec<u8> {
 }
 
 /// A block's body: `[transactions, uncles, withdrawals]`, a transaction with a type as a string, one without as the list it is.
-fn body(txs: &[Vec<u8>], lies: bool) -> Vec<u8> {
+pub fn body(txs: &[Vec<u8>], lies: bool) -> Vec<u8> {
     let (mut all, mut items, mut out) = (Vec::new(), Vec::new(), Vec::new());
     for (i, t) in txs.iter().enumerate() {
         let mut t = t.clone();

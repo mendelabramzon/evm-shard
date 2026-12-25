@@ -97,8 +97,8 @@ fn never_writes(code: &[u8]) -> bool {
 pub enum Event {
     /// A swap: what the price, the tick and the liquidity in range are after it; and which of its tokens was paid in.
     Swap { sqrt_price: [u8; 20], tick: i32, liquidity: u128, paid: [bool; 2] },
-    /// Liquidity was put between two ticks, or taken from there. (Whose it is: v3.)
-    Range { owner: Address, lower: i32, upper: i32 },
+    /// So much liquidity was put between two ticks, or taken from there (less than nothing). (Whose it is: v3.)
+    Range { owner: Address, lower: i32, upper: i32, amount: i128 },
     /// Somebody was paid what his liquidity had earned (v3).
     Paid { owner: Address, lower: i32, upper: i32 },
     /// Its fee counters grew without a swap: a loan, a gift.
@@ -120,7 +120,8 @@ struct Kinds {
 #[derive(Clone, Copy)]
 enum Kind {
     Swap,
-    Range,
+    /// Which word of its data says how much it was; and whether that was taken out.
+    Range(usize, bool),
     Paid,
     Grew,
     Set,
@@ -135,8 +136,8 @@ fn kinds() -> &'static Kinds {
             ("Swap(address,address,int256,int256,uint160,uint128,int24)", Kind::Swap),
             // (PancakeSwap's says the protocol's share of the fees too)
             ("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)", Kind::Swap),
-            ("Mint(address,address,int24,int24,uint128,uint256,uint256)", Kind::Range),
-            ("Burn(address,int24,int24,uint128,uint256,uint256)", Kind::Range),
+            ("Mint(address,address,int24,int24,uint128,uint256,uint256)", Kind::Range(1, false)),
+            ("Burn(address,int24,int24,uint128,uint256,uint256)", Kind::Range(0, true)),
             ("Collect(address,address,int24,int24,uint128,uint128)", Kind::Paid),
             ("Flash(address,address,uint256,uint256,uint256,uint256)", Kind::Grew),
             ("SetFeeProtocol(uint8,uint8,uint8,uint8)", Kind::Set),
@@ -146,7 +147,7 @@ fn kinds() -> &'static Kinds {
         .map(of),
         v4: [
             ("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)", Kind::Swap),
-            ("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)", Kind::Range),
+            ("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)", Kind::Range(2, false)),
             ("Donate(bytes32,address,uint256,uint256)", Kind::Grew),
             ("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)", Kind::Set),
             ("ProtocolFeeUpdated(bytes32,uint24)", Kind::Set),
@@ -166,20 +167,42 @@ impl Event {
         Some(kind.and_then(|k| Event::read(d.v4, k, l)).unwrap_or(Event::Other))
     }
 
-    /// A pool's words with what a swap left in them: the price, the tick, the liquidity. (Not its fee counters: no log says these.)
+    /// Whether it is one after which the price, the tick, or the liquidity in range may be another.
+    fn moves(&self) -> bool {
+        matches!(self, Event::Swap { .. } | Event::Range { .. })
+    }
+
+    /// A pool's words with what this left in them of the price, the tick, the liquidity in range. (Not its fee counters: no log says
+    /// these.) What was put into it since the last swap counts, or was taken out: a swap's log says only what there was at that time.
     pub fn put(&self, d: &Def, c: &mut Contract) {
-        let Event::Swap { sqrt_price, tick, liquidity, .. } = self else { return };
         let mut first = c.slot(&d.words[0]);
-        first[9..12].copy_from_slice(&tick.to_be_bytes()[1..]);
-        first[12..].copy_from_slice(sqrt_price);
-        c.set_slot(&d.words[0], &first);
-        c.set_slot(&d.words[3], &word(&liquidity.to_be_bytes()));
+        match self {
+            Event::Swap { sqrt_price, tick, liquidity, .. } => {
+                first[9..12].copy_from_slice(&tick.to_be_bytes()[1..]);
+                first[12..].copy_from_slice(sqrt_price);
+                c.set_slot(&d.words[0], &first);
+                c.set_slot(&d.words[3], &word(&liquidity.to_be_bytes()));
+            }
+            // (it counts from its lower tick on, and up to its upper one, which is not of it)
+            Event::Range { lower, upper, amount, .. } if (*lower..*upper).contains(&i24(&first[9..12])) => {
+                let has = u128::from_be_bytes(c.slot(&d.words[3])[16..].try_into().unwrap());
+                if let Some(has) = has.checked_add_signed(*amount) {
+                    c.set_slot(&d.words[3], &word(&has.to_be_bytes()));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn read(v4: bool, kind: Kind, l: &Log) -> Option<Event> {
         let word = |i: usize| -> Option<Word> { l.data.get(32 * i..32 * (i + 1))?.try_into().ok() };
         let topic = |i: usize| l.topics.get(i).map(|t| **t);
         let tick = |w: Word| i24(&w[29..]);
+        // (no pool has more than this has room for)
+        let signed = |w: Word| {
+            let x = i128::from_be_bytes(w[16..].try_into().unwrap());
+            w[..16].iter().all(|b| *b == if x < 0 { 0xff } else { 0 }).then_some(x)
+        };
         Some(match kind {
             Kind::Swap => {
                 let (a, b, l) = (word(0)?, word(1)?, word(3)?);
@@ -188,10 +211,12 @@ impl Event {
                 Event::Swap { sqrt_price: word(2)?[12..].try_into().unwrap(), tick: tick(word(4)?), liquidity: u128::from_be_bytes(l[16..].try_into().unwrap()), paid: [paid(a), paid(b)] }
             }
             // (v4's position is of whoever sent it, and of a word he chose; no such word is taken for one of the pool's own)
-            Kind::Range if v4 => Event::Range { owner: [0; 20], lower: tick(word(0)?), upper: tick(word(1)?) },
-            Kind::Range | Kind::Paid => {
+            Kind::Range(at, _) if v4 => Event::Range { owner: [0; 20], lower: tick(word(0)?), upper: tick(word(1)?), amount: signed(word(at)?)? },
+            Kind::Range(..) | Kind::Paid => {
                 let (owner, lower, upper) = (topic(1)?[12..].try_into().unwrap(), tick(topic(2)?), tick(topic(3)?));
-                if matches!(kind, Kind::Range) { Event::Range { owner, lower, upper } } else { Event::Paid { owner, lower, upper } }
+                let Kind::Range(at, out) = kind else { return Some(Event::Paid { owner, lower, upper }) };
+                let amount = signed(word(at)?)?;
+                Event::Range { owner, lower, upper, amount: if out { amount.checked_neg()? } else { amount } }
             }
             Kind::Grew => Event::Grew,
             Kind::Set => Event::Set,
@@ -242,7 +267,7 @@ pub fn written(d: &Def, get: &dyn Fn(&Word) -> Option<Word>, events: &[(u64, Eve
                 }
                 (lo, hi) = (lo.min(*t), hi.max(*t));
             }
-            Event::Range { owner, lower, upper } => {
+            Event::Range { owner, lower, upper, .. } => {
                 out.extend([d.words[0], d.words[3]]);
                 for t in [*lower, *upper] {
                     out.extend(d.tick_words(t));
@@ -297,6 +322,8 @@ struct Block {
     time: u64,
     heard: u64,
     receipts: Word,
+    /// How many transactions it has.
+    many: u64,
     bloom: Box<[u8; 256]>,
     /// The pools that it may have touched, by their places in the list: by the bloom (None), or what they logged.
     did: BTreeMap<usize, Option<Vec<Event>>>,
@@ -383,21 +410,21 @@ impl Touched {
         let holders: HashSet<Address> = pools.0.defs.iter().map(|d| d.holder).collect();
         let sure: HashSet<Address> = holders.iter().filter(|a| code(a).is_some_and(|c| self.codes.contains(&likeness(&c)))).copied().collect();
         let odd = holders.iter().filter(|a| !sure.contains(*a) && code(a).is_some()).count();
-        let may: Vec<(Word, Word, u64)> = {
+        let may: Vec<(Word, Word, u64, u64)> = {
             let mut guard = self.inner.lock().unwrap();
             let g = &mut *guard;
             g.marks = pools.0.defs.iter().map(|d| (Mark::of(&d.holder), d.v4.then(|| Mark::of(&d.id)))).collect();
             (g.pools, g.sure) = (Some(pools), sure);
             // (their places in the list may be other ones now)
             g.blocks.values_mut().for_each(|b| b.by_bloom(&g.marks));
-            let of = |h: &Word| g.blocks.get(h).filter(|b| !b.did.is_empty()).map(|b| (*h, b.receipts, b.heard));
+            let of = |h: &Word| g.blocks.get(h).filter(|b| !b.did.is_empty()).map(|b| (*h, b.receipts, b.many, b.heard));
             g.order.iter().filter_map(of).collect()
         };
         let now = shard_base::now_ns();
-        for (hash, root, heard) in may {
+        for (hash, root, many, heard) in may {
             match self.receipts.of(&hash) {
                 Got::Here(list) => self.read(&hash, &list),
-                Got::Not if now.saturating_sub(heard) < LATE.as_nanos() as u64 => self.receipts.want(hash, root, heard),
+                Got::Not if now.saturating_sub(heard) < LATE.as_nanos() as u64 => self.receipts.want(hash, root, many, heard),
                 _ => {}
             }
         }
@@ -430,7 +457,9 @@ impl Touched {
         if g.blocks.contains_key(&b.hash) {
             return;
         }
-        let mut one = Block { number: b.number, parent, time: b.time, heard: b.heard, receipts: root, bloom, did: BTreeMap::new() };
+        // (its hash covers its transactions, and whoever brought it held them to that)
+        let many = b.txs.len() as u64;
+        let mut one = Block { number: b.number, parent, time: b.time, heard: b.heard, receipts: root, many, bloom, did: BTreeMap::new() };
         one.by_bloom(&g.marks);
         let clear = one.did.is_empty();
         (g.told.blocks, g.told.clear) = (g.told.blocks + 1, g.told.clear + clear as u64);
@@ -442,7 +471,7 @@ impl Touched {
         }
         drop(guard);
         if !clear {
-            self.receipts.want(b.hash, root, b.heard);
+            self.receipts.want(b.hash, root, many, b.heard);
         }
     }
 
@@ -586,9 +615,10 @@ impl Touched {
         pools.0.defs.iter().filter(|d| odd.contains(&(d.holder, d.id))).map(|d| d.name.clone()).collect()
     }
 
-    /// What the last swap in each pool after a view's block left, by the logs of the blocks up to `to`, as far as all of them are
-    /// known: the pool's place in the list, the swap's block, the swap. And up to which block that is.
-    pub fn swaps(&self, from: &Word, to: &Word) -> Option<(u64, Vec<(usize, u64, Event)>)> {
+    /// What each pool logged after a view's block that says how its price, its tick and its liquidity in range are now ([`Event::put`]),
+    /// by the logs of the blocks up to `to` as far as all of them are known: by the pool's place in the list, one after another, each
+    /// with its block. And up to which block that is.
+    pub fn since(&self, from: &Word, to: &Word) -> Option<(u64, BTreeMap<usize, Vec<(u64, Event)>>)> {
         let g = self.inner.lock().unwrap();
         let (mut way, mut at) = (Vec::new(), *to);
         while at != *from {
@@ -596,13 +626,14 @@ impl Touched {
             way.push(b);
             at = b.parent;
         }
-        let (mut out, mut upto) = (BTreeMap::new(), None);
+        let (mut out, mut upto) = (BTreeMap::<usize, Vec<(u64, Event)>>::new(), None);
         for b in way.into_iter().rev().take_while(|b| b.did.values().all(|d| d.is_some())) {
-            let last = |events: &Option<Vec<Event>>| events.iter().flatten().rev().find(|e| matches!(e, Event::Swap { .. })).cloned();
-            out.extend(b.did.iter().filter_map(|(i, e)| Some((*i, (b.number, last(e)?)))));
+            for (i, e) in b.did.iter().flat_map(|(i, events)| events.iter().flatten().filter(|e| e.moves()).map(move |e| (*i, e))) {
+                out.entry(i).or_default().push((b.number, e.clone()));
+            }
             upto = Some(b.number);
         }
-        Some((upto?, out.into_iter().map(|(i, (n, e))| (i, n, e)).collect()))
+        Some((upto?, out))
     }
 
     /// A block's receipts, for one who looks for logs that `may` be in it as far as its bloom says; Some(None): they are not. None: it
@@ -746,6 +777,8 @@ pub mod testing {
         at: [Word; 3],
         price: Word,
         pub tick: i32,
+        /// What is in range: seven for each position that has the tick in it.
+        pub liquidity: u128,
         /// The protocol's share, and whether there is one at all.
         share: u8,
         /// Its oracle (v3): the newest observation's place and second, how many there are, how many there are to be.
@@ -762,7 +795,7 @@ pub mod testing {
             let base = v4_state(&d.id, 6);
             let v3 = |i: u64| n(i + d.pancake as u64);
             let at = if d.v4 { [after(&base, 4), after(&base, 5), [0; 32]] } else { [v3(5), v3(6), v3(7)] };
-            let mut m = Made { d, all: HashMap::new(), said: Vec::new(), ends: BTreeMap::new(), ranges: Vec::new(), at, price: n(1 << 40), tick: 5, share, oracle: (0, 0, 3, 3), count: 0 };
+            let mut m = Made { d, all: HashMap::new(), said: Vec::new(), ends: BTreeMap::new(), ranges: Vec::new(), at, price: n(1 << 40), tick: 5, liquidity: 0, share, oracle: (0, 0, 3, 3), count: 0 };
             m.first();
             for (lower, upper) in [(-900, 900), (-30, 20), (0, 40), (10, 60)] {
                 m.range(0, lower, upper, true);
@@ -861,11 +894,12 @@ pub mod testing {
             if (lower..upper).contains(&self.tick) {
                 self.observe(time);
                 self.first();
-                self.bump(self.d.words[3]);
+                self.liquidity = self.liquidity.checked_add_signed(if more { 7 } else { -7 }).unwrap();
+                self.all.insert(self.d.words[3], word(&self.liquidity.to_be_bytes()));
             }
             let whose = [word(&OWNER), int_word(lower as i64), int_word(upper as i64)];
             match (self.d.v4, more) {
-                (true, _) => self.say("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)", &whose[..1], &[whose[1], whose[2], n(7), n(0)]),
+                (true, _) => self.say("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)", &whose[..1], &[whose[1], whose[2], int_word(if more { 7 } else { -7 }), n(0)]),
                 (_, true) => self.say("Mint(address,address,int24,int24,uint128,uint256,uint256)", &whose, &[n(1), n(7), n(1), n(1)]),
                 (_, false) => self.say("Burn(address,int24,int24,uint128,uint256,uint256)", &whose, &[n(7), n(1), n(1)]),
             }
@@ -879,7 +913,10 @@ pub mod testing {
             let words = if self.d.v4 { 3 } else { 4 };
             crossed.iter().flat_map(|t| (1..words).map(|i| self.tick_word(*t, i)).collect::<Vec<_>>()).collect::<Vec<_>>().into_iter().for_each(|w| self.bump(w));
             if !crossed.is_empty() {
-                self.bump(self.d.words[3]);
+                // (another number each time, as it mostly is: more than all that is ever taken out)
+                self.count += 1;
+                self.liquidity = (self.count as u128) << 40;
+                self.all.insert(self.d.words[3], word(&self.liquidity.to_be_bytes()));
             }
             if to != self.tick {
                 self.observe(time);
@@ -999,6 +1036,14 @@ mod tests {
                     events.extend(all[0].logs.iter().map(|l| (time, Event::of(&m.d, l).unwrap())));
                 }
                 let moved: Vec<Word> = held.iter().filter(|k| before.get(*k).copied().unwrap_or_default() != m.all.get(*k).copied().unwrap_or_default()).copied().collect();
+                // the price, the tick and the liquidity in range, as the logs leave them of what these were
+                let (first, fourth) = (m.d.words[0], m.d.words[3]);
+                let mut c = Contract::new(m.d.holder);
+                for k in [&first, &fourth] {
+                    c.set_slot(k, &before[k]);
+                }
+                events.iter().for_each(|(_, e)| e.put(&m.d, &mut c));
+                assert_eq!((&c.slot(&first)[9..], c.slot(&fourth)), (&m.all[&first][9..], m.all[&fourth]), "{} {round}: {events:?}", m.d.name);
                 match written(&m.d, &get, &events) {
                     None => {
                         assert!(events.iter().any(|e| e.1 == Event::Other), "{} {round}: {events:?}", m.d.name);
@@ -1052,10 +1097,10 @@ mod tests {
             assert_eq!(t.watch(pools.clone(), &|_| None), 0, "of no contract the code is known: nothing is said of it");
             t.hear(&b);
             let (from, to) = (b.parent.unwrap(), b.hash);
-            assert!(t.knows(&to) && t.span(&from, &to).unwrap().may.contains(&i) && t.swaps(&from, &to).is_none(), "the bloom says that it may have been");
+            assert!(t.knows(&to) && t.span(&from, &to).unwrap().may.contains(&i) && t.since(&from, &to).is_none(), "the bloom says that it may have been");
             assert!(t.wait(&from, &to, Duration::from_millis(1)), "and there is something to wait for");
             assert!(rec.give(&to, list));
-            assert_eq!(t.swaps(&from, &to), Some((number, vec![(i, number, event.clone())])));
+            assert_eq!(t.since(&from, &to), Some((number, BTreeMap::from([(i, vec![(number, event.clone())])]))));
             let s = t.span(&from, &to).unwrap();
             assert_eq!((s.did, s.may.len(), s.open.len()), (BTreeMap::from([(i, vec![(b.time, event.clone())])]), 0, 0));
             assert_eq!(t.told(), Told { blocks: 1, touched: 1, ..Told::default() });
@@ -1068,6 +1113,45 @@ mod tests {
             let is = d.state(&c);
             let Event::Swap { sqrt_price, tick, liquidity, .. } = event else { unreachable!() };
             assert_eq!((is.sqrt_price, is.tick, is.liquidity, &c.slot(&d.words[0])[..9]), (sqrt_price, tick, liquidity, &first[..9]));
+        }
+    }
+
+    /// Liquidity that is put between two ticks is in range from the lower one on and up to the upper one, which is not of it; what a log
+    /// says that no pool can mean is not taken for anything.
+    #[test]
+    fn what_is_put_into_a_pool_counts_where_its_price_is() {
+        for m in made() {
+            let log = |name: &str, topics: &[Word], data: &[Word]| {
+                let id = m.d.v4.then_some(m.d.id);
+                let says: Says = (m.d.holder, [keccak256(name.as_bytes())].into_iter().chain(id).chain(topics.iter().copied()).collect(), data.concat());
+                let list = receipts(&[vec![says]]);
+                Event::of(&m.d, &receipts::read(&list).unwrap()[0].logs[0]).unwrap()
+            };
+            let int = |i: i64| crate::uni::int_word(i);
+            // so much of it between these ticks (less than nothing: taken out), as this pool's contract says it
+            let range = |lower: i64, upper: i64, amount: Word, out: bool| match m.d.v4 {
+                true => log("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)", &[int(1)], &[int(lower), int(upper), amount, int(0)]),
+                false if out => log("Burn(address,int24,int24,uint128,uint256,uint256)", &[int(1), int(lower), int(upper)], &[amount, int(3), int(4)]),
+                false => log("Mint(address,address,int24,int24,uint128,uint256,uint256)", &[int(1), int(lower), int(upper)], &[int(9), amount, int(3), int(4)]),
+            };
+            let mut c = Contract::new(m.d.holder);
+            let mut first = [0x11; 32];
+            first[9..12].copy_from_slice(&(-200i32).to_be_bytes()[1..]);
+            c.set_slot(&m.d.words[0], &first);
+            c.set_slot(&m.d.words[3], &word(&1000u128.to_be_bytes()));
+            let mut after = |e: Event| {
+                e.put(&m.d, &mut c);
+                assert_eq!(c.slot(&m.d.words[0]), first, "{e:?}");
+                u128::from_be_bytes(c.slot(&m.d.words[3])[16..].try_into().unwrap())
+            };
+            let less = if m.d.v4 { int(-300) } else { int(300) };
+            let all = [range(-200, -190, int(5), false), range(-210, -200, int(70), false), range(-190, 0, int(70), false), range(-210, -190, less, true), range(-210, -190, int(0), true)];
+            assert_eq!(all.map(&mut after), [1005, 1005, 1005, 705, 705], "{}", m.d.name);
+            // more than there is cannot be taken out, and more than any number of these cannot be put in
+            assert_eq!(after(range(-210, -190, if m.d.v4 { int(-706) } else { int(706) }, true)), 705);
+            let mut large = [0; 32];
+            large[16] = 0x80;
+            assert_eq!([range(-210, -190, large, false), range(-210, -190, [0x7f; 32], true)], [Event::Other, Event::Other]);
         }
     }
 

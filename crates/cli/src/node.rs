@@ -1427,20 +1427,21 @@ impl Node {
             "shard_pools" => {
                 let next = self.ahead_of(param(0));
                 let v = next.as_ref().map_or_else(|| self.view(param(0)), |n| Ok(n.on.clone()))?;
-                // (`pending`: what the last swaps after the view left, by the logs of their blocks)
-                let logs = self.touched.as_ref().filter(|_| param(0) == Some("pending") && next.is_none()).and_then(|t| t.swaps(&v.hash(), &self.heads.hash_of(self.heads.newest()?.0)?));
+                // (`pending`: as what was done in the pools after the view left them, by the logs of its blocks)
+                let logs = self.touched.as_ref().filter(|_| param(0) == Some("pending") && next.is_none()).and_then(|t| t.since(&v.hash(), &self.heads.hash_of(self.heads.newest()?.0)?));
                 let (mut all, mut not) = (Vec::new(), Vec::new());
                 for (i, (d, tokens)) in self.pools().iter().flat_map(|x| x.0.defs.iter().map(move |d| (d, &x.1))).enumerate() {
                     let Some(mut c) = self.pool(&v, next.as_deref(), d) else {
                         not.push(text(&d.name));
                         continue;
                     };
-                    let swap = logs.iter().flat_map(|l| &l.1).find(|x| x.0 == i);
-                    swap.iter().for_each(|x| x.2.put(d, &mut c));
+                    let since = logs.iter().filter_map(|l| l.1.get(&i)).flatten();
+                    since.clone().for_each(|(_, e)| e.put(d, &mut c));
                     let mut pool = rpc::pool_json(d, &c, d.known_spacing(), tokens);
                     if self.touched.is_some() {
-                        let by = swap.map_or(String::new(), |x| format!(",\"swapped\":{}", x.1));
-                        pool.insert_str(pool.len() - 1, &format!(",\"proved\":{}{by}", v.proved_of(&d.holder, &d.words)));
+                        // the block of the last swap, and the last in which liquidity was put in or taken out
+                        let last = |name: &str, swap: bool| since.clone().filter(|(_, e)| matches!(e, crate::touched::Event::Swap { .. }) == swap).last().map_or(String::new(), |x| format!(",\"{name}\":{}", x.0));
+                        pool.insert_str(pool.len() - 1, &format!(",\"proved\":{}{}{}", v.proved_of(&d.holder, &d.words), last("swapped", true), last("modified", false)));
                     }
                     all.push(pool);
                 }
