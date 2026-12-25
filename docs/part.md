@@ -551,7 +551,8 @@ it named; `late`: how often it did not have a block yet, `too_old`: how often no
 often it said "less often" to the views, or nothing of use, `ahead_most`: how many calls a second the forecast may ask of it
 now: fewer than 64 where it was told "less often"; `newest`: whether it is asked for whichever block is its newest, how often
 it was, how often all of the answer was of one block, and how often of one that nobody had told of here), `aside` what was
-asked of them for the door and the forecast. `send` says
+asked of them for the door and the forecast. `started` is when this process began (seconds since 1970): it remembers what it sent since
+then. `send` says
 of each address that transactions go to how many connections stand `ready`, how many were `made`, found to be `over` and `used`,
 how long one may stand (`lasts_s`), and for how long yet they are kept if nobody asks for more (`wanted_s`; 0: nobody sends).
 `gossip`, on the OP Stack: the `sessions` whose peers bring blocks and how many of these are `callers`; where others reach this
@@ -863,9 +864,11 @@ that is proved here to be used `data` has the same as with `-32000`. Go by the c
 3. **It has a later number, the `next_nonce` of `data`, only where none of those before it can come into a block any more**: each was
    refused with `-32000` or `-32006` each time that it was sent, and was sent nowhere but here; or its number was used by one that is
    none of them (`used_by`). If one of them used it, that was the payment, and its receipt tells whether it went well. A question that
-   you had no answer to is no refusal. Send the same bytes once more: if they are refused then, that holds for the earlier question
-   too, for as long as the same process runs, and if that question had come to the door by then. A tunnel or a proxy between may
-   hold one back and hand it over later: that is a new one to this node, and goes on.
+   you had no answer to is no refusal. Send the same bytes once more, within the hour: if they are refused then, that holds for the
+   earlier question too, if that had come to the door by then and the same process runs still (`started` in `shard_status`). After more
+   than an hour it does not (10,000 are remembered, and past that those of the last hour): then the second rule holds, and another for
+   the same payment keeps the number. A tunnel or a proxy between may hold one back and hand it over later: that is a new one to this
+   node, and goes on.
 4. **Where the number is used, and not known by which**, ask a JSON-RPC that has receipts (this door has none of its own, and hands on what
    `--pass` says) for those of all that you signed for this payment. There is one: that one ran. That there is none says nothing before a minute has gone by since that
    JSON-RPC itself named the `block` of `data`, or a later one, as its newest (`eth_blockNumber`): a machine behind its address may not

@@ -161,7 +161,7 @@ what becomes of them. Without it these methods are refused as any that the door 
 |---|---|
 | `eth_sendRawTransaction` (bytes) | its hash, once somebody has it |
 | `shard_tx` (hash, wait in ms) | what became of a transaction sent from here: below. With a wait it answers as soon as it is on its way no longer: a block has it, something else used its number, another with that number is out in its place, or it is over. (The last two are no end: the nodes may have it still, and a block may take it yet.) If that is so already, or it is not known here, it answers at once: so pause before you ask again. It waits 30 seconds at the most. Ask for less than your library waits for an answer: web3.py 30 seconds and viem 10, if nobody tells them otherwise. Eight callers wait at once, one more is told to ask again |
-| `eth_getTransactionCount` (address, `pending`) | the number of the sender's next one, those counted that went from here and are in no block yet (one that brings authorizations of his own, by EIP-7702, with a number more for each; those that somebody else's transaction brings are not counted). For any address, with `--calls` or without. What he sent another way is not known here, nor what went before this node began (`started` in `shard_status`): whoever has some out from before sends the same bytes again first, the lowest number first |
+| `eth_getTransactionCount` (address, `pending`) | the number of the sender's next one, those counted that went from here and are in no block yet (one that brings authorizations of his own, by EIP-7702, with a number more for each of them whose number is the next as it runs; those that somebody else's transaction brings are not counted). For any address, with `--calls` or without. What he sent another way is not known here, nor what went before this node began (`started` in `shard_status`): whoever has some out from before sends the same bytes again first, the lowest number first |
 | `eth_blockNumber` | as without `--send`, but while a block is being applied it waits for that, as the two above do. (ethers asks for it in one body with the transaction that it sends, and throws the error of either) |
 
 * **It is looked at here first.** A node ends its session with whoever gives it a transaction that cannot be valid, and one that
@@ -187,7 +187,8 @@ what becomes of them. Without it these methods are refused as any that the door 
   silent, the farthest. A node does not tell whoever gave it a transaction, so when one that was kept silent tells of this one, it
   has come round by the network: the sign that it spreads. Of one or two sessions none is kept silent, and nothing is known of that.
 * **With each new block** it is given to the sessions that have not had it: those that are new, and one kept silent that has told
-  nothing for four seconds. No node is given one twice over one session, some hold that against whoever does it. Over a new session
+  nothing for four seconds. No node is given one twice over one session, some hold that against whoever does it (but it is if it is sent
+  anew after the 25 blocks told of here). Over a new session
   with the same node it is, if that has told nothing of it: what was written to a session that had just ended nobody has read. After
   25 blocks without it (five minutes on Ethereum) it is given to nobody any more, its number counts as free, and it can be sent
   again; should a block have it within the hour, that is told all the same. The nodes may have it still: so for that hour another of
@@ -200,7 +201,10 @@ what becomes of them. Without it these methods are refused as any that the door 
   this is watched.
 * **Several of one sender** go out one after the other, each when those before it are out: 16 of one sender at a time, 64 in all. Of an
   account that has taken on code by EIP-7702, or is about to by an authorization of its own that one of these brings, one at a time,
-  for the nodes keep no more; and one that brings such an authorization goes out beside one other of his at the most. One with the
+  for the nodes keep no more; and one that brings such an authorization goes out only while nodes may have no more than one of his that
+  is in no block yet, the one whose place it takes among them: so it cannot be raised while another of his is out beside it. (Only what
+  went from here is looked at. The nodes count authorizations of his in somebody else's transaction as well: what is one too many they
+  drop in silence, and here it is told as `taken`.) One with the
   number of another that is out takes its place if it offers 10% more of both, the fee and the tip (in whole wei, rounded down, as the
   nodes reckon it). If nobody takes it the one before it counts again.
 * **`--send-to URL`** (as often as wanted; none if not given): somebody who is given each transaction too, by `eth_sendRawTransaction`
@@ -262,9 +266,11 @@ the chain leaves in that moment is named still):
    refused with `-32000` or `-32006` each time that it was sent, and was sent nowhere but here (viem's `fallback` sends it elsewhere by
    itself, when a server has not answered in time, or has answered with an error); or its number was used by one that is none of them
    (`used_by`, `replaced_by`). If one of them used it, that was the payment, and its receipt tells whether it went well. A question that
-   you had no answer to is no refusal. Send the same bytes once more: if they are refused then, that holds for the earlier question
-   too, for as long as the same process runs (`started` in `shard_status`), and if that question had come to the door by then. A
-   tunnel or a proxy between may hold one back and hand it over later: that is a new one to this node, and goes out.
+   you had no answer to is no refusal. Send the same bytes once more, within the hour: if they are refused then, that holds for the
+   earlier question too, if that had come to the door by then and the same process runs still (`started` in `shard_status`). After more
+   than an hour it does not (10,000 are remembered, and past that those of the last hour): then the second rule holds, and another for
+   the same payment keeps the number. A tunnel or a proxy between may hold one back and hand it over later: that is a new one to this
+   node, and goes out.
 4. **Where the number is used, and not known by which** (`-32007` with a `next_nonce`), ask a JSON-RPC that has receipts (this door has
    none, and answers the same however often it is asked) for those of all that you signed for this payment. There is one: that one ran.
    **That there is none says nothing at first**: behind one address there may be several machines, and one that has not come to `block`

@@ -1980,7 +1980,7 @@ impl Follower {
         let receipts = self.light.as_ref().map_or(String::new(), |l| format!(",\"receipts\":{}", l.touched.json()));
         let whole = self.node.whole_json(false).map_or(String::new(), |w| format!(",\"whole\":{w}"));
         format!(
-            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}]{gossip},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now},\"send\":[{}]{ladder}{receipts}{whole}}}",
+            "{{\"chain\":{},\"head\":{},\"hash\":{},\"old_s\":{},\"heard\":{heard},\"heard_ms_ago\":{:.0},\"behind\":{},\"contracts\":{},\"slots\":{},\"views\":{},\"passed_over\":{},\"age_ms\":{{\"p10\":{:.0},\"p50\":{:.0},\"p90\":{:.0},\"p99\":{:.0}}},\"apart_ms\":{{\"p50\":{:.0},\"p90\":{:.0}}},\"rounds\":{:.2},\"slots_first\":{:.1},\"slots_further\":{:.1},\"moved\":{},\"believed\":{},\"feed\":{{\"blocks\":{},\"connects\":{},\"gaps\":{},\"late\":{},\"not_theirs\":{},\"not_read\":{},\"turned\":{},\"untimely\":{},\"off_s\":{},\"odd\":{}}},\"feeds\":[{}]{gossip},\"signer\":{},\"ahead\":{},\"far\":[{}],\"aside\":{{\"bodies\":{},\"calls\":{},\"received\":{}}},\"updated\":{now},\"started\":{},\"send\":[{}]{ladder}{receipts}{whole}}}",
             self.node.chain,
             v.as_ref().map_or(0, |v| v.number()),
             v.as_ref().map_or("null".into(), |v| data(&v.hash())),
@@ -2019,6 +2019,7 @@ impl Follower {
             aside[0],
             aside[1],
             aside[2],
+            self.node.out.since,
             self.node.lines_json()
         )
     }
