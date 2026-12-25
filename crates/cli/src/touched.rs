@@ -167,9 +167,10 @@ impl Event {
         Some(kind.and_then(|k| Event::read(d.v4, k, l)).unwrap_or(Event::Other))
     }
 
-    /// Whether it is one after which the price, the tick, or the liquidity in range may be another.
+    /// Whether it is one after which the price, the tick, or the liquidity may be another. (Who takes out nothing only has his fees
+    /// counted.)
     fn moves(&self) -> bool {
-        matches!(self, Event::Swap { .. } | Event::Range { .. })
+        matches!(self, Event::Swap { .. }) || matches!(self, Event::Range { amount, .. } if *amount != 0)
     }
 
     /// A pool's words with what this left in them of the price, the tick, the liquidity in range. (Not its fee counters: no log says

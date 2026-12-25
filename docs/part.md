@@ -429,7 +429,7 @@ header with the right hash. A node may send 8 MB that nobody asked for, and 128 
 transactions); beyond that it is left. One whose session ended rests for five minutes, twice as long each time that it did not last.
 Only while there is no session at all, and blocks are heard, nobody rests longer than a tenth of the time since there was one: not
 less than half a minute, a quarter of an hour at the most. The discovery is walked a minute after the last time while sessions lack,
-and twice as late each time that it finds fewer than ten new nodes, up to half an hour.
+and twice as late each time that it finds fewer than ten new nodes, up to half an hour; and while no blocks are heard not at all.
 
 **A pool held whole** (`--whole`, the section before this) goes with these views in the same way. A block that did not touch it costs
 nothing. Of one that did, the question names every slot that the pool's logs say was written, near the price or far from it, a

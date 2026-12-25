@@ -600,14 +600,15 @@ pub fn listen(net: &'static Net, heads: Arc<Heads>, stop: &'static AtomicBool) -
                 rec.inner.lock().unwrap().told.known = n;
                 println!("receipts: discovery: {fresh} new nodes ({n} known)");
                 wait = pause(wait, fresh);
-                let (mut t, short) = (Instant::now(), || rec.told().sessions < WANT);
+                let (t, short) = (Instant::now(), || rec.told().sessions < WANT);
                 while !stop.load(Relaxed) && t.elapsed() < if short() { wait } else { WALKS.1 } {
-                    // (while no blocks come nobody is needed; and once they do again it is as at the start: those that were known may
-                    // all be given up by then, for it may have been this machine's line that was down)
-                    if !heard(&heads) {
-                        (t, wait) = (Instant::now(), WALKS.0);
-                    }
                     std::thread::sleep(Duration::from_millis(500));
+                    // (while no blocks come nobody is needed. Once they do again it is as at the start: those that were known may all
+                    // be given up by then, for it may have been this machine's line that was down)
+                    while !stop.load(Relaxed) && !heard(&heads) {
+                        wait = WALKS.0;
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                 }
             }
         })?;
@@ -820,7 +821,8 @@ mod tests {
         let t = rec.told();
         assert_eq!((t.asked, t.came, t.none, t.not_so, t.sessions, *told.lock().unwrap() == [a.hash, b.hash]), (3, 2, 1, 1, 1, true));
         assert!(rec.json().contains("\"sessions\":1,") && rec.json().contains("\"client\":\"late\""), "{}", rec.json());
-        // (100 bytes for each question, however many turns it took; and 0.00 MB that nobody asked for)
+        // (100 bytes for each question, however many turns it took; and seven of what nobody asked for)
+        assert!(rec.json().contains(",\"unasked_mb\":0.00}"), "{}", rec.json());
         assert!(t.bytes >= 100 * late.asked.load(Relaxed) as u64 && t.bytes <= 100 * (late.asked.load(Relaxed) as u64 + 1), "{} {}", t.bytes, late.asked.load(Relaxed));
         // (one of a minute ago: its time is over at once. How long it took after that says nothing of how long they take)
         let (usual, t) = (rec.usual(), Instant::now());
