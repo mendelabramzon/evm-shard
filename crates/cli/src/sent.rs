@@ -111,6 +111,12 @@ impl Book {
         self.0.get(hash).cloned()
     }
 
+    /// The last other one that went from here with this number of its sender's, and was not refused for certain: a block may have it, or come to have it.
+    pub fn beside(&self, hash: &Word, of: &Address, number: u64) -> Option<Word> {
+        let same = |(h, s): &(&Word, &Sent)| *h != hash && s.uses.first() == Some(&(*of, number));
+        self.0.iter().filter(same).max_by_key(|(_, s)| s.last()).map(|(h, _)| *h)
+    }
+
     /// The number of an account's next transaction: `next` by the blocks, or more by those that went from here, one after the
     /// other. `came`: when the one before `next` was heard in a block, if it is known. `held`: how long one waits for the ones
     /// before it, if that is not for as long as any.
@@ -196,8 +202,11 @@ mod tests {
         assert!(!among(&b, 1, 6, 101) && among(&b, 5, 8, 101) && b.among(&[3; 32], 7, 0, held, 101 * S));
         b.goes([6; 32], vec![(me, 7)], lasts, 101 * S);
         assert!(next(&b, 5, 101) == 9 && among(&b, 5, 5, 101));
+        // (another with the number of one that went is told of it: the last such one)
+        assert_eq!([(7, me, 6), (2, me, 6), (7, me, 9), (7, other, 7), (3, other, 7)].map(|(tag, of, n)| b.beside(&[tag; 32], &of, n)), [Some([2; 32]), None, None, Some([3; 32]), None]);
         // one is refused for certain: its number is the next again
         assert!(b.refused(&[2; 32], 100 * S));
+        assert_eq!(b.beside(&[7; 32], &me, 6), None);
         assert_eq!((next(&b, 5, 101), b.of(&[2; 32])), (6, None));
         // the time of the first ones is over, and the last still counts, should the blocks be so far
         assert_eq!((next(&b, 5, 114), next(&b, 7, 114)), (5, 8));

@@ -1121,6 +1121,9 @@ impl Answers for Calls {
             ("eth_call", _) => self.one(|| self.call(r, until)),
             ("eth_estimateGas", _) => self.one(|| self.estimate(r, until)),
             (_, Some(a)) => self.one(|| self.state(r, &a, until)),
+            // (while a block is being applied the door has no head, and says so. ethers asks for this in one body with the transaction that it sends, and
+            // throws whatever is refused of the two: so this waits for that moment as the transaction does)
+            ("eth_blockNumber", _) => Ok(quantity(self.head(None, until)?.b.number)),
             _ => self.held.answer(r, until),
         }
     }
@@ -1369,8 +1372,17 @@ mod tests {
             assert_eq!(n.held.answer(&r, Instant::now()).unwrap_err().code, code);
         }
         // no head: it is waited for as long as there is time
-        n.held.write().unwrap().head = None;
+        let head = n.held.write().unwrap().head.take();
         assert_eq!(n.ask_for(Duration::from_millis(50), "eth_getBalance", &data(&TOKEN)).unwrap_err().0, -32002);
+        assert_eq!(n.ask_for(Duration::from_millis(50), "eth_blockNumber", "").unwrap_err().0, -32002);
+        // (found by a review: ethers asks for the newest block in one body with what it sends, and throws the error of either)
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| n.ask("eth_blockNumber", ""));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!asked.is_finished());
+            n.held.write().unwrap().head = head;
+            assert_eq!(asked.join().unwrap(), Ok("\"0x3e8\"".into()));
+        });
     }
 
     #[test]

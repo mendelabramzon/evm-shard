@@ -11,6 +11,7 @@
 
 use super::*;
 use crate::cost::{self, Unsigned, L1, L1_BLOCK, L1_SLOTS};
+use crate::offer;
 use crate::sent;
 use crate::tips::{self, What};
 use crate::txs::{self, Tx};
@@ -212,7 +213,7 @@ impl Node {
         if !unsure && !doubt && !again {
             again = s.tx.as_ref().is_some_and(|t| self.may_be_used(t, looked, until));
         }
-        let passed = || s.tx.as_ref().filter(|t| self.passed_by(t));
+        let passed = || s.tx.as_ref().filter(|t| self.passed_by(t).is_some());
         let shown = if (doubt || again) && !unsure && passed().is_none() { until.min(Instant::now() + SHOWS) } else { Instant::now() };
         if in_a_block(shown) {
             return Ok(data(&s.hash));
@@ -222,7 +223,7 @@ impl Node {
         // one. There may be another by now: the proof was waited for, or the feed)
         let alone = !unsure && !doubt && self.out.book().refused(&s.hash, went);
         // (what is told of its sender may have to be fetched. After that it is looked once more whether the same went again meanwhile)
-        let mut here = s.tx.as_ref().filter(|_| alone && !again).and_then(|t| self.known(&t.from, until));
+        let mut here = s.tx.as_ref().filter(|_| alone && !again).and_then(|t| self.known(t, until));
         if again || !alone || self.out.book().of(&s.hash).is_some() {
             let Some(t) = passed() else {
                 // (what they said stands apart: programs look for words in an error's message, and sign another where they find some)
@@ -231,7 +232,7 @@ impl Node {
             };
             why = format!("nonce too low: a block has another transaction of its sender's with number {} ({why})", t.nonce);
             self.out.book().refused(&s.hash, went);
-            here = self.known(&t.from, until);
+            here = self.known(t, until);
         }
         match here {
             None => refuse(-32000, why),
@@ -239,10 +240,16 @@ impl Node {
         }
     }
 
-    /// Whether a block that was heard has another transaction of this one's sender with its number: then this one is in none, and
+    /// The other transaction of this one's sender with its number that a block has which was heard: then this one is in none, and
     /// never will be.
-    fn passed_by(&self, t: &Tx) -> bool {
-        self.heads.numbered(t.nonce).iter().filter_map(|raw| txs::read(raw, self.chain)).any(|o| o.from == t.from && o.hash != t.hash)
+    fn passed_by(&self, t: &Tx) -> Option<Word> {
+        self.heads.numbered(t.nonce).iter().filter_map(|raw| txs::read(raw, self.chain)).find(|o| o.from == t.from && o.hash != t.hash).map(|o| o.hash)
+    }
+
+    /// Another one with its number, for whoever is refused: the one that used it, or else one that went from here, which a block may have or come to have.
+    /// If that was for the same payment, one with a later number would pay twice.
+    fn beside(&self, t: &Tx) -> Option<(&'static str, Word)> {
+        self.passed_by(t).map(|h| ("used_by", h)).or_else(|| self.out.book().beside(&t.hash, &t.from, t.nonce).map(|h| ("out", h)))
     }
 
     /// Does not pass on one whose number is proved to be used. It is refused for certain only where another one is known to have used
@@ -253,12 +260,13 @@ impl Node {
         if v.account(&t.from).is_none_or(|x| x.nonce <= t.nonce) {
             return Ok(());
         }
-        let (here, json) = self.known_at(&v, &t.from, Instant::now()).unwrap_or_default();
-        let (code, why) = if self.passed_by(t) {
+        let (here, json) = self.known_at(&v, t, Instant::now()).unwrap_or_default();
+        let (code, why) = if self.passed_by(t).is_some() {
             (-32000, format!("nonce too low: it has number {}, which another transaction of its sender's has used ({here})", t.nonce))
         } else {
-            // (in no words that programs know: by those they would sign another)
-            (-32007, format!("its number, {}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none in a minute ({here})", t.nonce, data(&t.hash)))
+            // (in no words that programs know: by those they would sign another. A node that stands still has no receipt however long it is asked: so by
+            // its own newest block)
+            (-32007, format!("its number, {}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none a minute after it came to block {} ({here})", t.nonce, data(&t.hash), v.number()))
         };
         Err(Refusal { code, why, data: Some(json) })
     }
@@ -272,20 +280,22 @@ impl Node {
         v.account(&t.from).map_or(!looked, |x| x.nonce > t.nonce) || !looked && self.heads.missing().0.iter().any(|n| *n > v.number())
     }
 
-    /// What is known here of an account, for whoever has to find out why a transaction of it was refused: in words, and as JSON.
-    fn known(&self, a: &Address, until: Instant) -> Option<(String, String)> {
+    /// What is known here of its sender's account, for whoever has to find out why a transaction was refused: in words, and as JSON.
+    fn known(&self, t: &Tx, until: Instant) -> Option<(String, String)> {
         let (v, until) = (self.newest()?, until.min(Instant::now() + SHOWS));
         // (not to be had in that time: then nothing is told of it)
-        let _ = self.state(&v, *a, None, until);
-        self.known_at(&v, a, until)
+        let _ = self.state(&v, t.from, None, until);
+        self.known_at(&v, t, until)
     }
 
     /// (The words are written so that nobody takes one of them for the reason: programs look for some in what they are told.)
-    fn known_at(&self, v: &View, a: &Address, until: Instant) -> Option<(String, String)> {
-        let x = v.account(a)?;
-        let (next, has, fee) = (self.counted(v, a, x.nonce, 0), wei(&word(&x.balance)), or_null(self.next_fee(v, until).ok()));
-        let words = format!("its account's next number is {next}; proved at block {}: number {}, balance {} wei, base fee after it {fee} wei", v.number(), x.nonce, has.trim_matches('"'));
-        Some((words, format!("{{\"next_nonce\":{next},\"block\":{},\"nonce\":{},\"balance\":{has},\"base_fee\":{fee}}}", v.number(), x.nonce)))
+    fn known_at(&self, v: &View, t: &Tx, until: Instant) -> Option<(String, String)> {
+        let x = v.account(&t.from)?;
+        let (next, has, fee) = (self.counted(v, &t.from, x.nonce, 0), wei(&word(&x.balance)), or_null(self.next_fee(v, until).ok()));
+        let beside = self.beside(t);
+        let same = beside.map_or_else(String::new, |(_, h)| format!("; {} has the number of this one", data(&h).trim_matches('"')));
+        let words = format!("its account's next number is {next}{same}; proved at block {}: number {}, balance {} wei, base fee after it {fee} wei", v.number(), x.nonce, has.trim_matches('"'));
+        Some((words, format!("{{\"next_nonce\":{next},\"block\":{},\"nonce\":{},\"balance\":{has},\"base_fee\":{fee}{}}}", v.number(), x.nonce, offer::named(beside))))
     }
 
     /// Where a transaction stands by the feed: the block the sequencer put it in, and how long after it was sent; and whether it is
@@ -728,12 +738,13 @@ mod tests {
         // one whose number is proved to be used does not go; what the next one is, is told. Whether it used it itself is not known here
         // (it never went from here, or that was before a start), and that is what is said, until another one is heard that did
         let said = sends(&node, &tx(4663, 4));
-        assert!(of(&said, &["error", "message"]).starts_with(&format!("\"its number, 4, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none in a minute (its account's next number is 7; proved at block 100: number 5, ", hash(4).replace('"', "\\\""))), "{said}");
+        assert!(of(&said, &["error", "message"]).starts_with(&format!("\"its number, 4, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none a minute after it came to block 100 (its account's next number is 7; proved at block 100: number 5, ", hash(4).replace('"', "\\\""))), "{said}");
         assert_eq!((code(&said), of(&said, &["error", "data", "next_nonce"])), ("-32007", "7"));
         heard(&heads, &chain, 101, vec![other(4)]);
         let said = sends(&node, &tx(4663, 4));
         assert!(of(&said, &["error", "message"]).starts_with("\"nonce too low: it has number 4, which another transaction of its sender's has used (its account's next number is 7; "), "{said}");
         assert_eq!((code(&said), of(&said, &["error", "data", "next_nonce"]), asked.lock().unwrap().len()), ("-32000", "7", 3));
+        assert_eq!(of(&said, &["error", "data", "used_by"]), data(&keccak256(&other(4))));
         // nobody knows whether it was taken: it counts
         let said = sends(&node, &tx(4663, 7));
         assert!(code(&said) == "-32007" && of(&said, &["error", "data", "said"]).contains("it broke") && of(&said, &["error", "data", "hash"]) == hash(7) && count(&node, "pending") == "\"0x8\"", "{said}");
@@ -751,6 +762,18 @@ mod tests {
         assert!(asked.lock().unwrap()[0].ends_with(&format!("\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(&tx(4663, 5)))));
         // (the account is asked for with the next views, though it is not of the list; and what tells the next base fee)
         assert!(node.wanted.lock().unwrap().contains_key(&nitro::ARBOS));
+    }
+
+    /// (Found by a review: whoever raises the price of a payment, and is refused, was told the number after the one that is out, and paid twice with it.)
+    #[test]
+    fn a_refusal_names_the_other_one_that_has_its_number() {
+        let (to, _) = sequencer(&[(200, TAKES), (400, &refuses(-32000, "replacement transaction underpriced"))]);
+        let (node, ..) = sending(to);
+        let first = data(&keccak256(&tx(4663, 5)));
+        assert_eq!(of(&sends(&node, &tx(4663, 5)), &["result"]), first);
+        let said = sends(&node, &other(5));
+        assert_eq!((code(&said), of(&said, &["error", "data", "next_nonce"]), of(&said, &["error", "data", "out"])), ("-32000", "6", &first[..]), "{said}");
+        assert!(of(&said, &["error", "message"]).contains(&format!("next number is 6; {} has the number of this one; proved at", first.trim_matches('"'))), "{said}");
     }
 
     /// One that went and was in no block that was heard may be in one that was not, and one that is not known here may have gone all

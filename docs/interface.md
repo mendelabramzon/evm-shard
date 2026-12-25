@@ -160,8 +160,9 @@ what becomes of them. Without it these methods are refused as any that the door 
 | method | answer |
 |---|---|
 | `eth_sendRawTransaction` (bytes) | its hash, once somebody has it |
-| `shard_tx` (hash, wait in ms) | what became of a transaction sent from here: below. With a wait it answers when that is known: a block has it, something else used its number, or it is over. It waits 30 seconds at the most; eight callers wait at once, one more is told to ask again |
-| `eth_getTransactionCount` (address, `pending`) | the number of the sender's next one, those counted that went from here and are in no block yet. For any address, with `--calls` or without. What he sent another way is not known here |
+| `shard_tx` (hash, wait in ms) | what became of a transaction sent from here: below. With a wait it answers as soon as it is on its way no longer: a block has it, something else used its number, another went out after it with that number, or it is over. (The last two are no end: the nodes may have it still, and a block may take it yet.) If that is so already, or it is not known here, it answers at once: so pause before you ask again. It waits 30 seconds at the most. Ask for less than your library waits for an answer: web3.py 30 seconds and viem 10, if nobody tells them otherwise. Eight callers wait at once, one more is told to ask again |
+| `eth_getTransactionCount` (address, `pending`) | the number of the sender's next one, those counted that went from here and are in no block yet. For any address, with `--calls` or without. What he sent another way is not known here, nor what went before this node began (`started` in `shard_status`): whoever has some out from before sends the same bytes again first, the lowest number first |
+| `eth_blockNumber` | as without `--send`, but while a block is being applied it waits for that, as the two above do. (ethers asks for it in one body with the transaction that it sends, and throws the error of either) |
 
 * **It is looked at here first.** A node ends its session with whoever gives it a transaction that cannot be valid, and one that
   is given many which it has no use for stops listening. So before anybody is given it, the door looks at its kind (0, 1, 2 and 4;
@@ -169,14 +170,18 @@ what becomes of them. Without it these methods are refused as any that the door 
   least and may offer at the most, by the rules of the head (Amsterdam's from the first block on that names its access list); at
   its sender's account, proved against the head's state root like any other: his next number, whether he can pay for it and for those
   before it, whether he is one who may send; and at its price, held to the base fee of the next block, which the head's
-  header tells. What is refused by any of this with `-32000` **has not left this machine**, or nobody took it: another may be signed in
-  its place. From here it goes to nobody any more, whatever block the chain leaves, unless it is sent anew.
+  header tells. What is refused by any of this with `-32000` **has not left this machine**, or nobody took it: another with its number
+  may be signed in its place. From here it goes to nobody any more, whatever block the chain leaves, unless it is sent anew.
 * **"Refused" is said only where it is certain**, for whoever signs another in the place of one that comes into a block after
   all pays twice. All that is not certain is `-32007`: whoever gets that signs none with a later number in its place before he
-  knows. The same bytes may be sent again as often as one likes, and so may another with the same number: only one of the two
-  can ever run. Programs look for words in an error's message (ethers and viem take "nonce too low" for a reason to sign
-  another), so there are none of these in the message of a `-32007`; what was said stands beside it, in `data`. (That phrase
-  is told in other words there too: ethers, web3.py and alloy write `data` into the text of what they throw.) Go by the code.
+  knows. Programs look for words in an error's message (ethers and viem take "nonce too low" for a reason to sign another), so
+  there are none of these in the message of a `-32007`; what was said stands beside it, in `data`. (That phrase is told in other
+  words there too: ethers, web3.py and alloy write `data` into the text of what they throw.) Go by the code, and by `data`:
+  ethers has both in `e.error` or in `e.info.error` (its own `e.code` is a word), viem in
+  `e.walk((x) => x.name === "RpcRequestError")`, web3.py in `e.rpc_response["error"]`. And by this door's code alone: where a
+  library asks several servers (viem's `fallback`), what it throws is the last one's.
+* **One transaction is refused, and not the payment.** What to do next for the same payment stands at the end of this chapter:
+  "Never to pay twice".
 * **Then it goes out**, whole and at once: to all sessions but one of three or four, or two of five or more. These are kept
   silent, the farthest. A node does not tell whoever gave it a transaction, so when one that was kept silent tells of this one, it
   has come round by the network: the sign that it spreads. Of one or two sessions none is kept silent, and nothing is known of that.
@@ -184,15 +189,16 @@ what becomes of them. Without it these methods are refused as any that the door 
   nothing for four seconds. No node is given one twice, some hold that against whoever does it. After 25 blocks without it (five
   minutes on Ethereum) it is given to nobody any more, its number counts as free, and it can be sent again; should a block have it
   within the hour, that is told all the same. The nodes may have it still: so for that hour another of the same number has to offer
-  10% more than it, as if it counted. One that is out when the rules change, and that the new ones do not take, is given to nobody
-  from then on, nor is what its sender sends after it before another has taken its place.
+  10% more than it, as if it counted; and another for the same payment has its number, whatever `pending` says by then. One that is
+  out when the rules change, and that the new ones do not take, is given to nobody from then on, nor is what its sender sends after
+  it before another has taken its place.
 * **What became of it is told by the blocks.** When its sender's number has gone past its own, the blocks since are asked for their
   transactions, which are held to the root in the header: there it is, with its place, or the one that was there instead (also
   one with blobs). A block that the chain leaves has nothing of it any more, and it is out as one that has just gone: for 32 blocks
   this is watched.
 * **Several of one sender** go out one after the other, each when those before it are out (16 of one sender at a time, 64 in all; of
   an account that has taken on code by EIP-7702 one, since the nodes keep no more). One with the number of another that is out takes
-  its place if it offers 10% more of both, the fee and the tip.
+  its place if it offers 10% more of both, the fee and the tip (in whole wei, rounded down, as the nodes reckon it).
 * **`--send-to URL`** (as often as wanted; none if not given): somebody who is given each transaction too, by `eth_sendRawTransaction`
   over HTTPS: a builder of blocks, or a relay. He is asked again with the next block only if he did not say yes or no. (And once more at once, over a
   new connection, where the one kept from the transaction before had ended. A no to that is none: he may have read the first.) A no is an
@@ -218,32 +224,49 @@ the chain leaves in that moment is named still):
 
 | | |
 |---|---|
-| `hash`, `sent` | when it went out (nanoseconds since 1970); null: it did not go from here, or nobody remembers (10,000 are, and those of the last hour; none over a restart), and so is all the rest |
+| `hash`, `sent` | when it went out (nanoseconds since 1970); null: it did not go from here; or not yet (`why` says then that it is being sent: that may last for 30 seconds, also when its caller has gone); or nobody remembers (10,000 are, and those of the last hour; none over a restart). And so is all the rest |
 | `taken_after_ms` | how long after that the first had it |
-| `block`, `index`, `heard_after_ms` | the block that has it, its place there, and when that was found out |
-| `counted` | whether it is on its way still |
+| `block`, `index`, `heard_after_ms` | the block that has it, its place there, and when that was found out. (It is looked for until an hour after it went. After that null says nothing: its receipt tells) |
+| `counted` | whether it is on its way still. False with neither a `block` nor a `replaced_by` is no end: it is given to nobody any more, and a block may have it yet |
 | `from`, `nonce`, `block_hash` | |
 | `spread_after_ms` | when a node told of it that did not have it from here |
-| `replaced_by` | the transaction that used its number, if one was found |
-| `why` | why it is given to nobody any more, or not at this block: another went out after it with its number, too many blocks came without it, it was refused when it was sent again, the rules are others by now, its sender can no longer pay for it, or its price is below the next base fee. After more than 192 blocks without a look (this machine was cut off) it is not known who used its number, and it may have been itself: its receipt tells |
+| `replaced_by` | the transaction that used its number, if one was found. If that one was for the same payment, that was it |
+| `why` | why it is given to nobody any more, or not at this block, or not yet: another went out after it with its number, too many blocks came without it, it was refused when it was sent again, the rules are others by now, its sender can no longer pay for it, its price is below the next base fee, or it is being sent at this moment. After more than 192 blocks without a look (this machine was cut off) it is not known who used its number, and it may have been itself: its receipt tells |
 | `places` | everybody it was meant for: `to`; `client`, as a node names itself; `is`: `taken` (written to the node, or the builder's yes: `after_ms`), `silent`, `going`, `lost` (the session ended before), `refused` (the builder's no) or `unsure` (no answer that says it, this time or an earlier one: `said`. So it is told of every builder where somebody may have it of an earlier time that it went out); `told_after_ms`: when the node told of it |
 
 | refused with | because |
 |---|---|
 | `-32602` | it is no transaction that could be sent from here: not signed for this chain, of a kind that is not passed on, too large, or it does not read |
-| `-32000` | **refused for certain**: the rules or its sender's account speak against it, in geth's words where geth has some, and it did not go from here before; or its number was used by another that is known here (in the chain as it stands: should it leave that block within the next 32, this one may come in after all); or there is no session, and every builder refused it for certain (what counts as his no: `--send-to`, above). `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). (Of what went before this process began, or another way, or so long ago that it is remembered no more, only its number tells here) |
+| `-32000` | **refused for certain**: the rules or its sender's account speak against it, in geth's words where geth has some, and it did not go from here before; or its number was used by another that is known here (in the chain as it stands: should it leave that block within the next 32, this one may come in after all); or there is no session, and every builder refused it for certain (what counts as his no: `--send-to`, above). `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's); and where another of its sender's with the same number is known here, `used_by`: that one used the number; or `out`: it went from here, and a block may have it yet. **`next_nonce` comes after all that are out from here: it is right for another payment**, and for the same one only as told below. (Of what went before this process began, or another way, or so long ago that it is remembered no more, only its number tells here: of such a one `-32000` for its price or its sender's money says that it does not go now, and not that nobody has it) |
 | `-32002` | no block is held whole yet; or the newest one here is more than two minutes old, by which nothing can be said of the next: this node has just begun, or was cut off. **Ask again** |
 | `-32006` | there is no session with a node at this moment: it has not gone |
 | `-32007` | **not known: a block may have it, or come to have it.** Nobody said that he has it, and somebody may (it is followed, `shard_tx` tells, and its number counts as used until then); or it is refused now, but went from here before, and somebody may have it of that time: `data` is `{"hash", "said"}`. Or its number is used, and it may have been this very one that did, sent another way or before this process began: `data` is as with `-32000`. What to do then is told below |
 | `-32010` | **ask again**: as many are out as may be (above), as many wait for the network as may, or his account is not to be had with a proof at this moment |
 
-**A number that is used, and `-32007`.** Whoever gave these very bytes to nobody before, here or elsewhere, knows that it was another
-that used it, and signs anew with the `next_nonce` of `data`. Everybody else asks for its receipt at a JSON-RPC that has receipts (this
-door has none, and answers the same however often it is asked). There is one: it is in that block. **That there is none says nothing at
-first**: behind one address there may be several machines, and one that has not come to `block` yet has none either, whatever another of
-them says its newest block is. So it is asked for again for a minute, and at a second JSON-RPC if there is one. Still none: no block has
-it, and none can have it any more, unless the chain leaves the ones that are there. Where
-another of the same number went from here and a block has just come, the door waits up to a second to learn which of them it has.
+**Never to pay twice**, go by the payment, and not by one transaction for it:
+
+1. **Sign, write the bytes down, and only then send them.** Whatever comes back that is no hash, and nothing at all, leaves you these
+   bytes. Send them again as often as you like: they are one transaction, and the answer is told anew. (The door goes on with a
+   transaction for up to 30 seconds though its caller has gone; viem ends a question after 10 seconds, web3.py after 30, if nobody
+   tells them otherwise. `sendTransaction` of an ethers wallet, or of viem, signs and sends in one, and hands the bytes to nobody:
+   called again it signs another, with the number after the one that went. HTTP status 503 says that nothing was read: 32 connections
+   were open already.)
+2. **Another for the same payment has the same number**, whatever `next_nonce` or `pending` say, for as long as one that was signed for
+   it before may come into a block yet: only one of them can ever run. One may come yet if it was given to anybody, here or elsewhere,
+   and its number is not used: also where `counted` is false.
+3. **It has a later number, the `next_nonce` of `data`, only where none of those before it can come into a block any more**: each was
+   refused with `-32000` or `-32006` each time that it was sent, and was sent nowhere but here (viem's `fallback` sends it elsewhere by
+   itself, when a server has not answered in time, or has answered with an error); or its number was used by one that is none of them
+   (`used_by`, `replaced_by`). If one of them used it, that was the payment, and its receipt tells whether it went well.
+4. **Where the number is used, and not known by which** (`-32007` with a `next_nonce`), ask a JSON-RPC that has receipts (this door has
+   none, and answers the same however often it is asked) for those of all that you signed for this payment. There is one: that one ran.
+   **That there is none says nothing at first**: behind one address there may be several machines, and one that has not come to `block`
+   yet has none; and one that stands still never has one. So ask that JSON-RPC for its newest block as well (`eth_blockNumber`), and for
+   the receipts until a minute after that was `block` or a later one; and a second one, somebody else's, if there is one. Still none:
+   no block has any of them, and none can have one any more, unless the chain leaves the ones that are there. (What such a one says is
+   its word: nothing of it is proved here.) If you gave none of them to anybody before, it was something else that used the number.
+
+Where another of the same number went from here and a block has just come, the door waits up to a second to learn which of them it has.
 
 **What it does not do.** What goes to nodes is public: whoever listens sees it before a block has it, and can act on it. `--send-to` does
 not change that: it goes to both. `taken` says that a node was given it, not that it kept it: a node does not say so, and its pool may
