@@ -449,8 +449,8 @@ chains' own registry names as the last that held.
 
 | | of Ethereum's side: the first look, each one after | of the chain's |
 |---|---|---|
-| Arbitrum One | 22 to 26 calls with 510 to 570 KB, 2 with 30 to 36 KB | 3 with 8 KB, 1 or 2 with 6 to 7 KB |
-| Robinhood | 28 or 29 with 0.9 to 1 MB, 2 with 28 to 34 KB | 3 with 8 KB, 1 or 2 with 6 to 9 KB |
+| Arbitrum One | 22 to 26 calls with 510 to 570 KB, 2 with 30 to 36 KB (4 with 42 KB where one more was asserted) | 3 with 8 to 9 KB, 1 or 2 with 6 to 7 KB (3 with 14 KB) |
+| Robinhood | 28 or 29 with 0.9 to 1 MB, 2 with 28 to 34 KB | 3 with 8 to 9 KB, 1 or 2 with 6 to 9 KB |
 | Base | 8 or 9 with 48 to 54 KB, 4 to 6 with 20 to 28 KB | 5 to 9 with 18 to 34 KB (two or three steps), 1 or 2 with 6 to 8 KB |
 | World Chain, Unichain | 8 with 44 to 46 KB | 3 with 8 to 17 KB |
 | Ink | 8 with 49 KB | 11 with 82 KB (five steps) |
