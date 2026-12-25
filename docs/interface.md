@@ -169,7 +169,8 @@ what becomes of them. Without it these methods are refused as any that the door 
   least and may offer at the most, by the rules of the head (Amsterdam's from the first block on that names its access list); at
   its sender's account, proved against the head's state root like any other: his next number, whether he can pay for it and for those
   before it, whether he is one who may send; and at its price, held to the base fee of the next block, which the head's
-  header tells. What is refused by any of this with `-32000` **has not left this machine**: another may be signed in its place.
+  header tells. What is refused by any of this with `-32000` **has not left this machine**, or nobody took it: another may be signed in
+  its place. From here it goes to nobody any more, whatever block the chain leaves, unless it is sent anew.
 * **"Refused" is said only where it is certain**, for whoever signs another in the place of one that comes into a block after
   all pays twice. All that is not certain is `-32007`: whoever gets that signs none with a later number in its place before he
   knows. The same bytes may be sent again as often as one likes, and so may another with the same number: only one of the two
@@ -193,15 +194,27 @@ what becomes of them. Without it these methods are refused as any that the door 
   an account that has taken on code by EIP-7702 one, since the nodes keep no more). One with the number of another that is out takes
   its place if it offers 10% more of both, the fee and the tip.
 * **`--send-to URL`** (as often as wanted; none if not given): somebody who is given each transaction too, by `eth_sendRawTransaction`
-  over HTTPS: a builder of blocks, or a relay. He is asked again with the next block only if he did not say yes or no. A no is an
+  over HTTPS: a builder of blocks, or a relay. He is asked again with the next block only if he did not say yes or no. (And once more at once, over a
+  new connection, where the one kept from the transaction before had ended. A no to that is none: he may have read the first.) A no is an
   error that says that the question does not read (`-32700`, `-32600` to `-32602`), or one in words by which Geth, Reth or Nitro refuse
-  one, with a status of 200 or of 400 to 499 (but not 408, 409, 425 or 429). It is none where anything in his answer says that he
-  has it already, that a time was over, or that its number is used: that may have been by this very one. The request is signed (`X-Flashbots-Signature`) with a key that is made when the node begins and is nobody's:
-  BuilderNet takes nothing without. Each is given eight at a time, each of these over a connection that carries the next as well (BuilderNet
-  lets one machine open ten a second and hold ten). The others wait their turn, last of all what he is asked for again. What
-  comes after the host in a URL may be a key, and is shown nowhere.
+  one, with a status of 200 or of 400 to 499 (but not 408, 409, 425, 429 or 499). It is none
+  * where anything in his answer says that he has it already, that a time was over, or that its number is used: that may have been by this
+    very one;
+  * with the code `-32603` or `-32005`, a failure of his own, or too much asked of him. (BuilderNet's no's have the first: none of them
+    counts, and it is asked again);
+  * where he says that its sender cannot pay for it, or that its price is below the block's: this door has just proved that both are not
+    so, hence he goes by another block, and that one may have it;
+  * where his pool is full: Reth has shown it to others before it finds that out.
 
-`shard_tx` tells, in this order:
+  The request is signed (`X-Flashbots-Signature`) with a key that is made when the node begins and is nobody's: BuilderNet takes nothing
+  without. Each is given eight at a time, each of these over a connection that carries the next as well, if that waits by then. (Where
+  fewer than eight are under way each has a new one. At more than ten a second BuilderNet, which lets one machine open ten a second and
+  hold ten, does not let all of them in, and is asked for those again with the next block.) The others wait their turn, last of all what
+  he is asked for again; and what has come into a block meanwhile, or is given to nobody any more, does not go to him. What comes after
+  the host in a URL may be a key, and is shown nowhere.
+
+`shard_tx` tells, in this order, by the newest block that was looked at (that is some milliseconds after the door has it; a block that
+the chain leaves in that moment is named still):
 
 | | |
 |---|---|
@@ -212,22 +225,24 @@ what becomes of them. Without it these methods are refused as any that the door 
 | `from`, `nonce`, `block_hash` | |
 | `spread_after_ms` | when a node told of it that did not have it from here |
 | `replaced_by` | the transaction that used its number, if one was found |
-| `why` | why it is given to nobody any more, or not at this block: another went out after it with its number, too many blocks came without it, the rules are others by now, its sender can no longer pay for it, or its price is below the next base fee. After more than 192 blocks without a look (this machine was cut off) it is not known who used its number, and it may have been itself: its receipt tells |
-| `places` | everybody it was meant for: `to`; `client`, as a node names itself; `is`: `taken` (written to the node, or the builder's yes: `after_ms`), `silent`, `going`, `lost` (the session ended before), `refused` (the builder's no) or `unsure` (no answer that says it, this time or an earlier one: `said`); `told_after_ms`: when the node told of it |
+| `why` | why it is given to nobody any more, or not at this block: another went out after it with its number, too many blocks came without it, it was refused when it was sent again, the rules are others by now, its sender can no longer pay for it, or its price is below the next base fee. After more than 192 blocks without a look (this machine was cut off) it is not known who used its number, and it may have been itself: its receipt tells |
+| `places` | everybody it was meant for: `to`; `client`, as a node names itself; `is`: `taken` (written to the node, or the builder's yes: `after_ms`), `silent`, `going`, `lost` (the session ended before), `refused` (the builder's no) or `unsure` (no answer that says it, this time or an earlier one: `said`. So it is told of every builder where somebody may have it of an earlier time that it went out); `told_after_ms`: when the node told of it |
 
 | refused with | because |
 |---|---|
 | `-32602` | it is no transaction that could be sent from here: not signed for this chain, of a kind that is not passed on, too large, or it does not read |
-| `-32000` | **refused for certain**: the rules or its sender's account speak against it, in geth's words where geth has some, and it did not go from here before; or its number was used by another that is known here (in the chain as it stands: should it leave that block within the next 32, this one may come in after all); or there is no session, and every builder refused it for certain (what counts as his no: `--send-to`, above). `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). (Of what went before this process began, or another way, only its number tells here) |
+| `-32000` | **refused for certain**: the rules or its sender's account speak against it, in geth's words where geth has some, and it did not go from here before; or its number was used by another that is known here (in the chain as it stands: should it leave that block within the next 32, this one may come in after all); or there is no session, and every builder refused it for certain (what counts as his no: `--send-to`, above). `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). (Of what went before this process began, or another way, or so long ago that it is remembered no more, only its number tells here) |
 | `-32002` | no block is held whole yet; or the newest one here is more than two minutes old, by which nothing can be said of the next: this node has just begun, or was cut off. **Ask again** |
 | `-32006` | there is no session with a node at this moment: it has not gone |
 | `-32007` | **not known: a block may have it, or come to have it.** Nobody said that he has it, and somebody may (it is followed, `shard_tx` tells, and its number counts as used until then); or it is refused now, but went from here before, and somebody may have it of that time: `data` is `{"hash", "said"}`. Or its number is used, and it may have been this very one that did, sent another way or before this process began: `data` is as with `-32000`. What to do then is told below |
 | `-32010` | **ask again**: as many are out as may be (above), as many wait for the network as may, or his account is not to be had with a proof at this moment |
 
 **A number that is used, and `-32007`.** Whoever gave these very bytes to nobody before, here or elsewhere, knows that it was another
-that used it, and signs anew with the `next_nonce` of `data`. Everybody else asks for its receipt at a JSON-RPC that has receipts and
-whose newest block is `block` or a later one (this door has none, and answers the same however often it is asked). There is one: it is
-in that block. There is none: no block has it, and none can have it any more, unless the chain leaves the ones that are there. Where
+that used it, and signs anew with the `next_nonce` of `data`. Everybody else asks for its receipt at a JSON-RPC that has receipts (this
+door has none, and answers the same however often it is asked). There is one: it is in that block. **That there is none says nothing at
+first**: behind one address there may be several machines, and one that has not come to `block` yet has none either, whatever another of
+them says its newest block is. So it is asked for again for a minute, and at a second JSON-RPC if there is one. Still none: no block has
+it, and none can have it any more, unless the chain leaves the ones that are there. Where
 another of the same number went from here and a block has just come, the door waits up to a second to learn which of them it has.
 
 **What it does not do.** What goes to nodes is public: whoever listens sees it before a block has it, and can act on it. `--send-to` does
@@ -269,8 +284,8 @@ it is not known how soon one from here is in a block of mainnet, nor what the bu
 * The look at a transaction took 18 ms in the median on mainnet for a sender nobody had asked for before (90%: 152), and 1 ms for
   one that was: ask for the sender's `pending` number first, as whoever signs has to. After that it is written to the nodes within
   a millisecond or a few.
-* A builder has it later: he is reached over a new connection (one for each of the first eight that go at once, and what follows
-  them goes over these). Until one stands takes 57 to 74 ms from the machine of the trials to the first address of each of the three
+* A builder has it later: he is reached over a new connection (one for each of the first eight that go at once, and what waits
+  behind them goes over these). Until one stands takes 57 to 74 ms from the machine of the trials to the first address of each of the three
   above (what is behind it may be farther), and a quarter of a second to half a second to those of theirs on other continents.
 
 ## The ring (`--ring PATH`)

@@ -258,7 +258,7 @@ impl Node {
             (-32000, format!("nonce too low: it has number {}, which another transaction of its sender's has used ({here})", t.nonce))
         } else {
             // (in no words that programs know: by those they would sign another)
-            (-32007, format!("its number, {}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {} or by having none ({here})", t.nonce, data(&t.hash)))
+            (-32007, format!("its number, {}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none in a minute ({here})", t.nonce, data(&t.hash)))
         };
         Err(Refusal { code, why, data: Some(json) })
     }
@@ -728,7 +728,7 @@ mod tests {
         // one whose number is proved to be used does not go; what the next one is, is told. Whether it used it itself is not known here
         // (it never went from here, or that was before a start), and that is what is said, until another one is heard that did
         let said = sends(&node, &tx(4663, 4));
-        assert!(of(&said, &["error", "message"]).starts_with(&format!("\"its number, 4, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {} or by having none (its account's next number is 7; proved at block 100: number 5, ", hash(4).replace('"', "\\\""))), "{said}");
+        assert!(of(&said, &["error", "message"]).starts_with(&format!("\"its number, 4, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none in a minute (its account's next number is 7; proved at block 100: number 5, ", hash(4).replace('"', "\\\""))), "{said}");
         assert_eq!((code(&said), of(&said, &["error", "data", "next_nonce"])), ("-32007", "7"));
         heard(&heads, &chain, 101, vec![other(4)]);
         let said = sends(&node, &tx(4663, 4));
@@ -859,7 +859,6 @@ mod tests {
             (-32000, "transaction sender is not on the whitelist"),
             (-32011, "sequencer transaction queue is full"),
             (3, "execution reverted: STF"),
-            (-32003, "txpool is full: minimum priority fee per gas to admit is 1000000001 wei"),
             (-32000, "replacement transaction underpriced"),
             (-32000, "validity predicates are not allowed on EIP-7702 transactions or delegated senders"),
             (-32000, "exceeds max transaction gas limit"),
@@ -888,6 +887,8 @@ mod tests {
             (-32010, "sequencer temporarily not available"),
             (-32000, "unknown transaction"),
             (-32000, "what is this?"),
+            // (Reth has shown it to others by then)
+            (-32003, "txpool is full: minimum priority fee per gas to admit is 1000000001 wei"),
         ] {
             assert!(matches!(of(code, why), Verdict::Unsure(_)), "{why}");
         }
