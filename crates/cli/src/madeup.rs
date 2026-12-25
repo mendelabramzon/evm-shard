@@ -31,6 +31,19 @@ use std::time::{Duration, Instant};
 type Address = [u8; 20];
 type Word = [u8; 32];
 
+/// This process may have more files open from now on. The servers of tests live as long as it does, and each holds two files: the second is that of the
+/// next to connect, taken before there is one. With some four hundred servers none was left for the last of the tests of the 1,024 that are usual.
+pub fn many_files() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            l.rlim_cur = l.rlim_cur.max(l.rlim_max.min(1 << 14));
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    });
+}
+
 /// A block, and the state after it.
 pub struct Made {
     pub b: Block,
@@ -250,6 +263,7 @@ impl Node {
 
     /// The same, with another version of `eth` (71: it gives access lists).
     pub fn of(chain: &Arc<Mutex<Chain>>, eth: u64) -> Arc<Node> {
+        many_files();
         let (l, key) = (TcpListener::bind("127.0.0.1:0").unwrap(), new_key());
         let SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!("an address of the fourth version") };
         let node = Arc::new(Node {

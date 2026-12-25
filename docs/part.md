@@ -271,6 +271,9 @@ blocks since the last view wrote, and what the view itself proved, is put into t
 slot of it is proved at the view's block, and nobody was asked for that. If not, the hashes in the trie show where the two part,
 and just these places are asked for: a walk of a few questions, two seconds after the last one at the soonest. It is the same
 after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
+A walk is what matters the least of all that the JSON-RPCs are asked for. While each of them is left alone, for it said "less
+often", it waits, and `shard_whole` says so and for how long that is (`last`, with the `walks`). Else a quarter of the calls that
+one bears is for the takes and walks, even if the forecast wants all of them.
 
 Some contracts are never whole: in every block something changes that nobody foresees, and whenever such a one is looked at
 something is open. (Where no transactions are run, with `--chain-id` or `--no-ahead`, that is each one that every block writes to.)
@@ -423,23 +426,27 @@ alone, the others with all three and beside the views, the last two at the same 
 |---|---|---|---|
 | WETH/USDT 0.3% | 3,460 | 3 s but for 8 slots, 45 s with these | 1.1, 1.2 and 1.7 MB |
 | noice/WETH 1% | 9,520 | 36 s | 3.8 MB |
-| WETH/cbBTC 0.05% | 71,900 | a minute but for some 300 slots; after 6 minutes 10 places are open, after 9 minutes 9 | 33 MB (in another trial 31) |
-| USDC/cbBTC 0.05% | 116,800 | two minutes but for some 300; after 7 minutes 27, after 9 minutes 19 | 62 MB (54) |
+| WETH/cbBTC 0.05% | 71,900 | a minute but for some 300 places; after 6 minutes 10 to 12 are open, after 9 minutes 9 | 29 to 33 MB in four trials, with the walks of ten minutes |
+| USDC/cbBTC 0.05% | 116,900 | two minutes but for 300 to 500; after 6 minutes some 30, after 9 minutes 19 to 21 | 54 to 63 MB |
 
 WETH/USDC 0.05% has some 412,000, more than are taken. How many bytes it is depends on who is asked: for the same 250 neighbouring
-slots Blast sent 545 KB, mainnet.base.org 111 and PublicNode 92. So Blast is asked for a copy's proofs only while neither of the others
-can be; before that was so the last two took 76 and 140 MB, and nearly all of them was there somewhat sooner: after 54 and 84 seconds
-instead of 64 and 134. A v4 pool costs less here than on the other chains, for its slots are not asked for with each view: what the
-logs say was written is proved at once, and of the others two a second, which is 36 to 72 minutes for the 4,300 of both pools of the
-list with all their ticks. (Only after a silence of the gossip all of them are asked for at once: 15 MB.)
+slots Blast sent 545 KB, mainnet.base.org 111 and PublicNode 92. So Blast is asked for a copy's proofs only while neither of the
+others can be; before that was so the last two took 76 and 140 MB, and nearly all of them was there somewhat sooner: after 54 and 84
+seconds. A v4 pool costs less here than on the other chains, for its slots are not asked for with each view: what the logs say was
+written is proved at once, and of the others two a second, which is 36 to 72 minutes for the 4,300 of both pools of the list with
+all their ticks. Only after a silence of the gossip all of them are asked for at once: 15 MB; and again with each block that comes
+until somebody has said what the missed ones touched. In a trial where blocks were missing again and again in the first 100 seconds
+that came to 134 MB instead of 25 to 36.
 
-In those ten minutes, with `deploy/part-base.args` as it is and on a machine of two small processors, the node had 159 MB of memory
-at the most. The search for numbers took 444 seconds of a processor, and all else 135. There was a view of 2,923 of 3,194 blocks,
-2,037 of them without a question; half were there 5 ms after the block (110 to 130 while the door was asked for contracts of which
-no log tells). The questions for the views were 80 MB beside those for the copies. A view found one of the two copies changed 77
-times, and 75 times closed it with what it had asked for anyway; nine walks of 14 requests and 450 KB did the rest. All that was
-looked at was as another JSON-RPC proved it: 108,434 slots of the views at 19 moments, 5,048 slots of the copies and of the v4 pools
-at 24, and 32 quotes by Uniswap's own quoter beside what `shard_pool` says.
+In the last of these trials, ten minutes with `deploy/part-base.args` as it is on a machine of two small processors (2026-12-25, 10:31
+UTC), the node had 199 MB of memory at the most. The search for numbers took 435 seconds of a processor, and all else 135. There was a
+view of 2,697 of 3,054 blocks, 1,595 of them without a question; half were there 15 ms after the block, and some 200 ms later while the
+door was asked for contracts of which no log tells. (Two and a half hours before it was 2,923 of 3,194, and half after 5 ms: 433 blocks
+touched a pool then, and now 791.) The questions for the views were 82 MB beside those for the copies. A view found one of the two
+copies changed 405 times, and each time closed it with what it had asked for anyway. The walks, 53 with 72 requests and 5 MB, were for
+the last places, whose numbers are found one after the other. All that was looked at was as another JSON-RPC proved it: 128,252 slots of
+the views at 22 moments, 4,968 slots of the copies and of the v4 pools at 24, and 32 quotes by Uniswap's own quoter beside what
+`shard_pool` says.
 
 ## Called by others (`--listen 0.0.0.0:PORT`)
 
@@ -574,7 +581,7 @@ tools/box.sh status                                # what each says of itself
 * **`base` may be called** by its network's peers (`--listen`), at port 30304 for TCP and UDP: the only one of these ports
   that is open to the world. "Called by others" says what a stranger can cost.
 * `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
-* It has 500 MB of memory at the most and one processor (a node takes 70 to 200 MB, and 4 to 14% of one). `base` holds four of its five
+* It has 500 MB of memory at the most and one processor (a node takes 70 to 230 MB, and 4 to 14% of one). `base` holds four of its five
   pools whole, two of them by proofs alone: for these it wanted all of the processor in the first nine minutes after a start, and wants a
   quarter of it until the last places are found or given up, which by the pace measured is within an hour or so.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
@@ -1056,10 +1063,9 @@ could enter a block has been sent: that needs its owner's word.
   and Robinhood, and nothing says for how long, or how much it bears: it said "less often" three times in the 94 seconds and 43
   megabytes of one large pool. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare
   time, in which slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so
-  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. While they are, the
-  copy's own root is not the contract's, so whatever changes in it takes a walk, also where the forecast knew all of it. A
-  PoolManager is too large for either. And until all but a fiftieth of a contract is taken, after each start, its copy tells
-  nothing: the views do, as without it.
+  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. (All else goes with
+  the blocks as before, by the nodes that the views have of the contract, or by walks.) A PoolManager is too large for either.
+  And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
 * **On Base a call sees a pool's own ETH as it was proved the last time**, a minute or two ago at the most: that somebody sent
   it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
   logs, a token that a call read, say, makes every view cost a question for as long as it is held.
