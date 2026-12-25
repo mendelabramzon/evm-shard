@@ -58,7 +58,7 @@ struct One {
     went: Mutex<Went>,
 }
 
-/// How it went since the copy is of use.
+/// How it went since the contract was taken.
 #[derive(Clone, Debug, Default)]
 struct Went {
     /// Views whose root the copy had already; whose root it had with what was known to be written; for which the nodes that the view had were needed as
@@ -233,6 +233,10 @@ impl Wholes {
                 }
             }
             drop(held);
+            // (how it goes is counted from when it was taken: while that lasts there is always something open)
+            if one.taken.lock().unwrap().end.is_none() {
+                continue;
+            }
             let (took, mut g) = (t.elapsed(), one.went.lock().unwrap());
             *(match (later, same, alone, shown) {
                 (true, ..) => &mut g.later,

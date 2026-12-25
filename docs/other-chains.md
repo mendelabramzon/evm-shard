@@ -114,6 +114,8 @@ sessions are being won: only one call in 25 to 60 finds a peer with room (run).
   it. Its test network's sequencer read one of a key that owns nothing, with its conditions, and refused it for want of funds
   (run). None has been in a block yet: that takes money, if only a test network's.
 * Its access lists will not come: the change that would bring them was closed unmerged (found). Not worth waiting for.
+* **Pools held whole** (section 7) come by proofs alone here: 75,349 slots in 44 s and 30 MB, with 89 places that nobody could
+  show (run, 2026-12-24). WETH/USDC 0.05% has some 422,000, more than is taken unless `--whole-most` says so.
 
 ### 4. Polygon by its peers alone: built. BSC the same way: next
 
@@ -157,11 +159,22 @@ A sequencer's word is one party's. Ethereum says more, and this repo's Ethereum 
 | asserted | a staked validator put this block's hash on Ethereum (on Robinhood only two named ones may) | 30-60 min | the hash recomputed for both chains (found); about 150 lines |
 | confirmed | nobody disputed it | 6.4 days | the same |
 
-### 7. Contracts held whole on a rollup
+### 7. Contracts held whole on a rollup: built
 
-`part` holds a window of ticks. All of a pool can be taken by proofs alone -- 560 slots in five requests, the root equal
-(found) -- and then a forecast is held to the root of everything, not of the held part. Worth it for pools whose far ticks
-matter (`shard_pool`'s depth), not for the PoolManager (19 million slots on Robinhood).
+`part` holds a window of ticks; of a contract that `--whole` names it holds every slot as well (`docs/part.md`, "Contracts held
+whole"). So a swap of any size runs at the door with nothing to fetch, `shard_pool` tells the depth from all ticks, and one
+number, the contract's storage root, says whether all of it is right (**run**, 2026-12-25):
+
+* **taken by pages** (`debug_storageRangeAt`) where a JSON-RPC knows that method: 97,000 slots in 7 s and 7 MB on Arbitrum One;
+  the three v3 pools of Robinhood's list, 182,000 slots, in 21 s and 20 MB. Of the free ones only dRPC's was found to know it,
+  for these two chains. Proofs, which every one of them gives, are ten to thirty times the bytes and take one to two minutes,
+  and some places stay open;
+* **followed for nothing**: the root in each view's proof says whether what the forecast and the view know to be written was
+  all. On Robinhood it was, 195 times of 195. Where it is not, the hashes say what is to be asked for;
+* **290 bytes of memory a slot.** The PoolManagers stay out: 17.7 million slots on Robinhood, 674,000 on Arbitrum One. A v4 pool
+  can be held with all of its ticks inside them, as slots of the views.
+
+Left: Base, where nobody gives pages (section 3).
 
 ## What was tried and is not proposed
 
@@ -188,6 +201,7 @@ matter (`shard_pool`'s depth), not for the PoolManager (19 million slots on Robi
 | | memory | network | disk |
 |---|---|---|---|
 | `part`, 4 to 6 pools of one rollup | 30-105 MB after five minutes, 80-140 MB after half an hour | 125-505 KB/s of proofs, a third to a half of it for the forecast; the feed beside | none |
+| the same, some of them whole | 29 MB more for 100,000 slots | 7 to 12 MB once for 100,000 slots, then next to nothing more | none |
 | `run`, Ethereum, 372 contracts whole | 0.6 GB | 260 KB a block | a snapshot file |
 | `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 40 KB a block; 85 KB/s with the gossip | a snapshot file |
 | a full node: Ethereum | 16-32 GB | | about 1 TB |

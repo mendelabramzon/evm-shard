@@ -13,9 +13,10 @@
 //! evm-shard run --network 56 --contracts FILE [--trust 0xHASH] [--trust-file FILE] [--trust-by URL ..] [--named 2] ..
 //!     the same for BNB Smart Chain: each block held to the seal of a validator who may make it, and to what two thirds of
 //!     them voted for, which stands in the headers after it
-//! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH] [--listen 0.0.0.0:PORT]
+//! evm-shard part --chain arbitrum|robinhood|base|optimism|unichain|ink|world --list FILE --rpc 127.0.0.1:8557 [--far URL ..] [--ring PATH] [--listen 0.0.0.0:PORT] [--whole 0xADDRESS ..]
 //!     a node for chosen slots where no peer hands out state: the sequencer's signed blocks (feed or gossip), any JSON-RPC's proofs held
-//!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on
+//!     to them, eth_call run here, transactions passed to the sequencer; what is asked for is held from then on (--whole: every slot of
+//!     these contracts too)
 //! evm-shard attest --heads RING [--network 1] [--trust 0xROOT | --trust-file FILE] [--status FILE]
 //!     which of Ethereum's newest blocks its validators signed, from the gossip a listener keeps on a ring: the proposer's
 //!     signature at once, two thirds of the sync committee eight seconds into the slot, the final block
