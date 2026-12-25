@@ -418,7 +418,8 @@ that lacked something is made again after a minute, five times at the most, and 
 * **Old events**: the last confirmed assertion is a week old, and most who are asked for nothing give no events of that
   time. Where none of those that are asked does, or none in time, the newest is told all the same; `disputed` and what
   links the confirmed one stay `null`, `lacks` says what each of them answered, and they are asked again at the next two
-  looks and then every ten minutes. (One of three starts on Arbitrum One met that.)
+  looks and then every ten minutes. (One of three starts on Arbitrum One met that, and one
+  on Robinhood, which had them a minute later.)
 * **On Base** a claim's block is 40 to 100 minutes old and the chain remembers 27. Its own JSON-RPC proves a state of 27
   minutes ago, if the block is named by its number, and none of 33: that is two steps, 54 minutes, and seldom enough. So
   after a start the link takes another JSON-RPC, one that has older states (`--far https://base.drpc.org` did on
@@ -626,7 +627,8 @@ For a measure, on 2026-12-24 about 12:50 UTC, in wei a unit (the base fee was 20
   On Arbitrum's chains the gas for the bytes is taken off the limit before anything is run: where that is enough for the run and not
   for both, `fails` says so. (Reckoned with the most that the bytes can cost: one whose limit is short by a little may go through.)
   Where data has its least price (EIP-7623: on Robinhood), that is held against both together. If it is more, it is what they cost,
-  and `used` is what the bytes leave of it.
+  and `used` is what the bytes leave of it. (Three of 198 transactions of Robinhood's of 2026-12-24 cost just that, and the 129 units
+  for their bytes were in it.)
   (`eth_estimateGas` and `eth_call` run a call as in the block itself, as every node does, and that is not always the same. Of 50
   transactions that were the first of their block, run on the state before it as in the block before, three went otherwise than in
   their own: one traded in a new second with a pool of Uniswap v3, which writes its price down once a second, for some 5,900 units
@@ -646,7 +648,8 @@ For a measure, on 2026-12-24 about 12:50 UTC, in wei a unit (the base fee was 20
   nothing. Of 50 real transactions none cost more; half were within 4% of it, and the one that was furthest off cost a fifth. But
   bytes are little of the whole there: on 2026-12-24, at 2,009,544 wei a unit, the whole cost came out right to 0.4% for nine of ten
   and to 1.4% for all. (At the price of two days before, fourteen times that, the same ones' would have to 5% and to 19%.) The price
-  moves: on Robinhood it was 0 up to 2026-12-22 -- then the answer is exact -- and between 0.6 and 5 million wei in the two days after.
+  moves: on Robinhood it was 0 up to 2026-12-22 -- then the answer is exact --, up to 5 million wei in the two days after, and 0 again
+  in the night to 2026-12-25.
 * A call has no signature yet: it is reckoned with one that no compressor makes shorter, as everybody's is, and is right to some
   bytes. On a chain of neither kind `bytes` is null: what it takes for them, if anything, is not known here, nor in `all`.
 
@@ -655,7 +658,9 @@ Robinhood, 24 of Base --, each asked of the state before its block, all came out
 kind without the part for the bytes), with their base fee and price, and failed or did not as was said. The whole was right to 0.02%
 on Base; on Arbitrum One it was 0.6% too much at the most and on Robinhood 1.6% (in two runs before that: 1.4% and 10%). Two more on Base were refused: one read more than a free
 JSON-RPC gave in time, one needs a contract of Base's own. What comes later in a block finds what those before it left, and that is
-not known here. It takes a millisecond where all that is read is held, and a second or two where nothing is.
+not known here. It takes a millisecond where all that is read is held, and a second or two where nothing is. Once more on
+2026-12-25, just after midnight UTC (30, 30 and 14 blocks; six more were refused): all 74 as before, the whole to the wei on
+Robinhood, where bytes cost nothing just then, and on Base, and 0.5% too much at the most on Arbitrum One.
 
 ## Only while a price holds
 
