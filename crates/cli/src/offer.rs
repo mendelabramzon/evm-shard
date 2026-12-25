@@ -239,9 +239,10 @@ impl Offer {
         Ok(())
     }
 
-    /// Whether it takes the place of one of the same number that is out: the nodes keep that one if this pays too little more.
+    /// Whether it takes the place of one of the same number that is out: the nodes keep that one if this pays too little more. (A tenth more in whole wei,
+    /// rounded down as they and most programs reckon it.)
     pub fn outbids(&self, old: &Tx) -> Result<(), String> {
-        let more = |new: u128, old: u128| new > old && times(new, 100) >= times(old, 100 + BUMP);
+        let more = |new: u128, old: u128| new > old && sum(times(new, 100), (0, 99)).is_some_and(|n| n >= times(old, 100 + BUMP));
         let t = &self.tx;
         if more(t.max_fee, old.max_fee) && more(t.tip, old.tip) {
             return Ok(());
@@ -250,10 +251,16 @@ impl Offer {
     }
 }
 
-/// What is known of a sender, for whoever has to find out why a transaction was refused: as the door writes it.
-pub fn known(head: u64, who: &Acct, next: u64, r: &Rules) -> String {
+/// What is known of a sender, for whoever has to find out why a transaction was refused: as the door writes it. `beside`: another of his with the
+/// same number, and what became of it.
+pub fn known(head: u64, who: &Acct, next: u64, r: &Rules, beside: Option<(&str, Word)>) -> String {
     let has = small(&who.balance).map_or_else(|| format!("0x{}", hex(&who.balance)), |x| x.to_string());
-    format!("{{\"next_nonce\":{next},\"block\":{head},\"nonce\":{},\"balance\":\"{has}\",\"base_fee\":{}}}", who.nonce, r.base_fee)
+    format!("{{\"next_nonce\":{next},\"block\":{head},\"nonce\":{},\"balance\":\"{has}\",\"base_fee\":{}{}}}", who.nonce, r.base_fee, named(beside))
+}
+
+/// Another transaction with the same number, as a member more of what is known: whoever paid with that one too must not pay again with a later number.
+pub fn named(beside: Option<(&str, Word)>) -> String {
+    beside.map_or_else(String::new, |(what, h)| format!(",\"{what}\":\"0x{}\"", hex(&h)))
 }
 
 #[cfg(test)]
@@ -489,7 +496,8 @@ mod tests {
         // more than there can be is nobody's
         let all = o(Draft { max_fee: u128::MAX, gas: u64::MAX, value: u128::MAX, ..d });
         assert!(all.cost().unwrap() > (1 << 63, 0) && all.payable(&OSAKA, &has(9, u128::MAX, &[]), 9, (0, 0)).unwrap_err().starts_with("insufficient funds"));
-        assert_eq!(known(77, &has(9, 5, &[]), 10, &OSAKA), "{\"next_nonce\":10,\"block\":77,\"nonce\":9,\"balance\":\"5\",\"base_fee\":1000000000}");
+        assert_eq!(known(77, &has(9, 5, &[]), 10, &OSAKA, None), "{\"next_nonce\":10,\"block\":77,\"nonce\":9,\"balance\":\"5\",\"base_fee\":1000000000}");
+        assert!(known(77, &has(9, 5, &[]), 10, &OSAKA, Some(("out", [0xab; 32]))).ends_with(&format!("\"base_fee\":1000000000,\"out\":\"0x{}\"}}", "ab".repeat(32))));
     }
 
     #[test]
@@ -509,6 +517,11 @@ mod tests {
             let got = of(max_fee, tip).outbids(&old);
             assert_eq!(got.is_ok(), takes, "{max_fee} {tip}");
             assert!(takes || got.unwrap_err().starts_with("replacement transaction underpriced"));
+        }
+        // (what does not divide evenly is rounded down, as programs write it: `old * 110n / 100n`)
+        let odd = of(2_000_000_001, 1_000_000_001).tx;
+        for (max_fee, tip, takes) in [(2_200_000_001, 1_100_000_001, true), (2_200_000_000, 1_100_000_001, false), (2_200_000_001, 1_100_000_000, false)] {
+            assert_eq!(of(max_fee, tip).outbids(&odd).is_ok(), takes, "{max_fee} {tip}");
         }
         // (a tenth of next to nothing is nothing: it has to be more all the same)
         let one = of(1, 1).tx;
