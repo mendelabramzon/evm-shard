@@ -166,11 +166,11 @@ whole"). So a swap of any size runs at the door with nothing to fetch, `shard_po
 number, the contract's storage root, says whether all of it is right (**run**, 2026-12-25):
 
 * **taken by pages** (`debug_storageRangeAt`) where a JSON-RPC knows that method: the three v3 pools of Robinhood's list, 182,000
-  slots, in 21 s and 20 MB; three of Arbitrum One's, 397,000 slots, in 23 s and 27 MB, and the largest there, 585,000, in 94 s
+  slots, in 20 to 27 s and 20 MB; three of Arbitrum One's, 397,000 slots, in 23 s and 27 MB, and the largest there, 585,000, in 94 s
   and 43 MB. Of the free ones only dRPC's was found to know it, for these two chains. Proofs, which every one of them gives, are
   ten to thirty times the bytes and take minutes, and some places stay open;
 * **followed for nothing**: the root in each view's proof says whether what the forecast and the view know to be written was
-  all. It was, 195 times of 195 on Robinhood and 35 of 35 on Arbitrum One (where two were missed in a trial before). Where it
+  all. It was, 317 times of 318 on Robinhood and 35 of 35 on Arbitrum One (where two were missed in a trial before). Where it
   is not, the hashes say what is to be asked for;
 * **290 bytes of memory a slot.** The PoolManagers stay out: 17.7 million slots on Robinhood, 674,000 on Arbitrum One. A v4 pool
   can be held with all of its ticks inside them, as slots of the views.
