@@ -564,6 +564,11 @@ impl Turns {
         self.lacks.retain(|a| !held.contains(a));
     }
 
+    /// Whether nothing came of the last question to side `i`.
+    pub fn vain(&self, i: usize) -> bool {
+        self.sides[i].empty > 0
+    }
+
     /// Whether a block waits for a view for too long.
     fn late(&self, now: Instant) -> bool {
         self.since.is_some_and(|t| now.saturating_duration_since(t) > WITHOUT)

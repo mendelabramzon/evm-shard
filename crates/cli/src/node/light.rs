@@ -86,6 +86,15 @@ impl Plan<'_> {
         known
     }
 
+    /// One of these contracts is to be proved as well, the one that was not for the longest time, though it is known to be as it was. Whether there is one.
+    pub fn also<'b>(&mut self, of: impl Iterator<Item = &'b Address>) -> bool {
+        let Some((a, p)) = of.filter_map(|a| self.view.pieces.get_key_value(a)).min_by_key(|(a, p)| (p.is_loose(), self.view.proved(a))) else { return false };
+        let slots = p.eldest(u64::MAX, self.light.again.most);
+        self.first.borrow_mut().iter_mut().for_each(|k| drop(k.check.insert(*a, slots.clone())));
+        self.check.insert(*a, slots);
+        true
+    }
+
     /// Contracts that nobody needs to be asked for, as far as is known.
     pub fn still(&self, more: &Wanted) -> BTreeSet<Address> {
         let asked = |a: &Address| self.check.contains_key(a) || more.contains_key(a);
@@ -496,6 +505,42 @@ mod tests {
             assert_eq!(b.view().hash(), said.hash);
         }
         assert_eq!(b.touched.told().unsaid, 0);
+    }
+
+    /// What only the door asked for goes when nobody has asked for it for a while, and what nobody gives any more goes as well. No view waits for that until a
+    /// block touches something else, or until something is to be proved again.
+    #[test]
+    fn a_view_from_which_something_goes_is_made_though_all_else_is_as_it_was() {
+        let mut b = Base::new(false);
+        let (other, all) = ([0x44; 20], [V3, PANCAKE, MANAGER, QUOTER]);
+        let get = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getStorageAt\",\"params\":[\"0x{}\",\"0x2\"]}}", hex(&other));
+        assert!(rpc::reply(&get, &*b.node).contains(&hex(&n(22))));
+        let t = Instant::now();
+        while !b.newest().pieces.contains_key(&other) || b.lacks() {
+            assert!(t.elapsed() < T, "{}", b.f.say());
+            b.block(&[], &[]);
+            b.view();
+        }
+        b.f.forget = Duration::from_millis(50);
+        std::thread::sleep(2 * b.f.forget);
+        b.f.light.as_mut().unwrap().hold = None;
+        for (goes, asks) in [(true, 1), (false, 0)] {
+            b.asked();
+            b.block(&[], &[]);
+            let (v, asked) = (b.view(), b.asked());
+            assert!(v.pieces.keys().eq(all.iter().collect::<BTreeSet<_>>()) && !names(&asked, &other), "{goes}: {asked:?}");
+            assert_eq!(all.iter().filter(|a| names(&asked, a)).count(), asks, "{goes}: {asked:?}");
+        }
+        // the only one there is does not prove a pool any more that a block touched: the views go on without it, and the rest is proved as before
+        b.chain.lock().unwrap().bad = Some((PANCAKE, false));
+        // (it is asked for a few times, and beside something that is given: so it is known that it is for that pool alone)
+        let said = b.block(&[1], &[]);
+        b.give(&said);
+        let v = b.view();
+        assert!(!v.pieces.contains_key(&PANCAKE) && v.pieces.len() == 3 && !b.f.whole(&v));
+        let of = b.asked().iter().filter(|c| c.starts_with("eth_getProof") && c.contains(&hex(&PANCAKE))).count();
+        assert!(of <= 12, "{of}: {}", b.f.say());
+        assert!(b.f.light.as_ref().unwrap().hold.is_none() && b.touched.told().unsaid == 0);
     }
 
     /// A block did not come: what it did is not known, so all is asked for with the next view, and that is true. Once it is there, late,

@@ -1723,14 +1723,20 @@ impl Follower {
         let mut more = self.more(i, view.as_deref());
         let newest = self.turns.sides[i].newest;
         // (what is known to be as it was nobody is asked for)
-        let plan = self.light.as_ref().zip(view.as_deref()).map(|(l, v)| l.plan(&self.node.heads, v, Some(&said).filter(|_| !newest)));
+        let mut plan = self.light.as_ref().zip(view.as_deref()).map(|(l, v)| l.plan(&self.node.heads, v, Some(&said).filter(|_| !newest)));
         let still = plan.as_ref().map(|p| p.still(&more)).unwrap_or_default();
         let (drop, beside) = self.less(i, view.as_deref(), &more, &still);
         more.retain(|a, _| !drop.contains(a));
         let held = |a: &Address| view.as_ref().is_some_and(|v| v.pieces.contains_key(a));
         let new: Vec<Address> = more.keys().filter(|a| !held(a)).copied().collect();
-        let jobs = view.as_ref().map_or(0, |v| v.pieces.keys().filter(|a| !drop.contains(*a) && !still.contains(*a)).count()) + new.len();
+        let mut jobs = view.as_ref().map_or(0, |v| v.pieces.keys().filter(|a| !drop.contains(*a) && !still.contains(*a)).count()) + new.len();
         let (t, wants) = (Instant::now(), !self.node.wanted.lock().unwrap().is_empty());
+        // (one of the rest is asked for as well, though it is known to be as it was. Where something is to go and there is nothing to ask for: as long as that
+        // is held no view is made without a question, for of this nothing is known. And beside one or two if nothing came of this side's last answer:
+        // whether that was for these is seen by what else comes)
+        if let Some(p) = plan.as_mut().filter(|_| jobs == 0 && !drop.is_empty() || (1..3).contains(&jobs) && self.turns.vain(i)) {
+            jobs += p.also(still.iter().filter(|a| !drop.contains(*a) && !self.turns.passes(i, a, t))) as usize;
+        }
         if jobs == 0 && !self.list.is_empty() {
             // (a view of nothing would push out what is held)
             match &mut self.light {
