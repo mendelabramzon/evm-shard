@@ -678,11 +678,12 @@ could enter a block has been sent: that needs its owner's word.
   contract, those that name nothing held and went through a contract not met before. The next proof shows what they did.
   In the first minutes after a start it knows few of the contracts around the pools, and is right less often.
 * **Contracts held whole** (`--whole`) rest on somebody who gives their slots in pages. One free JSON-RPC does, for Arbitrum One
-  and Robinhood, and nothing says for how long, or how much it bears: it was seen to say "less often" after some 45 megabytes in
-  four minutes. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare time, in which
-  slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so late that none
-  may be found: these two are told as not known, and are fetched when somebody asks for them. A PoolManager is too large for either.
-  And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
+  and Robinhood, and nothing says for how long, or how much it bears: it said "less often" three times in the 94 seconds and 43
+  megabytes of one large pool. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare
+  time, in which slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so
+  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. A PoolManager is too
+  large for either. And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do,
+  as without it.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
   fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
