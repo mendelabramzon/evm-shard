@@ -426,7 +426,8 @@ known without it: so it is waited for for 200 ms, and only then all that is held
 seconds for its first word and eight until the greeting is over. A message of its has 4 MB at the most, packed and unpacked. As many
 receipts are taken as the block has transactions, which the sequencer signed, and a block's body is asked only of a node that gave the
 header with the right hash. A node may send 8 MB that nobody asked for, and 128 KB more each second (they tell each other of
-transactions); beyond that it is left. One whose session ended rests for five minutes, twice as long each time that it did not last.
+transactions); beyond that it is left. (Looked at every ten seconds in two trials of ten minutes on Base, 2026-12-25, none had sent more
+than 0.06 MB unasked.) One whose session ended rests for five minutes, twice as long each time that it did not last.
 Only while there is no session at all, and blocks are heard, nobody rests longer than a tenth of the time since there was one: not
 less than half a minute, a quarter of an hour at the most. The discovery is walked a minute after the last time while sessions lack,
 and twice as late each time that it finds fewer than ten new nodes, up to half an hour; and while no blocks are heard not at all.
@@ -456,7 +457,15 @@ slots Blast sent 545 KB, mainnet.base.org 111 and PublicNode 92. So Blast is ask
 others can be; before that was so the last two took 76 and 140 MB, and nearly all of them was there somewhat sooner: after 54 and 84
 seconds. A v4 pool costs less here than on the other chains, for its slots are not asked for with each view: what the logs say was
 written is proved at once, and of the others two a second, which is 36 to 72 minutes for the 4,300 of both pools of the list with
-all their ticks. Only after a silence of the gossip all of them are asked for at once: 15 MB; and again with each block that comes
+all their ticks.
+
+**A start while the gossip is silent costs two to three times as much.** Twice on that afternoon hardly any blocks came in the first
+minutes. Then the two large copies took 68 and 98 MB, and 99 and 209, in 107 to 141 seconds and in 170 to 180; most likely because
+PublicNode, which proves its newest block alone, cannot be asked while that is not known, and Blast is. After nine minutes 27 and 64
+places of the first were open still, and 203 and 233 of the second: more than in the table, whose trials gave the search for the last
+places all of the processor that it could use, and not two thirds. How long it takes now until none is open was not measured.
+
+Only after a silence of the gossip all of them are asked for at once: 15 MB; and again with each block that comes
 until somebody has said what the missed ones touched. In a trial where blocks were missing again and again in the first 100 seconds
 that came to 134 MB instead of 25 to 36.
 
@@ -1096,12 +1105,17 @@ could enter a block has been sent: that needs its owner's word.
   And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
 * **On Base a call sees a contract's own ETH as it was proved the last time**, a minute or two ago at the most, a pool's or that of
   v4's manager: that somebody sent it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
-  logs, a token that a call read, say, makes every view cost a question for as long as it is held.
+  logs, a token that a call read, say, makes every view cost a question for as long as it is held. (With USDC held, 81 and 82 in a hundred
+  of the blocks that came in order had a view, two runs of a minute and a half; without it nearly all have.)
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
   fewer than three sessions are open. Of 63 starts 41 took up to 12 s to the first view, 17 up to 27 s, five 34 to
   114 s; and in the first minutes the last session may be lost again (27 to 81 s without a block were seen). After ten
-  minutes four or five were open, and none was lost. `--want` says how many sessions are sought, and `--listen` lets others
+  minutes four or five were open, and none was lost. It can be worse: in two starts on the afternoon of 2026-12-25 sessions came and
+  went for three and for four minutes before blocks came steadily, one to five were open after that, and of all blocks of these ten
+  minutes 1,642 of 2,849 and 1,290 of 2,930 had a view, against 78 to 92 in a hundred in three trials of that morning. (What comes
+  late, or many at once, is passed over for the newest. The program of the morning, run in turns with the new one in that same hour,
+  had no better sessions and no more views.) `--want` says how many sessions are sought, and `--listen` lets others
   call beside that: above it is told what came of it.
 * **Of `--listen`**: IPv4 alone. The node has a new key at every start, so to the network it is a new node each time, and those
   who have its old record call in vain for a while. Whoever calls 120 times a minute from many addresses keeps other callers
