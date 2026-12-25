@@ -5,8 +5,9 @@
 //!   how many slots there are ([`Census`]). A contract that has more than are taken is left at that, for a few hundred kilobytes.
 //! * **Then pages** (`debug_storageRangeAt`), from whoever gives them: the slots in the order of their keys, some 220 bytes each, 70 to 120 as
 //!   they travel. A page is of the state BEFORE a transaction of a block; so what is after block N is asked for at the block that follows,
-//!   before its first. Few far sides know the method. One that does not is not asked for a page again for an hour, nor is one whose page is
-//!   not what the root says. Whoever gives none leaves what pages can bring to one who does, for as long as that one only rests for a while.
+//!   before its first. (Where not every block is named here the copy stands at the one before a block that is.) Few far sides know the method. One that
+//!   does not is not asked for a page again for an hour, nor is one whose page is not what the root says. Whoever gives none leaves what pages can
+//!   bring to one who does, for as long as that one only rests for a while: one that never gave any, but may, through its first rest and no longer.
 //! * **Proofs** for what nobody gives so, and for what changed meanwhile: a key that begins with an open place shows the node there, whether
 //!   there is such a slot or not. That is 3 to 4 kilobytes a slot, and as it travels 300 bytes from who compresses and 2 kilobytes from who does
 //!   not; some hundred keys a question, one question at a time to each far side, all of them beside each other. Keys for places of up to
@@ -17,6 +18,8 @@
 //!   and what changed is open again. One that proves its newest block and no other is asked for that, whichever it is.
 //! * **Who yields**: a take is what matters the least of all that a far side is asked for ([`For::Whole`]). It pays with what the
 //!   forecast has to spare of its calls, and at the first "less often" it is the one that waits. Several takes ask a far side in turns.
+//! * **Who fails** is left alone, for longer each time in a row, whatever it says: also where it is that it has the block not yet, or its state no more. One
+//!   that lost a contract says that at every block, as soon as it is asked, and would keep all that is open from the others.
 
 use crate::args::Args;
 use crate::far::{Ask, Far, Head, Miss, Proved};
@@ -26,7 +29,7 @@ use crate::hex::{hex, short, size, unhex};
 use crate::part::{Address, Word};
 use crate::rpc::text;
 use crate::run::STOP;
-use crate::turns::{For, Manners, PURSE};
+use crate::turns::{For, Manners, PURSE, REST};
 use crate::uni::Def;
 use crate::whole::{bound, page, At, Census, Held, Place};
 use crate::{gossip, nitro};
@@ -58,15 +61,16 @@ struct Times {
     busy: Duration,
     again: Duration,
     /// So long after pages were last asked for whoever gives none begins with proofs, if one who does, or may, is to be asked again within half of it.
-    /// (Proofs are ten to thirty times the bytes.)
+    /// (Proofs are ten to thirty times the bytes.) And so long is waited for the answer of one that never gave a page.
     leave: Duration,
+    late: Duration,
     /// How long one that failed is left alone the first time, and at the most (each time twice as long).
     rest: (Duration, Duration),
     /// How long keys are gathered that are looked for one by one.
     gather: Duration,
 }
 
-const TIMES: Times = Times { ask: ms(10_000), first: ms(1500), lag: ms(300), young: ms(4000), pages: ms(6000), busy: ms(6000), again: ms(1500), leave: ms(60_000), rest: (ms(500), ms(30_000)), gather: ms(2000) };
+const TIMES: Times = Times { ask: ms(10_000), first: ms(1500), lag: ms(300), young: ms(4000), pages: ms(6000), busy: ms(6000), again: ms(1500), leave: ms(60_000), late: ms(3000), rest: (ms(500), ms(30_000)), gather: ms(2000) };
 
 /// Keys of the first question; and of a second one, where the first cannot tell whether the contract is too large.
 const CENSUS: (usize, usize) = (64, 960);
@@ -77,11 +81,18 @@ const LONG: f64 = 2.0;
 const PAGE: usize = 4000;
 const PAGES: usize = 2;
 const EACH: (usize, usize) = (3, 16);
+/// How much of a page is planned to be filled: slots lie evenly, but not quite.
+const FULL: f64 = 0.75;
 /// Fewer slots than this are had as soon by proofs.
 const FEW: f64 = 300.0;
 /// For so long nobody is asked for pages who does not know the method, or lied; and who only failed at it so many times in a row.
 const HOUR: Duration = Duration::from_secs(3600);
 const FAILS: (u32, Duration) = (3, Duration::from_secs(600));
+/// How long after a block was heard one that is behind is asked for it, at the most.
+const BEHIND: Duration = ms(8000);
+/// So many times in a row one may say that it has not the block, or its state no more, before it is left alone for that: a newer block, or a little later, may be
+/// all that it takes.
+const FREE: u32 = 2;
 /// A take that found a far side busy with another's question has the next turn, if it comes for it within this time; and how often it looks.
 const TURN: Duration = ms(200);
 const LOOKS: Duration = ms(20);
@@ -148,9 +159,11 @@ impl Told {
 
 /// What was found out about a far side: it stays from one take to the next.
 struct Ways {
-    /// Not asked for pages before this; how many slots it gives in one; how often in a row one was of no use; and whether any ever was.
+    /// Not asked for pages before this; how many slots it is asked for in one, and the most that it gives; how often in a row one was of no use; and
+    /// whether any ever was.
     pages: Instant,
     page: usize,
+    most: usize,
     barren: u32,
     gave: bool,
     /// Keys a question.
@@ -161,10 +174,20 @@ struct Ways {
     old: u64,
     olds: u32,
     newest: bool,
-    /// Failures in a row, and until when it is left alone; and about how long it took of late for the first question of a take (0: never asked).
+    /// Failures in a row, and until when it is left alone; when the question was put that it has now, if it has one; and about how long it took of late
+    /// for the first question of a take (0: never asked).
     fails: u32,
     after: Instant,
+    asked: Option<Instant>,
     quick: Duration,
+}
+
+impl Ways {
+    /// It failed once more. How long it is left alone for that: not at all for the first `free` in a row, and then twice as long each time.
+    fn alone(&mut self, (first, most): (Duration, Duration), free: u32) -> Duration {
+        self.fails += 1;
+        self.fails.checked_sub(free + 1).map_or(Duration::ZERO, |n| (first * (1 << n.min(10))).min(most))
+    }
 }
 
 struct Side {
@@ -279,7 +302,7 @@ impl Taker {
     fn with(heads: Arc<Heads>, sides: Vec<(String, Arc<Mutex<Manners>>)>, most: usize, pages: bool, times: Times, table: usize) -> Result<Taker, String> {
         apart();
         let now = Instant::now();
-        let ways = || Ways { pages: if pages { now } else { now + HOUR * 24 * 365 * 100 }, page: PAGE, barren: 0, gave: false, keys: KEYS.1, lag: times.lag, old: 0, olds: 0, newest: false, fails: 0, after: now, quick: Duration::ZERO };
+        let ways = || Ways { pages: if pages { now } else { now + HOUR * 24 * 365 * 100 }, page: PAGE, most: PAGE, barren: 0, gave: false, keys: KEYS.1, lag: times.lag, old: 0, olds: 0, newest: false, fails: 0, after: now, asked: None, quick: Duration::ZERO };
         let side = |(url, manners): (String, Arc<Mutex<Manners>>)| Ok(Side { name: crate::web::shown(&url), manners, far: Mutex::new(Far::new(&url)?), waits: Mutex::default(), ways: Mutex::new(ways()) });
         Ok(Taker { heads, sides: sides.into_iter().map(side).collect::<Result<_, String>>()?, ground: Ground::begin(table), most, times })
     }
@@ -291,10 +314,47 @@ impl Taker {
 
     /// Takes what `held` lacks, until every slot is there: from nothing if nothing is held, what is open if something is. A copy that is whole
     /// is brought to the newest block. `pool`: which one the contract is, if it is a pool of the v3 kind (its layout names most of its
-    /// slots). `patience`: how long is waited for keys of places too deep for the table when nothing else is open. `told` says how it
-    /// stands meanwhile. (The copy can be read all the time, and newer blocks be laid over it by others: this goes on at whichever it stands.
-    /// So a copy that was whole when this ended need not be when that is read: [`Held::whole`] says it.)
-    pub fn take(self: &Arc<Taker>, held: &Arc<Mutex<Held>>, pool: Option<Def>, patience: Duration, until: Instant, stop: &AtomicBool, told: &Mutex<Told>) -> End {
+    /// slots). `patience`: how long is waited for keys of places too deep for the table when nothing else is open. `over`: whether it is to end as
+    /// it stands; that is asked ten times a second and whenever something came, with the copy (whose lock is had meanwhile) and how the take
+    /// stands, which `told` says to others. (The copy can be read all the time, and newer blocks be laid over it by others: this goes on at
+    /// whichever it stands. So a copy that was whole when this ended need not be when that is read: [`Held::whole`] says it.)
+    pub fn take(self: &Arc<Taker>, held: &Arc<Mutex<Held>>, pool: Option<Def>, patience: Duration, over: &dyn Fn(&Held, &Told) -> bool, told: &Mutex<Told>) -> End {
+        let w = Arc::new(self.begins(held, pool, patience));
+        // (they are not waited for at the end: one may still be waiting for an answer that nobody needs any more. Where the machine has no thread for one the
+        // others do without it)
+        let side = |i: &usize| {
+            let (me, w, i) = (self.clone(), w.clone(), *i);
+            std::thread::Builder::new().name("take".into()).spawn(move || me.work(i, &w)).is_ok()
+        };
+        let none = (0..self.sides.len()).filter(side).count() == 0;
+        let mut st = w.state.lock().unwrap();
+        loop {
+            {
+                let h = held.lock().unwrap();
+                if st.end.is_none() && h.whole() {
+                    self.done(&mut st, &h);
+                }
+                if st.end.is_none() && (none || over(&h, &st.told)) {
+                    st.end = Some(End::Stopped);
+                }
+                self.tell(&w, &mut st, &h);
+            }
+            told.lock().unwrap().clone_from(&st.told);
+            if let Some(end) = st.end {
+                w.news.notify_all();
+                let much = st.told.bytes > MUCH;
+                drop(st);
+                if much {
+                    give_back();
+                }
+                return end;
+            }
+            st = w.news.wait_timeout(st, ms(100)).unwrap().0;
+        }
+    }
+
+    /// A take of what the copy lacks, before anybody was asked for anything.
+    fn begins(&self, held: &Arc<Mutex<Held>>, pool: Option<Def>, patience: Duration) -> Work {
         let now = Instant::now();
         let (address, count, about, laid) = {
             let h = held.lock().unwrap();
@@ -325,36 +385,7 @@ impl Taker {
             told: Told { address, ..Told::default() },
             end: None,
         };
-        let w = Arc::new(Work { address, held: held.clone(), pool: pool.filter(|d| !d.v4), patience, began: now, state: Mutex::new(state), news: Condvar::new() });
-        // (they are not waited for at the end: one may still be waiting for an answer that nobody needs any more)
-        for i in 0..self.sides.len() {
-            let (me, w) = (self.clone(), w.clone());
-            std::thread::spawn(move || me.work(i, &w));
-        }
-        let mut st = w.state.lock().unwrap();
-        loop {
-            {
-                let h = held.lock().unwrap();
-                if st.end.is_none() && h.whole() {
-                    self.done(&mut st, &h);
-                }
-                if st.end.is_none() && (stop.load(Relaxed) || Instant::now() >= until) {
-                    st.end = Some(End::Stopped);
-                }
-                self.tell(&w, &mut st, &h);
-            }
-            told.lock().unwrap().clone_from(&st.told);
-            if let Some(end) = st.end {
-                w.news.notify_all();
-                let much = st.told.bytes > MUCH;
-                drop(st);
-                if much {
-                    give_back();
-                }
-                return end;
-            }
-            st = w.news.wait_timeout(st, ms(100)).unwrap().0;
-        }
+        Work { address, held: held.clone(), pool: pool.filter(|d| !d.v4), patience, began: now, state: Mutex::new(state), news: Condvar::new() }
     }
 
     fn tell(&self, w: &Work, st: &mut State, held: &Held) {
@@ -385,6 +416,7 @@ impl Taker {
             };
             drop(st);
             let (t, before) = (Instant::now(), [far.bodies, far.calls, far.received()]);
+            self.sides[i].ways.lock().unwrap().asked = Some(t);
             {
                 let mut m = self.sides[i].manners.lock().unwrap();
                 m.last[For::Whole as usize] = Some(t);
@@ -399,6 +431,7 @@ impl Taker {
                 far.anew();
             }
             let cost = [far.bodies - before[0], far.calls - before[1], far.received() - before[2]];
+            self.sides[i].ways.lock().unwrap().asked = None;
             drop(far);
             st = w.state.lock().unwrap();
             if st.end.is_none() {
@@ -439,9 +472,16 @@ impl Taker {
         until.saturating_duration_since(now).max(thin)
     }
 
-    /// Whether there is one who gives pages, or was never asked for any, and is to be asked again within so long.
+    /// Whether there is one who gives pages, or may, and is to be asked again within so long. One that never gave any is no longer hoped for once it failed at
+    /// anything, said "less often" again after its first rest, or has a block only when that is old; and nobody is whose answer is out for long, for that may be
+    /// one that says nothing to anybody.
     fn back(&self, now: Instant, within: Duration) -> bool {
-        (0..self.sides.len()).any(|i| self.gives(i, now) && self.rests(i, now) <= within)
+        let hope = |s: &Side| {
+            let (g, m) = (s.ways.lock().unwrap(), s.manners.lock().unwrap());
+            let may = g.gave || g.fails == 0 && g.lag < self.times.young && m.rest[For::Whole as usize].is_none_or(|r| r.1 <= REST.0);
+            may && g.pages <= now && g.asked.is_none_or(|t| now < t + if g.gave { self.times.busy } else { self.times.late })
+        };
+        (0..self.sides.len()).any(|i| hope(&self.sides[i]) && self.rests(i, now) <= within)
     }
 
     /// The same, and it is free soon.
@@ -488,11 +528,11 @@ impl Taker {
 
     /// What the side is asked next. None: there is nothing to ask of it now.
     fn next(&self, i: usize, w: &Work, st: &mut State, held: &Held) -> Option<Job> {
-        let (now, times) = (Instant::now(), &self.times);
+        let (now, times, about) = (Instant::now(), &self.times, st.about);
         let gives = self.gives(i, now);
-        let (page, keys, old, newest, lag) = {
+        let (page, keys, old, olds, newest, lag) = {
             let g = self.sides[i].ways.lock().unwrap();
-            (g.page, g.keys, g.old, g.newest, g.lag)
+            (g.page, g.keys, g.old, g.olds, g.newest, g.lag)
         };
         let last = held.at().filter(|a| !self.heads.dead(a.number, &a.hash));
         let Some(at) = last.filter(|_| st.laid && !st.stale) else {
@@ -525,26 +565,34 @@ impl Taker {
         let ripe = self.heads.first_above(at.number).is_some_and(|t| now_ns().saturating_sub(t) >= lag.as_nanos() as u64);
         let newer = self.heads.newest().is_some_and(|n| n.0 > at.number + 1);
         let good = at.number > old && (age(&at) < times.pages || !newer);
+        // (where not every block is named, this one's child may never be: a later one is, and it is asked at the parent of that)
+        let nameless = child.is_none() && newer && olds == 0 && self.heads.newest().and_then(|n| self.heads.of(n.0)).is_some_and(|b| b.parent.is_some());
         // (whoever gives none waits for a while for one who does; and for longer for one who said "less often", and may be asked again before long)
         let pages = match gives {
-            true => child.is_some() || age(&at) < HEARD,
+            true => child.is_some() || nameless || age(&at) < HEARD,
             false => now < st.put + times.young && self.somebody(now) || now < st.paged + times.leave && self.back(now, times.leave / 2),
         };
+        let mut opens = false;
         if pages {
             let bare: Vec<Place> = held.tops().into_iter().filter(|p| free(st, p, times.busy) && held.below(p) == 0).collect();
-            let left: f64 = bare.iter().map(|p| st.about / 16f64.powi(p.len() as i32)).sum();
-            if left >= FEW {
-                return match child.filter(|_| gives && ripe) {
-                    Some(child) if good => {
-                        let spans = spans(&bare, st.about, page);
-                        st.busy.extend(spans.iter().flat_map(|s| &s.places).map(|p| (p.clone(), now)));
-                        (st.put, st.paged) = (now, now);
-                        Some(Job::Pages { at, child, spans })
-                    }
-                    // (first a newer block)
-                    Some(_) if newer => self.anew(i, w, st, held),
-                    _ => None,
-                };
+            if bare.iter().map(|p| each(about, p)).sum::<f64>() >= FEW {
+                // (a page that ends inside a place says nothing of it. So one that has more than a page brings is opened first, by a proof)
+                let fit: Vec<Place> = bare.into_iter().filter(|p| each(about, p) <= FULL * page as f64).collect();
+                opens = gives && fit.is_empty();
+                if !opens {
+                    return match child.filter(|_| gives && ripe) {
+                        Some(child) if good => {
+                            let spans = spans(&fit, about, page);
+                            st.busy.extend(spans.iter().flat_map(|s| &s.places).map(|p| (p.clone(), now)));
+                            (st.put, st.paged) = (now, now);
+                            Some(Job::Pages { at, child, spans })
+                        }
+                        // (first a newer block)
+                        Some(_) if newer => self.anew(i, w, st, held),
+                        None if gives && nameless => self.anew(i, w, st, held),
+                        _ => None,
+                    };
+                }
             }
         }
 
@@ -567,26 +615,32 @@ impl Taker {
             self.layout(w, st, held, now);
         }
         let (mut places, mut none): (Vec<(Place, Word)>, Vec<Place>) = (Vec::new(), Vec::new());
+        let mut had: HashSet<Word> = slots.iter().copied().collect();
         for p in open {
             if slots.len() >= before + keys {
                 break;
             }
-            let (mut each, mut further) = (st.about / 16f64.powi(p.len() as i32), 0);
+            let (mut each, mut further) = (each(about, &p), 0);
             if held.below(&p) > 0 {
                 further = few as usize;
             } else {
-                while each > 16.0 * 1.6 {
+                // (what pages are to bring is only opened)
+                while each > 16.0 * 1.6 && !opens {
                     (each, further) = (each / 16.0, further + 1);
                 }
             }
-            let (further, had) = (further.min(3).min(depth.saturating_sub(p.len())), slots.len());
+            let (further, mut some) = (further.min(3).min(depth.saturating_sub(p.len())), false);
             for n in 0..1usize << (4 * further) {
                 let mut q = p.clone();
                 q.extend((0..further).rev().map(|k| (n >> (4 * k)) as u8 & 15));
-                slots.extend(self.number(st, held, &q));
+                if let Some(n) = self.number(st, held, &q) {
+                    // (one that is asked for in any case shows this place as well)
+                    some = true;
+                    slots.extend(had.insert(n).then_some(n));
+                }
             }
             match held.named(&p) {
-                Some(name) if slots.len() > had => places.push((p, name)),
+                Some(name) if some => places.push((p, name)),
                 _ if p.len() > depth => none.push(p),
                 _ => {}
             }
@@ -649,8 +703,12 @@ impl Taker {
         let comes = first || self.heads.newest().is_some_and(|n| n.0 > above);
         let Some(b) = self.heads.pick(above, lag, if comes { now + HEARD } else { now }) else { return last };
         let pages = before && olds == 0 && self.somebody(now);
-        let before = b.number.checked_sub(1).filter(|n| pages && *n > above).and_then(|n| self.heads.of(n));
-        Some(At::from(before.as_ref().unwrap_or(&b)))
+        let before = b.number.checked_sub(1).filter(|n| pages && *n > above).and_then(|n| match self.heads.of(n) {
+            Some(x) => Some(At::from(&x)),
+            // (nobody named that one by itself, but this one's header does)
+            None => b.parent.map(|hash| At { number: n, hash, heard: b.heard }),
+        });
+        Some(before.unwrap_or(At::from(&b)))
     }
 
     /// The question put: at which block, and what came.
@@ -672,7 +730,7 @@ impl Taker {
                         None => return (None, Ok(Got::Nothing)),
                     },
                 };
-                let got = far.prove(&at.hash, head, &asks, &[], self.times.ask).and_then(|(head, mut got, _)| Ok(Got::Proof(at, Some(head), got.pop().unwrap()?)));
+                let got = far.prove(&at.hash, head, &asks, &[], self.times.ask).and_then(|(head, mut got, _)| Ok(Got::Proof(at, Some(head), led(got.pop().unwrap()?, slots)?)));
                 (Some(at), got)
             }
         }
@@ -692,7 +750,7 @@ impl Taker {
             }
         };
         // (none: its next block came in the middle of it)
-        Ok(Got::Proof(at, n.head, n.got.pop().flatten().ok_or(Miss::NoBlock)??))
+        Ok(Got::Proof(at, n.head, led(n.got.pop().flatten().ok_or(Miss::NoBlock)??, &asks[0].slots)?))
     }
 
     /// What came of a question.
@@ -733,7 +791,7 @@ impl Taker {
             // (one that never gave any has none, most likely, whatever it says to that)
             let mut g = self.sides[i].ways.lock().unwrap();
             if g.barren >= if g.gave { FAILS.0 } else { FAILS.0 - 1 } {
-                (g.pages, g.barren, g.page) = (g.pages.max(Instant::now() + FAILS.1), 0, PAGE);
+                (g.pages, g.barren, g.page, g.most) = (g.pages.max(Instant::now() + FAILS.1), 0, PAGE, PAGE);
             }
         }
         self.done(st, held);
@@ -767,10 +825,6 @@ impl Taker {
         if last.is_none_or(|l| at.number >= l.number) {
             (st.laid, st.stale) = (true, false);
         }
-        // (at the same block each key shows its place, if all of its proof is there)
-        if last == Some(at) && !places.is_empty() && places.iter().all(|(p, name)| held.named(p) == Some(*name)) {
-            return Some(Miss::False("a proof that does not lead to its key"));
-        }
         let mut g = self.sides[i].ways.lock().unwrap();
         (g.fails, g.olds, g.lag) = (0, 0, (g.lag * 9 / 10).max(self.times.lag));
         let took = took.as_secs_f64().max(0.02);
@@ -794,17 +848,24 @@ impl Taker {
                         miss = Some(Miss::False("a page that is not what the root says"));
                     }
                     good |= proved + other > 0;
+                    // (it ended inside its first place: there are more slots than the first keys told, and such places are to be opened first)
+                    if next.is_some() && proved + other == 0 && s.most >= KEYS.0 {
+                        st.about = st.about.max(slots.len() as f64 * 16f64.powi(s.places[0].len() as i32));
+                    }
                     // (fewer than were asked for, and there are more: it gives no more in one)
                     if next.is_some() && slots.len() < s.most {
-                        self.sides[i].ways.lock().unwrap().page = slots.len().max(KEYS.0);
+                        let mut g = self.sides[i].ways.lock().unwrap();
+                        g.most = slots.len().max(KEYS.0);
+                        g.page = g.page.min(g.most);
                     }
                 }
                 Err(m) => miss = miss.filter(|x| matches!(x, Miss::False(_))).or(Some(m)),
             }
         }
         if good {
+            // (what was too much for once need not be so the next time)
             let mut g = self.sides[i].ways.lock().unwrap();
-            (g.barren, g.gave, g.fails) = (0, true, 0);
+            (g.barren, g.gave, g.fails, g.page) = (0, true, 0, (g.page * 2).min(g.most));
         }
         self.sides[i].manners.lock().unwrap().answers(For::Whole, Instant::now());
         miss
@@ -819,35 +880,49 @@ impl Taker {
         let young = at.is_some_and(|a| age(&a) < self.times.young + self.times.lag);
         match &m {
             Miss::Slower => {
-                side.manners.lock().unwrap().less_often(For::Whole, now, false);
-                g.keys = (g.keys / 2).max(KEYS.0);
+                let mut manners = side.manners.lock().unwrap();
+                manners.less_often(For::Whole, now, false);
+                match pages {
+                    // (that is about how often it is asked, and not about pages; unless it says so of one after the longest rest as well)
+                    true if manners.rest[For::Whole as usize].is_none_or(|r| r.1 < REST.1) => g.barren = g.barren.saturating_sub(1),
+                    true => {}
+                    false => g.keys = (g.keys / 2).max(KEYS.0),
+                }
             }
             Miss::Refused(words) | Miss::Broken(words) if pages && unknown(words) => g.pages = now + HOUR,
             Miss::False(_) if pages => g.pages = now + HOUR,
             // (that it has not the state, or an error that is only that: a newer block is better. Else it is asked for less at once)
             Miss::TooOld | Miss::Refused(_) if pages => {
-                g.page = (g.page / 2).max(KEYS.1);
+                g.page = (g.page / 2).max(KEYS.1).min(g.most);
                 g.after = now + self.times.rest.0;
                 if g.gave || at.is_some_and(|a| age(&a) > HEARD) {
                     (st.stale, st.first) = (true, None);
                 }
             }
-            Miss::NoBlock => {
-                g.lag = (g.lag * 2).min(ms(8000));
-                g.after = now + if pages { g.lag } else { ms(100) };
+            // (one that is behind is asked later from now on: its pages may be as good as anybody's. Unless that is as late as it can be already)
+            Miss::NoBlock if pages && g.lag < BEHIND => {
+                g.barren = g.barren.saturating_sub(1);
+                g.lag = (g.lag * 2).clamp(LOOKS, BEHIND);
+                g.after = now + g.lag;
             }
+            Miss::NoBlock => {
+                g.lag = (g.lag * 2).clamp(LOOKS, BEHIND);
+                g.after = now + g.alone(self.times.rest, FREE).max(if pages { g.lag } else { ms(100) });
+            }
+            // (a newer block is better, and is asked at soon; unless it says so of any)
             Miss::TooOld => {
                 g.old = g.old.max(at.map_or(0, |a| a.number));
                 g.olds += young as u32;
                 g.newest |= g.olds >= 2;
+                g.after = now + g.alone(self.times.rest, FREE);
             }
-            Miss::Unheard => g.after = now + self.times.rest.0,
             _ => {
-                g.fails += 1;
-                g.after = now + (self.times.rest.0 * (1 << (g.fails - 1).min(10))).min(self.times.rest.1);
+                g.after = now + g.alone(self.times.rest, 0);
                 if matches!(m, Miss::Silent | Miss::Slow) {
-                    g.keys = (g.keys / 2).max(KEYS.0);
-                    g.page = (g.page / 2).max(KEYS.1);
+                    match pages {
+                        true => g.page = (g.page / 2).max(KEYS.1).min(g.most),
+                        false => g.keys = (g.keys / 2).max(KEYS.0),
+                    }
                 }
             }
         }
@@ -879,13 +954,23 @@ impl Taker {
     }
 }
 
-/// The pages to ask for in one request: for each as many places, one after the other, as have a page's slots between them. (Three quarters
-/// of that: slots lie evenly, but not quite.)
+/// About how many slots lie below a place, of so many in all.
+fn each(about: f64, place: &[u8]) -> f64 {
+    about / 16f64.powi(place.len() as i32)
+}
+
+/// What was proved, if it leads to each of the slots that were asked for. An answer that leaves some out is no answer: it would pass for one in which there is
+/// nothing to see, of the first keys, by which the slots are counted, or of a newer block.
+fn led(p: Proved, slots: &[Word]) -> Result<Proved, Miss> {
+    p.words(slots).map(|_| p)
+}
+
+/// The pages to ask for in one request: for each as many places, one after the other, as have a page's slots between them ([`FULL`] of it).
 fn spans(bare: &[Place], about: f64, page: usize) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
     for p in bare {
         let (from, upto, full) = (bound(p, 0), bound(p, 15), out.len() == PAGES);
-        match out.last_mut().filter(|s| about * share(&s.from, &upto) <= 0.75 * page as f64) {
+        match out.last_mut().filter(|s| about * share(&s.from, &upto) <= FULL * page as f64) {
             Some(s) => {
                 s.upto = upto;
                 s.places.push(p.clone());
@@ -918,7 +1003,7 @@ fn give_back() {
 
 /// The times of the tests: their servers answer at once.
 #[cfg(test)]
-const FAST: Times = Times { ask: ms(4000), first: ms(400), lag: ms(0), young: ms(400), pages: ms(600), busy: ms(1500), again: ms(300), leave: ms(4000), rest: (ms(20), ms(200)), gather: ms(30) };
+const FAST: Times = Times { ask: ms(4000), first: ms(400), lag: ms(0), young: ms(400), pages: ms(600), busy: ms(1500), again: ms(300), leave: ms(4000), late: ms(2000), rest: (ms(20), ms(200)), gather: ms(30) };
 
 /// One that is as quick as that, for the tests of whoever has contracts taken.
 #[cfg(test)]
@@ -955,7 +1040,7 @@ pub fn run(a: &Args) {
         .iter()
         .map(|c| {
             let address = unhex(c.split('=').next().unwrap()).unwrap_or_else(|| crate::die(&format!("--contract {c}: not 0xADDRESS[=v3-A-B-FEE]")));
-            (address, Def::of_line(c, &[0; 20], &Default::default(), &|_| None))
+            (address, Def::of_line(c, &[0; 20], &Default::default(), &|_| None).inspect(Def::by_name))
         })
         .collect();
     let fars: Vec<String> = Some(a.all("--far")).filter(|f| !f.is_empty()).unwrap_or(vec![rpc]).iter().map(|f| f.to_string()).collect();
@@ -998,7 +1083,7 @@ pub fn run(a: &Args) {
             s.spawn(move || {
                 let copy = Arc::new(Mutex::new(Held::new(address)));
                 for round in 0.. {
-                    let end = taker.take(&copy, pool.clone(), patience, until, &STOP, &told);
+                    let end = taker.take(&copy, pool.clone(), patience, &|_: &Held, _: &Told| STOP.load(Relaxed) || Instant::now() >= until, &told);
                     let (t, mut held) = (told.lock().unwrap().clone(), copy.lock().unwrap());
                     let root = held.root();
                     let by = match (t.by_pages, round) {
@@ -1031,6 +1116,7 @@ pub fn run(a: &Args) {
 mod tests {
     use super::*;
     use crate::far::testing::{serve, Chain, Leaf, World};
+    use crate::heads::Said;
     use shard_state::Account;
 
     const A: Address = [0xaa; 20];
@@ -1038,6 +1124,12 @@ mod tests {
 
     fn number(n: u64) -> Word {
         word(&n.to_be_bytes())
+    }
+
+    /// A take goes on for so long from now on.
+    fn within(long: Duration) -> impl Fn(&Held, &Told) -> bool {
+        let until = Instant::now() + long;
+        move |_, _| Instant::now() >= until
     }
 
     /// A contract of so many slots, small values and large ones.
@@ -1079,7 +1171,7 @@ mod tests {
         /// Goes on with a copy (a new one: from nothing).
         fn take(&self, held: Held, patience: u64, long: Duration) -> (Held, End) {
             let held = Arc::new(Mutex::new(held));
-            let end = self.taker.take(&held, None, ms(patience), Instant::now() + long, &AtomicBool::new(false), &self.told);
+            let end = self.taker.take(&held, None, ms(patience), &within(long), &self.told);
             let had = std::mem::replace(&mut *held.lock().unwrap(), Held::new(A));
             (had, end)
         }
@@ -1090,11 +1182,16 @@ mod tests {
 
         /// Block after block of that state while something is done.
         fn blocks<T>(&self, w: &World, f: impl FnOnce() -> T) -> T {
+            self.meanwhile(|| self.block(w), f)
+        }
+
+        /// The first again and again while the second is done.
+        fn meanwhile<T>(&self, again: impl Fn() + Sync, f: impl FnOnce() -> T) -> T {
             let over = AtomicBool::new(false);
             std::thread::scope(|s| {
                 s.spawn(|| {
                     while !over.load(Relaxed) {
-                        self.block(w);
+                        again();
                         std::thread::sleep(ms(50));
                     }
                 });
@@ -1179,6 +1276,130 @@ mod tests {
         }
     }
 
+    /// One never gave a page and failed, or says "less often" after its rest again, or has said nothing for long: it may be one that never gives anything.
+    #[test]
+    fn who_gives_none_waits_for_one_who_did_and_for_one_who_may_through_its_first_rest() {
+        let t = Trial::new(&world(1), vec![plain()], 10);
+        let waits = |(gave, fails, lag, rest, asked): (bool, u32, Duration, Duration, Option<Duration>)| {
+            let (now, side) = (Instant::now(), &t.taker.sides[0]);
+            {
+                let mut g = side.ways.lock().unwrap();
+                (g.gave, g.fails, g.lag, g.asked) = (gave, fails, lag, asked.map(|d| now - d));
+                side.manners.lock().unwrap().rest[For::Whole as usize] = Some((now + rest, rest));
+            }
+            t.taker.back(now, REST.0 * 2)
+        };
+        let none = Duration::ZERO;
+        for yes in [(false, 0, none, none, None), (false, 0, none, REST.0, None), (false, 0, none, none, Some(ms(1))), (true, 2, BEHIND, REST.0 * 2, None)] {
+            assert!(waits(yes), "{yes:?}");
+        }
+        for no in [(false, 1, none, none, None), (false, 0, BEHIND, none, None), (false, 0, none, REST.0 * 2, None), (false, 0, none, none, Some(LONG)), (true, 0, none, none, Some(LONG)), (true, 0, none, REST.0 * 4, None)] {
+            assert!(!waits(no), "{no:?}");
+        }
+    }
+
+    /// "Less often", and that it has not the block yet, is about when one is asked and not about what; unless it says so whenever it is asked.
+    #[test]
+    fn one_that_was_asked_for_a_page_too_soon_is_asked_for_pages_again() {
+        let t = Trial::new(&world(1), vec![plain()], 10);
+        let (held, side, at) = (Arc::new(Mutex::new(Held::new(A))), &t.taker.sides[0], At::from(&t.heads.of(100).unwrap()));
+        let w = t.taker.begins(&held, None, LONG);
+        // how many times in a row until it is not asked for any more
+        let times = |miss: Miss, gave: bool| {
+            let mut g = side.ways.lock().unwrap();
+            (g.pages, g.barren, g.gave, g.lag) = (Instant::now(), 0, gave, TIMES.lag);
+            drop(g);
+            (1..20).find(|_| {
+                let job = Job::Pages { at, child: [0; 32], spans: Vec::new() };
+                t.taker.had(0, &mut w.state.lock().unwrap(), &mut held.lock().unwrap(), job, Some(at), Err(miss.clone()), ms(1));
+                // (its rest is over)
+                side.manners.lock().unwrap().rest.iter_mut().flatten().for_each(|r| r.0 = Instant::now());
+                !t.taker.gives(0, Instant::now())
+            })
+        };
+        assert_eq!([times(Miss::Silent, false), times(Miss::Silent, true), times(Miss::Slower, false), times(Miss::NoBlock, false)], [Some(2), Some(3), Some(5), Some(7)]);
+    }
+
+    /// What was too much for one page need not be too much for ever; and of a place that has more slots than a page brings none says anything.
+    #[test]
+    fn a_page_grows_again_and_a_place_that_has_more_than_one_is_opened_first() {
+        let t = Trial::new(&world(2600), vec![paged(|_| {})], 10_000);
+        let side = &t.taker.sides[0];
+        side.ways.lock().unwrap().page = 500;
+        assert_eq!(t.take(Held::new(A), 0, LONG).1, End::Whole);
+        assert!(side.ways.lock().unwrap().page > 500);
+        // of another copy the first keys alone are here: they show 16 places each of 16, and further down
+        let held = Arc::new(Mutex::new(Held::new(A)));
+        t.block(&world(2600));
+        t.taker.take(&held, None, LONG, &|_, told| told.requests > 0, &t.told);
+        let w = t.taker.begins(&held, None, LONG);
+        let (mut held, mut st) = (held.lock().unwrap(), w.state.lock().unwrap());
+        (st.laid, st.count) = (true, false);
+        let next = |st: &mut State, about: f64, page: usize| {
+            (st.about, side.ways.lock().unwrap().page) = (about, page);
+            st.busy.clear();
+            match t.taker.next(0, &w, st, &held).unwrap() {
+                Job::Pages { spans, .. } => (spans.len(), 0),
+                Job::Proofs { places, .. } => (0, places.len()),
+            }
+        };
+        assert_eq!(next(&mut st, 105_000.0, PAGE), (PAGES, 0));
+        // (as many slots as this, and a page would end inside each place: so each is shown by a key. By proofs alone it would be 16 for each, or more)
+        let (pages, places) = next(&mut st, 1e8, KEYS.1);
+        assert!(pages == 0 && places > 100, "{places}");
+        // a page did end inside its place: there are more slots than was thought
+        let (p, at) = (held.tops()[0].clone(), held.at().unwrap());
+        let key = |i: u8| { let mut k = bound(&p, 0); k[31] = i; hex(&k) };
+        let slots: Vec<String> = (0..60).map(|i| format!("\"0x{}\":{{\"key\":null,\"value\":\"0x{}\"}}", key(i), hex(&number(1)))).collect();
+        let text = format!("{{\"storage\":{{{}}},\"nextKey\":\"0x{}\"}}", slots.join(","), key(60));
+        let spans = [Span { from: bound(&p, 0), upto: bound(&p, 15), most: 60, places: vec![p.clone()] }];
+        st.about = 2600.0;
+        assert_eq!(t.taker.paged(0, &mut st, &mut held, &at, &spans, vec![Ok(text)]), None);
+        assert_eq!(st.about, 60.0 * 16f64.powi(p.len() as i32));
+    }
+
+    /// Where the newest block is asked for now and then, and not every one is named, the one after the copy's may never be. But each names the one before it.
+    #[test]
+    fn pages_are_asked_for_where_not_every_block_is_named() {
+        let w = world(2600);
+        let t = Trial::new(&w, vec![plain(), paged(|_| {})], 10_000);
+        let third = || {
+            for c in &t.chains {
+                for _ in 0..3 {
+                    c.lock().unwrap().add(w.clone());
+                }
+            }
+            let c = t.chains[0].lock().unwrap();
+            let before = c.blocks[c.blocks.len() - 2].1;
+            t.heads.say(Said { parent: Some(before), ..c.said().pop().unwrap() });
+        };
+        third();
+        let (mut held, end) = t.meanwhile(third, || t.take(Held::new(A), 60_000, LONG));
+        assert_eq!(end, End::Whole, "{:?}", t.told());
+        right(&t, &mut held, &A);
+        assert!(t.told().by_pages > 2300, "{:?}", t.told());
+    }
+
+    #[test]
+    fn no_slot_is_in_a_question_twice() {
+        let mut w = world(300);
+        let t = Trial::new(&w, vec![plain()], 10_000);
+        let (mut held, _) = t.take(Held::new(A), 60_000, LONG);
+        w.contracts.get_mut(&A).unwrap().1.insert(number(7), number(99));
+        t.block(&w);
+        let at = At::from(&t.heads.of(t.heads.newest().unwrap().0).unwrap());
+        held.lay(at, Account { storage_root: w.storage(&A).root(), ..Account::default() }, &[], &Default::default()).unwrap();
+        let held = Arc::new(Mutex::new(held));
+        let work = t.taker.begins(&held, None, LONG);
+        let mut st = work.state.lock().unwrap();
+        st.laid = true;
+        // (the root itself is open: a key below each of its children, and these are among the ones that are asked for whenever it is)
+        match t.taker.next(0, &work, &mut st, &held.lock().unwrap()) {
+            Some(Job::Proofs { slots, places, .. }) => assert!(slots.len() >= 16 && slots.iter().collect::<HashSet<_>>().len() == slots.len() && places[0].0.is_empty(), "{}", slots.len()),
+            _ => panic!("there is something to ask for"),
+        };
+    }
+
     #[test]
     fn two_takes_have_a_far_side_in_turns() {
         let t = Trial::new(&world(1), vec![plain()], 10);
@@ -1236,10 +1457,34 @@ mod tests {
         let (mut held, end) = t.take(Held::new(A), 60_000, LONG);
         assert_eq!(end, End::Whole, "{:?}", t.told());
         right(&t, &mut held, &A);
+        // where it is the first that is asked, what it says is not taken for a contract without slots: they are counted, and come by pages from who gives these
+        let t = Trial::new(&w, vec![Chain { twist: Some(nowhere), ..plain() }, paged(|_| {})], 10_000);
+        t.taker.sides[1].ways.lock().unwrap().quick = ms(100);
+        assert_eq!(t.take(Held::new(A), 60_000, LONG).1, End::Whole, "{:?}", t.told());
+        assert!(t.told().by_pages > 1000 && t.told().about > 800.0, "{:?}", t.told());
         // alone it brings nothing, and is not asked without end for that
         let t = Trial::new(&w, vec![Chain { twist: Some(nowhere), ..plain() }], 10_000);
         let (held, end) = t.take(Held::new(A), 60_000, ms(1500));
-        assert!(end == End::Stopped && held.contract().storage.is_empty() && t.told().requests < 40 && t.told().why.contains("does not lead to its key"), "{:?}", t.told());
+        assert!(end == End::Stopped && held.contract().storage.is_empty() && t.told().requests < 40 && t.told().why.contains("does not lead to it"), "{:?}", t.told());
+    }
+
+    /// One may say at every block, and as soon as it is asked, that the contract's state is gone, or that it has no such block. All that is open would be at its hands
+    /// again and again, and nobody else would come to it.
+    #[test]
+    fn one_that_has_the_contract_at_no_block_does_not_keep_it_from_the_others() {
+        let w = world(1500);
+        let unheard: fn(String) -> String = |t| if t.contains("accountProof") { "\"error\":{\"code\":-32000,\"message\":\"header for hash not found\"}".into() } else { t };
+        for i in 0..2 {
+            let bad = || if i == 0 { Chain { lost: Some(A), ..plain() } } else { Chain { twist: Some(unheard), ..plain() } };
+            let t = Trial::new(&w, vec![bad(), plain()], 10_000);
+            let (mut held, end) = t.take(Held::new(A), 60_000, LONG);
+            assert_eq!(end, End::Whole, "{:?}", t.told());
+            right(&t, &mut held, &A);
+            // nor is it asked without end where it is the only one
+            let t = Trial::new(&w, vec![bad()], 10_000);
+            let (_, end) = t.take(Held::new(A), 60_000, ms(1500));
+            assert!(end == End::Stopped && t.asked(0, "eth_getProof") < 25, "{:?}", t.told());
+        }
     }
 
     /// One that stops answering is left for the others. If it was the only one, what was taken stays, and the next take goes on from there.
@@ -1287,7 +1532,7 @@ mod tests {
             };
             let t = Trial::new(&w, sides, 10_000);
             let (over, held, looks) = (AtomicBool::new(false), Arc::new(Mutex::new(Held::new(A))), AtomicBool::new(false));
-            let take = || t.taker.take(&held, None, LONG, Instant::now() + LONG, &AtomicBool::new(false), &t.told);
+            let take = || t.taker.take(&held, None, LONG, &within(LONG), &t.told);
             std::thread::scope(|s| {
                 s.spawn(|| {
                     for n in 0u64.. {
@@ -1316,12 +1561,22 @@ mod tests {
                 // and brought to a newer one for little: only what changed is asked for
                 std::thread::sleep(ms(200));
                 let (taken, end) = (t.told(), take());
-                over.store(true, Relaxed);
                 assert!(end == End::Whole && held.lock().unwrap().at().unwrap().number > first, "{kind}: {:?}", t.told());
                 right(&t, &mut held.lock().unwrap(), &A);
                 let told = t.told();
                 assert!(told.by_pages == 0 && told.requests < 60, "{kind}: {told:?}, taken by {taken:?}");
-                assert!(kind < 2 || t.taker.sides[0].ways.lock().unwrap().newest, "{kind}");
+                // (that one is found out when it says twice in a row of a young block that it is too old: that is by chance, and so it is some time)
+                let found = || t.taker.sides[0].ways.lock().unwrap().newest;
+                for _ in 0..200 {
+                    if kind < 2 || found() {
+                        break;
+                    }
+                    std::thread::sleep(ms(30));
+                    assert_eq!(take(), End::Whole, "{:?}", t.told());
+                }
+                over.store(true, Relaxed);
+                assert!(kind < 2 || found());
+                right(&t, &mut held.lock().unwrap(), &A);
             });
             assert!(looks.load(Relaxed), "{kind}: some was known before all was");
         }
@@ -1337,7 +1592,7 @@ mod tests {
         let over = AtomicBool::new(false);
         std::thread::scope(|s| {
             let taken = s.spawn(|| {
-                let end = t.taker.take(&held, None, LONG, Instant::now() + LONG, &AtomicBool::new(false), &t.told);
+                let end = t.taker.take(&held, None, LONG, &within(LONG), &t.told);
                 over.store(true, Relaxed);
                 end
             });
@@ -1361,7 +1616,7 @@ mod tests {
         });
         // (one more may have been laid after that, with something forgotten: what is known is right then too, and the next take finds the rest)
         known(&t, &held.lock().unwrap(), &A);
-        assert_eq!(t.taker.take(&held, None, LONG, Instant::now() + LONG, &AtomicBool::new(false), &t.told), End::Whole, "{:?}", t.told());
+        assert_eq!(t.taker.take(&held, None, LONG, &within(LONG), &t.told), End::Whole, "{:?}", t.told());
         right(&t, &mut held.lock().unwrap(), &A);
     }
 
@@ -1437,7 +1692,7 @@ mod tests {
                 let t = &t;
                 s.spawn(move || {
                     let held = Arc::new(Mutex::new(Held::new(a)));
-                    let end = t.taker.take(&held, None, LONG, Instant::now() + LONG, &AtomicBool::new(false), &Mutex::default());
+                    let end = t.taker.take(&held, None, LONG, &within(LONG), &Mutex::default());
                     assert_eq!(end, End::Whole);
                     right(t, &mut held.lock().unwrap(), &a);
                 });
@@ -1462,7 +1717,7 @@ mod tests {
         for pool in [Some(d.clone()), None] {
             let t = Trial::new(&w, vec![plain()], 10_000);
             let (held, named) = (Arc::new(Mutex::new(Held::new(A))), pool.is_some());
-            let end = t.taker.take(&held, pool, Duration::ZERO, Instant::now() + LONG, &AtomicBool::new(false), &t.told);
+            let end = t.taker.take(&held, pool, Duration::ZERO, &within(LONG), &t.told);
             // (one of the two may be a small number, and so in the table)
             let not = known(&t, &held.lock().unwrap(), &A);
             assert!(if named { (end, not) == (End::Whole, 0) } else { matches!(end, End::TooDeep(1..=2)) && (1..=2).contains(&not) }, "{not} {:?}", t.told());
