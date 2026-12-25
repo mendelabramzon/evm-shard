@@ -275,7 +275,8 @@ hears already:
 * Polygon: `run --network 137` (`docs/peers-only.md`). No block is followed that the producer whose turn it is did not
   sign; which blocks are final is proved from Heimdall, its second chain, and said at `shard_attested`.
 * BSC: `run --network 56` (the same document). No block is followed that none of the 21 validators sealed; which are final is
-  proved by the votes of two thirds of them, which stand in the headers of the blocks that come next.
+  proved by the votes of two thirds of them, which stand in the headers of the blocks that come next. On both chains what is
+  followed is built on the last final block.
 
 What a part-node cannot prove alone, ever: that the block as a whole was executed rightly -- it lacks the rest of the
 state. It trusts the chain's validators for that, as every light client does. (Zero-knowledge proofs of whole blocks

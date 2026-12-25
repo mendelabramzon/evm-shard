@@ -47,9 +47,11 @@ const STEPS: u64 = 12;
 const AGAIN: usize = 8;
 const AT_ONCE: usize = 40;
 /// So many of Ethereum's blocks are asked for their events at a time (those who give any older ones for nothing give 10,000), and
-/// so long after that came to nothing it is tried again.
+/// so long may that take, as nobody waits for it. Where not all are had they are asked for again at the next looks, so many in a
+/// row, and then so long after each time.
 const PIECE: u64 = 9_000;
-const REFILL: Duration = Duration::from_secs(600);
+const SEARCH: Duration = Duration::from_secs(30);
+const REFILL: (u32, Duration) = (3, Duration::from_secs(600));
 /// Who is asked for the events that `--ethereum` does not give, where nobody else is named: a week back most who are asked for
 /// nothing give none, these did on 2026-12-24.
 pub const EVENTS: [&str; 2] = ["https://eth.api.pocket.network", "https://rpc.mevblocker.io"];
@@ -74,7 +76,8 @@ enum Link {
     History,
     /// The sequencer's signature, heard when the block was made.
     Heard,
-    /// The asserted one stands on it by the assertions' own hashes, and that one is in the chain.
+    /// The asserted one stands on it by the assertions' own hashes, and that one is in the chain. That is the word of whoever made it:
+    /// nobody has to look at what his stands on before it is confirmed.
     Assertions,
 }
 
@@ -103,9 +106,18 @@ struct Rung {
     since: u64,
     /// Whether it is in the chain that is signed now, and by what that is known. None: it is not known.
     link: Option<(bool, Link)>,
-    /// Whether anybody disputes it, or one that it stands on; and what more is told of it, as members of JSON.
+    /// Whether anybody disputes it (of an assertion: or one that it stands on, down to the confirmed one; of a game: it alone); and
+    /// what more is told of it, as members of JSON.
     disputed: Option<bool>,
     more: String,
+}
+
+impl Rung {
+    /// Whether its own hash is known to be in the chain that is signed now, or not to be. (That another one stands on it is somebody's
+    /// word.)
+    fn in_chain(&self) -> Option<bool> {
+        self.link.filter(|l| l.1 != Link::Assertions).map(|l| l.0)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -162,7 +174,7 @@ impl Ladder {
                 data(&r.whose),
                 r.posted,
                 or_null(Some(r.made).filter(|b| *b > 0)),
-                or_null(r.link.map(|l| l.0)),
+                or_null(r.in_chain()),
                 or_null(r.link.map(|l| format!("\"{}\"", l.1.name())))
             )
         };
@@ -191,10 +203,10 @@ impl Ladder {
             (or_null(at.map(|x| x.0)), or_null(at.map(|x| now.saturating_sub(x.1))))
         };
         let ((asserted, age), (confirmed, long)) = (one(&t.asserted), one(&t.confirmed));
-        let (link, disputed) = (t.asserted.as_ref().and_then(|r| r.link), t.asserted.as_ref().and_then(|r| r.disputed));
+        let (in_chain, disputed) = (t.asserted.as_ref().and_then(Rung::in_chain), t.asserted.as_ref().and_then(|r| r.disputed));
         format!(
             "{{\"asserted\":{asserted},\"age_s\":{age},\"in_chain\":{},\"disputed\":{},\"confirmed\":{confirmed},\"confirmed_age_s\":{long},\"looked_s_ago\":{}}}",
-            or_null(link.map(|l| l.0)),
+            or_null(in_chain),
             or_null(disputed),
             or_null(Some(t.looked).filter(|n| *n > 0).map(|at| now.saturating_sub(at)))
         )
@@ -244,15 +256,14 @@ impl Ethereum {
         got.and_then(|(_, got, _)| got.into_iter().zip(asks).map(|(g, a)| g?.words(&a.slots)).collect()).map_err(|m| says(&self.far, m))
     }
 
-    /// The code of a contract and some of its slots after a block, each proved.
-    fn contract(&mut self, at: &Head, address: Address, slots: &[Word]) -> Result<(Vec<u8>, Vec<Word>), String> {
-        let ask = [Ask { address, slots: slots.to_vec() }];
-        let got = self.far.prove(&at.block.hash, Some(at), &ask, &[address], WAIT).and_then(|(_, got, codes)| {
-            let (p, code) = (got.into_iter().next().unwrap()?, codes.into_iter().next().unwrap()?);
-            if keccak256(&code) != p.account.code_hash {
+    /// The code of the first of these contracts, and what each has in these slots, after a block, all of it proved.
+    fn contract(&mut self, at: &Head, asks: &[Ask]) -> Result<(Vec<u8>, Vec<Vec<Word>>), String> {
+        let got = self.far.prove(&at.block.hash, Some(at), asks, &[asks[0].address], WAIT).and_then(|(_, got, codes)| {
+            let (all, code) = (got.into_iter().collect::<Result<Vec<_>, _>>()?, codes.into_iter().next().unwrap()?);
+            if keccak256(&code) != all[0].account.code_hash {
                 return Err(Miss::False("a code that is not the contract's"));
             }
-            Ok((code, p.words(slots)?))
+            Ok((code, all.iter().zip(asks).map(|(p, a)| p.words(&a.slots)).collect::<Result<_, _>>()?))
         });
         got.map_err(|m| says(&self.far, m))
     }
@@ -262,21 +273,21 @@ impl Ethereum {
     /// believed; and who tells of none is not while another can be asked.
     fn made(&mut self, rollup: &Address, (from, to): (u64, u64), must: Option<&dyn Fn(&Assertion) -> bool>) -> Result<Vec<(u64, Assertion)>, String> {
         let ask = format!("{{\"address\":\"0x{}\",\"topics\":[{}],\"fromBlock\":\"0x{from:x}\",\"toBlock\":\"0x{to:x}\"}}", hex(rollup), data(&rungs::CREATED));
-        let (mut none, mut why) = (false, String::new());
+        let (mut none, mut why) = (false, Vec::new());
         for far in &mut self.events {
-            why = match far.one("eth_getLogs", ask.clone(), WAIT) {
+            why.push(match far.one("eth_getLogs", ask.clone(), SEARCH) {
                 Ok(told) => {
                     let all: Vec<_> = Val::parse(told.as_bytes()).iter().flat_map(|(v, _)| v.items()).filter_map(|l| event(&l)).filter(|a| (from..=to).contains(&a.0)).collect();
                     if all.iter().any(|a| must.is_none_or(|m| m(&a.1))) {
                         return Ok(all);
                     }
                     none = true;
-                    format!("{} does not tell of an assertion that was made in Ethereum's blocks {from} to {to}", shown(far.addr()))
+                    format!("{} does not tell of an assertion that was made there", shown(far.addr()))
                 }
-                Err(m) => format!("Ethereum's events of blocks {from} to {to}: {}", says(far, m)),
-            };
+                Err(m) => says(far, m),
+            });
         }
-        if none && must.is_none() { Ok(Vec::new()) } else { Err(why) }
+        if none && must.is_none() { Ok(Vec::new()) } else { Err(format!("Ethereum's events of blocks {from} to {to}: {}", why.join("; "))) }
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut Far> {
@@ -345,31 +356,42 @@ impl Down {
         Ok(head)
     }
 
-    /// The hash that the chain keeps of block `number`, by the state after the block `of`.
+    /// The hash that the chain keeps of block `number`, by the state after the block `of`: a signed one, or (`head`: None) one of some
+    /// time ago.
     fn kept(&mut self, of: &Word, head: Option<&Head>, number: u64) -> Result<Word, String> {
         let slot = word(&(number % self.keeps).to_be_bytes());
-        let ask = [Ask { address: rungs::HISTORY, slots: vec![slot] }];
-        let got = self.ask(|far| far.prove(of, head, &ask, &[], WAIT)?.1.into_iter().next().unwrap()?.words(&[slot]));
+        let ask = Ask { address: rungs::HISTORY, slots: vec![slot] };
+        let got = match head {
+            Some(h) => self.ask(|far| far.prove(of, Some(h), std::slice::from_ref(&ask), &[], WAIT)?.1.into_iter().next().unwrap()?.words(&[slot])),
+            None => match self.header(of)? {
+                Some(h) => self.ask(|far| far.long_ago(&h, &ask, WAIT)?.words(&[slot])),
+                None => Ok(None),
+            },
+        };
         let got = got.and_then(|w| w.ok_or(format!("nobody who was asked has the block 0x{}", short(of))));
         let hash = got.map_err(|e| format!("the hash of block {number}, which the chain keeps: {e}"))?[0];
         if hash == [0; 32] { Err(format!("the chain keeps no hash of block {number}")) } else { Ok(hash) }
     }
 
     /// From now on the way begins at this signed block. What is known to come before the one that it began at stays known if that one
-    /// comes before this.
-    fn carry(&mut self, to: &Head) -> Result<(), String> {
+    /// comes before this: by what that is known is returned (None: it does not, or nobody can say). The chain itself has its hash; or,
+    /// where more blocks went by than it remembers, the signature on it was heard and nothing since took it back.
+    fn carry(&mut self, heads: &Heads, to: &Head) -> Result<Option<Link>, String> {
         self.vain = None;
         let (number, hash) = (to.block.number, to.block.hash);
         let same = match self.at.as_ref().map(|h| (h.block.number, h.block.hash)) {
-            Some(at) if at == (number, hash) => true,
-            Some((n, was)) if n < number && number - n <= self.keeps => self.kept(&hash, Some(to), n)? == was,
-            _ => false,
+            Some(at) if at == (number, hash) => Some(Link::History),
+            Some((n, was)) if n < number && number - n <= self.keeps => (self.kept(&hash, Some(to), n)? == was).then_some(Link::History),
+            Some((n, was)) if n < number => (heads.was(n) == Some(was)).then_some(Link::Heard),
+            _ => None,
         };
-        if !same {
-            self.known.clear();
+        match same {
+            None => self.known.clear(),
+            Some(Link::Heard) => self.known.values_mut().for_each(|k| k.1 = Link::Heard),
+            Some(_) => {}
         }
         self.at = Some(to.clone());
-        Ok(())
+        Ok(same)
     }
 
     /// The hash of the block `number` in the chain that is signed now, and by what it is known. `steps`: how many may be made down
@@ -431,12 +453,12 @@ impl Step {
     }
 }
 
-/// A game that claims what the chain has: its block, and whether anybody moved against the claim.
+/// A game that claims what the chain has: its block, and whether anybody moved against the claim, or it does not count any more.
 #[derive(Clone)]
 struct Claimed {
     game: Listed,
     block: Head,
-    moved: bool,
+    disputed: bool,
 }
 
 /// Looks at Ethereum, and tells the ladder.
@@ -452,10 +474,12 @@ pub struct Climb {
     last: u64,
     lacks: Option<String>,
     /// Of a rollup: the last confirmed assertion, and those that stand on it one after the other as far as they are known, the newest
-    /// last; when the rest of them was last asked for; and so many of Ethereum's blocks are asked for their events at a time.
+    /// last; when the rest of them was last asked for (None: that is to be done at this look), and how often in vain; and so many of
+    /// Ethereum's blocks are asked for their events at a time.
     confirmed: Option<Step>,
     way: VecDeque<Step>,
     asked: Option<Instant>,
+    vain: u32,
     piece: u64,
     /// Of games: how long the list was; the newest that claims what the chain has, and how many after it claim something else or do
     /// not count; the last that held, its block, when it was made.
@@ -469,7 +493,7 @@ impl Climb {
     pub fn new(ladder: Arc<Ladder>, of: Contracts, heads: Arc<Heads>, proved: Box<dyn Fn() -> Option<Head> + Send>, fars: &[String], ethereum: Ethereum) -> Result<Climb, String> {
         let fars = fars.iter().map(|f| Far::new(f)).collect::<Result<_, _>>()?;
         let down = Down { fars, first: 0, keeps: of.keeps(), at: None, known: BTreeMap::new(), headers: VecDeque::new(), vain: None };
-        Ok(Climb { ladder, of, heads, proved, ethereum, down, last: 0, lacks: None, confirmed: None, way: VecDeque::new(), asked: None, piece: PIECE, listed: 0, claim: None, others: 0, held: None })
+        Ok(Climb { ladder, of, heads, proved, ethereum, down, last: 0, lacks: None, confirmed: None, way: VecDeque::new(), asked: None, vain: 0, piece: PIECE, listed: 0, claim: None, others: 0, held: None })
     }
 
     /// Looks every few minutes, for as long as the process runs.
@@ -499,7 +523,7 @@ impl Climb {
         let sum = |all: &mut dyn Iterator<Item = &mut Far>| all.fold((0, 0), |(calls, bytes), f| (calls + f.calls, bytes + f.received()));
         let asked = [sum(&mut self.ethereum.all()), sum(&mut self.down.fars.iter_mut())];
         let mut t = self.ladder.told.lock().unwrap();
-        (t.asked, t.linked) = (asked, self.down.at.as_ref().map_or(0, |h| h.block.number));
+        t.asked = asked;
         match &self.lacks {
             None => t.looked = secs(),
             Some(e) if t.lacks.as_ref() != Some(e) => println!("the ladder: {e}"),
@@ -513,16 +537,33 @@ impl Climb {
         // (the looks are minutes apart: no connection is kept for so long)
         self.ethereum.all().chain(&mut self.down.fars).for_each(Far::anew);
         let v = (self.proved)().ok_or("no block of the chain is proved yet")?;
+        // (before Ethereum is asked: however long that says nothing, from look to look less goes by than the chain remembers. And where
+        // nobody proves the chain's own memory what Ethereum says is told all the same)
+        match self.down.carry(&self.heads, &v) {
+            Ok(by) => self.carried(by),
+            Err(e) => self.lack(e),
+        }
         let eth = self.ethereum.head()?;
         if eth.block.number < std::mem::replace(&mut self.last, eth.block.number) {
             return Err(format!("{}: its newest block is older than that of the last look", shown(self.ethereum.far.addr())));
         }
         self.ladder.told.lock().unwrap().ethereum = Some((eth.block.number, eth.block.time));
-        // (where nobody proves the chain's own memory what Ethereum says is told all the same)
-        self.down.carry(&v).unwrap_or_else(|e| self.lack(e));
         match self.of {
             Contracts::Rollup(rollup) => self.assertions(rollup, &eth),
             Contracts::Games { factory, registry, every } => self.games(factory, registry, every, &eth, &v),
+        }
+    }
+
+    /// The way begins at another signed block from now on. What was told to be in the chain, or not to be, still is as of that one if
+    /// the block before comes before it (`by` this it is known); else nothing is known of it until it is looked for again.
+    fn carried(&self, by: Option<Link>) {
+        let mut t = self.ladder.told.lock().unwrap();
+        t.linked = self.down.at.as_ref().map_or(0, |h| h.block.number);
+        if by != Some(Link::History) {
+            let Told { asserted, confirmed, .. } = &mut *t;
+            for r in asserted.iter_mut().chain(confirmed) {
+                r.link = r.link.zip(by).map(|((is, was), by)| (is, if was == Link::Assertions { was } else { by }));
+            }
         }
     }
 
@@ -551,6 +592,7 @@ impl Climb {
         if was.is_none_or(|w| (w.link, w.disputed) != (r.link, r.disputed)) {
             let which = r.at.map_or("a block that nobody has who was asked".to_string(), |(n, time)| format!("block {n}, {} s old", secs().saturating_sub(time)));
             let link = match r.link {
+                Some((true, Link::Assertions)) => "whether it is in the chain that is signed is not known, but the asserted one stands on it".into(),
                 Some((true, by)) => format!("in the chain that is signed ({})", by.name()),
                 Some((false, by)) => format!("NOT IN THE CHAIN THAT IS SIGNED ({})", by.name()),
                 None => "whether it is in the chain that is signed is not known".into(),
@@ -578,9 +620,13 @@ impl Climb {
             self.way.clear();
         }
         if !self.whole() {
-            let got = if self.asked.is_none_or(|t| t.elapsed() > REFILL) {
+            let got = if self.asked.is_none_or(|t| t.elapsed() > REFILL.1) {
                 self.asked = Some(Instant::now());
-                self.fill(rollup, eth)
+                let got = self.fill(rollup, eth);
+                // (who was too slow now may not be so at the next look, and what came is not asked for again)
+                self.vain = if got.is_ok() { 0 } else { self.vain + 1 };
+                self.asked = self.asked.filter(|_| got.is_ok() || self.vain >= REFILL.0);
+                got
             } else {
                 Err("not all assertions between the confirmed one and the newest are known".into())
             };
@@ -686,7 +732,10 @@ impl Climb {
             if let Some(hash) = on {
                 to = self.see(rollup, eth, &[hash])?.1[0].made;
                 if to < lowest {
-                    // their branch was given up when the confirmed one was confirmed: another is looked for, from the newest on
+                    // their branch was given up when the confirmed one was confirmed: another is looked for, from the newest on. (The
+                    // last of them has to be one that the rollup has: or somebody could make up such branches for ever)
+                    let end = self.way.back().map(|s| s.it.hash);
+                    self.see(rollup, eth, end.as_slice())?;
                     dead.extend(self.way.drain(..).map(|s| s.it.hash));
                     to = eth.block.number;
                     continue;
@@ -768,25 +817,36 @@ impl Climb {
     fn games(&mut self, factory: Address, registry: Address, every: u64, eth: &Head, v: &Head) -> Result<(), String> {
         let slots = |some: &[u8]| some.iter().map(|n| word(&[*n])).collect::<Vec<_>>();
         let mut asks = vec![Ask { address: factory, slots: slots(&[rungs::LIST]) }, Ask { address: registry, slots: slots(&rungs::REGISTRY) }];
-        let own = self.claim.as_ref().and_then(|c| Some((c.game.game, rungs::moves(c.game.kind)?)));
-        asks.extend(own.map(|(address, (at, _))| Ask { address, slots: slots(&[0, at]) }));
+        if let Some(g) = self.claim.as_ref().map(|c| c.game) {
+            asks[1].slots.push(rungs::struck(&g.game));
+            asks.push(Ask { address: g.game, slots: slots(rungs::stand(g.kind).unwrap_or_default()) });
+        }
         let got = self.ethereum.words(eth, &asks)?;
-        let rule = rungs::registry(&got[1]).filter(|r| r.factory == factory).ok_or("the registry that is known here is not that of the chain's games")?;
+        let rule = rungs::registry(&got[1][..rungs::REGISTRY.len()]).filter(|r| r.factory == factory).ok_or("the registry that is known here is not that of the chain's games")?;
         let count = rungs::low(&got[0][0]);
-        if let (Some((_, (_, nobody))), Some(is), Some(c)) = (own, got.get(2), &mut self.claim) {
-            c.moved = is[1] != word(&[nobody]);
-            // (it was settled against the claim: the newest of the others is looked for)
-            if rungs::settled(&is[0]).1 {
+        if let (Some(is), Some(c)) = (got.get(2), &mut self.claim) {
+            // it was settled against the claim, or struck off: the newest of the others is looked for, and until one is found this one
+            // is told as disputed. (Of those made up to a time none counts any more: the registry's guardian says up to which, and
+            // there is none to look for then)
+            let out = rungs::settled(&is[0]).1 || got[1].last() != Some(&[0; 32]);
+            c.disputed = out || rungs::moved(c.game.kind, is) || c.game.made <= rule.after;
+            if out {
+                self.claims();
                 (self.claim, self.listed) = (None, 0);
             }
         }
-        self.claimed(factory, &rule, count, every, eth, v).unwrap_or_else(|e| self.lack(e));
+        // (what was found out of the one that is known is told, though no newer one could be judged)
+        self.claimed(factory, registry, &rule, count, every, eth, v).unwrap_or_else(|e| {
+            self.lack(e);
+            self.claims()
+        });
         self.holds(&rule, every, eth, v)
     }
 
     /// The newest game that claims what the chain has: those that were added to the list since the last look are read, the newest
     /// first.
-    fn claimed(&mut self, factory: Address, rule: &rungs::Registry, count: u64, every: u64, eth: &Head, v: &Head) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn claimed(&mut self, factory: Address, registry: Address, rule: &rungs::Registry, count: u64, every: u64, eth: &Head, v: &Head) -> Result<(), String> {
         if count < self.listed {
             (self.claim, self.listed) = (None, 0);
         }
@@ -796,7 +856,7 @@ impl Climb {
             let (mut others, mut found) = (0, None);
             for g in lines.iter().map(rungs::listed) {
                 if g.kind == rule.kind && g.made > rule.after {
-                    found = self.judge(g, every, eth, v)?;
+                    found = self.judge(g, registry, every, eth, v)?;
                 }
                 if found.is_some() {
                     break;
@@ -806,21 +866,29 @@ impl Climb {
             self.others = if found.is_some() { others } else { self.others + others };
             (self.claim, self.listed) = (found.or(self.claim.take()), count);
         }
-        let Claimed { game, block, moved } = self.claim.clone().ok_or(format!("none of the last {GAMES} games claims what the chain has"))?;
+        if self.claim.is_none() {
+            return Err(format!("none of the last {GAMES} games claims what the chain has"));
+        }
+        self.claims();
+        Ok(())
+    }
+
+    /// Tells the game that claims what the chain has.
+    fn claims(&mut self) {
+        let Some(Claimed { game, block, disputed }) = self.claim.clone() else { return };
         let link = self.link(&block, STEPS);
         let more = format!(",\"type\":{},\"others\":{}", game.kind, self.others);
-        self.tell(false, Rung { hash: block.block.hash, at: Some((block.block.number, block.block.time)), whose: game.game.to_vec(), posted: game.made, made: 0, since: 0, link, disputed: Some(moved), more });
-        Ok(())
+        self.tell(false, Rung { hash: block.block.hash, at: Some((block.block.number, block.block.time)), whose: game.game.to_vec(), posted: game.made, made: 0, since: 0, link, disputed: Some(disputed), more });
     }
 
     /// The last game that held.
     fn holds(&mut self, rule: &rungs::Registry, every: u64, eth: &Head, v: &Head) -> Result<(), String> {
         if rule.held != [0; 20] && self.held.as_ref().is_none_or(|h| h.0 != rule.held) {
-            let (code, is) = self.ethereum.contract(eth, rule.held, &[[0; 32]])?;
+            let (code, is) = self.ethereum.contract(eth, &[Ask { address: rule.held, slots: vec![[0; 32]] }])?;
             // (it may be of a type that counted before)
             let claim = [rule.kind].iter().chain(&rungs::KINDS).find_map(|k| rungs::claim(&code, *k, self.ladder.chain)).ok_or("the last game that held does not read")?;
             let block = self.block(claim.of, every, v, 0)?.filter(|b| rungs::output_root(b) == Some(claim.root));
-            self.held = Some((rule.held, block.ok_or("the last claim that held is of no block that the chain's JSON-RPC has")?, rungs::low(&is[0])));
+            self.held = Some((rule.held, block.ok_or("the last claim that held is of no block that the chain's JSON-RPC has")?, rungs::low(&is[0][0])));
         }
         if let Some((game, block, made)) = self.held.clone() {
             let link = self.link(&block, 0);
@@ -829,13 +897,15 @@ impl Climb {
         Ok(())
     }
 
-    /// The game with its block, if it claims what the chain has.
-    fn judge(&mut self, game: Listed, every: u64, eth: &Head, v: &Head) -> Result<Option<Claimed>, String> {
-        let (at, nobody) = rungs::moves(game.kind).ok_or(format!("games of type {} are not known here", game.kind))?;
-        let (code, is) = self.ethereum.contract(eth, game.game, &[[0; 32], word(&[at])])?;
-        let Some(claim) = rungs::claim(&code, game.kind, self.ladder.chain).filter(|_| !rungs::settled(&is[0]).1) else { return Ok(None) };
+    /// The game with its block, if it claims what the chain has, and was neither settled against the claim nor struck off.
+    fn judge(&mut self, game: Listed, registry: Address, every: u64, eth: &Head, v: &Head) -> Result<Option<Claimed>, String> {
+        let stand = rungs::stand(game.kind).ok_or(format!("games of type {} are not known here", game.kind))?;
+        let asks = [Ask { address: game.game, slots: stand.iter().map(|n| word(&[*n])).collect() }, Ask { address: registry, slots: vec![rungs::struck(&game.game)] }];
+        let (code, is) = self.ethereum.contract(eth, &asks)?;
+        let counts = !rungs::settled(&is[0][0]).1 && is[1][0] == [0; 32];
+        let Some(claim) = rungs::claim(&code, game.kind, self.ladder.chain).filter(|_| counts) else { return Ok(None) };
         let block = self.block(claim.of, every, v, STEPS)?.filter(|b| rungs::output_root(b) == Some(claim.root));
-        Ok(block.map(|block| Claimed { game, block, moved: is[1] != word(&[nobody]) }))
+        Ok(block.map(|block| Claimed { game, block, disputed: rungs::moved(game.kind, &is[0]) }))
     }
 
     /// The block that a claim is about: that of the chain that is signed, or, where that is not known, the one that the chain's
@@ -1127,6 +1197,55 @@ mod tests {
         assert_eq!(r.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(105), BY))));
     }
 
+    /// The newest assertion names a block of the signed chain, and stands on a confirmed one that does not: that it does is the word of
+    /// whoever made it, and is not told as if the confirmed block were in the chain. Its own hash says whether it is.
+    #[test]
+    fn a_confirmed_block_is_told_to_be_in_the_chain_by_its_own_hash_alone() {
+        let mut r = Rig::new(Contracts::Rollup(ROLLUP), &[]);
+        let mut branch = Chain { blocks: vec![(109, [1; 32], World::default(), String::new())], ..Chain::default() };
+        let other = branch.add(World::default());
+        r.chain.lock().unwrap().blocks.insert(0, branch.blocks.pop().unwrap());
+        let first = r.asserts([0; 32], other, SENT);
+        r.confirms(first);
+        r.asserts(first, r.block(125), SENT);
+        assert!(r.climb.look(), "{}", r.lacks());
+        assert_eq!((r.rungs(), r.told().confirmed.unwrap().hash), ((Some((Some(125), IN, Some(false))), Some((Some(110), BY))), other));
+        let heads = r.climb.heads.clone();
+        let of = |r: &Rig, rung: &str, what: &str| String::from_utf8(Val::parse(r.climb.ladder.json(&heads).as_bytes()).unwrap().0.get(rung).unwrap().get(what).unwrap().0.to_vec()).unwrap();
+        assert_eq!([("asserted", "in_chain"), ("confirmed", "in_chain"), ("confirmed", "link")].map(|(rung, what)| of(&r, rung, what)), ["true", "null", "\"assertions\""]);
+        // the sequencer's signature on the chain's own block of that number was heard: it is another
+        heads.remember(50);
+        heads.say(said(110, r.block(110), None));
+        assert!(r.climb.look(), "{}", r.lacks());
+        assert_eq!((of(&r, "confirmed", "in_chain"), of(&r, "confirmed", "link")), ("false".into(), "\"heard\"".into()));
+    }
+
+    /// What was told to be in the chain is told as of the signed block that the way begins at now, or it is not told.
+    #[test]
+    fn links_go_on_with_the_chain_while_ethereum_says_nothing_and_end_where_the_chain_is_another() {
+        let mut r = Rig::new(Contracts::Rollup(ROLLUP), &[]);
+        r.asserted();
+        assert!(r.climb.look() && r.told().linked == 129);
+        // Ethereum is silent for longer than the chain remembers its blocks, and nobody proves any but the newest state
+        r.chain.lock().unwrap().newest_only = true;
+        r.climb.ethereum.newest = Some(Box::new(|| Err("nobody told of one".into())));
+        for linked in [134, 139, 144] {
+            grow(&r.chain, 5);
+            assert!(!r.climb.look() && r.told().linked == linked && r.rungs().0 == Some((Some(125), IN, Some(false))));
+        }
+        r.climb.ethereum.newest = None;
+        assert!(r.climb.look(), "{}", r.lacks());
+        assert_eq!(r.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(101), BY))));
+        // the chain turned meanwhile: what it was is told no more, whatever Ethereum says
+        let (_, _, last, _) = r.chain.lock().unwrap().blocks.pop().unwrap();
+        r.chain.lock().unwrap().add(World { extra: "00", ..last });
+        grow(&r.chain, 1);
+        r.climb.ethereum.newest = Some(Box::new(|| Err("nobody told of one".into())));
+        assert!(!r.climb.look() && r.told().linked == 145);
+        assert_eq!(r.rungs(), (Some((Some(125), None, Some(false))), Some((Some(101), None))));
+        assert!(r.climb.ladder.short().contains(",\"in_chain\":null,"));
+    }
+
     #[test]
     fn events_are_taken_from_whoever_has_them_and_only_what_the_rollup_keeps_counts() {
         // the first gives none of the older ones, the second says that there are none, the third leaves out one between and the newest,
@@ -1150,8 +1269,12 @@ mod tests {
         assert!(!r.climb.look());
         assert_eq!(r.rungs(), (Some((Some(127), IN, None)), None));
         assert!(r.lacks().starts_with("Ethereum's events of blocks 100 to 100: "), "{}", r.lacks());
-        // (they are not asked for again at each look; and once they are there all is whole)
-        assert!(!r.climb.look() && r.rungs().1.is_none());
+        // (they are asked for again at the next two looks, beside that of the confirmed one, and then not at each; and once they are
+        // there all is whole)
+        let logs = |r: &Rig| r.asked().0.iter().filter(|a| a.starts_with("eth_getLogs")).count();
+        logs(&r);
+        let asked: Vec<usize> = (0..4).map(|_| (!r.climb.look()).then(|| logs(&r)).unwrap()).collect();
+        assert!(asked == [2, 2, 1, 1] && r.rungs().1.is_none(), "{asked:?}");
         r.ethereum.lock().unwrap().since = 0;
         assert!(!r.climb.look() && r.rungs().1 == Some((Some(101), None)));
         r.climb.asked = None;
@@ -1168,6 +1291,19 @@ mod tests {
         assert!(!r.climb.look() && r.told().asserted.is_none(), "{}", r.lacks());
         assert!(r.climb.look(), "{}", r.lacks());
         assert_eq!(r.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(101), BY))));
+        // nor are many followed that are made up on one which the rollup has, from before the confirmed one: the first is enough
+        let mut old = Rig::new(Contracts::Rollup(ROLLUP), &[serve(whole.clone())]);
+        let have = old.asserted();
+        old.confirms(have[1]);
+        whole.lock().unwrap().logs = old.ethereum.lock().unwrap().logs.clone();
+        old.ethereum.lock().unwrap().logs.extend((1..50).map(|n| {
+            let (_, topics, data) = assertion(have[0], [n; 32], SENT);
+            (104, ROLLUP, topics, data)
+        }));
+        assert!(!old.climb.look() && old.lacks().contains("the rollup has no assertion"), "{}", old.lacks());
+        assert!(old.asked().0.iter().filter(|a| a.starts_with("eth_getLogs")).count() < 4);
+        assert!(old.climb.look(), "{}", old.lacks());
+        assert_eq!(old.rungs(), (Some((Some(125), IN, Some(false))), Some((Some(105), BY))));
         // Ethereum itself takes one back: the one before it is the newest again
         all.push(r.asserts(all[3], r.block(127), SENT));
         whole.lock().unwrap().logs = r.ethereum.lock().unwrap().logs.clone();
@@ -1219,21 +1355,24 @@ mod tests {
         let mut r = Rig::new(Contracts::Rollup(ROLLUP), &[]);
         let heads = r.climb.heads.clone();
         let at = |r: &mut Rig| {
-            let v = (r.climb.proved)().unwrap();
-            r.climb.down.carry(&v).unwrap();
+            let (v, heads) = ((r.climb.proved)().unwrap(), r.climb.heads.clone());
+            let by = r.climb.down.carry(&heads, &v).unwrap();
             r.asked();
+            by
         };
-        at(&mut r);
+        assert_eq!(at(&mut r), None);
         // from 129 down to 110 there are three steps (121, 113), each at a block that the one before gave
         assert_eq!(r.climb.down.find(&heads, 110, 2), Ok(None));
         assert!(r.asked().1.is_empty());
         assert_eq!(r.climb.down.find(&heads, 110, 3), Ok(Some((r.block(110), Link::History))));
-        assert_eq!(r.asked().1.iter().filter(|a| a.starts_with("eth_getProof")).count(), 3);
+        // (the signed one is named by its hash, and those of some time ago by their number)
+        let steps: Vec<String> = r.asked().1.into_iter().filter(|a| a.starts_with("eth_getProof")).collect();
+        assert!(steps.len() == 3 && steps[0].contains("blockHash") && steps[1].ends_with("],\"0x79\"]") && steps[2].ends_with("],\"0x71\"]"), "{steps:?}");
         // what was found on the way is known, and stays so while the chain goes on: for one slot
         assert_eq!(r.climb.down.find(&heads, 113, 0), Ok(Some((r.block(113), Link::History))));
         grow(&r.chain, 5);
         let v = (r.climb.proved)().unwrap();
-        r.climb.down.carry(&v).unwrap();
+        assert_eq!(r.climb.down.carry(&heads, &v), Ok(Some(Link::History)));
         assert_eq!(r.asked().1.len(), 1);
         assert_eq!(r.climb.down.find(&heads, 110, 0), Ok(Some((r.block(110), Link::History))));
         assert!(r.asked().1.is_empty());
@@ -1243,8 +1382,7 @@ mod tests {
         let (_, _, last, _) = r.chain.lock().unwrap().blocks.pop().unwrap();
         r.chain.lock().unwrap().add(World { extra: "00", ..last });
         grow(&r.chain, 2);
-        at(&mut r);
-        assert_eq!(r.climb.down.find(&heads, 110, 0), Ok(None));
+        assert_eq!((at(&mut r), r.climb.down.find(&heads, 110, 0)), (None, Ok(None)));
         // nobody has the older states: one asks for them once in a look, and not again until the next
         r.chain.lock().unwrap().newest_only = true;
         assert_eq!(r.climb.down.find(&heads, 130, 1), Ok(Some((r.block(130), Link::History))));
@@ -1263,12 +1401,20 @@ mod tests {
         assert!(heads.was(110).is_none() && r.climb.down.find(&heads, 110, 0) == heard);
         r.chain.lock().unwrap().newest_only = false;
         grow(&r.chain, 1);
-        at(&mut r);
-        assert_eq!(r.climb.down.find(&heads, 110, 0), heard);
-        // more blocks than the chain remembers went by between two looks: nothing says that it is the same chain still
+        assert_eq!((at(&mut r), r.climb.down.find(&heads, 110, 0)), (Some(Link::History), heard));
+        // more blocks than the chain remembers went by between two looks: nothing says that it is the same chain still ..
         grow(&r.chain, KEEPS as usize + 1);
-        at(&mut r);
-        assert_eq!(r.climb.down.find(&heads, 110, 0), Ok(None));
+        assert_eq!((at(&mut r), r.climb.down.find(&heads, 110, 0)), (None, Ok(None)));
+        // .. but the signature on the block at which the way began, if it was heard and nothing took it back
+        heads.remember(100);
+        let began = r.climb.down.at.as_ref().unwrap().block.number;
+        heads.say(said(began, r.block(began), None));
+        assert_eq!(r.climb.down.find(&heads, began - 5, 1), Ok(Some((r.block(began - 5), Link::History))));
+        grow(&r.chain, KEEPS as usize + 1);
+        assert_eq!((at(&mut r), r.climb.down.find(&heads, began - 5, 0)), (Some(Link::Heard), Ok(Some((r.block(began - 5), Link::Heard)))));
+        heads.say(said(began + KEEPS + 1, [7; 32], None));
+        grow(&r.chain, KEEPS as usize + 1);
+        assert_eq!((at(&mut r), r.climb.down.find(&heads, began - 5, 0)), (None, Ok(None)));
     }
 
     /// The code of a game of this type for this claim: `more` is what it has beside it.
@@ -1276,6 +1422,13 @@ mod tests {
         let typed = if kind == 621 { vec![] } else { kind.to_be_bytes().to_vec() };
         let args = [&[9; 20][..], &root, &[8; 32], &typed, more].concat();
         [&[0x36; 98][..], &args, &((args.len() + 2) as u16).to_be_bytes()].concat()
+    }
+
+    /// Slot 7 of a game of Base's with a proof, or none.
+    fn proofs(any: bool) -> Word {
+        let mut w = [0; 32];
+        w[23] = any as u8;
+        w
     }
 
     impl Rig {
@@ -1297,9 +1450,9 @@ mod tests {
                 let own = w.contracts.entry(game).or_default();
                 own.2 = code;
                 own.1.insert([0; 32], word(&(1_797_000_000 + number).to_be_bytes()));
-                if let Some((at, nobody)) = rungs::moves(kind) {
-                    own.1.insert(word(&[at]), word(&[nobody]));
-                }
+                // (nobody moved against it: the claim alone is in the list; or nobody countered it, and one proof stands behind it)
+                let rest = rungs::stand(kind).map_or(&[][..], |s| &s[1..]);
+                own.1.extend(rest.iter().map(|n| (word(&[*n]), if kind == 621 { proofs(*n == 7) } else { word(&[1]) })));
             });
             game
         }
@@ -1353,9 +1506,47 @@ mod tests {
         r.rules(second, 77);
         r.plays(77, vec![]);
         assert!(!r.climb.look() && r.lacks() == "games of type 77 are not known here" && r.rungs().0 == Some((Some(123), IN, Some(false))));
+        // and the registry lets none of its time count any more: that is told, whatever else is lacked
+        let mut rule = word(&77u32.to_be_bytes());
+        rule[20..28].copy_from_slice(&1_797_000_102u64.to_be_bytes());
+        r.set(REGISTRY, word(&[6]), rule);
+        assert!(!r.climb.look() && r.lacks() == "games of type 77 are not known here" && r.rungs().0 == Some((Some(123), IN, Some(true))));
         // a registry of other games says nothing of these
         r.set(REGISTRY, word(&[1]), word(&[0x23; 20]));
         assert!(!r.climb.look() && r.lacks().contains("is not that of the chain's games"));
+    }
+
+    /// Nobody moved against the claim itself, and it does not hold: its proof was taken away, the registry struck it off, or lets none
+    /// of its time count any more.
+    #[test]
+    fn a_game_that_does_not_count_any_more_is_told_as_disputed_or_not_at_all() {
+        let mut r = Rig::new(Contracts::Games { factory: FACTORY, registry: REGISTRY, every: 0 }, &[]);
+        r.rules([0; 20], 621);
+        let [first, second] = [123, 126].map(|n| r.plays(621, code(621, r.root(n), &number(n))));
+        let is = |r: &mut Rig| {
+            let whole = r.climb.look();
+            let t = r.told().asserted.unwrap();
+            (whole, t.at.unwrap().0, t.disputed.unwrap(), t.more.rsplit(':').next().unwrap().to_string())
+        };
+        assert_eq!(is(&mut r), (true, 126, false, "0".into()), "{}", r.lacks());
+        r.set(second, word(&[7]), proofs(false));
+        assert_eq!(is(&mut r), (true, 126, true, "0".into()));
+        // (somebody brought another one; and somebody showed the claim to be wrong)
+        r.set(second, word(&[7]), proofs(true));
+        assert_eq!(is(&mut r), (true, 126, false, "0".into()));
+        r.set(second, word(&[5]), word(&[3]));
+        assert_eq!(is(&mut r), (true, 126, true, "0".into()));
+        // struck off: the one before it is the newest that counts, and it is not taken for one again
+        r.set(REGISTRY, rungs::struck(&second), word(&[1]));
+        assert_eq!([is(&mut r), is(&mut r)], [(); 2].map(|_| (true, 123, false, "1".into())), "{}", r.lacks());
+        // none counts any more that was made until now
+        let mut rule = word(&621u32.to_be_bytes());
+        rule[20..28].copy_from_slice(&1_797_000_200u64.to_be_bytes());
+        r.set(REGISTRY, word(&[6]), rule);
+        assert_eq!(is(&mut r), (true, 123, true, "1".into()));
+        // that one is struck off as well, and there is no other: it is told as it was, and as disputed
+        r.set(REGISTRY, rungs::struck(&first), word(&[1]));
+        assert!(is(&mut r) == (false, 123, true, "1".into()) && r.lacks().starts_with("none of the last 8 games"), "{}", r.lacks());
     }
 
     #[test]
@@ -1452,7 +1643,7 @@ mod tests {
         assert_eq!(of("ethereum", &["block", "time", "by"]), "104 1797000104 \"word.example\"");
         assert_eq!(of("signed", &["number", "hash", "time", "since", "by", "key_checked"]), format!("129 {} 1797000129 5 \"signature\" null", data(&r.block(129))));
         assert_eq!(of("asserted", &["number", "hash", "time", "by", "assertion", "posted", "posted_block", "in_chain", "link", "disputed", "rivals", "rivals_at_block", "pending"]), format!("125 {} 1797000125 \"word\" {} 1797000104 104 true \"history\" false 0 104 3", data(&r.block(125)), data(&all[3])));
-        assert_eq!(of("confirmed", &["number", "hash", "by", "assertion", "posted_block", "in_chain", "link"]), format!("101 {} \"word\" {} 100 true \"assertions\"", data(&r.block(101)), data(&all[0])));
+        assert_eq!(of("confirmed", &["number", "hash", "by", "assertion", "posted_block", "in_chain", "link"]), format!("101 {} \"word\" {} 100 null \"assertions\"", data(&r.block(101)), data(&all[0])));
         assert!(told.contains("\"linked_at\":129,") && told.contains("\"lacks\":null,") && is("asked", "chain").starts_with("{\"calls\":3,"), "{told}");
         assert!(is("signed", "age_s").parse::<u64>().unwrap() + 4 == is("asserted", "age_s").parse::<u64>().unwrap());
         let short = r.climb.ladder.short();

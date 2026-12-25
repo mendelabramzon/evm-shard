@@ -88,8 +88,10 @@ const BEHIND: u64 = 300;
 /// A session is let go for another if it has blocks so many times later than the soonest, and so many ms; one at a time.
 const LATER: (f64, f64) = (2.0, 60.0);
 const LET_GO: Duration = Duration::from_secs(60);
-/// A node whose session ended rests for so long, longer each time that it did not hold.
+/// A node whose session ended rests for so long, longer each time that it did not hold; and while there is no session at all none
+/// for longer than so.
 const REST: Duration = Duration::from_secs(300);
+const HURRY: Duration = Duration::from_secs(30);
 const HELD: Duration = Duration::from_secs(120);
 
 /// A session that can be asked for receipts: with a node of the network, or a stand-in in a test.
@@ -524,11 +526,11 @@ pub fn listen(net: &'static Net, heads: Arc<Heads>, stop: &'static AtomicBool) -
                     (came, since) = (now, Instant::now());
                 }
                 let any = since.elapsed() > Duration::from_secs(600);
-                let all = discv5::crawl(&dht, &boot, 96, 400, &|r| r.opel.is_some_and(|f| any || f.0 == net.fork));
-                let (fresh, n) = {
-                    let mut g = known.lock().unwrap();
-                    (g.nodes.found(all, Instant::now()), g.nodes.count())
-                };
+                let mut fresh = 0;
+                // (each is dialled as soon as it is found)
+                let mut found = |r: Record| fresh += known.lock().unwrap().nodes.found(vec![r], Instant::now());
+                discv5::crawl_to(&dht, &boot, 96, 400, &|r| r.opel.is_some_and(|f| any || f.0 == net.fork), &mut found);
+                let n = known.lock().unwrap().nodes.count();
                 rec.inner.lock().unwrap().told.known = n;
                 println!("receipts: discovery: {fresh} new nodes ({n} known)");
                 let (t, short) = (Instant::now(), || rec.told().sessions < WANT);
@@ -547,7 +549,7 @@ pub fn listen(net: &'static Net, heads: Arc<Heads>, stop: &'static AtomicBool) -
                     let mut g = known.lock().unwrap();
                     g.tidy();
                     let wanted = g.wanted.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-                    let quiet = g.with.is_empty();
+                    let quiet = g.with.is_empty().then_some(HURRY);
                     if wanted { g.nodes.next(Instant::now(), quiet) } else { None }
                 };
                 let Some((r, fails)) = next else {

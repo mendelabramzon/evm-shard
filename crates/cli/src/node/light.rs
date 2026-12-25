@@ -52,14 +52,16 @@ pub(super) struct Plan<'a> {
     view: &'a View,
     /// What is to be proved though it is known to be as it was.
     pub check: BTreeMap<Address, Vec<Word>>,
-    /// What was known when it was planned: the first question is made of that.
+    /// What was known when it was planned, for the block with this hash (None: for whichever is the newest): the first question is
+    /// made of that.
     first: RefCell<Option<Known>>,
+    of: Option<Word>,
 }
 
 impl Plan<'_> {
     /// For whoever makes the view: at first what was known when it was planned, then what is known now.
     pub fn knows(&self, to: Option<&Said>) -> Known {
-        let first = self.first.take();
+        let first = self.first.take().filter(|_| to.map(|b| b.hash) == self.of);
         first.unwrap_or_else(|| self.upto(to))
     }
 
@@ -117,7 +119,7 @@ impl Light {
 
     /// For a question that goes out now, for a block `to`, or (None) for the newest there is where it is asked.
     pub fn plan<'a>(&'a self, heads: &'a Heads, view: &'a View, to: Option<&Said>) -> Plan<'a> {
-        let p = Plan { light: self, heads, view, check: self.old(view, 1), first: RefCell::default() };
+        let p = Plan { light: self, heads, view, check: self.old(view, 1), first: RefCell::default(), of: to.map(|b| b.hash) };
         let first = p.upto(to);
         p.first.replace(Some(first));
         p

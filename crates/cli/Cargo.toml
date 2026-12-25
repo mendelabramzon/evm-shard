@@ -29,3 +29,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 # compressed answers and feeds (web.rs: gzip; ws.rs: permessage-deflate, which Robinhood Chain's feed requires)
 miniz_oxide = "0.9"
+
+[dev-dependencies]
+# votes as BNB Smart Chain's validators give them, made by the tests (shard-beacon checks them with the same library)
+blst = { version = "0.3", features = ["portable"] }

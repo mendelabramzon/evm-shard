@@ -570,7 +570,8 @@ impl Far {
                 self.loses(a);
             }
             for i in all.filter(|i| !header(i)) {
-                if let Some(m) = got[i].as_ref().err().filter(|_| of_block(&got[i]) && self.lost[whose(i)] >= LOST) {
+                // (looked up, never indexed: what was counted may just have been cleared, and its name comes from outside)
+                if let Some(m) = got[i].as_ref().err().filter(|_| of_block(&got[i]) && self.lost.get(whose(i)).is_some_and(|n| *n >= LOST)) {
                     got[i] = Err(Miss::Refused(m.to_string()));
                 }
             }
@@ -791,6 +792,17 @@ impl Far {
         if head.block.number == number { Ok(head) } else { Err(Miss::False("a block of another height than was asked for")) }
     }
 
+    /// A contract's slots after a block of some time ago. It is named by its number: there are those who prove it so, and say
+    /// nothing at all where they are given its hash (mainnet.base.org on 2026-12-24). What comes is held to its header.
+    pub fn long_ago(&mut self, head: &Head, ask: &Ask, wait: Duration) -> Result<Proved, Miss> {
+        let (method, params) = part_of(std::slice::from_ref(ask), &(0, 0..ask.slots.len()), &format!("\"0x{:x}\"", head.block.number));
+        let (text, mut nodes) = (self.one(method, params, wait)?, Nodes::default());
+        match Val::parse(text.as_bytes()).ok_or_else(bad)?.0 {
+            v if v.is_null() => Err(Miss::NoBlock),
+            v => Ok(Proved { account: proof(&v, &ask.address, &head.block.state_root, ask.slots.len(), &mut nodes)?, nodes }),
+        }
+    }
+
     fn named(&mut self, which: String, wait: Duration) -> Result<Head, Miss> {
         let text = self.one("eth_getBlockByNumber", format!("{which},false"), wait)?;
         own_header(&Val::parse(text.as_bytes()).ok_or_else(bad)?.0)
@@ -865,9 +877,11 @@ pub mod testing {
         /// How long it says nothing before it says that; and for how long it stops in the middle of an answer.
         pub holds: Duration,
         pub halts: Duration,
-        /// Calls a second it bears (0: any number), what is left of them, and when that was counted.
+        /// Calls a second it bears (0: any number), what is left of them, and when that was counted. Where time is `still` none
+        /// come back: so many calls and no more, however slow the machine is that the test runs on.
         pub bears: f64,
         pub left: Option<(f64, Instant)>,
+        pub still: bool,
         /// Slots it proves in one call at the most (0: any number).
         pub slots: usize,
         /// Which of the next calls (0: the first) are answered by a machine that has not the newest block yet.
@@ -916,7 +930,7 @@ pub mod testing {
         fn answer(&self, method: &str, params: &str) -> String {
             let all = format!("[{params}]");
             let list: Vec<&str> = crate::rpc::elements(&all);
-            let find = |s: &str| if s == "\"latest\"" { self.blocks.last() } else { self.blocks.iter().find(|b| s.contains(&hex(&b.1))) };
+            let find = |s: &str| if s == "\"latest\"" { self.blocks.last() } else { self.blocks.iter().find(|b| s.contains(&hex(&b.1)) || s == format!("\"0x{:x}\"", b.0)) };
             let addr = |s: &str| -> [u8; 20] { crate::hex::unhex(s.trim_matches('"')).unwrap() };
             let bad = |a: &[u8; 20], lies: bool| self.bad.is_some_and(|b| b.1 == lies && (b.0 == *a || b.0[1..] == [0; 19] && b.0[0] == a[0]));
             let lines = |p: Vec<Vec<u8>>| p.iter().map(|n| format!("\"0x{}\"", hex(n))).collect::<Vec<_>>().join(",");
@@ -1023,7 +1037,8 @@ pub mod testing {
                         let calls = if body.starts_with('[') { crate::rpc::elements(&body).len() } else { 1 };
                         let many = c.busy > 0 && calls > c.busy;
                         let (now, bears) = (Instant::now(), c.bears);
-                        let left = c.left.map_or(bears, |(n, at)| (n + (now - at).as_secs_f64() * bears).min(bears)) - calls as f64;
+                        let came = |at: Instant| if c.still { 0.0 } else { (now - at).as_secs_f64() * bears };
+                        let left = c.left.map_or(bears, |(n, at)| (n + came(at)).min(bears)) - calls as f64;
                         c.left = Some((if left < 0.0 { left + calls as f64 } else { left }, now));
                         let status = if let Some(no) = c.no.filter(|n| body.contains(n.0)) { no.1 } else if c.too_often || many || bears > 0.0 && left < 0.0 { "429 Too Many Requests" } else { "200 OK" };
                         let out = if status.starts_with('5') { "<html>no answer from behind</html>".into() } else { out };
@@ -1363,6 +1378,26 @@ mod tests {
         assert_eq!([ask(&[1, 2, 3, 4]), ask(&[1, 2, 3, 4])], [(Err(Miss::NoBlock), vec![2], 7), (Err(Miss::NoBlock), vec![2], 7)]);
         assert_eq!(ask(&[1, 2, 3, 4]), (Ok(vec![Ok(1), gone, Ok(3), Err(Miss::Refused("not this one".into()))]), vec![2], 7));
         assert_eq!(ask(&[2, 4]), (Err(Miss::NoBlock), vec![], 3), "nothing at all was given at that block");
+    }
+
+    /// How often each was lost is counted for a thousand of them, and then anew: be it in the middle of an answer.
+    #[test]
+    fn the_count_of_what_was_lost_may_start_anew_in_the_middle_of_an_answer() {
+        let mut w = World::default();
+        w.contracts.extend((1..=5u8).map(|a| ([a; 20], (Account { nonce: a as u64, ..Account::default() }, BTreeMap::new(), Vec::new()))));
+        let mut c = Chain::default();
+        let hash = c.add(w);
+        let chain = Arc::new(Mutex::new(c));
+        let mut far = Far::new(&serve(chain.clone())).unwrap();
+        let asks: Vec<Ask> = (1..=5u8).map(|a| Ask { address: [a; 20], slots: Vec::new() }).collect();
+        for others in 995..=1001 {
+            far.lost = (0..others).map(|i| (format!("{i}"), 1)).collect();
+            // (three of the five proofs by a machine that has not the block: too many for a second try)
+            chain.lock().unwrap().blind = vec![1, 2, 3];
+            assert_eq!(far.prove(&hash, None, &asks, &[], T).err(), Some(Miss::NoBlock), "{others}");
+            assert_eq!(far.but.len(), 3);
+        }
+        assert!(far.prove(&hash, None, &asks, &[], T).is_ok());
     }
 
     /// A node that proves the state after its newest block and after no other, and gets the next one in the middle of an answer:

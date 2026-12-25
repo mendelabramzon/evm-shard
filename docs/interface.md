@@ -356,9 +356,11 @@ the transactions that are `out` now, and since the start those `taken` by somebo
 
 The node keeps `--sessions` (3) sessions with serving nodes. Each question goes to the two nearest that are not
 busy, and the first answer that checks against the block's roots is taken; every sixteenth question goes to all, so
-that a node grown nearer is found. A node whose answer does not check is let go, and the slowest is let go now and
-then for another. The nodes that let it in are remembered (`--remember`, the newest 32) and knocked at first; the
-nodes the DNS list named (`--known`, the newest 3,000) next, so that a start does not wait for a walk of the list.
+that a node grown nearer is found. What these two do not have of a block yet is asked of all: the accounts at every
+eighth try, the storage at once. A node whose answer does not check is let go, and the slowest is let go now and then
+for another, until two are within 150 ms; one that takes a second for a small answer is let go even then. The nodes
+that let it in are remembered (`--remember`, the newest 32) and knocked at first; the nodes the DNS list named
+(`--known`, the newest 3,000) next, so that a start does not wait for a walk of the list.
 
 ## At the fork (Glamsterdam: mainnet targeted 2027-01-26; Hoodi since 2026-12-15)
 

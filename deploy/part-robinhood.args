@@ -14,6 +14,7 @@
 --ethereum https://ethereum-rpc.publicnode.com          # whether the key that signs is the chain's, proved from the state
 --attested                                              # of a block that Ethereum's validators signed
 --trust-file /var/lib/evm-shard-part/robinhood/trust
+--ladder                                                # which of its blocks Ethereum has by now, asserted or confirmed (`shard_ladder`)
 --rpc 127.0.0.1:8558
 --ring /dev/shm/evm-shard-part/robinhood.ring
 --status /dev/shm/evm-shard-part/robinhood.status
