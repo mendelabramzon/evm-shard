@@ -169,7 +169,12 @@ what becomes of them. Without it these methods are refused as any that the door 
   least and may offer at the most, by the rules of the head (Amsterdam's from the first block on that names its access list); at
   its sender's account, proved against the head's state root like any other: his next number, whether he can pay for it and for those
   before it, whether he is one who may send; and at its price, held to the base fee of the next block, which the head's
-  header tells. What is refused by any of this **has not left this machine**: another may be signed in its place.
+  header tells. What is refused by any of this with `-32000` **has not left this machine**: another may be signed in its place.
+* **"Refused" is said only where it is certain**, for whoever signs another in the place of one that comes into a block after
+  all pays twice. All that is not certain is `-32007`: whoever gets that signs none with a later number in its place before he
+  knows. The same bytes may be sent again as often as one likes, and so may another with the same number: only one of the two
+  can ever run. Programs look for words in an error's message (ethers and viem take "nonce too low" for a reason to sign
+  another), so there are none of these in the message of a `-32007`; what was said stands beside it, in `data`.
 * **Then it goes out**, whole and at once: to all sessions but one of three or four, or two of five or more. These are kept
   silent, the farthest. A node does not tell whoever gave it a transaction, so when one that was kept silent tells of this one, it
   has come round by the network: the sign that it spreads. Of one or two sessions none is kept silent, and nothing is known of that.
@@ -187,7 +192,8 @@ what becomes of them. Without it these methods are refused as any that the door 
   an account that has taken on code by EIP-7702 one, since the nodes keep no more). One with the number of another that is out takes
   its place if it offers 10% more of both, the fee and the tip.
 * **`--send-to URL`** (as often as wanted; none if not given): somebody who is given each transaction too, by `eth_sendRawTransaction`
-  over HTTPS: a builder of blocks, or a relay. He is asked again with the next block only if he did not say yes or no. The request is
+  over HTTPS: a builder of blocks, or a relay. He is asked again with the next block only if he did not say yes or no: a no is a
+  status of 400 to 499, or an error in words by which Geth, Reth or Nitro refuse one. The request is
   signed (`X-Flashbots-Signature`) with a key that is made when the node begins and is nobody's: BuilderNet takes nothing without. Each
   is given eight at a time, the others wait their turn. What comes after the host in a URL may be a key, and is shown nowhere.
 
@@ -208,10 +214,10 @@ what becomes of them. Without it these methods are refused as any that the door 
 | refused with | because |
 |---|---|
 | `-32602` | it is no transaction that could be sent from here: not signed for this chain, of a kind that is not passed on, too large, or it does not read |
-| `-32000` | the rules or its sender's account speak against it, in geth's words where geth has some; `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). Or every builder refused it and there is no session |
+| `-32000` | **refused for certain**: the rules or its sender's account speak against it, in geth's words where geth has some, and it did not go from here before; or its number was used by another that is known here; or there is no session, and every builder refused it in words that are known to say so. `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's). (Of what went before this process began, or another way, only its number tells here) |
 | `-32002` | no block is held whole yet; or the newest one here is more than two minutes old, by which nothing can be said of the next: this node has just begun, or was cut off. **Ask again** |
 | `-32006` | there is no session with a node at this moment: it has not gone |
-| `-32007` | nobody said that he has it, and it may be out all the same: it is followed, and `shard_tx` tells. The same may be sent again; its number counts as used until then |
+| `-32007` | **not known: a block may have it, or come to have it.** Nobody said that he has it, and somebody may (it is followed, `shard_tx` tells, and its number counts as used until then); or it is refused now, but went from here before, and somebody may have it of that time: `data` is `{"hash", "said"}`. Or its number is used, and it may have been this very one that did, sent another way or before this process began: its receipt tells, and `data` is as with `-32000` |
 | `-32010` | **ask again**: as many are out as may be (above), as many wait for the network as may, or his account is not to be had with a proof at this moment |
 
 **What it does not do.** What goes to nodes is public: whoever listens sees it before a block has it, and can act on it. `--send-to` does
@@ -247,9 +253,9 @@ it is not known how soon one from here is in a block of mainnet, nor what the bu
   geth still had, whose number was refused here and there for the same price, and given by both for 10% more; one that the fork
   made impossible, and its sender's next, which waited until another had taken the place of the first; and a node whose newest block
   was an hour old, which took nothing until a block of the last two minutes came.
-* On mainnet and Hoodi 351 transactions that had long been in final blocks were put to the door: each was refused for the reason that
-  is true. 331 with "nonce too low", which is said after the transaction itself has been looked at; ten for their blobs, ten because
-  they offer no tip. The numbers and balances it proved of 80 of their senders were those of a public JSON-RPC at the same block.
+* On mainnet and Hoodi 351 transactions that had long been in final blocks were put to the door: none was taken, each for the reason
+  that is true. 331 because their number is used (which was said with "nonce too low" and `-32000` then); ten for their blobs, ten
+  because they offer no tip. The numbers and balances it proved of 80 of their senders were those of a public JSON-RPC at the same block.
 * The look at a transaction took 18 ms in the median on mainnet for a sender nobody had asked for before (90%: 152), and 1 ms for
   one that was: ask for the sender's `pending` number first, as whoever signs has to. After that it is written to the nodes within
   a millisecond or a few.

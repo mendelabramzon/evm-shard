@@ -21,6 +21,62 @@ pub struct Tx {
     pub sets_code: bool,
 }
 
+/// The words by which Nitro, Geth and Reth say that they looked at a transaction and do not take it; and that they take none now, or
+/// none of this sender's. No others are believed to say that: with the same code (-32000) Nitro tells that it reached none of those
+/// to whom it passes transactions on, that one of them ended the connection, that it broke, and that one should try again.
+pub const REFUSALS: [&str; 45] = [
+    // its number, its price, its sender's money
+    "nonce too low",
+    "nonce too high",
+    "nonce has max value",
+    "less than block base fee",
+    "underpriced",
+    "gas price below minimum",
+    "priority fee below minimum",
+    "higher than max fee per gas",
+    "higher than 2^256-1",
+    "exceeds the configured cap",
+    "insufficient funds",
+    // its gas and its size
+    "intrinsic gas too low",
+    "floor data gas",
+    "gas uint64 overflow",
+    "gas limit too high",
+    "gas limit reached",
+    "exceeds block gas limit",
+    "exceeds block's gas limit",
+    "max transaction gas limit",
+    "maximum per-transaction gas limit",
+    "oversized data",
+    "exceeds max_input_bytes",
+    "max initcode size",
+    // how it is made, and by whom
+    "type not supported",
+    "typed transaction too short",
+    "rlp:",
+    "replay-protected",
+    "invalid chain id",
+    "invalid sender",
+    "not an eoa",
+    "negative value",
+    "predicates are not allowed",
+    "authorization list",
+    "empty auth list",
+    "cannot be used to create contract",
+    "gapped-nonce",
+    // it was run, and is not kept because it failed
+    "execution reverted",
+    // there is no place for it
+    "pool is full",
+    "queue is full",
+    "already reserved",
+    "in-flight transaction limit",
+    "account limit exceeded",
+    "not on the whitelist",
+    "expected surplus being below threshold",
+    "not supported by this endpoint",
+];
+
 /// The chain a signed transaction is for. None: it does not read as one. Some(None): signed for no chain.
 pub fn chain_of(raw: &[u8]) -> Option<Option<u64>> {
     let typed = *raw.first()? < 0x80;
