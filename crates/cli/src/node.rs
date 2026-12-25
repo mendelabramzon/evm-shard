@@ -2180,9 +2180,10 @@ fn watch_signer(mut now: impl FnMut() -> Result<(Word, String), String> + Send +
     });
 }
 
-/// Two stores for what all threads allocate, and not one for each. Some thirty threads talk to peers, any of them may bring blocks, and
-/// these are remembered for minutes: none of so many stores could ever give anything back, and each would grow to what all blocks
-/// need. (Where the C library is another one it has no such stores.)
+/// Two stores for what all threads allocate, and not one for each. There are some thirty: who talk to peers or to far sides, who run the forecast, who
+/// answer at the door. What any of them brings is remembered for minutes: none of so many stores could ever give anything back, and each would grow to what
+/// all of it needs. (After five and a half hours three services used 34 to 43 MB each, and kept 97 to 132 MB more in 27 to 33 stores. Where the C library is another one
+/// it has no such stores.)
 fn few_stores() {
     #[cfg(target_env = "gnu")]
     unsafe {
@@ -2195,9 +2196,7 @@ pub fn run(a: &Args) {
     flags_ok(a).unwrap_or_else(|e| crate::die(&format!("part: {e} (docs/part.md)")));
     crate::run::stop_on_signals();
     let (feed, op) = (a.get("--chain").and_then(nitro::chain_of), a.get("--chain").and_then(gossip::chain_of));
-    if op.is_some() {
-        few_stores();
-    }
+    few_stores();
     // the chain, its own JSON-RPC, its sequencer's door
     let known = feed.as_ref().map(|c| (c.id, c.rpc, c.send)).or(op.as_ref().map(|c| (c.id, c.rpc, c.send)));
     if let (Some(c), None) = (a.get("--chain"), &known) {
