@@ -107,6 +107,12 @@ Nothing here is believed; everything is checked against the root that is trusted
   blocks waited less than a millisecond for it. In the last two minutes three false copies went before every block (another
   signature, another validator's name, another execution block): 30, all refused, one line a slot. The ten blocks behind them, now
   looked at first, were followed in 132 ms in the median; the 22 before, with the same nodes, in 128.
+* **On mainnet again, once the slot was held to the time** (that night, three runs of eight minutes on the same small machine): 118
+  blocks followed, six before the turns were known, 112 signed by their proposers. Before 79 of them came four false copies each, of
+  the kind that had got by until then: signed by nobody, with another state root and execution block, and naming the slot 64 later, the
+  next, the one 40 before, or the block's own. All 316 were refused. (Until then one that named a slot 64 later had the nodes asked
+  after it for eight seconds, while the true block waited.) From being heard to being applied a block took 400, 370 and 630 ms in
+  the median behind them, and 380, 310 and 520 in the few minutes before; of that it waited 4 to 7 ms for the check.
 * **On the listener's machine**, beside the live services (five and a half minutes, 89 blocks): from the moment the turns were
   known all of them, 27, were signed by their proposers. There the same work takes 22 ms in the median and 71 at the 90th
   percentile: the processor is busy, and has no instructions for SHA-256. (It took 60 before a block's transactions were hashed eight
