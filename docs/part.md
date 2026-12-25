@@ -219,6 +219,97 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 A switch that is none of these ends the program, and so does `--attested` without `--ethereum`: what somebody counts on is
 not passed over in silence.
 
+## Contracts held whole (`--whole 0xADDRESS`)
+
+Of a contract a view holds the slots that are followed. Of one that `--whole` names (once for each; one of the list, or one more)
+the node holds every slot there is, in a copy beside the views. That answers what a window of ticks cannot:
+
+* **a swap of any size**: `eth_call` finds every tick that it comes to, and nothing is fetched for it;
+* **`shard_pool`**: a v3 pool with the ticks in use as far from its price as is asked for, and what moving that by 1, 5, 25 and
+  100 bp takes. It is the JSON that `run`'s door gives (`docs/interface.md`), made by the same function;
+* **a slot that nobody named before**, and that a slot holds nothing: this is known then, and not asked for.
+
+And one number says whether all of it is right: its storage root.
+
+**How it is taken.** Once there is a view, for the views come first. A question with 64 keys from all over the contract's trie
+tells about how many slots it has. One with more than `--whole-most` (300,000) is left at that, for some hundred kilobytes, and
+the log and `shard_whole` say so. (The PoolManager that `--manager` names is refused at the start.) The rest comes in pages of
+4,000 slots, from whichever JSON-RPC knows `debug_storageRangeAt`. A page brings no proof and needs none: with its slots the trie
+comes to the hashes that are proved further up, or it does not, and then it is seen where. Few JSON-RPCs know the method: dRPC's
+free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. While the one that knows it rests, for
+it said "less often", the others wait. Only where nobody knows it, or that one wants its rest for longer than half a minute, the
+slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open, because
+no slot's number is found whose hash leads there. What lies in these is told as not known.
+
+**How it is kept.** Each view proves the contract's account, and that has the storage root. What the forecast says that the
+blocks since the last view wrote, and what the view itself proved, is put into the copy. If its root is the account's then, every
+slot of it is proved at the view's block, and nobody was asked for that. If not, the hashes in the trie show where the two part,
+and just these places are asked for: a walk of a few questions, two seconds after the last one at the soonest. It is the same
+after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
+
+**What is told is of one block.** What a view has is told as the view has it. The copy tells a slot only as what it is after the
+very block that is asked about, by that block's hash: the one that it stands at, or one of the last `--keep` before that. Where
+something may have changed (the slot shares a place in the trie with one that did, and that place is not walked yet) the copy says
+nothing, and the slot is fetched with its proof, as of any other contract. So an older value is never told as the newest one.
+`shard_pool` names its block: the newest view's; or, if something that it reads is open there, that of a view heard five seconds
+before it at the most; and if there is none, what lacks is fetched.
+
+What a call reads of such a contract is not followed slot by slot afterwards: it is held anyway. The ring, `shard_held` and
+`shard_slots` tell of the slots that are followed, as before, and not of all.
+
+**A v4 pool** is no contract, but some slots of the PoolManager. With `--whole v4:0xPOOLID` (of the list, and with `--manager`) the
+views themselves hold all of its bitmap and every tick in use, however far from the price: that is all that a swap reads and
+`shard_pool` tells. They are held and proved as the slots around the price are. (The pool's positions are not among them.) The
+bitmap has 694 words where the ticks are 10 apart, and 6,932 where they are 1 apart; what that costs is below.
+
+`shard_whole` tells how each stands, and the status the same in short. `is`: `taking`, `whole`, `open` (something is to be walked)
+or `too large`; its `slots`; the `block` that the copy stands at, how many places are `open` there, and the last block at which
+none was (`whole_at`). Of the `views` since it was taken: how many found its root unchanged (`same`), closed with what was known
+to be written (`alone`) or with the nodes that the view had besides (`shown`), left something `open`, or came when the copy was a
+block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost. In `shard_whole` also how it was
+`taken`. Of a v4 pool: its `slots`, and how many of these it `lacks` at the newest view.
+
+**What it costs**, measured on 2026-12-25 on a machine of two small processors, beside the views and out of the same free
+JSON-RPCs, dRPC's among them:
+
+| contract | slots | taken in | questions | received |
+|---|---|---|---|---|
+| Robinhood, three at once: WETH/USDG 0.01% | 97,751 | 19.5 s | 20 | 11.3 MB |
+| WETH/USDG 0.05% | 43,301 | 20.2 s | 11 | 4.7 MB |
+| WETH/NVDA 0.05% | 40,915 | 12.7 s | 12 | 3.8 MB |
+| Arbitrum One, three at once: WBTC/WETH 0.05% | 196,722 | 15.9 s | 36 | 12.8 MB |
+| WBTC/USDC 0.05% | 103,648 | 22.9 s | 19 | 7.1 MB |
+| WBTC/USDT 0.05% | 96,916 | 12.5 s | 19 | 6.9 MB |
+| Arbitrum One: WBTC/USDT 0.3% | 7,650 | 0.7 s | 5 | 0.5 MB |
+| WETH/USDC 0.05%, with `--whole-most 1000000` | 585,219 | 94 s | 113 | 43 MB |
+
+(To the last dRPC said "less often" three times. By an earlier build, whose others did not wait for it, 284 s and 120 MB.)
+
+* **By proofs alone**, where nobody gives pages, each contract with nothing beside it (2026-12-24): on Robinhood 40,915 slots in
+  45 s and 11.6 MB, 5 places left open, and 97,706 in 94 s and 34 MB, 26 open; on Arbitrum One, whose JSON-RPCs compress less,
+  96,845 in 129 s and 183 MB, 32 open; on Base 75,349 in 44 s and 30 MB, 89 open.
+* **Memory**: 290 bytes a slot, 29 MB for 100,000. The whole process, with what else it holds, had 131 MB after four and a half
+  minutes with the three pools of Robinhood (181,967 slots), 166 MB after five and a half with the three of Arbitrum One (397,286)
+  and a v4 pool, and 171 MB after three with WETH/USDC.
+* **To go with the blocks costs next to nothing.** In the four and a half minutes on Robinhood a view found a root changed 195
+  times, in the nine on Arbitrum One 35 times: each time what the forecast and the view knew was all, and nobody was asked for
+  anything. (In a trial before that two changes on Arbitrum One were not known: two walks, five questions, 90 KB.) A view waits
+  for a copy 0.01 to 0.09 ms in the mean and 35 at the most (once 144, for one that was still being taken).
+* **A v4 pool costs more**: all its slots are proved with the views, and each view that is kept has a table of its own of them.
+  SPY/USDG on Robinhood, whose ticks are 1 apart: 7,104 slots for 56 ticks in use, 2.7 MB a view, which is 170 MB for 64 of them; 1.9
+  rounds a view instead of 1.4, and views 284 ms old in the median instead of 175. (`--keep 16` makes the memory a quarter.)
+  ETH/USDC on Arbitrum One, whose ticks are 10 apart: 3,776 slots for 1,026 ticks, which is no burden.
+
+**Held against public JSON-RPCs** at the same blocks, on both chains (2026-12-25, 24 comparisons in thirteen minutes): 8,159 slots,
+those taken at random as well as the words of the bitmap and the ticks around the price, were the same, and none was another.
+`shard_pool` told the ticks that are marked there and no others (167 to 720 a pool). What it says that moving the price by 1, 5, 25
+and 100 bp takes, paid into the pool by the pool's own code (Uniswap's QuoterV2, run here and there), moved it by that to within
+0.00001 bp. Swaps five times as large as the largest of these crossed up to 111 ticks: in 2 to 8 ms here, and with the same
+outcome there.
+
+**It is kept in no file.** After a restart it is taken again, which is seconds where somebody gives pages. A file would spare most
+of that after some minutes away, and after a day little: what changes would be another by then.
+
 ## Called by others (`--listen 0.0.0.0:PORT`)
 
 Most peers of an OP Stack chain have no place for a stranger who calls. But they call others themselves, whom they find by
@@ -308,8 +399,9 @@ tools/box.sh status                           # what each says of itself
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
   chain's, and how long ago it was asked).
-* It starts from nothing each time: the first view after a second or two, the list whole after some more. Nothing is kept on
-  disk but the root of Ethereum's last final block (`--trust-file`).
+* It starts from nothing each time: the first view after a second or two, the list whole after some more, and what `--whole` names
+  after that (seconds where somebody gives pages, minutes where nobody does). Nothing is kept on disk but the root of Ethereum's
+  last final block (`--trust-file`).
 
 ## What is proved, and what is taken on trust
 
@@ -582,8 +674,12 @@ could enter a block has been sent: that needs its owner's word.
 * **The forecast leaves some transactions out**: those that give accounts code (EIP-7702's kind, 4), those that make a
   contract, those that name nothing held and went through a contract not met before. The next proof shows what they did.
   In the first minutes after a start it knows few of the contracts around the pools, and is right less often.
-* **Whole contracts** are not taken this way: about 2 KB a slot on the wire. Fine for a pool's window, wrong for all of
-  the PoolManager.
+* **Contracts held whole** (`--whole`) rest on somebody who gives their slots in pages. One free JSON-RPC does, for Arbitrum One
+  and Robinhood, and nothing says for how long, or how much it bears: it was seen to say "less often" after some 45 megabytes in
+  four minutes. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare time, in which
+  slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so late that none
+  may be found: these two are told as not known, and are fetched when somebody asks for them. A PoolManager is too large for either.
+  And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
   fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one
