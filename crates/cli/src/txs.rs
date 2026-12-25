@@ -61,7 +61,9 @@ pub const MAY_HAVE: [&str; 10] = [
 /// The words by which Nitro, Geth and Reth say that they looked at a transaction and do not take it; and that they take none now, or
 /// none of this sender's. No others are believed to say that: with the same code (-32000) Nitro tells that it reached none of those
 /// to whom it passes transactions on, that one of them ended the connection, that it broke, and that one should try again.
-pub const REFUSALS: [&str; 45] = [
+/// (Nor is it among these that a pool is full: Reth has shown the transaction to whoever listens there, and to the block that it is
+/// building, before it finds that out and lets go of it.)
+pub const REFUSALS: [&str; 44] = [
     // its number, its price, its sender's money
     "nonce too low",
     "nonce too high",
@@ -104,7 +106,6 @@ pub const REFUSALS: [&str; 45] = [
     // it was run, and is not kept because it failed
     "execution reverted",
     // there is no place for it
-    "txpool is full",
     "queue is full",
     "already reserved",
     "in-flight transaction limit",

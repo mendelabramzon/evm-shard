@@ -707,6 +707,16 @@ mod tests {
         post(&serve(answer.to_vec()), "{}", Duration::from_secs(5), max)
     }
 
+    /// (Found by a review: nothing tried it.)
+    #[test]
+    fn a_connection_that_ends_with_its_answer_does_not_stand_for_the_next_call() {
+        for (head, stands) in [("HTTP/1.1 200 so", true), ("HTTP/1.1 200 so\r\nconnection: close", false), ("HTTP/1.0 200 so", false)] {
+            let mut line = InTurn::new(&serve(format!("{head}\r\ncontent-length: 2\r\n\r\n{{}}").into_bytes()));
+            assert!(!line.stands() && line.post("{}", "", Duration::from_secs(5), 99).unwrap().body == "{}");
+            assert_eq!(line.stands(), stands, "{head}");
+        }
+    }
+
     /// Two calls over one connection, an answer compressed; a connection the server ended between calls is made again, and so is
     /// one that is to be another.
     #[test]
