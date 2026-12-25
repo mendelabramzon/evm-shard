@@ -198,7 +198,8 @@ what becomes of them. Without it these methods are refused as any that the door 
 * **What became of it is told by the blocks.** When its sender's number has gone past its own, the blocks since are asked for their
   transactions, which are held to the root in the header: there it is, with its place, or the one that was there instead (also
   one with blobs). A block that the chain leaves has nothing of it any more, and it is out as one that has just gone: for 32 blocks
-  this is watched.
+  this is watched. (But one that was given to nobody any more when another used its number stays so if the chain leaves the block of that
+  other: whoever sent the other had been told that this one is over.)
 * **Several of one sender** go out one after the other, each when those before it are out: 16 of one sender at a time, 64 in all. Of an
   account that has taken on code by EIP-7702, or is about to by an authorization of its own that one of these brings, one at a time,
   for the nodes keep no more; and one that brings such an authorization goes out only while nodes may have no more than one of his that
@@ -270,7 +271,8 @@ the chain leaves in that moment is named still):
    earlier question too, if that had come to the door by then and the same process runs still (`started` in `shard_status`). After more
    than an hour it does not (10,000 are remembered, and past that those of the last hour): then the second rule holds, and another for
    the same payment keeps the number. A tunnel or a proxy between may hold one back and hand it over later: that is a new one to this
-   node, and goes out.
+   node, and goes out. (So is one that is written behind another over the same connection before that one is answered: it comes to the
+   door when the one before it is done.)
 4. **Where the number is used, and not known by which** (`-32007` with a `next_nonce`), ask a JSON-RPC that has receipts (this door has
    none, and answers the same however often it is asked) for those of all that you signed for this payment. There is one: that one ran.
    **That there is none says nothing at first**: behind one address there may be several machines, and one that has not come to `block`

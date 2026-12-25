@@ -228,6 +228,9 @@ const BEFORE: &str = "it went out before";
 /// Of one that is not on its way, and may be in a moment.
 const SENDS: &str = "it is being sent at this moment, and has not gone out yet: whether it will is not known: ask again";
 
+/// Why one is given to nobody any more that had come to its end before another used its number.
+const ENDED: &str = "it had come to its end before: it is given to nobody any more, and whoever has it may keep it";
+
 /// Why one is given to nobody any more that was told as refused.
 const REFUSED: &str = "it was refused when it was sent again: it is given to nobody any more";
 
@@ -295,7 +298,22 @@ impl Sent {
     /// It is told as refused for certain, or as not gone.
     fn refuse(&mut self) {
         (self.refused, self.over) = (true, true);
-        self.why.get_or_insert_with(|| REFUSED.to_string());
+        self.why = self.why.take().filter(|w| w != ENDED).or_else(|| Some(REFUSED.to_string()));
+    }
+
+    /// The chain has left the block that had it, or that had another of its number: it is out again at this head. (Whether it was in one.)
+    fn left(&mut self, block: u64, head: u64) -> bool {
+        let was_in = matches!(self.is, Where::In { .. });
+        if was_in {
+            // (whoever had that block has it: so its going out is not taken back any more. And that so many had come without it says nothing any more)
+            (self.once, self.before, self.over) = (true, None, false);
+        }
+        // (one that had come to its end before another passed it stays there: whoever sent the other had been told so)
+        self.over |= self.refused;
+        self.why = self.over.then(|| if self.refused { REFUSED } else { ENDED }.to_string());
+        // (the block before it may have been left as well: it is looked at from further back)
+        (self.is, self.found, self.since, self.clear) = (Where::Out, None, head, (block.saturating_sub(1), [0; 32]));
+        was_in
     }
 
     /// Why it does not come into a block, as far as that is known.
@@ -360,8 +378,8 @@ impl Sent {
 struct Book {
     /// As far as they are remembered, by their hashes.
     all: HashMap<Word, Sent>,
-    /// The head by which they were looked at last: none of them is said to be in a block that the chain had left by then.
-    seen: (u64, Word),
+    /// The head by which they were looked at last, by its time, number and hash: none of them is said to be in a block that the chain had left by then.
+    seen: (u64, u64, Word),
     /// Those that are being sent at this moment, by how many callers: they may go out yet.
     sends: HashMap<Word, u32>,
     /// Those that were refused, whether they had gone out or not.
@@ -369,9 +387,9 @@ struct Book {
 }
 
 impl Book {
-    /// Whether they were looked at by this head, or by one after it.
+    /// Whether they were looked at by this head, or by one after it. (By its time: where the chain leaves a block, the next has the same number.)
     fn at(&self, head: &Block) -> bool {
-        self.seen == (head.number, head.hash) || self.seen.0 > head.number
+        self.seen.2 == head.hash || (self.seen.0, self.seen.1) > (head.time, head.number)
     }
 
     /// Those that are followed still.
@@ -451,25 +469,14 @@ impl Book {
         self.tidy();
     }
 
-    /// A block that the chain has left has nothing in it any more. (How many were in one, and how many had been passed by one.)
-    fn left(&mut self, line: &Line, head: u64) -> (u64, u64) {
+    /// A block that the chain has left has nothing in it any more: each that was found in one, or passed by one, is out again, if that block is `gone`.
+    /// (How many were in one, and how many had been passed by one.)
+    fn left(&mut self, head: u64, gone: impl Fn(&Sent, u64, &Word) -> bool) -> (u64, u64) {
         let mut n = (0, 0);
         for s in self.all.values_mut().filter(|s| s.goods.is_some()) {
             let (Where::In { block, hash, .. } | Where::Passed { block, hash, .. }) = s.is else { continue };
-            // (where the line is as long as may be and does not reach that block, this machine was cut off: nobody knows whether the chain
-            // has it still)
-            if line.has(block, &hash).map_or(line.blocks.len() >= LINE, |there| !there) {
-                if let Where::In { .. } = s.is {
-                    n.0 += 1;
-                    // (whoever had that block has it: so its going out is not taken back any more)
-                    (s.once, s.before) = (true, None);
-                } else {
-                    n.1 += 1;
-                }
-                // (the block before it may have been left as well: it is looked at from further back. And it was in a block, or
-                // could not come into one: that so many had come without it before says nothing any more)
-                (s.is, s.found, s.over, s.since, s.clear) = (Where::Out, None, s.refused, head, (block.saturating_sub(1), [0; 32]));
-                s.why = s.refused.then(|| REFUSED.to_string());
+            if gone(s, block, &hash) {
+                *(if s.left(block, head) { &mut n.0 } else { &mut n.1 }) += 1;
             }
         }
         self.tidy();
@@ -581,8 +588,10 @@ impl Book {
         if self.told.since(&hash, came) {
             return refuse(-32010, LATELY);
         }
-        let once = self.all.get(&hash).is_some_and(Sent::may_have);
-        let (at, before) = (shard_base::now_ns(), self.all.remove(&hash).map(|b| Box::new(Sent { before: None, ..b })));
+        // (one that nothing is done for any more is not put back: nobody would look for it in the blocks)
+        let old = self.all.remove(&hash);
+        let once = old.as_ref().is_some_and(Sent::may_have);
+        let (at, before) = (shard_base::now_ns(), old.filter(|b| b.goods.is_some()).map(|b| Box::new(Sent { before: None, ..b })));
         let s = Sent {
             from,
             nonce,
@@ -607,10 +616,17 @@ impl Book {
         Ok((at, true))
     }
 
-    /// Nobody took it: it is as if it had not gone.
+    /// Nobody took it: it is as if it had not gone. (But the blocks since were looked at for it alone: where the one is that it took the place of, that is
+    /// looked for again.)
     fn undo(&mut self, hash: &Word) {
         let Some(s) = self.all.remove(hash) else { return };
-        self.all.extend(s.before.map(|b| (*hash, *b)));
+        if let Some(mut b) = s.before {
+            match b.is {
+                Where::Out => b.clear = s.clear,
+                Where::In { block, .. } | Where::Passed { block, .. } => _ = b.left(block, s.clear.0),
+            }
+            self.all.insert(*hash, *b);
+        }
         self.tidy();
     }
 }
@@ -653,6 +669,22 @@ impl Drop for Sends<'_> {
 }
 
 impl Out {
+    /// Those that were found in a block that the chain has left, or passed by one, are out again ([`Book::left`]).
+    fn left(&self, g: &mut Book, head: u64, gone: impl Fn(&Sent, u64, &Word) -> bool) {
+        let (found, passed) = g.left(head, gone);
+        self.in_blocks.fetch_sub(found, Relaxed);
+        self.passed.fetch_sub(passed, Relaxed);
+        self.out.store(g.counted() as u64, Relaxed);
+    }
+
+    /// Where a head says that a number is still to be used, no block of its chain has one with that number. The thread that follows them comes to that head
+    /// a moment later than whoever asks at the door, and until then he would be told the number of one that a block had which the chain has left.
+    fn free(&self, g: &mut Book, from: &Address, next: u64, head: &Block) {
+        if !g.at(head) {
+            self.left(g, head.number, |s, _, _| s.from == *from && s.nonce >= next);
+        }
+    }
+
     /// What came of giving one to somebody over this session, which went out at that time.
     fn said(&self, (hash, at): &(Word, u64), (to, session): (To, u64), is: Is) {
         if let Some(s) = self.book.lock().unwrap().all.get_mut(hash) {
@@ -997,6 +1029,7 @@ impl Sending {
                 return Ok(data(&hash));
             }
             g.hear(&self.looked, &from, nonce);
+            self.out.free(&mut g, &from, who.nonce, &head);
             let (next, got) = (g.next(&from, who.nonce), g.enter(hash, goods, &head, &rules, &who, came));
             self.out.out.store(g.counted() as u64, Relaxed);
             match got {
@@ -1119,8 +1152,10 @@ impl Sending {
             g.refuse(hash);
         }
         self.out.out.store(g.counted() as u64, Relaxed);
-        if g.all.get(hash).is_none_or(|s| s.goods.is_none()) {
-            self.looked.leave(hash);
+        match g.all.get(hash).is_none_or(|s| s.goods.is_none()) {
+            true => self.looked.leave(hash),
+            // (where that one is may be known no more)
+            false => self.wake(),
         }
         drop(g);
         self.out.news.notify_all();
@@ -1353,16 +1388,14 @@ impl Sending {
         loop {
             let oldest = {
                 let mut g = self.out.book.lock().unwrap();
-                let left = g.left(line, head.number);
-                self.out.in_blocks.fetch_sub(left.0, Relaxed);
-                self.out.passed.fetch_sub(left.1, Relaxed);
-                self.out.out.store(g.counted() as u64, Relaxed);
+                // (where the line is as long as may be and does not reach that block, this machine was cut off: nobody knows whether the chain has it still)
+                self.out.left(&mut g, head.number, |_, block, hash| line.has(block, hash).map_or(line.blocks.len() >= LINE, |there| !there));
                 g.followed().map(|(_, s)| s.needs(line)).min().unwrap_or(u64::MAX)
             };
             let first = line.blocks[0];
             let lacks = first.number.saturating_sub(oldest.max(1)).min((LINE - line.blocks.len()) as u64);
             if lacks == 0 {
-                self.out.book.lock().unwrap().seen = (head.number, head.hash);
+                self.out.book.lock().unwrap().seen = (head.time, head.number, head.hash);
                 self.out.news.notify_all();
                 return Ok(());
             }
@@ -1548,7 +1581,9 @@ impl Answers for Sending {
                 let _place = self.calls.place(SENDING)?;
                 let (head, who) = self.calls.account(None, &a, false, until)?;
                 fresh(&head)?;
-                Ok(quantity(self.out.book.lock().unwrap().next(&a, who.nonce)))
+                let mut g = self.out.book.lock().unwrap();
+                self.out.free(&mut g, &a, who.nonce, &head);
+                Ok(quantity(g.next(&a, who.nonce)))
             }
             _ => self.rest.answer(r, until),
         }
@@ -2554,8 +2589,8 @@ mod tests {
             let told = n.tx(&raw);
             (f(&told, "counted").to_string(), f(&told, "why").contains("it was refused"), n.pending())
         };
-        // refused after 25 blocks without it, since it cannot be paid for; or since whoever is there does not take it; or before it is known
-        // that the chain left the block that had the other
+        // refused after 25 blocks without it, since it cannot be paid for; or since whoever is there does not take it; or before it was looked
+        // at by the head at which the chain has left the block that had the other
         for how in ["poor", "by all", "early"] {
             let (n, _heard, go) = net_and_no();
             (0..10).for_each(|_| _ = n.next(&[], &[]));
@@ -2571,11 +2606,7 @@ mod tests {
                 }
                 n.next(&[(ME, 10)], &[&other]);
             } else {
-                n.alone();
-                assert_eq!(n.brief(&raw, 300), -32007);
-                go.store(true, Relaxed);
-                n.said(&raw);
-                n.back();
+                nobody_had(&n, &go, &raw);
                 n.next(&[(ME, 10)], &[&other]);
                 n.leave(1);
                 n.broke();
@@ -2595,6 +2626,129 @@ mod tests {
             assert!(n.send(&raw).is_ok());
             assert_eq!((n.given(&[2])[0][1].clone(), is(&n)), (raw.clone(), ("true".into(), false, "\"0xa\"".into())));
         }
+    }
+
+    /// (Found by a review: until the thread that follows them had looked by the new head, its number was told as free, and another with that number
+    /// went out beside it that no node takes.)
+    #[test]
+    fn what_a_block_had_that_the_chain_has_left_counts_again_at_once() {
+        for asks in [true, false] {
+            let n = net(&[69], &[]);
+            (0..10).for_each(|_| _ = n.next(&[], &[]));
+            assert!(n.send(&at(100)).is_ok());
+            n.next(&[(ME, 10)], &[&at(100)]);
+            assert!(f(&n.tx(&at(100)), "block") != "null" && n.s.say().contains("\"in_blocks\":1,"));
+            n.leave(1);
+            (0..2).for_each(|_| n.add(&[], &[]));
+            n.head();
+            n.s.calls.wake();
+            if asks {
+                assert_eq!(n.pending(), "\"0xa\"");
+            }
+            let e = n.send(&Draft { value: 77, max_fee: 20_000_000 * 101, tip: 10_000_000 * 101, ..Draft::default() }.signed(&key(ME))).unwrap_err();
+            assert!(e.0 == -32000 && e.1.starts_with(&too_little(&at(100))), "{e:?}");
+            assert!(n.send(&mine(10)).is_ok());
+            for _ in 0..2 {
+                assert_eq!((n.counted(&[100]), &n.pending()[..]), (vec![true], "\"0xb\""));
+                assert!(n.s.say().contains("\"out\":2,") && n.s.say().contains("\"in_blocks\":0,"), "{}", n.s.say());
+                assert!(n.s.pass(&mut n.line.lock().unwrap()));
+            }
+        }
+    }
+
+    /// (Found by a review: the door gave it to all, and hid the one that had been sent in its place since it pays less.)
+    #[test]
+    fn one_that_had_come_to_its_end_stays_there_when_the_chain_leaves_the_block_of_another() {
+        let (n, _heard, go) = net_and_no();
+        let (old, new) = (at(110), Draft { value: 77, ..Draft::default() }.signed(&key(ME)));
+        nobody_had(&n, &go, &old);
+        n.next(&[], &[]);
+        assert!(n.send(&new).is_ok());
+        n.given(&[1]);
+        n.next(&[(ME, 10)], &[&new]);
+        assert_eq!(f(&n.tx(&old), "replaced_by"), data(&keccak256(&new)));
+        n.leave(1);
+        (0..3).for_each(|_| _ = n.next(&[], &[]));
+        n.given(&[0]);
+        assert_eq!([&old, &new].map(|raw| f(&n.tx(raw), "counted") == "true"), [false, true]);
+        assert!(f(&n.tx(&old), "why").contains("is out with the same number") && n.pending() == "\"0xa\"");
+        // (and by itself, when the other has come to its end as well)
+        (0..BLOCKS).for_each(|_| _ = n.next(&[], &[]));
+        assert_eq!((f(&n.tx(&old), "why"), &n.pending()[..]), (&text(ENDED)[..], "\"0x9\""));
+    }
+
+    /// (Found by a review: it was said to be passed still by the one of a block that the chain had left, and whoever had sent the one that the newest
+    /// block has was told that his is refused.)
+    #[test]
+    fn what_is_put_back_is_looked_for_anew() {
+        let ((n, _heard, go), h, until) = (net_and_no(), mine(9), Instant::now() + Duration::from_secs(60));
+        let ([x, y], me) = ([6, 7].map(|value| Draft { value, ..Draft::default() }.signed(&key(ME))), address_of(&key(ME)));
+        (0..10).for_each(|_| _ = n.next(&[], &[]));
+        // nobody has it: the only one who was asked says no when nobody waits any more
+        n.alone();
+        assert_eq!(n.brief(&h, 300), -32007);
+        go.store(true, Relaxed);
+        n.said(&h);
+        n.back();
+        // whoever sends it again is judged by this head, and by the time that it goes out a block has another of its number
+        let (head, who) = n.s.calls.sender(&me, until).unwrap();
+        n.next(&[(ME, 10)], &[&x]);
+        assert_eq!(f(&n.tx(&h), "replaced_by"), data(&keccak256(&x)));
+        let (hash, goods) = (keccak256(&h), Goods::new(h.clone(), offer::read(&h, 1).unwrap(), 1));
+        assert!(n.book().enter(hash, goods, &head, &Rules::after(&head).unwrap(), &who, Instant::now()).unwrap().1);
+        // the chain leaves that block for one that has a third, and nobody takes it this time
+        n.leave(1);
+        n.add(&[(ME, 10)], &[&y]);
+        let head = n.head();
+        n.s.calls.wake();
+        assert!(n.s.along(&mut n.line.lock().unwrap(), &head, until).is_ok());
+        n.book().undo(&hash);
+        assert_eq!(n.book().used_by(&keccak256(&y), &me, 9, &head), None);
+        assert!(n.s.pass(&mut n.line.lock().unwrap()));
+        assert_eq!(n.send(&y), Ok(data(&keccak256(&y))));
+        assert_eq!(f(&n.tx(&h), "replaced_by"), data(&keccak256(&y)));
+    }
+
+    /// (The one of an earlier time is not followed any more: put back, it would never be found in a block.)
+    #[test]
+    fn what_was_let_go_after_an_hour_is_followed_if_it_is_sent_again() {
+        let ((n, _heard, go), raw) = (net_and_no(), mine(9));
+        go.store(true, Relaxed);
+        assert!(n.send(&raw).is_ok());
+        n.given(&[1]);
+        n.said(&raw);
+        let hour = |raw: &[u8]| {
+            let (mut g, h) = (n.book(), keccak256(raw));
+            let s = g.all.get_mut(&h).unwrap();
+            s.t0.checked_sub(HOUR).map(|t| s.t0 = t).is_some()
+        };
+        // (not to be tried on a machine that has not run for an hour)
+        if !hour(&raw) {
+            return;
+        }
+        n.next(&[], &[]);
+        assert_eq!(n.pending(), "\"0x9\"");
+        n.alone();
+        assert_eq!(n.send(&raw).unwrap_err().0, -32007);
+        assert_eq!(n.pending(), "\"0xa\"");
+        n.back();
+        n.next(&[(ME, 10)], &[&raw]);
+        assert_eq!(f(&n.tx(&raw), "index"), "0");
+        // nor is it said of one for good that another is to come in its place
+        let n = net(&[69], &[]);
+        assert!(n.send(&at(100)).is_ok() && n.send(&at(110)).is_ok());
+        assert!(f(&n.tx(&at(100)), "why").contains("is out with the same number"));
+        n.book().all.values_mut().for_each(|s| s.t0 = s.t0.checked_sub(HOUR).unwrap());
+        n.next(&[], &[]);
+        assert_eq!([100, 110].map(|p| f(&n.tx(&at(p)), "why").to_string()), ["null", "null"]);
+    }
+
+    #[test]
+    fn a_head_comes_after_another_by_its_time() {
+        let of = |time, number, hash| Block { time, number, hash: [hash; 32], ..Block::default() };
+        let b = Book { seen: (100, 13, [1; 32]), ..Book::default() };
+        // (the first: the chain has left two blocks for one)
+        assert_eq!([of(112, 12, 2), of(100, 13, 2), of(100, 13, 1), of(88, 12, 3)].map(|x| b.at(&x)), [false, false, true, true]);
     }
 
     /// The threads of the sessions with these nodes stand at something until `over`, and the sessions end with it.
