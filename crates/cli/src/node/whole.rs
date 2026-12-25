@@ -571,14 +571,20 @@ mod tests {
     fn a_place_that_no_key_leads_to_does_not_hide_what_changes_around_it() {
         let ((a, b), mut s) = (alike(1000), slots(300));
         s.extend([(n(a), n(5)), (n(b), n(6))]);
-        let slow = |w: &mut Wholes| (w.longest, w.pause) = (Duration::from_millis(500), Duration::from_secs(20));
-        let mut t = Trial::with(world(vec![(A, s, vec![0])]), "", &[What::Contract(A)], Chain::default(), 10_000, slow);
-        // (both are among the first numbers that are tried for a key: these are over before the place is wanted)
-        while t.taker.tried() <= b {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(t.wholes.first(0, &GO));
+        let taken = |follow: u64| {
+            let slow = |w: &mut Wholes| (w.longest, w.pause) = (Duration::from_millis(500), Duration::from_secs(20));
+            let mut t = Trial::with(world(vec![(A, s.clone(), vec![0])]), "", &[What::Contract(A)], Chain::default(), 10_000, slow);
+            t.follow(A, follow, 1);
+            t.block(None);
+            // (both are among the first numbers that are tried for a key: these are over before the place is wanted)
+            while t.taker.tried() <= b {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(t.wholes.first(0, &GO));
+            t
+        };
         let all = || (0..300).chain([a, b]).map(n);
+        let mut t = taken(0);
         let v = t.block(None);
         assert_eq!(t.right(&v, &A, all()), 2, "{:?}", t.wholes.json(true));
         for i in 1..4 {
@@ -595,6 +601,14 @@ mod tests {
         // where no more is open than that no walk begins for a while
         while !matches!(t.wholes.walk(0, &GO), None | Some(End::TooDeep(1))) {}
         assert_eq!(t.wholes.walk(0, &GO), None);
+        // where the views follow a slot of it they have the root's node: so what they know to have changed is all that did, and nobody is asked
+        let mut t = taken(1);
+        for i in 1..4 {
+            t.set(A, n(0), n(10 + i));
+            let v = t.block(None);
+            assert_eq!(t.right(&v, &A, all()), 2, "{:?}", t.wholes.json(true));
+        }
+        assert_eq!(t.count("walks", "requests"), 0);
     }
 
     /// Each block changes some slots of it that nobody foresaw, and to see which takes some questions, each as long as a block: whenever it is looked at

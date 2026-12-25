@@ -698,10 +698,9 @@ could enter a block has been sent: that needs its owner's word.
   and Robinhood, and nothing says for how long, or how much it bears: it said "less often" three times in the 94 seconds and 43
   megabytes of one large pool. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare
   time, in which slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so
-  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. While they are, the
-  copy's own root is not the contract's, so whatever changes in it takes a walk, also where the forecast knew all of it. A
-  PoolManager is too large for either. And until all but a fiftieth of a contract is taken, after each start, its copy tells
-  nothing: the views do, as without it.
+  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. (All else goes with
+  the blocks as before, by the nodes that the views have of the contract, or by walks.) A PoolManager is too large for either.
+  And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
   fewer than three sessions are open. Of fourteen starts seven took up to 12 s to the first view, six up to 27 s, one

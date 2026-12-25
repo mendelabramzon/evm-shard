@@ -47,8 +47,8 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// A walk that had so many answers is over if no more places than this are open. Each answer shows a node more on every way that was open: what is open by then
 /// came while it went on, and more of that would come.
 const ENOUGH: (u64, usize) = (8, 200);
-/// What the walks of one contract may bring over time, in bytes a second; and so much at once after a while with less. (Of some that are never whole much changes in every
-/// block: each walk of such a one is megabytes, and that would go on day and night.)
+/// What the walks of one contract may bring over time, in bytes a second; and so much at once after a while with less. (Of some that are never whole much
+/// changes in every block: each walk of such a one is megabytes, and that would go on day and night.)
 const BEARS: (f64, f64) = (50e3, 20e6);
 /// So many contracts are taken or walked at the same time; and one less are taken for the first time, so that no walk waits for these.
 const HANDS: usize = 4;
@@ -129,8 +129,8 @@ enum Turn {
     Never,
 }
 
-/// How long a contract is let be after a walk that ended so and took so long; and how many in a row left something open then (`vain`: before this one). `had`: whether it had an
-/// answer; `open`: how many places are.
+/// How long a contract is let be after a walk that ended so and took so long; and how many in a row left something open then (`vain`: before this one).
+/// `had`: whether it had an answer; `open`: how many places are.
 fn after(pause: Duration, end: End, took: Duration, had: bool, open: usize, vain: u32) -> (Duration, u32) {
     // (nobody answered; or much changed, and it is not done with that yet; or a key is looked for, and that goes on only while it is asked for now and then)
     if !had || open > ENOUGH.1 || matches!(end, End::TooDeep(_)) {
@@ -140,7 +140,8 @@ fn after(pause: Duration, end: End, took: Duration, had: bool, open: usize, vain
     ((pause * (1 << vain.min(10))).min(SELDOM).max(3 * took), vain)
 }
 
-/// What the walks of a contract owe after one more that brought so many bytes, `past` after the last one that was counted; and how long the contract is let be for that.
+/// What the walks of a contract owe after one more that brought so many bytes, `past` after the last one that was counted; and how long the contract is
+/// let be for that.
 fn owes(before: f64, past: Duration, bytes: u64) -> (f64, Duration) {
     let now = (before - past.as_secs_f64() * BEARS.0).max(0.0) + bytes as f64;
     (now, Duration::from_secs_f64((now - BEARS.1).max(0.0) / BEARS.0))
