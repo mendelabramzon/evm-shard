@@ -889,7 +889,7 @@ impl Calls {
         let hash = at.b.hash;
         let ask = |_: u32| laid(move |p| Ok(vec![p.begin_headers(Start::Hash(hash), 1, false)?]));
         let got = self.crew.aside(until.min(Instant::now() + MINDS), &|_| true, &|| !self.gone(at), &ask, &mut |answers| {
-            let raws = answers.first().and_then(|a| shard_base::header::answer_items(a)).ok_or(Miss::Bad("headers that do not read"))?;
+            let raws = answers.first().and_then(|a| shard_base::header::first_items(a, 1)).ok_or(Miss::Bad("headers that do not read"))?;
             chain::read(raws.first().ok_or(Miss::NoState)?).filter(|b| b.hash == hash).ok_or(Miss::Bad("a header that is not the one asked for"))
         });
         if self.gone(at) {

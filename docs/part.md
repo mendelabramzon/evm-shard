@@ -405,19 +405,31 @@ the first word can change without a log: that one is asked for each time.
 
 * `shard_pools` and `shard_held` say `proved`: the block at which a pool, or a contract, was proved the last time. Since then it is
   known to be as it was. (A contract's `storageRoot` is the one it had when somebody was last asked for it.)
-* `shard_pools` at `pending`, where nothing is run ahead, says what the last swap in each pool left as soon as its block's
-  receipts are here, long before a proof is: `swapped` is that swap's block, `logs.block` the last block of which all is known.
-  That is what the pool logged in a block that the sequencer signed, and no proof of its state; and it is only the price, the
-  tick and the liquidity: the counters of fees are the last view's.
+* `shard_pools` at `pending`, where nothing is run ahead, says how each pool is as soon as the receipts of a block that touched it
+  are here, long before a proof is: as the last swap left it, and with what was put into it or taken out of it since. `swapped` is
+  that swap's block, `modified` the last one in which liquidity was put in or taken out, `logs.block` the last block of which all
+  is known. That is what the pool logged in blocks that the sequencer signed, and no proof of its state; and it is only the price,
+  the tick and the liquidity in range: the counters of fees are the last view's.
 * `eth_getLogs` is answered from the same receipts where they say all that is asked for: what the list's pools logged, one block
-  or many, of the last 1,024 at the most. None can be missing, for the root in the header is that of all receipts. If one of the
+  or many, of the last 1,024 at the most. None can be missing, for the root in the header is that of all receipts. With a
+  `blockHash` it is that very block, and not another that the chain has at its height by now. If one of the
   blocks lacks its receipts (nobody gave them; it was heard before there was a session), the question goes on to `--pass`. Such a
   block's are asked for again after 5 seconds, after 20 more, and after another 60.
 * `eth_getBalance` of a contract that nobody was asked for in the newest view is fetched each time: money can be sent to a contract
   without a word.
 
-**Blocks that the gossip did not bring** are asked for from the same nodes, by the hash that the block after them names. What such a
-block did is not known without it: so it is waited for for 200 ms, and only then all that is held is asked for.
+**Blocks that the gossip did not bring** are asked for from the same nodes, by the hash that the block after them names: five times
+within a second and a half, each time another node, and once more after 5, after 20 and after 60 seconds. What such a block did is not
+known without it: so it is waited for for 200 ms, and only then all that is held is asked for.
+
+**What those nodes can cost.** They are strangers whom the discovery names, and anybody can have himself named there. So each has four
+seconds for its first word and eight until the greeting is over. A message of its has 4 MB at the most, packed and unpacked. As many
+receipts are taken as the block has transactions, which the sequencer signed, and a block's body is asked only of a node that gave the
+header with the right hash. A node may send 8 MB that nobody asked for, and 128 KB more each second (they tell each other of
+transactions); beyond that it is left. One whose session ended rests for five minutes, twice as long each time that it did not last.
+Only while there is no session at all, and blocks are heard, nobody rests longer than a tenth of the time since there was one: not
+less than half a minute, a quarter of an hour at the most. The discovery is walked a minute after the last time while sessions lack,
+and twice as late each time that it finds fewer than ten new nodes, up to half an hour.
 
 **A pool held whole** (`--whole`, the section before this) goes with these views in the same way. A block that did not touch it costs
 nothing. Of one that did, the question names every slot that the pool's logs say was written, near the price or far from it, a
@@ -567,7 +579,8 @@ anybody disputes it, and how long ago the last look was over that found out all 
 `rounds`, `slots_first` and `slots_further` are of the others); `checked`: contracts proved again though they were known to be
 as they were, `unsaid`: how many pools were not. Its `peers`: the `sessions`, the nodes `known`, how many blocks were `asked`
 for and how many `came`, how many nobody gave within 2.5 seconds (`none`), answers that were not the block's (`false`), the
-megabytes that came, how long after a block its receipts were here (`after_ms`), and each node with how soon it has them.
+megabytes that came, how long after a block its receipts were here (`after_ms`), and each node with how soon it has them, for how
+long there is this session, and how many megabytes came in it (`mb`; `unasked_mb`: those of messages that nobody asked for, unpacked).
 
 ## As a service
 
@@ -1081,8 +1094,8 @@ could enter a block has been sent: that needs its owner's word.
   late that none may be found: these two are told as not known, and are fetched when somebody asks for them. (All else goes with
   the blocks as before, by the nodes that the views have of the contract, or by walks.) A PoolManager is too large for either.
   And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
-* **On Base a call sees a pool's own ETH as it was proved the last time**, a minute or two ago at the most: that somebody sent
-  it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
+* **On Base a call sees a contract's own ETH as it was proved the last time**, a minute or two ago at the most, a pool's or that of
+  v4's manager: that somebody sent it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
   logs, a token that a call read, say, makes every view cost a question for as long as it is held.
 * **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
   answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as

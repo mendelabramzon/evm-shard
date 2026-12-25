@@ -9,6 +9,10 @@
 use shard_base::keccak::keccak256;
 use shard_base::rlp::{self, Item};
 
+/// Transactions in a block at the most: a body that has more is not read. The gas of a block allows far fewer. (One may be a byte
+/// long, and some memory is taken for each: anybody can put millions of such into one answer.)
+const TRANSACTIONS: usize = 1 << 17;
+
 /// What a contract said while a transaction ran.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Log<'a> {
@@ -88,8 +92,9 @@ pub fn read(mut list: &[u8]) -> Option<Vec<Receipt<'_>>> {
     Some(out)
 }
 
-/// How many there are.
-pub(crate) fn count(mut list: &[u8]) -> Option<u64> {
+/// How many there are: nothing is kept of them for that. (One of five bytes is made to three hundred where it is held to the block's
+/// root: so they are counted first, by whoever knows how many transactions the block has.)
+pub fn count(mut list: &[u8]) -> Option<u64> {
     let mut n = 0;
     while !list.is_empty() {
         rlp::take(&mut list)?;
@@ -131,29 +136,33 @@ pub(crate) fn asks(eth: u64, first: u64, blocks: &[[u8; 32]]) -> Vec<u8> {
 }
 
 /// The answer to it: the receipts of each block, one after another as they came, and whether those of the last are all. Fewer
-/// blocks than were asked for: the node has not the next one.
-pub(crate) fn answers(msg: &[u8], eth: u64) -> Option<(Vec<&[u8]>, bool)> {
+/// blocks than were asked for: the node has not the next one. (`most`: so many were asked for; what comes after these is not looked at.)
+pub(crate) fn answers(msg: &[u8], eth: u64, most: usize) -> Option<(Vec<&[u8]>, bool)> {
     let (outer, _) = rlp::item(msg)?;
     let mut f = outer.list.then_some(outer.body)?;
     rlp::take(&mut f)?.uint()?;
     let whole = eth < 70 || rlp::take(&mut f)?.uint()? == 0;
     let lists = rlp::take(&mut f)?;
     let (mut l, mut out) = (lists.list.then_some(lists.body)?, Vec::new());
-    while !l.is_empty() {
+    while !l.is_empty() && out.len() < most {
         let of_one = rlp::take(&mut l)?;
         out.push(of_one.list.then_some(of_one.body)?);
     }
     Some((out, whole))
 }
 
-/// The transactions of a block's body (`[transactions, ommers, ..]`), each as it is hashed.
-pub(crate) fn transactions(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// The transactions of a block's body (`[transactions, ommers, ..]`, as [`crate::Peer::body`] gives it), each as it is hashed, where
+/// it lies: whoever wants to keep them holds them to the root in the block's header first. None: that is no body.
+pub fn transactions(body: &[u8]) -> Option<Vec<&[u8]>> {
     let (it, _) = rlp::item(body)?;
     let list = rlp::take(&mut it.list.then_some(it.body)?)?;
     let (mut t, mut out) = (list.list.then_some(list.body)?, Vec::new());
     while !t.is_empty() {
         let tx = rlp::take(&mut t)?;
-        out.push(if tx.list { tx.raw } else { tx.body }.to_vec());
+        if out.len() == TRANSACTIONS {
+            return None;
+        }
+        out.push(if tx.list { tx.raw } else { tx.body });
     }
     Some(out)
 }
@@ -233,15 +242,19 @@ mod tests {
         let one = travels(2, true, 21_000, &[], &[]);
         let lists = list(&[list(&one), list(&[])].concat());
         let answer = |before: &[u8]| list(&[&[9], before, &lists[..]].concat());
-        assert_eq!(answers(&answer(&[]), 69), Some((vec![&one[..], &[][..]], true)));
-        assert_eq!(answers(&answer(&[0x80]), 70), Some((vec![&one[..], &[][..]], true)));
-        assert_eq!(answers(&answer(&[0x01]), 71), Some((vec![&one[..], &[][..]], false)));
-        assert_eq!(answers(&answer(&[]), 71), None);
+        assert_eq!(answers(&answer(&[]), 69, 2), Some((vec![&one[..], &[][..]], true)));
+        assert_eq!(answers(&answer(&[0x80]), 70, 2), Some((vec![&one[..], &[][..]], true)));
+        assert_eq!(answers(&answer(&[0x01]), 71, 2), Some((vec![&one[..], &[][..]], false)));
+        assert_eq!(answers(&answer(&[]), 71, 2), None);
+        assert_eq!(answers(&answer(&[]), 69, 1), Some((vec![&one[..]], true)), "no more than were asked for");
         // a body's transactions: one of the old form is a list, one of a new form a string of its bytes
         let (old, new) = (vec![0xc2u8, 1, 2], vec![2u8, 0xc1, 7]);
         let mut txs = old.clone();
         rlp::put_bytes(&new, &mut txs);
-        assert_eq!(transactions(&list(&[list(&txs), vec![0xc0, 0xc0]].concat())), Some(vec![old, new]));
+        assert_eq!(transactions(&list(&[list(&txs), vec![0xc0, 0xc0]].concat())), Some(vec![&old[..], &new[..]]));
         assert_eq!(transactions(&[0xc0]), None);
+        // (no block has so many, however short they are)
+        let many = |n: usize| list(&list(&vec![1; n]));
+        assert_eq!((transactions(&many(TRANSACTIONS)).map(|t| t.len()), transactions(&many(TRANSACTIONS + 1))), (Some(TRANSACTIONS), None));
     }
 }

@@ -14,6 +14,8 @@ struct Filter {
     topics: Vec<Vec<Word>>,
     from: u64,
     to: u64,
+    /// The hash of the one block that is asked for, where it was named by that: the chain may have another at its height by now.
+    hash: Option<Word>,
 }
 
 /// One value, several, or none at all.
@@ -35,15 +37,16 @@ impl Filter {
             // (a number may be that of a block that no view is of)
             Some(v) => v.hex_u64().or_else(|| number(std::str::from_utf8(v.str()?).ok().filter(|t| *t == "latest")?)),
         };
-        let (from, to) = match v.get("blockHash").filter(|v| !v.is_null()) {
+        let (from, to, hash) = match v.get("blockHash").filter(|v| !v.is_null()) {
             Some(h) => {
-                let n = number(std::str::from_utf8(h.str()?).ok().filter(|t| t.len() == 66)?)?;
-                (n, n)
+                let h = std::str::from_utf8(h.str()?).ok().filter(|t| t.len() == 66)?;
+                let n = number(h)?;
+                (n, n, Some(word_of(h)?))
             }
-            None => (block("fromBlock")?, block("toBlock")?),
+            None => (block("fromBlock")?, block("toBlock")?, None),
         };
         let topics = v.get("topics").filter(|v| !v.is_null()).map_or(Some(Vec::new()), |t| t.items().map(|x| several(Some(x))).collect())?;
-        Some(Filter { who: several(v.get("address"))?, topics, from, to }).filter(|f| f.from <= f.to)
+        Some(Filter { who: several(v.get("address"))?, topics, from, to, hash }).filter(|f| f.from <= f.to)
     }
 
     fn is(&self, l: &Log) -> bool {
@@ -62,6 +65,9 @@ impl Node {
         let mut out = Vec::new();
         for n in f.from..=f.to {
             let hash = self.heads.hash_of(n)?;
+            if f.hash.is_some_and(|h| h != hash) {
+                return None;
+            }
             let Some(list) = touched.list(&hash, &may)? else { continue };
             let all = receipts::read(&list)?;
             let logs = all.iter().enumerate().flat_map(|(i, r)| r.logs.iter().map(move |l| (i, l))).enumerate();

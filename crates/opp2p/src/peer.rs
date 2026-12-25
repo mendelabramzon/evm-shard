@@ -207,7 +207,8 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Everything of one write, and a second more for every 100 KB of it: a peer that reads a little now and then holds this
 /// side no longer.
 const WRITING: Duration = Duration::from_secs(10);
-/// Protocols proposed on one stream at the most; and bytes of pings not echoed yet (a ping is 32, and waits for its echo).
+/// Lines of multistream-select on one stream at the most, whoever says them, and in a call before its multiplexer is taken; and bytes
+/// of pings not echoed yet (a ping is 32, and waits for its echo).
 const LINES: u32 = 12;
 const PINGS: usize = 1 << 10;
 const PING_EVERY: Duration = Duration::from_secs(15);
@@ -417,6 +418,7 @@ struct Session<'a> {
     ours_try: usize,
     ours_open: bool,
     ours_buf: Vec<u8>,
+    ours_lines: u32,
     /// What waits to go on it, how much of it the peer's window has room for (yamux), and when some of it last went.
     out: Vec<u8>,
     room: u64,
@@ -628,6 +630,10 @@ impl Session<'_> {
             let Some(r) = mss_take(&self.ours_buf) else { return Ok(()) };
             let (line, used) = r.map_err(|_| End::Protocol("not a multistream line on our stream"))?;
             self.ours_buf.drain(..used);
+            self.ours_lines += 1;
+            if self.ours_lines > LINES {
+                return Err(End::Protocol("many words on our stream and no answer"));
+            }
             if line == MSS {
                 continue;
             }
@@ -699,6 +705,11 @@ impl Session<'_> {
                         match mss_take(&st.buf) {
                             Some(Ok((line, used))) => {
                                 st.buf.drain(..used);
+                                // (its greeting too: each is taken off the front of all that came after it)
+                                st.lines += 1;
+                                if st.lines > LINES {
+                                    return Err(End::Protocol("many words on a stream of ours and no answer"));
+                                }
                                 if line == MSS {
                                     continue;
                                 }
@@ -1042,12 +1053,17 @@ pub fn serve(mut s: TcpStream, me: &Me, deadline: Option<Instant>, sink: &mut dy
         return End::Refused("not one to stay".into());
     }
     let mut c = Chan::new(s, keys.send, keys.recv);
-    // multistream-select again, inside: it proposes, we take a multiplexer of ours
-    let (mut said_header, mut tries) = (false, 0);
+    // multistream-select again, inside: it proposes, we take a multiplexer of ours. (Its greeting counts as well as its proposals:
+    // each line is taken off the front of all that came after it, and nobody counts yet what this caller costs.)
+    let (mut said_header, mut tries, mut said) = (false, 0, 0);
     let mux = loop {
         match mss_take(&c.plain) {
             Some(Ok((l, used))) => {
                 c.plain.drain(..used);
+                said += 1;
+                if said > LINES {
+                    return End::Protocol("a call that is all greetings");
+                }
                 if l == MSS {
                     continue;
                 }
@@ -1099,6 +1115,7 @@ fn session(c: Chan, mux: Mux, server: bool, identity: Vec<u8>, me: &Me, deadline
         ours_try: 0,
         ours_open: false,
         ours_buf: Vec::new(),
+        ours_lines: 0,
         out: Vec::new(),
         room: WINDOW as u64,
         moved: Instant::now(),
@@ -1774,6 +1791,77 @@ mod tests {
         assert_eq!(mss_read_plain(&mut c, 1).unwrap(), vec!["/noise".to_string()]);
         drop(c); // and it goes before its handshake
         assert!(matches!(server.join().unwrap(), End::Io(_)));
+    }
+
+    /// multistream-select's own first line, said again and again where an answer or a proposal is due: whoever does that is left as soon as it is
+    /// clear, and not when the handshake should be over, or for telling nothing.
+    #[test]
+    fn whoever_only_ever_greets_is_left_at_once() {
+        let greetings = |n: usize| {
+            let mut o = Vec::new();
+            (0..n).for_each(|_| mss_line(&mut o, MSS));
+            o
+        };
+        let wait = |far: &mut Far| {
+            let mut rest = [0u8; 4096];
+            while far.s.read(&mut rest).is_ok_and(|n| n > 0) {}
+        };
+        // one who calls, once his identity is proved: some 60 KB of it in one message
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let key = SecretKey::from_slice(&[0x99; 32]).unwrap();
+            let me = Me::op(&key, "a/server", &[], 1 << 20, Duration::from_secs(30));
+            let (s, t0) = (l.accept().unwrap().0, Instant::now());
+            (serve(s, &me, None, &mut Got::default(), &mut |_| true), t0.elapsed())
+        });
+        let key = SecretKey::from_slice(&[0x98; 32]).unwrap();
+        let me = Me::op(&key, "a/caller", &[], 1 << 20, Duration::from_secs(30));
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut o = Vec::new();
+        mss_line(&mut o, MSS);
+        mss_line(&mut o, "/noise");
+        s.write_all(&o).unwrap();
+        assert_eq!(mss_read_plain(&mut s, 2).unwrap(), vec![MSS.to_string(), "/noise".into()]);
+        let mut hs = Handshake::new();
+        write_frame(&mut s, &hs.write_1()).unwrap();
+        hs.read_2(&read_frame(&mut s).unwrap()).unwrap();
+        let payload = our_payload(&me, &hs).0;
+        let (m3, keys) = hs.write_3(&payload).unwrap();
+        write_frame(&mut s, &m3).unwrap();
+        let mut far = Far { s: &mut s, send: keys.send, recv: keys.recv, plain: Vec::new() };
+        far.write(&greetings(3000));
+        wait(&mut far);
+        let (end, took) = server.join().unwrap();
+        assert_eq!(end, End::Protocol("a call that is all greetings"));
+        assert!(took < HANDSHAKE / 2, "{took:?}");
+        // one that was called, on our gossipsub stream (1) and on that of a request (3)
+        struct Asks(Got);
+        impl Sink for Asks {
+            fn seen(&mut self, id: &[u8; 20]) -> bool {
+                self.0.seen(id)
+            }
+            fn message(&mut self, id: &[u8; 20], topic: &[u8], data: &[u8]) {
+                self.0.message(id, topic, data)
+            }
+            fn hello(&mut self) -> Vec<(String, Vec<u8>)> {
+                vec![("/test/echo/1".into(), vec![1])]
+            }
+        }
+        for (stream, why) in [(1, "many words on our stream and no answer"), (3, "many words on a stream of ours and no answer")] {
+            let greetings = greetings(20);
+            let (addr, public, t) = peer(SecretKey::from_slice(&[0x59; 32]).unwrap(), move |s, send, recv| {
+                let mut far = Far { s, send, recv, plain: Vec::new() };
+                open_yamux(&mut far, stream == 3);
+                let mut fr = Vec::new();
+                y_frame(&mut fr, Y_DATA, ACK, stream, greetings.len() as u32, &greetings);
+                far.write(&fr);
+                wait(&mut far);
+            });
+            let me = Me::op(&key, "a/test", &[], 1 << 20, Duration::from_millis(1500));
+            assert_eq!(run(addr, Some(&public), &me, None, &mut Asks(Got::default())), End::Protocol(why));
+            t.join().unwrap();
+        }
     }
 
     /// Numbers for tests: the same each time.

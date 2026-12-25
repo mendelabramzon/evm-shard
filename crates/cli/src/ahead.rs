@@ -35,7 +35,8 @@ pub struct Over {
     pub slots: BTreeMap<Address, BTreeMap<Word, Word>>,
     pub accounts: BTreeMap<Address, (u64, Word)>,
     /// Of these, what the view does not hold: written over a value known from another block, or made up. Good enough to
-    /// run the next transaction on, and not to be told to anybody.
+    /// run the next transaction on, and not to be told to anybody. (So is what a contract has of the chain's coin, where the view only
+    /// goes on with it because its logs say that its slots are as they were: money comes and goes without a log.)
     leaning: HashSet<(Address, Word)>,
     leaning_accounts: HashSet<Address>,
 }
@@ -61,7 +62,7 @@ impl Over {
             self.leaning.extend(s.keys().filter(|k| view.slot(&a, k).is_none()).map(|k| (a, *k)));
             self.slots.entry(a).or_default().extend(s);
         }
-        self.leaning_accounts.extend(w.accounts.keys().filter(|a| view.account(a).is_none()));
+        self.leaning_accounts.extend(w.accounts.keys().filter(|a| view.account(a).is_none() || view.since.contains_key(*a)));
         self.accounts.extend(w.accounts);
     }
 }
@@ -577,7 +578,7 @@ pub fn learn(known: &mut Known, view: &View, keys: &Keys) {
 mod tests {
     use super::*;
     use crate::far::testing::{serve, Chain, World};
-    use crate::far::Far;
+    use crate::far::{Far, Head};
     use crate::heads::Said;
     use crate::part::bring;
     use shard_state::bal::word;
@@ -650,6 +651,18 @@ mod tests {
         assert!(next.over.accounts.contains_key(&ME) && next.over.sure_account(&ME).is_none());
         assert_eq!(next.over.sure(&POOL, &n(0)), Some(n(1120)));
         assert!(lacked.accounts.contains(&ME) || lacked.slots.contains_key(&TOKEN), "{lacked:?}");
+        // (money that a held contract is sent: known where its account was proved in this very view. Where the view only goes on with it, for its
+        // logs say that its slots are as they were, it may have been sent some since that nobody said)
+        let mut raw = tx(1);
+        (raw.to, raw.value) = (Some(POOL), n(7));
+        let later = Arc::new(v1.carried(Head { block: crate::chain::Block { number: v1.number() + 1, ..v1.head.block.clone() }, raw: v1.head.raw.clone() }, 5));
+        assert!(later.since.contains_key(&POOL) && later.account(&POOL).is_some());
+        for (v, sure) in [(&v1, true), (&later, false)] {
+            let mut next = Next::of(v.clone(), 5, 0);
+            let went = r.step(&mut next, &raw, at).0;
+            assert!(went != Went::Unknown && next.over.accounts.get(&POOL).is_some_and(|x| x.1 >= n(7)), "{went:?}");
+            assert_eq!(next.over.sure_account(&POOL).is_some(), sure);
+        }
         // all known of this very block: exact, and the second cannot pay: it changes nothing
         let all = Keys { accounts: [ME, TOKEN].into(), slots: [(TOKEN, [word(&ME)].into())].into(), ..Keys::default() };
         v1.fetch(&mut far, &all, T).unwrap();
