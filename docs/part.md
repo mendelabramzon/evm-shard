@@ -254,7 +254,9 @@ tells about how many slots it has. One with more than `--whole-most` (300,000) i
 the log and `shard_whole` say so. (The PoolManager that `--manager` names is refused at the start.) The rest comes in pages of
 4,000 slots, from whichever JSON-RPC knows `debug_storageRangeAt`. A page brings no proof and needs none: with its slots the trie
 comes to the hashes that are proved further up, or it does not, and then it is seen where. Few JSON-RPCs know the method: dRPC's
-free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. While the one that knows it rests, for
+free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. (Do not count on it: dRPC
+[wrote in 2025](https://blog.drpc.org/upcoming-changes-to-drpcs-free-plan-effective-june-1-2025/) that `debug` methods are switched
+off for whoever does not pay. On the day that they are, proofs take their place.) While the one that knows it rests, for
 it said "less often", the others wait. (For one that was not asked for a page yet, and may be one that has none, they wait through
 its first rest, 15 seconds, and no longer.) Only where nobody knows it, or that one wants its rest for longer than half a minute,
 the slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open,
