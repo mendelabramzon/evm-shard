@@ -421,11 +421,11 @@ pub struct Turns {
     /// Of which contracts that are held slots are wanted that are not; and when a side was last asked before its turn.
     short: BTreeSet<Address>,
     filled: Option<Instant>,
-    /// How many contracts are held for the door at the most, and since when.
+    /// How many contracts are held for the door at the most, and since when. And the same by what came too late ([`BY_CHANCE`]): each has
+    /// its own time, and the smaller of the two counts.
     room: usize,
     room_at: Instant,
-    /// How long after that there may be more.
-    room_in: Duration,
+    spell: (usize, Instant),
     quiet: bool,
 }
 
@@ -481,7 +481,7 @@ impl Turns {
             gave: 0,
             list_at: now,
         };
-        Turns { sides: sides.into_iter().map(side).collect(), list: list.iter().copied().collect(), floor, by_root: false, held: None, lacks: list, passed: HashMap::new(), tried: HashMap::new(), turn: 0, last_view: None, since: None, paced: now, portion: A_VIEW, choked: 0, stuck: HashMap::new(), short: BTreeSet::new(), filled: None, slots: SLOTS.0, most: SLOTS.1, room: CONTRACTS, room_at: now, room_in: FEWER, quiet: false }
+        Turns { sides: sides.into_iter().map(side).collect(), list: list.iter().copied().collect(), floor, by_root: false, held: None, lacks: list, passed: HashMap::new(), tried: HashMap::new(), turn: 0, last_view: None, since: None, paced: now, portion: A_VIEW, choked: 0, stuck: HashMap::new(), short: BTreeSet::new(), filled: None, slots: SLOTS.0, most: SLOTS.1, room: CONTRACTS, room_at: now, spell: (CONTRACTS, now), quiet: false }
     }
 
     fn say(&self, i: usize, what: fmt::Arguments<'_>) {
@@ -500,7 +500,7 @@ impl Turns {
 
     /// How many contracts are held for the door at the most.
     pub fn room(&self) -> usize {
-        self.room
+        self.room.min(self.spell.0)
     }
 
     /// How many slots that are not held yet side `i` is asked for at the most, of contracts that are. (Where a block waits for too
@@ -1078,8 +1078,11 @@ impl Turns {
         if thin {
             self.sides[i].list_at = self.sides[i].list_at.min(now + AFTER);
         }
-        if self.room < CONTRACTS && now.saturating_duration_since(self.room_at) > self.room_in {
+        if self.room < CONTRACTS && now.saturating_duration_since(self.room_at) > FEWER {
             (self.room, self.room_at) = ((2 * self.room + 1).min(CONTRACTS), now);
+        }
+        if self.spell.0 < CONTRACTS && now.saturating_duration_since(self.spell.1) > BY_CHANCE.1 {
+            self.spell = ((2 * self.spell.0 + 1).min(CONTRACTS), now);
         }
         (self.held, self.last_view, self.since) = (Some(got), Some(now), None);
     }
@@ -1110,7 +1113,7 @@ impl Turns {
         }
         self.choked = 0;
         if matches!(m, Miss::Slower | Miss::Silent) && !q.as_soon {
-            (self.room, self.room_at, self.room_in) = (q.beside, now, FEWER);
+            (self.room, self.room_at) = (q.beside, now);
         }
         // (that was not for their number: one of them it does not prove, whoever wants it)
         if !matches!(m, Miss::Slower | Miss::Silent | Miss::Slow) {
@@ -1415,8 +1418,7 @@ impl Turns {
             self.sides[i].plain = true;
             if q.fresh == 0 && q.slots == 0 && q.beside > 0 && self.sides[i].olds >= BY_CHANCE.0 {
                 // (what was cut for "less often" keeps its own time)
-                self.room_in = if self.room == CONTRACTS { BY_CHANCE.1 } else { self.room_in };
-                (self.room, self.room_at, clear) = (if late { 0 } else { q.beside / 2 }, now, true);
+                (self.spell, clear) = ((if late { 0 } else { q.beside / 2 }, now), true);
             }
         }
         // (all it was asked for was refused, and nobody else gives a view: it may give what is not held of the list)
@@ -1457,7 +1459,7 @@ impl Turns {
                 2.. => (q.beside / 2).min(q.beside.saturating_sub(q.jobs / 2)),
                 _ => q.beside / 2,
             };
-            (self.room, self.room_at, self.room_in, clear) = (stay, now, FEWER, true);
+            (self.room, self.room_at, clear) = (stay, now, true);
             self.say(i, format_args!("{m}: {} of the {} contracts that only the door asked for are let go", q.beside - stay, q.beside));
         }
         // (of a side that failed before as well, or gave nothing of what is held either, that says nothing of this one)
@@ -2516,6 +2518,21 @@ mod tests {
         f.run(700.0);
         println!("eight in time: {:?} views, {:.1} s without one", f.views(610.0, 700.0), f.gap(600.0, 700.0));
         assert!(f.gap(600.0, 700.0) < 8.0 && f.views(610.0, 700.0).0 > 30, "{:.1} s without\n{}", f.gap(600.0, 700.0), f.told(600.0, 620.0));
+    }
+
+    /// What was let go because one said "less often" comes back in its own time, however often the newest block goes by meanwhile.
+    #[test]
+    fn what_comes_too_late_by_chance_does_not_keep_out_what_less_often_let_go() {
+        let old = (3..187).map(|k| 8.0 * f64::from(k)).map(|t| (t..t + if t % 96.0 == 0.0 { 2.8 } else { 0.7 }, Trouble::Old));
+        let trouble = std::iter::once((140.0..142.2, Trouble::Tired)).chain(old).collect();
+        let mut f = Follower { uneven: 0.3, ..Follower::new(5, 0.5, 0.2, vec![Made { behind: 0.05, window: 0.25, trouble, ..made(0.1) }]) };
+        (f.turns.by_root, f.turns.sides[0].newest) = (true, true);
+        f.door = (0..14_900u16).map(|k| (10.0 + f64::from(k) * 0.1, 0, DOORS + k % 10)).collect();
+        f.run(1500.0);
+        let held: Vec<usize> = f.came.iter().filter(|v| v.at > 900.0).map(|v| v.door).collect();
+        let all = held.iter().filter(|n| **n == 10).count();
+        println!("all ten in {all} of {} views", held.len());
+        assert!(10 * all > 7 * held.len(), "all ten in {all} of {} views\n{}", held.len(), f.told(138.0, 150.0));
     }
 
     /// One whose newest block is none that anybody told of, again and again, gives no views: it is asked more and more seldom, and
