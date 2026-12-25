@@ -56,7 +56,8 @@ pub(super) fn named(a: &Args) -> Result<Vec<(What, String)>, String> {
 /// The list with those of `--whole` that it has not, or does not name.
 pub(super) fn listed(a: &Args, list: &mut String) {
     for (of, line) in named(a).unwrap_or_default() {
-        if line.contains('=') || !list.lines().any(|l| what(l) == Some(of)) {
+        let has = |named: bool| list.lines().any(|l| what(l) == Some(of) && (!named || l.contains('=')));
+        if !has(line.contains('=')) {
             list.push_str(&format!("\n{line}"));
         }
     }
@@ -671,6 +672,9 @@ mod tests {
         // one that the list has already, with its pool's name, stays as it is there
         let mut list = format!("{a}=v3-P-Q-3000\n{b}\n{c}=v4-X-Y-500-10\n");
         listed(&both, &mut list);
-        assert_eq!(list, format!("{a}=v3-P-Q-3000\n{b}\n{c}=v4-X-Y-500-10\n\n{b}=v3-X-Y-500"));
+        let all = format!("{a}=v3-P-Q-3000\n{b}\n{c}=v4-X-Y-500-10\n\n{b}=v3-X-Y-500");
+        assert_eq!(list, all);
+        listed(&of(&format!("--whole {a}=v3-X-Y-500")), &mut list);
+        assert_eq!(list, all, "a pool has one name, and is told once");
     }
 }
