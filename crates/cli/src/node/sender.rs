@@ -140,9 +140,11 @@ impl Node {
     /// blocks after that, then what went from here and is in no block yet. `ran`: the number by what was run after the view (0:
     /// nothing was).
     pub(super) fn counted(&self, v: &View, a: &Address, next: u64, ran: u64) -> u64 {
+        // (one whose block is heard only once these were gone through is not said by them: it counts as on its way)
+        let seen = self.heads.newest().map_or(0, |x| x.0);
         let (next, came) = self.next_nonce(v, a, next);
         let (now, mut book) = (shard_base::now_ns(), self.out.book());
-        book.in_blocks(now, |h| self.heads.wait_for(h, Instant::now()).is_some());
+        book.in_blocks(now, |h| self.heads.wait_for(h, Instant::now()).is_some_and(|p| p.block <= seen));
         book.next(a, next.max(ran), came, sent::times(self.nitro).1, now)
     }
 
@@ -213,7 +215,7 @@ impl Node {
         }
         // it went before, and nobody refused it for certain: what is said against its second coming is not said of the first, however
         // long ago that was. (Nor is that its price is too low now: they look at that before they look at its number)
-        let (again, mut doubt) = (before.is_some(), false);
+        let (mut again, mut doubt) = (before, false);
         let (mut why, mut unsure, mut looked) = (Vec::new(), false, false);
         loop {
             let (to, posted) = match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -240,7 +242,7 @@ impl Node {
                     why.push(e);
                 }
                 // (conditions go with it: it has it with those that it came with first, and nothing is said of these)
-                Verdict::Known(e) if params.len() > 1 && (before.is_some() || !posted.twice) => {
+                Verdict::Known(e) if params.len() > 1 && (before || !posted.twice) => {
                     unsure = true;
                     why.push(e);
                 }
@@ -252,11 +254,11 @@ impl Node {
             }
         }
         // (the same bytes went once more meanwhile, for another call: what is said of these is not said of those)
-        doubt |= self.out.book().of(&s.hash).is_some_and(|x| x.last() != went);
-        // it may have gone before without this process knowing it (before its start, or another way): what is said of it before its
-        // number is looked at refuses it only if that number is proved not to be used
-        if !looked && !unsure && !doubt && !again {
-            doubt = s.tx.as_ref().is_some_and(|t| self.may_be_used(t, until));
+        again |= self.out.book().of(&s.hash).is_some_and(|x| x.last() != went);
+        // it may have gone before without this process knowing it (before its start, or another way): what is said of it refuses it only
+        // if its number is proved not to be used; or, where no proof is to be had, if they looked at that
+        if !unsure && !doubt && !again {
+            again = s.tx.as_ref().is_some_and(|t| self.may_be_used(t, looked, until));
         }
         let passed = || s.tx.as_ref().filter(|t| self.passed_by(t));
         let shown = if (doubt || again) && !unsure && passed().is_none() { until.min(Instant::now() + SHOWS) } else { Instant::now() };
@@ -264,20 +266,22 @@ impl Node {
             return Ok(data(&s.hash));
         }
         let mut why = why.join("; ");
-        if unsure || doubt || again {
+        // (each of them refused this coming, and none because its number is used: it counts for its other comings, and no longer for this
+        // one. There may be another by now: the proof was waited for, or the feed)
+        let alone = !unsure && !doubt && self.out.book().refused(&s.hash, went);
+        // (what is told of its sender may have to be fetched. After that it is looked once more whether the same went again meanwhile)
+        let mut here = s.tx.as_ref().filter(|_| alone && !again).and_then(|t| self.known(&t.from, until));
+        if again || !alone || self.out.book().of(&s.hash).is_some() {
             let Some(t) = passed() else {
-                // (each of them refused this coming, and none because its number is used: it counts as it did before that, and no longer)
-                if !unsure && !doubt {
-                    self.out.book().refused(&s.hash, before);
-                }
                 // (what they said stands apart: programs look for words in an error's message, and sign another where they find some)
                 let said = format!("{{\"hash\":{},\"said\":{}}}", data(&s.hash), text(&why));
                 return Err(Refusal { code: -32007, why: format!("it may have been taken all the same: shard_tx tells when a block has {}", data(&s.hash)), data: Some(said) });
             };
             why = format!("nonce too low: a block has another transaction of its sender's with number {} ({why})", t.nonce);
+            self.out.book().refused(&s.hash, went);
+            here = self.known(&t.from, until);
         }
-        self.out.book().refused(&s.hash, before);
-        match s.tx.as_ref().and_then(|t| self.known(&t.from, until)) {
+        match here {
             None => refuse(-32000, why),
             Some((here, json)) => Err(Refusal { code: -32000, why: format!("{why} (here: {here})"), data: Some(json) }),
         }
@@ -307,11 +311,13 @@ impl Node {
         Err(Refusal { code, why, data: Some(json) })
     }
 
-    /// Whether the number of one that is refused is proved to be used, or no proof of it is to be had in a moment.
-    fn may_be_used(&self, t: &Tx, until: Instant) -> bool {
-        let Some(v) = self.newest().filter(|v| !self.heads.dead(v.number(), &v.hash())) else { return true };
+    /// Whether the number of one that is refused is proved to be used; or no proof of it is to be had in a moment, and none of those who
+    /// refused it `looked` at it.
+    fn may_be_used(&self, t: &Tx, looked: bool, until: Instant) -> bool {
+        let Some(v) = self.newest().filter(|v| !self.heads.dead(v.number(), &v.hash())) else { return !looked };
         let _ = self.state(&v, t.from, None, until.min(Instant::now() + SHOWS));
-        v.account(&t.from).is_none_or(|x| x.nonce > t.nonce)
+        // (nor is it known what is in a block after the view's that did not come here)
+        v.account(&t.from).map_or(!looked, |x| x.nonce > t.nonce) || !looked && self.heads.missing().0.iter().any(|n| *n > v.number())
     }
 
     /// What is known here of an account, for whoever has to find out why a transaction of it was refused: in words, and as JSON.
@@ -364,9 +370,10 @@ impl Node {
         let view = next.as_ref().map(|n| n.on.clone()).or_else(|| self.newest());
         let Some((v, a, number)) = view.zip(s.sender()).and_then(|(v, a)| v.account(&a).map(|x| x.nonce).map(|n| (v, a, n))) else { return s.counts(now) };
         let run = next.and_then(|n| n.over.sure_account(&a)).map_or(0, |x| x.0);
+        let seen = self.heads.newest().map_or(0, |x| x.0);
         let (next, came) = self.next_nonce(&v, &a, number);
         let mut book = self.out.book();
-        book.in_blocks(now, |h| self.heads.wait_for(h, Instant::now()).is_some());
+        book.in_blocks(now, |h| self.heads.wait_for(h, Instant::now()).is_some_and(|p| p.block <= seen));
         book.among(hash, next.max(run), came, sent::times(self.nitro).1, now)
     }
 
@@ -1171,7 +1178,8 @@ mod tests {
     #[test]
     fn what_may_have_run_before_the_start_is_not_told_as_refused() {
         let low = refuses(-32000, "max fee per gas less than block base fee: address 0x..");
-        for (status, body, nonce, says) in [(200, low.clone(), 2, "-32007"), (429, refuses(-32005, "too often"), 2, "-32007"), (200, low, 5, "-32000")] {
+        // (and one that is behind the others looks at its number, and does not know yet that it is used)
+        for (status, body, nonce, says) in [(200, low.clone(), 2, "-32007"), (429, refuses(-32005, "too often"), 2, "-32007"), (200, refuses(-32000, "insufficient funds"), 2, "-32007"), (200, low, 5, "-32000")] {
             let (to, asked) = sequencer(&[(status, &body)]);
             let (chain, heads) = (Arc::new(Mutex::new(Chain::default())), Arc::new(Heads::default()));
             chain.lock().unwrap().add(world());
@@ -1182,6 +1190,54 @@ mod tests {
             let said = sends(&node, &tx(4663, nonce));
             assert!(code(&said) == says && asked.lock().unwrap().len() == 1, "{status} {nonce}: {said}");
         }
+    }
+
+    /// While something is fetched for the answer to the first -- its account's number, to judge by it; or the next base fee, to be told
+    /// with it -- the same comes once more, by another call: what is said of the first is not said of that one.
+    #[test]
+    fn what_goes_again_while_something_is_fetched_is_not_told_as_refused() {
+        static BY: Mutex<Option<Arc<Node>>> = Mutex::new(None);
+        for held in [false, true] {
+            let (to, _) = sequencer(&[(200, &refuses(-32000, "max fee per gas less than block base fee: address 0x.."))]);
+            let (chain, heads) = (Arc::new(Mutex::new(Chain::default())), Arc::new(Heads::default()));
+            chain.lock().unwrap().add(world());
+            let node = node(vec![serve(chain.clone())], heads.clone(), vec![to]);
+            heads.say(said(&chain, vec![]));
+            // (where its account is held, it is the base fee that is asked for)
+            view(&mut follower(node.clone(), vec![if held { keep::address_of(&key()) } else { [9; 20] }]));
+            *BY.lock().unwrap() = Some(node.clone());
+            chain.lock().unwrap().twist = Some(|t| {
+                if let Some(node) = BY.lock().unwrap().take() {
+                    node.out.book().goes(keccak256(&tx(4663, 5)), vec![(keep::address_of(&key()), 5)], Duration::from_secs(14), shard_base::now_ns());
+                }
+                t
+            });
+            let said = sends(&node, &tx(4663, 5));
+            assert!(code(&said) == "-32007" && count(&node, "pending") == "\"0x6\"", "{held}: {said}");
+        }
+    }
+
+    /// Nobody proves its account's number at this moment, so it is told as not known. But everybody refused it: it counts for nothing.
+    #[test]
+    fn what_is_refused_while_its_number_cannot_be_proved_is_not_counted() {
+        let (to, _) = sequencer(&[(200, &refuses(-32000, "max fee per gas less than block base fee: address 0x.."))]);
+        // (nothing is held yet, and nobody answers)
+        let node = node(vec!["127.0.0.1:1".into()], Arc::new(Heads::default()), vec![to]);
+        let said = sends(&node, &tx(4663, 5));
+        assert!(code(&said) == "-32007" && node.out.book().of(&keccak256(&tx(4663, 5))).is_none(), "{said}");
+    }
+
+    /// A block after the newest proof did not come here: that one may have it.
+    #[test]
+    fn what_may_be_in_a_block_that_did_not_come_is_not_told_as_refused() {
+        let low = refuses(-32000, "max fee per gas less than block base fee: address 0x..");
+        let (to, _) = sequencer(&[(200, &low), (200, &low)]);
+        let (node, heads, _) = sending(to);
+        let block = |number: u64| heads.say(Said { number, hash: n(number), parent: None, state_root: Some(n(number)), time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![] });
+        block(101);
+        assert_eq!(code(&sends(&node, &tx(4663, 5))), "-32000");
+        block(103);
+        assert_eq!(code(&sends(&node, &tx(4663, 6))), "-32007");
     }
 
     #[test]
