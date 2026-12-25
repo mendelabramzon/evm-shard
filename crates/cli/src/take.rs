@@ -1093,11 +1093,17 @@ pub(crate) fn quick(heads: Arc<Heads>, sides: Vec<(String, Arc<Mutex<Manners>>)>
     Arc::new(Taker::with(heads, sides, most, true, FAST, 4).unwrap())
 }
 
-/// Two numbers from this one on whose slots' keys have the first eight nibbles in common: for a place so deep no key is found while a test lasts.
+/// Two numbers from this one on whose slots' keys have the first eight nibbles in common: for a place so deep no key is found while a test lasts. (Neither is the
+/// first of all whose key begins with the same four: that is the one which the table of a test has. Whoever is asked for one of two small slots shows both.)
 #[cfg(test)]
 pub(crate) fn alike(from: u64) -> (u64, u64) {
-    let mut seen: std::collections::HashMap<[u8; 4], u64> = Default::default();
-    (from..).find_map(|n| seen.insert(keccak256(&word(&n.to_be_bytes()))[..4].try_into().unwrap(), n).map(|m| (m, n))).unwrap()
+    let (mut first, mut seen): (HashSet<Word>, BTreeMap<Word, u64>) = Default::default();
+    let begin = |k: &Word, bytes: usize| std::array::from_fn(|i| if i < bytes { k[i] } else { 0 });
+    let twice = |n: u64| {
+        let k = keccak256(&word(&n.to_be_bytes()));
+        if first.insert(begin(&k, 2)) { None } else { seen.insert(begin(&k, 4), n).map(|m| (m, n)) }
+    };
+    (from.max(1)..).find_map(twice).unwrap()
 }
 
 /// What this process holds of the machine's memory, in bytes.
