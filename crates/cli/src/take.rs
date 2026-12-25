@@ -1753,7 +1753,7 @@ mod tests {
             while held.lock().unwrap().whole() {
                 std::thread::sleep(ms(1));
             }
-            let end = taker.take(&held, None, Duration::ZERO, Instant::now() + ms(4000), &AtomicBool::new(false), &t.told);
+            let end = taker.take(&held, None, Duration::ZERO, &within(ms(4000)), &t.told);
             over.store(true, Relaxed);
             assert_eq!(end, End::Whole, "{:?}", t.told());
         });
