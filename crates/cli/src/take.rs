@@ -345,6 +345,9 @@ impl Taker {
                 if st.end.is_none() && (none || over(&h, &st.told)) {
                     st.end = Some(End::Stopped);
                 }
+                if st.end == Some(End::Stopped) && st.told.requests == 0 {
+                    st.told.why = self.idle();
+                }
                 self.tell(&w, &mut st, &h);
             }
             told.lock().unwrap().clone_from(&st.told);
@@ -496,6 +499,13 @@ impl Taker {
     /// The same, and it is free soon.
     fn somebody(&self, now: Instant) -> bool {
         self.back(now, ms(1000))
+    }
+
+    /// That nobody was asked anything, for whoever looks: and for how long each far side is left alone from now on.
+    fn idle(&self) -> String {
+        let now = Instant::now();
+        let all: Vec<String> = (0..self.sides.len()).map(|i| format!("{} for {:.1} s", self.sides[i].name, self.rests(i, now).as_secs_f64())).collect();
+        format!("nobody was asked: left alone are {}", all.join(", "))
     }
 
     /// The number of a slot whose key begins with `place`. (None: not yet, if it is looked for.)
@@ -1322,6 +1332,14 @@ mod tests {
             let told = t.told();
             assert!(if waited { told.by_pages > 2300 && told.took > rest / 2 } else { told.by_pages == 0 }, "{told:?}");
         }
+    }
+
+    #[test]
+    fn where_all_are_left_alone_that_is_told() {
+        let t = Trial::new(&world(1), vec![plain(), plain()], 10);
+        t.taker.sides.iter().for_each(|s| s.manners.lock().unwrap().rest[For::Views as usize] = Some((Instant::now() + LONG, LONG)));
+        let (_, end) = t.take(Held::new(A), 0, ms(50));
+        assert!(end == End::Stopped && t.told().requests == 0 && t.told().why.starts_with("nobody was asked: left alone are "), "{:?}", t.told());
     }
 
     /// One never gave a page and failed, or says "less often" after its rest again, or has said nothing for long: it may be one that never gives anything.
