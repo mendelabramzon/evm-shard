@@ -8,6 +8,8 @@
 --far https://mainnet.base.org                          # who is asked for proofs: strangers, held to the signed block
 --far https://base-rpc.publicnode.com                   # (proves its newest block alone, and is asked for that one)
 --far https://base-mainnet.public.blastapi.io
+--listen 0.0.0.0:30304                                  # its peers may call this node, by TCP and UDP: the one port of these that is
+                                                        # open to the world (docs/part.md, "Called by others")
 --no-ahead                                              # no forecast: on Base it says one change in twenty beforehand, and costs questions
 --pass https://mainnet.base.org                         # receipts: handed on as they come, unproved
 --ethereum https://ethereum-rpc.publicnode.com          # whether the key that signs is the chain's, proved from the state

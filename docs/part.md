@@ -165,8 +165,9 @@ JSON-RPC has just got a block: when that is, its answers tell (which block it ha
 too late all the same there is no view this time, and the next asks at once for all that this one was found to need. After two
 in a row that came to nothing it has its turn no sooner than after any other question, and the other JSON-RPCs, if there are any,
 have theirs before it. And then the question may have been more than can be proved in a block's time: the next is without anything
-new, and of that half as much is asked for at once from then on; where there was nothing new in it, half of what is held for the
-door is let go.
+new, and of that half as much is asked for at once from then on. From the fourth in a row on, where there was nothing new in it,
+half of what is held for the door is let go; the room for it comes back by one doubling in ten seconds. (Two in a row are chance: on
+Base that is so once in eight seconds.)
 
 The JSON-RPC may have a block before the gossip brings it here. Then the rest is asked for all the same, by the header that came
 with the first proofs, and the sequencer's word of that block is waited for at the end: until a later one is heard, or for a
@@ -211,7 +212,7 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 
 | switch | |
 |---|---|
-| `--far URL` (several) | the JSON-RPCs asked for proofs. They must answer `eth_getProof` for a block named by its hash (on the OP Stack for their newest one is enough). None named: the chain's own public one, alone, which on Robinhood and Base bears the fewest calls of all that were tried (Base's 25 a second, Robinhood's at times under 10; with that one alone 81 views came in 150 s, 0.9 s old, the whole list after 50 s): name others. One that is another chain's ends the program, and so does the same one named twice |
+| `--far URL` (several) | the JSON-RPCs asked for proofs. They must answer `eth_getProof` for a block named by its hash (on the OP Stack for their newest one is enough). None named: the chain's own public one, alone, which on Robinhood and Base bears the fewest calls of all that were tried (Base's 25 a second, Robinhood's at times under 10; with that one alone 81 views came in 150 s, 0.9 s old, the whole list after 50 s): name others. One that is another chain's is named in the log, and nothing of what it says is taken; if all of them are, or where nobody signs the blocks (`--chain-id`), the program ends, as it does if the same one is named twice |
 | `--every MS` (500) | the shortest time between two views asked of one of them. The forecast asks up to 64 calls a second of each beside them (a busy list wants some 40 in all); one that said "less often" is asked nothing for it for 15 seconds, then half as many, and all of them again after some minutes (`--no-ahead`: none). 0 with a node of one's own and no public one beside it: the forecast may then ask 1,600 a second of each |
 | `--idle MS` (0) | wait this long for the next proof while no transaction heard may have reached what is held: far fewer questions for a quiet list. Only where transactions are heard and run: not with `--chain-id` or `--no-ahead` |
 | `--ethereum URL` | an Ethereum JSON-RPC: asked at the start and every five minutes whether the signing key is still the chain's. If not, nothing more is taken; no answer at the start ends the program (exit 2), later it changes nothing and is asked for again in a minute. Its word is taken: name one that proves what it says (`evm-shard run`, holding the contract named below) -- or add `--attested` |
@@ -256,15 +257,18 @@ who calls and brings signed blocks is a session as good as one that was won. Wit
   passed on. (Who passes on what he has from others only to hold a place here is a peer like any.)
 * **The discovery** reads 50 packets a second of one address, and 2,000 of all; beside these the answers of whomever this node
   asked itself. Of a flood it looks at 20,000 packets a second and leaves the rest to the system, which drops them for less. It
-  sends ten challenges a second to one address, checks no more handshakes in a second after 200 wrong ones, names others' records
-  for 8 KB a second to one address and 64 KB to all, and knows two nodes of one address. No answer goes to anybody who has not
-  shown that he reads what is sent to his address, but for the challenge, which is no longer than what it answers.
+  sends ten challenges a second to one address, checks no more handshakes in a second after ten wrong ones of one address or 500
+  of all, names others' records for 8 KB a second to one address and 64 KB to all, and knows two nodes of one address. No answer
+  goes to anybody who has not shown that he reads what is sent to his address, but for the challenge, which is no longer than
+  what it answers.
 * **Whom this node calls** is what records name, and anybody can write a record. So nothing is dialled but public addresses at
-  ports from 1024 on, never this machine's own; two at one address at once. A search takes four of the chain's nodes from one answer
-  at the most, and two of one address: a node that names only its friends does not decide what is found. While no blocks are
-  heard, each address is called again after a tenth of the time since the last one, but not before half a minute, and after a
-  quarter of an hour at the latest: a chain that stands still for a day is no reason to knock at 200 doors twice a minute. Up to
-  half of the `--want` sessions stay open meanwhile, if their peers brought blocks before.
+  ports from 1024 on, never this machine's own; two at one address at once. A search takes four of the chain's nodes from one
+  answer at the most, and two of one address: a node that names only its friends does not decide what is found. While no blocks
+  are heard, each address is called again after a tenth of the time since the last one, but not before half a minute, and after
+  a quarter of an hour at the latest: a chain that stands still for a day is no reason to knock at 200 doors twice a minute.
+  (Where twenty calls in a row reach nobody at all it is this machine's own line that is down: then it is half a minute, and the
+  time is counted from when the line was back.) Up to half of the `--want` sessions stay open meanwhile, if their peers brought
+  blocks before.
 * **If another program has the port** the node says so loudly and goes on without being called: blocks are heard, the views come,
   and the port is tried again every minute. The status says why meanwhile (`shut`).
 * **Who calls does not decide what is heard.** Strangers who use up all the places and all of a minute's calls keep other
@@ -349,10 +353,15 @@ tools/box.sh status                                # what each says of itself
   `/etc/evm-shard/private/part-NAME.args` on the machine, as `--far https://...`, beside the free ones. Only root and the
   service can read that folder. `--args-if FILE` reads it if it is there.
 * It runs as a user of its own (`evm-shard-part`), which can write nothing that is the Ethereum node's.
+* **`base` may be called** by its network's peers (`--listen`), at port 30304 for TCP and UDP: the only one of these ports
+  that is open to the world. "Called by others" says what a stranger can cost.
 * `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
+* It has 500 MB of memory at the most and one processor (a node takes 70 to 200 MB, and 4 to 14% of one).
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
   chain's, and how long ago it was asked).
+* `--ladder` is on for all of them: `shard_ladder` says which of the chain's blocks Ethereum has by now, asserted or confirmed
+  ("The ladder").
 * It starts from nothing each time: the first view after a second or two, the list whole after some more. Nothing is kept on
   disk but the root of Ethereum's last final block (`--trust-file`).
 
@@ -565,7 +574,7 @@ place, and pays twice if the first was taken after all.
 | answer | says |
 |---|---|
 | its hash | a sequencer took it, or has it from before (`already known`: that comes written as a refusal, and is none), or a block has it. **That it is in a block is told by the signed feed** (`shard_tx`): a sequencer may answer before it has run it |
-| `-32000` | refused for certain: each sequencer that it went to said so of its first coming from here, in words that Nitro, Geth or Reth have for that, and its number is not used (by those words, or by the newest proof: it may have gone before this process began, or another way); or a block that was heard has another transaction of its sender's with its number. The words come first. After them, and as JSON in `data`: the number the account's next transaction needs, and its number, its balance and the base fee after it as they were proved last |
+| `-32000` | refused for certain: each sequencer that it went to said so of its first coming from here, in words that Nitro, Geth or Reth have for that, and its number is not used (by the newest proof, or where none is to be had by those words: it may have gone before this process began, or another way); or a block that was heard has another transaction of its sender's with its number. The words come first. After them, and as JSON in `data`: the number the account's next transaction needs, and its number, its balance and the base fee after it as they were proved last |
 | `-32007` | **not known: it may have been taken.** There was no answer; or a failure of the sequencer's own, its time that was over, or words that are not known here (with the code of a refusal Arbitrum's say as well that they could not pass it on, and that they broke); or a refusal of what went before, however long ago, whatever the reason (they look at its price before its number: too low a price now says nothing of whether it ran); or its number is used, and it may have been by itself. `shard_tx` tells when a block has it; if no block that was heard does, its receipt |
 
 A transaction whose number is proved to be used is not passed on, and answered at once. What was sent is remembered for as long as
@@ -580,7 +589,8 @@ has the same as with `-32000`.
 **Numbers are counted here.** Asked for `pending`, the sequencers count an account's transactions as for `latest`. So whoever
 sends the second before the first is in a block would have to count for himself; here `eth_getTransactionCount` at `pending`
 counts what was proved, then what was heard, then what went from here. What went counts until
-* a block has it, by the feed; or it was refused for certain;
+* a block has it, by the feed; or it was refused for certain. (It counts for each time that it went: a refusal takes that one
+  time out, and the others go on counting);
 * its time is over: 14 seconds on Arbitrum's chains, whose sequencers let go of what they could not put into a block for 12; a
   minute on the OP Stack. (There the pool keeps one for hours. But what no block has taken for a minute is stuck at its price,
   and its number is the one its sender needs to put another in its place.) One with conditions: until its last block has been;
@@ -588,7 +598,8 @@ counts what was proved, then what was heard, then what went from here. What went
   sequencers hold a transaction whose predecessor is missing for one second.
 
 An authorization uses a number of whoever signed it, as a transaction does (EIP-7702: it comes with a transaction of type 4, his own
-or anybody's). Those that were heard are counted, and those that went from here, where the number is the next just then.
+or anybody's). Those that were heard are counted, and those that went from here, where the number is the next just then, until a
+block has their transaction: what came of them the blocks say.
 
 What the same account sends from elsewhere is known here once a block has it.
 
