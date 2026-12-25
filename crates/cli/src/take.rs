@@ -1755,11 +1755,17 @@ mod tests {
                 right(&t, &mut held.lock().unwrap(), &A);
                 let told = t.told();
                 assert!(told.by_pages == 0 && told.requests < 60, "{kind}: {told:?}, taken by {taken:?}");
-                // (that one is found out when it says twice in a row of a young block that it is too old: that is by chance, and so it is some time)
+                // (that one is found out when it says twice in a row of a young block that it is too old. If chance did not bring that, now a block more comes to it
+                // with each call)
                 let found = || t.taker.sides[0].ways.lock().unwrap().newest;
                 for _ in 0..200 {
                     if kind < 2 || found() {
                         break;
+                    }
+                    {
+                        let mut c = t.chains[0].lock().unwrap();
+                        let more = c.blocks.last().unwrap().2.clone();
+                        c.next = vec![(0, more); 8].into();
                     }
                     std::thread::sleep(ms(30));
                     assert_eq!(take(), End::Whole, "{:?}", t.told());

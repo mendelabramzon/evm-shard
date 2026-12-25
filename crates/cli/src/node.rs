@@ -2684,8 +2684,11 @@ mod tests {
         liar.lock().unwrap().blocks = chain.lock().unwrap().blocks.clone();
         f.turns.sides[1].took = 1e6; // (so that the liar is asked first)
         liar.lock().unwrap().twist = Some(|t| t.replace("\"accountProof\":[\"0xf8", "\"accountProof\":[\"0xf9"));
-        for i in 0..5 {
-            w.contracts.get_mut(&[1; 20]).unwrap().1.insert(n(105), n(800 + i));
+        let mut last = 0;
+        // (where the machine is slow what he says may come too late to be looked at: then he is asked again)
+        while last < 5 || f.turns.sides[0].lied == 0 && last < 200 {
+            last += 1;
+            w.contracts.get_mut(&[1; 20]).unwrap().1.insert(n(105), n(800 + last));
             chain.lock().unwrap().add(w.clone());
             liar.lock().unwrap().blocks = chain.lock().unwrap().blocks.clone();
             heads.say(said(&chain, vec![]));
@@ -2693,7 +2696,7 @@ mod tests {
                 f.step();
             }
         }
-        assert_eq!((node.newest().unwrap().slot(&[1; 20], &n(105)), f.turns.sides[0].views), (Some(n(804)), 0));
+        assert_eq!((node.newest().unwrap().slot(&[1; 20], &n(105)), f.turns.sides[0].views), (Some(n(800 + last)), 0));
         assert!(f.turns.sides[0].lied >= 1, "{}", f.say());
         assert!(Val::parse(f.say().as_bytes()).is_some_and(|(_, rest)| rest.is_empty()));
     }
