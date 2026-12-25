@@ -26,6 +26,7 @@ use crate::run::Held;
 use crate::uni::{self, Def, Tokens};
 use shard_state::Contract;
 use shard_state::bal::word;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, RwLock};
@@ -331,34 +332,33 @@ pub(crate) const LONGEST: Duration = Duration::from_secs(30);
 const MAX_ANSWERS: usize = 16 << 20;
 
 /// When a request came to the door, by until when it is answered. (All that wait inside came before they are begun: each behind those
-/// before it in its list.)
+/// before it in its list, or written before it over the same connection: [`Comes`].)
 pub(crate) fn came(until: Instant) -> Instant {
     until.checked_sub(LONGEST).unwrap_or_else(Instant::now)
 }
 
+#[cfg(test)]
 pub(crate) fn reply<A: Answers + ?Sized>(body: &str, who: &A) -> String {
     reply_until(body, who, Instant::now() + LONGEST, MAX_ANSWERS)
 }
 
 fn reply_until<A: Answers + ?Sized>(body: &str, who: &A, until: Instant, most: usize) -> String {
     let mut out = String::new();
+    // (whatever it is, it is not begun when its time is over)
+    let late = |why| (Instant::now() >= until).then_some(why);
     if body.trim_start().starts_with('[') {
         let all = elements(body);
         if (1..=MAX_BATCH).contains(&all.len()) {
             for (i, b) in all.into_iter().enumerate() {
                 out.push(if i == 0 { '[' } else { ',' });
-                let refused = match (out.len() > most, i > 0 && Instant::now() >= until) {
-                    (true, _) => Some("the answers before this one fill the batch: ask for it in another"),
-                    (_, true) => Some("the requests before this one took all the batch's time: ask for it in another"),
-                    _ => None,
-                };
-                reply_one(b, who, until, refused, &mut out);
+                let full = (out.len() > most).then_some("the answers before this one fill the batch: ask for it in another");
+                reply_one(b, who, until, full.or_else(|| late("the requests before this one took all the batch's time: ask for it in another")), &mut out);
             }
             out.push(']');
             return out;
         }
     }
-    reply_one(body, who, until, None, &mut out);
+    reply_one(body, who, until, late("the requests written before this one over the same connection took all the time: ask again"), &mut out);
     out
 }
 
@@ -383,11 +383,65 @@ const COMING: Duration = Duration::from_secs(30);
 const GOING: Duration = Duration::from_secs(60);
 
 /// An HTTP message: its body, whether its sender asked for the connection to end after it, whether it comes from a web
-/// page that could not have asked for leave to send it.
+/// page that could not have asked for leave to send it; and how many bytes it was in all.
 struct Message {
     body: String,
     close: bool,
     page: bool,
+    long: usize,
+}
+
+/// When the questions of one connection came. One that was written behind another is taken up only when that one is answered, and may
+/// have been here for long by then: as those of a list came with the list.
+struct Comes {
+    /// So many bytes of the connection were taken up as questions.
+    taken: u64,
+    /// So many had come in all, and no more, when it was looked at: more and more, the oldest look first; the first before all that is
+    /// still to be taken up was here.
+    looks: VecDeque<(u64, Instant)>,
+}
+
+impl Comes {
+    fn new() -> Comes {
+        Comes { taken: 0, looks: [(0, Instant::now())].into() }
+    }
+
+    /// Whatever is here of the next questions is read, and nothing is waited for.
+    fn look(&mut self, s: &mut TcpStream, buf: &mut Vec<u8>) {
+        let (mut chunk, mut all) = ([0u8; 8192], false);
+        if s.set_nonblocking(true).is_ok() {
+            while !all && buf.len() < MAX_REQUEST {
+                match s.read(&mut chunk) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                    _ => all = true,
+                }
+            }
+            let _ = s.set_nonblocking(false);
+        }
+        // (where more waits than is read here, everything that ever comes may have been here by now)
+        self.seen(if all { self.taken + buf.len() as u64 } else { u64::MAX }, Instant::now());
+    }
+
+    fn seen(&mut self, here: u64, now: Instant) {
+        while self.looks.back().is_some_and(|l| l.0 >= here) {
+            self.looks.pop_back();
+        }
+        self.looks.push_back((here, now));
+    }
+
+    /// The question that was just taken up, of so many bytes: when it came, or a moment before that.
+    fn of(&mut self, long: usize, now: Instant) -> Instant {
+        self.taken += long as u64;
+        // the last look at which not all of it was here
+        while self.looks.get(1).is_some_and(|l| l.0 < self.taken) {
+            self.looks.pop_front();
+        }
+        if self.looks.len() == 1 {
+            // (that was the last look of all: so it was waited for, and has just come. And so has whatever came with it)
+            self.looks = [(self.taken - 1, now)].into();
+        }
+        self.looks[0].1
+    }
 }
 
 /// Whether a `Host` names an address, or this machine; and no name that anybody could have made.
@@ -440,7 +494,7 @@ fn body_of(s: &mut TcpStream, buf: &mut Vec<u8>, max: usize) -> Option<Message> 
     let field = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim();
     let json = field("content-type:").split(';').next().is_some_and(|v| v.trim() == "application/json");
     let page = says("origin:", "") && !(json && by_number(field("host:")));
-    Some(Message { body, close: says("connection:", "close"), page })
+    Some(Message { body, close: says("connection:", "close"), page, long: head_end + len })
 }
 
 /// Connections answered at once: one more is told so, and closed.
@@ -461,10 +515,12 @@ pub(crate) fn serve<A: Answers + ?Sized>(addr: &str, who: Arc<A>) {
             let (who, open_) = (who.clone(), open.clone());
             open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let spawned = std::thread::Builder::new().spawn(move || {
-                let (mut s, mut buf) = (s, Vec::new());
+                let (mut s, mut buf, mut comes) = (s, Vec::new(), Comes::new());
                 let _ = s.set_nodelay(true);
                 while let Some(m) = body_of(&mut s, &mut buf, MAX_REQUEST) {
-                    let (status, out) = if m.page { ("415 Unsupported Media Type", String::new()) } else { ("200 OK", reply(&m.body, &*who)) };
+                    let until = comes.of(m.long, Instant::now()) + LONGEST;
+                    comes.look(&mut s, &mut buf);
+                    let (status, out) = if m.page { ("415 Unsupported Media Type", String::new()) } else { ("200 OK", reply_until(&m.body, &*who, until, MAX_ANSWERS)) };
                     let mut first = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", out.len()).into_bytes();
                     // (a short one goes in one piece; a long one is not copied for it)
                     let (with, after) = out.as_bytes().split_at(if out.len() <= 64 << 10 { out.len() } else { 0 });
@@ -474,6 +530,7 @@ pub(crate) fn serve<A: Answers + ?Sized>(addr: &str, who: Arc<A>) {
                     if to.write_all(&first).and_then(|_| to.write_all(after)).is_err() || m.close || m.page {
                         break;
                     }
+                    comes.look(&mut s, &mut buf);
                 }
                 open_.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
@@ -595,6 +652,62 @@ mod tests {
         RwLock::new(Held { chain: 1, head: Some(head), by_address: [([0x88; 20], 0), ([0x77; 20], 1)].into_iter().collect(), contracts: vec![w, p], status: "{\"head\":1}".to_string(), pools, tokens, attested: Some(Box::new(|| "{\"attested\":7}".into())) })
     }
 
+    /// (Found by a review: one that was written behind another counted as having come when that was answered. Meanwhile whoever wrote it had been told
+    /// over another connection that the same is refused.)
+    #[test]
+    fn a_question_that_was_written_behind_another_has_come_before_that_is_answered() {
+        let (t, mut c) = (Instant::now(), Comes::new());
+        let at = |s: u64| t + Duration::from_secs(100 + s);
+        // one after the other, each written when the one before it is answered: each has just come, however long nobody asked anything
+        for (k, s) in [(1, 0), (2, 40), (3, 90)] {
+            assert_eq!(c.of(100, at(s)), at(s));
+            c.seen(k * 100, at(s));
+            c.seen(k * 100, at(s + 5));
+        }
+        // three in one piece (100 bytes each), and a fourth while the first of these is answered, which takes 20 seconds as the second does
+        assert_eq!(c.of(100, at(200)), at(200));
+        c.seen(600, at(200));
+        c.seen(700, at(220));
+        assert_eq!(c.of(100, at(220)), at(200));
+        c.seen(700, at(220));
+        c.seen(700, at(240));
+        assert_eq!([c.of(100, at(240)), { c.seen(700, at(240)); c.seen(700, at(241)); c.of(100, at(241)) }], [at(200), at(200)]);
+        // one of which half was here is here when the rest is; and where more waits than is read, all that comes after may have waited
+        c.seen(750, at(300));
+        assert_eq!(c.of(100, at(310)), at(310));
+        c.seen(u64::MAX, at(311));
+        assert_eq!((c.of(100, at(320)), c.of(100, at(321))), (at(310), at(310)));
+        c.seen(1000, at(330));
+        assert_eq!((c.of(100, at(340)), c.looks.len()), (at(340), 1));
+        // and as it is read
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut w = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut r, mut buf, mut c) = (l.accept().unwrap().0, Vec::new(), Comes::new());
+        let one = |n: usize| format!("POST / HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: {n}\r\n\r\n{}", "x".repeat(n)).into_bytes();
+        w.write_all(&[one(5), one(20_000)].concat()).unwrap();
+        let m = body_of(&mut r, &mut buf, MAX_REQUEST).unwrap();
+        assert_eq!((m.body.len(), m.long), (5, one(5).len()));
+        let first = c.of(m.long, Instant::now());
+        while buf.len() < one(20_000).len() {
+            c.look(&mut r, &mut buf);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        c.look(&mut r, &mut buf);
+        let m = body_of(&mut r, &mut buf, MAX_REQUEST).unwrap();
+        assert_eq!((m.body.len(), buf.len()), (20_000, 0));
+        let second = c.of(m.long, Instant::now());
+        assert!(second >= first && second.elapsed() >= Duration::from_millis(20), "{:?}", second.elapsed());
+        // (nothing is here: a look waits for nothing, and whoever reads after it waits as before)
+        let t = Instant::now();
+        c.look(&mut r, &mut buf);
+        assert!(t.elapsed() < Duration::from_secs(1) && buf.is_empty());
+        std::thread::scope(|s| {
+            s.spawn(|| { std::thread::sleep(Duration::from_millis(50)); w.write_all(&one(7)).unwrap() });
+            assert_eq!(body_of(&mut r, &mut buf, MAX_REQUEST).map(|m| m.body.len()), Some(7));
+        });
+        assert!(c.of(one(7).len(), Instant::now()) >= t + Duration::from_millis(50));
+    }
+
     #[test]
     fn a_request_is_read_and_answered_for_what_is_held_and_refused_for_what_is_not() {
         let r = request(r#"{"jsonrpc":"2.0","id":7,"method":"eth_getStorageAt","params":["0x8888888888888888888888888888888888888888", "0x0", "latest"]}"#).unwrap();
@@ -635,12 +748,13 @@ mod tests {
         let q = |i: u32, m: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"{m}\",\"params\":[]}}");
         assert_eq!(reply(&format!("[{}, {}]", q(1, "eth_chainId"), q(2, "eth_no")), &h), r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"eth_no: not a method of this node"}}]"#);
         assert!(reply("[]", &h).contains("-32700") && reply("[1]", &h).starts_with("[{") && reply(&format!("[{}]", vec![q(1, "eth_chainId"); 101].join(",")), &h).contains("-32700"));
-        // what a batch may take: past its size or its time the rest is refused, each in its place; the first is answered
+        // what a batch may take: past its size or its time the rest is refused, each in its place. (One alone, too: it may have waited behind others)
         let four = format!("[{}]", [1, 2, 3, 4].map(|i| q(i, "eth_chainId")).join(","));
         let later = Instant::now() + Duration::from_secs(5);
         let codes = |a: String| elements(&a).iter().map(|x| member(x, "error").and_then(|e| member(e, "code")).unwrap_or("0").to_string()).collect::<Vec<_>>();
         assert_eq!(codes(reply_until(&four, &h, later, 50)), ["0", "0", "-32010", "-32010"]);
-        assert_eq!(codes(reply_until(&four, &h, Instant::now(), 1 << 20)), ["0", "-32010", "-32010", "-32010"]);
+        assert_eq!(codes(reply_until(&four, &h, Instant::now(), 1 << 20)), ["-32010"; 4]);
+        assert!(reply_until(&q(1, "eth_chainId"), &h, Instant::now(), 1 << 20).contains("-32010"));
         assert_eq!(codes(reply_until(&four, &h, later, 1 << 20)), ["0"; 4]);
         // the pools: raw price 1.0 is 10^12 WETH-wei a USDC-unit: 10^-12 whole WETH a USDC
         let pools = ask("shard_pools", &[]);

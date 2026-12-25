@@ -271,8 +271,7 @@ the chain leaves in that moment is named still):
    earlier question too, if that had come to the door by then and the same process runs still (`started` in `shard_status`). After more
    than an hour it does not (10,000 are remembered, and past that those of the last hour): then the second rule holds, and another for
    the same payment keeps the number. A tunnel or a proxy between may hold one back and hand it over later: that is a new one to this
-   node, and goes out. (So is one that is written behind another over the same connection before that one is answered: it comes to the
-   door when the one before it is done.)
+   node, and goes out.
 4. **Where the number is used, and not known by which** (`-32007` with a `next_nonce`), ask a JSON-RPC that has receipts (this door has
    none, and answers the same however often it is asked) for those of all that you signed for this payment. There is one: that one ran.
    **That there is none says nothing at first**: behind one address there may be several machines, and one that has not come to `block`

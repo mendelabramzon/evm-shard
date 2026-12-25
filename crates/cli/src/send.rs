@@ -505,11 +505,13 @@ impl Book {
         self.all.iter().filter_map(another).find(|h| h != hash)
     }
 
-    /// The other one with this number that nodes may have, whether it counts here or not: of several the one that pays the most. (Not one that
-    /// nobody had, and that nobody is given any more.)
-    fn rival(&self, hash: &Word, from: &Address, nonce: u64) -> Option<Word> {
+    /// The others with this number that nodes may have, whether they count here or not, the one that pays the most first. (Not one that nobody had,
+    /// and that nobody is given any more.)
+    fn rivals(&self, hash: &Word, from: &Address, nonce: u64) -> Vec<Word> {
         let others = self.all.iter().filter(|(h, s)| *h != hash && s.from == *from && s.nonce == nonce && s.may_stay());
-        others.max_by_key(|(_, s)| s.goods.as_ref().map(|g| g.offer.tx.max_fee)).map(|(h, _)| *h)
+        let mut all: Vec<_> = others.map(|(h, s)| (s.goods.as_ref().map(|g| g.offer.tx.max_fee), *h)).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.into_iter().map(|x| x.1).collect()
     }
 
     /// The numbers of a sender's, from this one on, that nodes may hold a transaction of.
@@ -522,7 +524,7 @@ impl Book {
     fn beside(&self, hash: &Word, from: &Address, nonce: u64, next: u64, head: &Block) -> Option<(&'static str, Word)> {
         match nonce < next {
             true => self.used_by(hash, from, nonce, head).map(|h| ("used_by", h)),
-            false => self.rival(hash, from, nonce).map(|h| ("out", h)),
+            false => self.rivals(hash, from, nonce).first().map(|h| ("out", *h)),
         }
     }
 
@@ -568,9 +570,9 @@ impl Book {
         if let Some(s) = self.all.get(&hash).filter(|s| s.counts()) {
             return Ok((s.at, false));
         }
-        // the one whose place it takes: the nodes keep that one if this pays too little more
-        let rival = self.rival(&hash, &from, nonce);
-        if let Some(old) = rival.and_then(|h| self.all[&h].goods.clone()) {
+        // the one whose place it takes: the nodes keep that one if this pays too little more. (Of several one node may have this and another that)
+        let rivals = self.rivals(&hash, &from, nonce);
+        for old in rivals.iter().filter_map(|h| self.all[h].goods.as_ref()) {
             o.outbids(&old.offer.tx).map_err(no)?;
         }
         // (Geth takes none that brings an authorization of somebody's of whom it has two already, the one whose place it takes among them)
@@ -581,7 +583,7 @@ impl Book {
         // (an account that has taken on code, or does so by one that is out, can lose its money at any moment: the nodes keep one of its at a time, and
         // take another in its place)
         let lets = |h: &Word| self.all[h].goods.as_ref().is_some_and(|g| g.lets);
-        if !may_come && rival.is_none() && !mine.is_empty() && (who.has_code() || mine.iter().any(|x| lets(&x.1))) {
+        if !may_come && rivals.is_empty() && !mine.is_empty() && (who.has_code() || mine.iter().any(|x| lets(&x.1))) {
             return refuse(-32010, "in-flight transaction limit reached for delegated accounts: one of this sender's went from here and is in no block yet: ask again when it is");
         }
         // (in the place of another: no more are out than before)
@@ -3180,6 +3182,32 @@ mod tests {
 
     #[test]
     fn what_comes_later_in_a_list_goes_out_no_more_if_it_was_refused_meanwhile() {
+        one_behind_another(|n, first, second| rpc::reply(&format!("[{first},{second}]"), &*n.s));
+    }
+
+    /// (Found by a review: it counted as having come when the one before it was answered, for it was read only then.)
+    #[test]
+    fn nor_does_what_was_written_behind_another_over_the_same_connection() {
+        one_behind_another(|n, first, second| {
+            let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+            rpc::serve(&door, n.s.clone());
+            let (mut c, mut got, mut some) = (std::net::TcpStream::connect(&door).unwrap(), String::new(), [0u8; 4096]);
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let of = |b: &str| format!("POST / HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{b}", b.len());
+            c.write_all((of(first) + &of(second)).as_bytes()).unwrap();
+            while got.matches("\"jsonrpc\"").count() < 2 || !got.ends_with('}') {
+                let k = c.read(&mut some).unwrap();
+                assert!(k > 0, "{got}");
+                got += std::str::from_utf8(&some[..k]).unwrap();
+            }
+            let bodies: Vec<&str> = got.split("\r\n\r\n").skip(1).map(|b| b.split("HTTP/1.1").next().unwrap()).collect();
+            format!("[{}]", bodies.join(","))
+        });
+    }
+
+    /// Two are sent, the second behind the first, as `both` has it, and it is told what comes back as a list. While the first waits whoever wrote them
+    /// gives up, sends the second by itself, and is told that it is refused.
+    fn one_behind_another(both: impl Fn(&Net, &str, &str) -> String + Sync) {
         // (a builder who says no to the second at once, and yes to the first when he may)
         let go = Arc::new(AtomicBool::new(false));
         let (l, no, may) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), data(&mine(10)), go.clone());
@@ -3204,9 +3232,8 @@ mod tests {
         n.alone();
         let ask = |raw: &[u8]| format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(raw));
         std::thread::scope(|s| {
-            let list = s.spawn(|| rpc::reply(&format!("[{},{}]", ask(&mine(9)), ask(&mine(10))), &*n.s));
+            let list = s.spawn(|| both(&n, &ask(&mine(9)), &ask(&mine(10))));
             until(|| each(&n.tx(&mine(9)), "is") == ["going"]);
-            // whoever sent the list gives up waiting for the first, and sends the second by itself
             assert_eq!(n.send(&mine(10)).unwrap_err().0, -32000);
             n.back();
             go.store(true, Relaxed);
