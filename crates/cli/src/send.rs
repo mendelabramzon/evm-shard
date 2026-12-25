@@ -185,6 +185,9 @@ struct Goods {
     offer: Offer,
 }
 
+/// Of one that is not on its way, and may be in a moment.
+const SENDS: &str = "it is being sent at this moment, and has not gone out yet: whether it will is not known: ask again";
+
 /// Why one is given to nobody any more that was told as refused.
 const REFUSED: &str = "it was refused when it was sent again: it is given to nobody any more";
 
@@ -308,10 +311,10 @@ impl Sent {
     }
 }
 
-/// The transactions that went from here, by their hashes; and the head by which they were looked at last: none of them is said to be in
-/// a block that the chain had left by then.
+/// The transactions that went from here, by their hashes; the head by which they were looked at last: none of them is said to be in
+/// a block that the chain had left by then; and those that are being sent at this moment, by how many callers: they may go out yet.
 #[derive(Default)]
-struct Book(HashMap<Word, Sent>, (u64, Word));
+struct Book(HashMap<Word, Sent>, (u64, Word), HashMap<Word, u32>);
 
 impl Book {
     /// Whether they were looked at by this head, or by one after it.
@@ -333,6 +336,11 @@ impl Book {
     fn there(&self, hash: &Word) -> bool {
         let is = |s: &Sent| matches!(s.is, Where::In { .. }) || s.counts() && s.took.is_some();
         self.0.get(hash).is_some_and(is) || self.0.values().any(|s| matches!(s.is, Where::Passed { by: Some(b), .. } if b == *hash))
+    }
+
+    /// Whether it is on its way, or may be in a moment: somebody is sending it, for the first time or anew.
+    fn goes(&self, hash: &Word) -> bool {
+        self.0.get(hash).is_some_and(Sent::counts) || self.2.contains_key(hash)
     }
 
     /// Whether one that went from here with this number is still being looked for in the blocks up to this head.
@@ -377,23 +385,43 @@ impl Book {
         n
     }
 
+    /// The other transaction that is known to have used this number of its sender's.
+    fn used_by(&self, hash: &Word, from: &Address, nonce: u64, head: &Block) -> Option<Word> {
+        let another = |(h, s): (&Word, &Sent)| match s.is {
+            _ if s.from != *from || s.nonce != nonce => None,
+            // (the block that is named there may be one that the chain has left)
+            _ if s.goods.is_some() && !self.at(head) => None,
+            Where::In { .. } => Some(*h),
+            Where::Passed { by, .. } => by,
+            Where::Out => None,
+        };
+        self.0.iter().filter_map(another).find(|h| h != hash)
+    }
+
+    /// The other one with this number that nodes have, whether it counts here or not. (Not one that nobody had, and that nobody is given any more.)
+    fn rival(&self, hash: &Word, from: &Address, nonce: u64) -> Option<Word> {
+        let others = self.0.iter().filter(|(h, s)| *h != hash && s.from == *from && s.nonce == nonce && s.stands() && s.may_come());
+        others.max_by_key(|(_, s)| s.goods.as_ref().map(|g| g.offer.tx.max_fee)).map(|(h, _)| *h)
+    }
+
+    /// Another one with this number, for whoever is refused: the one that used it, or one that is out and may come into a block yet. If that was for the
+    /// same payment, one with a later number would pay twice.
+    fn beside(&self, hash: &Word, from: &Address, nonce: u64, next: u64, head: &Block) -> Option<(&'static str, Word)> {
+        match nonce < next {
+            true => self.used_by(hash, from, nonce, head).map(|h| ("used_by", h)),
+            false => self.rival(hash, from, nonce).map(|h| ("out", h)),
+        }
+    }
+
     /// The refusal of one whose number is used already. That is certain only where another transaction is known to have used it. Else it
     /// may have been this very one: it may have gone another way, or from here before this process began, or so long ago that it is
     /// remembered no more.
     fn used(&self, hash: &Word, from: &Address, nonce: u64, next: u64, head: &Block) -> Refusal {
-        let by_another = |(h, s): (&Word, &Sent)| match s.is {
-            _ if s.from != *from || s.nonce != nonce => false,
-            // (the block that is named there may be one that the chain has left)
-            _ if s.goods.is_some() && !self.at(head) => false,
-            Where::In { .. } => h != hash,
-            Where::Passed { by, .. } => by.is_some_and(|b| b != *hash),
-            Where::Out => false,
-        };
-        if self.0.iter().any(by_another) {
+        if self.used_by(hash, from, nonce, head).is_some() {
             return (-32000, format!("nonce too low: next nonce {next}, tx nonce {nonce}")).into();
         }
-        // (in no words that programs know)
-        (-32007, format!("its number, {nonce}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none in a minute", data(hash))).into()
+        // (in no words that programs know. A node that stands still has no receipt however long it is asked: so by its own newest block)
+        (-32007, format!("its number, {nonce}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none a minute after it came to block {}", data(hash), head.number)).into()
     }
 
     /// It goes out at this head, if nothing speaks against it. False: it is out already.
@@ -424,10 +452,8 @@ impl Book {
         if self.0.get(&hash).is_some_and(Sent::counts) {
             return Ok(false);
         }
-        // the one whose place it takes: nodes have it still, whether it counts here or not, and keep it if this pays too little more. (Not
-        // one that nobody had, and that nobody is given any more)
-        let others = self.0.iter().filter(|(h, s)| **h != hash && s.from == from && s.nonce == nonce && s.stands() && s.may_come());
-        let same = others.max_by_key(|(_, s)| s.goods.as_ref().map(|g| g.offer.tx.max_fee)).map(|(h, _)| *h);
+        // the one whose place it takes: the nodes keep that one if this pays too little more
+        let same = self.rival(&hash, &from, nonce);
         if let Some(old) = same.and_then(|h| self.0[&h].goods.clone()) {
             o.outbids(&old.offer.tx).map_err(no)?;
         }
@@ -495,6 +521,29 @@ struct Out {
     refused: AtomicU64,
     in_blocks: AtomicU64,
     passed: AtomicU64,
+}
+
+/// One that somebody is sending: until it is known what comes of that, nobody is told that it has not gone. (Whoever sent it may be told
+/// nothing: programs wait for some seconds, and it goes out though they have gone.)
+struct Sends<'a>(&'a Out, Word);
+
+impl Sends<'_> {
+    fn new(out: &Out, hash: Word) -> Sends<'_> {
+        *out.book.lock().unwrap().2.entry(hash).or_default() += 1;
+        Sends(out, hash)
+    }
+}
+
+impl Drop for Sends<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.book.lock().unwrap();
+        let left = g.2.get_mut(&self.1).map_or(0, |n| { *n -= 1; *n });
+        if left == 0 {
+            g.2.remove(&self.1);
+        }
+        drop(g);
+        self.0.news.notify_all();
+    }
 }
 
 impl Out {
@@ -805,6 +854,7 @@ impl Sending {
             return Ok(data(&hash));
         }
         let offer = offer::read(&raw, self.chain)?;
+        let _sends = Sends::new(&self.out, hash);
         let _place = self.calls.place(SENDING)?;
         let (from, nonce) = (offer.tx.from, offer.tx.nonce);
         let (head, who) = self.calls.sender(&from, until)?;
@@ -827,12 +877,15 @@ impl Sending {
             if g.there(&hash) {
                 return Ok(data(&hash));
             }
-            let known = offer::known(head.number, &who, g.next(&from, who.nonce), &rules);
+            let next = g.next(&from, who.nonce);
             if let Some(s) = g.0.get_mut(&hash) {
                 s.hear(self.looked.told(&hash));
             }
             match g.enter(hash, Goods { raw, offer }, &now, &rules, &who) {
-                Err(r) => return Err(Refusal { data: r.data.or(Some(known)), ..r }),
+                Err(r) => {
+                    let known = || offer::known(head.number, &who, next, &rules, g.beside(&hash, &from, nonce, who.nonce, &now));
+                    return Err(Refusal { data: r.data.or_else(|| Some(known())), ..r });
+                }
                 // (what was told of it when it went out an earlier time says nothing of this one)
                 Ok(true) => {
                     self.looked.leave(&hash);
@@ -846,8 +899,9 @@ impl Sending {
         self.give(&hash, who.nonce, Round::First);
         self.took(&hash, who.nonce, until).map_err(|r| {
             // (it was counted itself until now, if it was sent by somebody else as well)
-            let next = self.out.book.lock().unwrap().next(&from, who.nonce);
-            Refusal { data: r.data.or(Some(offer::known(head.number, &who, next, &rules))), ..r }
+            let g = self.out.book.lock().unwrap();
+            let known = || offer::known(head.number, &who, g.next(&from, who.nonce), &rules, g.beside(&hash, &from, nonce, who.nonce, &now));
+            Refusal { data: r.data.or_else(|| Some(known())), ..r }
         })
     }
 
@@ -1231,17 +1285,17 @@ impl Sending {
 
     // -------------------------------------------------------------------------------------------------- what is told
 
-    /// Where a transaction stands. With `wait_ms` it is waited for until a block has it, or its number is used, or it is over.
+    /// Where a transaction stands. With `wait_ms` it is waited for until it is on its way no longer: a block has it, or its number is used, or it is over.
     fn tell(&self, hash: Word, wait_ms: u64, until: Instant) -> Result<String, Refusal> {
         let until = until.min(Instant::now() + Duration::from_millis(wait_ms.min(WAIT_MS)));
         let mut g = self.out.book.lock().unwrap();
-        if wait_ms > 0 && g.0.get(&hash).is_some_and(Sent::counts) {
+        if wait_ms > 0 && g.goes(&hash) {
             let (others, _turn) = (self.waiting.fetch_add(1, Relaxed), Waits(&self.waiting));
             if others >= WAITING {
                 // (not "in no block after so long": that would be taken for an answer)
                 return refuse(-32010, format!("no block has it yet, and {WAITING} others wait for theirs: ask again"));
             }
-            while g.0.get(&hash).is_some_and(Sent::counts) {
+            while g.goes(&hash) {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -1252,13 +1306,15 @@ impl Sending {
         let null = || "null".to_string();
         let ms = |t: Option<f64>| t.map_or_else(null, |t| format!("{t:.1}"));
         let words = |w: Option<&String>| w.map_or_else(null, |w| text(w));
+        let sending = g.2.contains_key(&hash);
         let Some(s) = g.0.get_mut(&hash) else {
             let nothing = |keys: &[&str]| keys.iter().map(|k| format!(",\"{k}\":null")).collect::<String>();
             return Ok(format!(
-                "{{\"hash\":{}{},\"counted\":false{},\"places\":[]}}",
+                "{{\"hash\":{}{},\"counted\":false{},\"why\":{},\"places\":[]}}",
                 data(&hash),
                 nothing(&["sent", "taken_after_ms", "block", "index", "heard_after_ms"]),
-                nothing(&["from", "nonce", "block_hash", "spread_after_ms", "replaced_by", "why"])
+                nothing(&["from", "nonce", "block_hash", "spread_after_ms", "replaced_by"]),
+                if sending { text(SENDS) } else { null() }
             ));
         };
         s.hear(self.looked.told(&hash));
@@ -1293,7 +1349,7 @@ impl Sending {
             data(&s.from),
             s.nonce,
             ms(s.spread()),
-            words(s.why().as_ref()),
+            if sending && s.is == Where::Out && !s.counts() { text(SENDS) } else { words(s.why().as_ref()) },
             s.places.iter().map(place).collect::<Vec<_>>().join(",")
         ))
     }
@@ -1716,6 +1772,9 @@ mod tests {
             assert_eq!(late.join().unwrap(), Err((-32000, "nonce too low: next nonce 10, tx nonce 9".into())));
             assert!(t.elapsed() < SOON);
         });
+        // (found by a review: `next_nonce` alone had whoever raises the price of a payment pay it once more. It is told who used the number)
+        let known = n.ask("eth_sendRawTransaction", &data(&dearer)).unwrap_err().data.unwrap();
+        assert_eq!((f(&known, "next_nonce"), f(&known, "used_by"), known.contains("\"out\"")), ("10", &data(&keccak256(&mine(9)))[..], false));
         // where that is not found out in time it is not known
         assert!(n.send(&mine(10)).is_ok());
         n.add(&[(ME, 11)], &[&mine(10)]);
@@ -1969,6 +2028,13 @@ mod tests {
         n.given(&[2, 2]);
         let e = n.send(&at(109)).unwrap_err();
         assert!(e.0 == -32000 && e.1.starts_with("replacement transaction underpriced"), "{e:?}");
+        // (found by a review: the next number is the one after all that are out. So it is told that one of this number is, whatever this one is refused for)
+        let dear = Draft { max_fee: 3_000_000_000, tip: 2_000_000_000, value: 1_000_000_000_000_000_000, ..Draft::default() }.signed(&key(ME));
+        for (raw, says) in [(at(109), "replacement"), (dear, "insufficient funds")] {
+            let e = n.ask("eth_sendRawTransaction", &data(&raw)).unwrap_err();
+            let known = e.data.unwrap();
+            assert!(e.code == -32000 && e.why.starts_with(says) && (f(&known, "next_nonce"), f(&known, "out")) == ("11", &data(&keccak256(&at(100)))[..]), "{} {known}", e.why);
+        }
         n.given(&[0, 0]);
         n.nodes[1].hang_up();
         n.sessions(1);
@@ -2419,6 +2485,33 @@ mod tests {
         n.sessions(1);
         assert!(n.s.took(&hash, 9, Instant::now() + Duration::from_secs(5)).is_ok());
         n.given(&[1, 1, 1]);
+    }
+
+    /// (Found by a review: programs wait for ten seconds, and the door goes on for thirty. Whoever asked in between was told that it did not go, and
+    /// paid once more; and then it went.)
+    #[test]
+    fn one_that_is_being_sent_is_not_told_as_one_that_did_not_go() {
+        let n = net(&[69], &[]);
+        // (without a session its sender's account is not to be had: it is waited for)
+        n.nodes[0].hang_up();
+        n.sessions(0);
+        assert_eq!((f(&n.tx(&mine(9)), "sent"), f(&n.tx(&mine(9)), "why")), ("null", "null"));
+        std::thread::scope(|s| {
+            let sent = s.spawn(|| n.send(&mine(9)));
+            until(|| f(&n.tx(&mine(9)), "why") == text(SENDS));
+            assert_eq!((f(&n.tx(&mine(9)), "sent"), f(&n.tx(&mine(9)), "counted")), ("null", "false"));
+            // whoever waits for what becomes of it waits for this too
+            let waits = s.spawn(|| n.ask("shard_tx", &format!("{},15000", data(&keccak256(&mine(9))))).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waits.is_finished() && !sent.is_finished());
+            n.back();
+            assert!(sent.join().unwrap().is_ok());
+            n.next(&[(ME, 10)], &[&mine(9)]);
+            assert_eq!(f(&waits.join().unwrap(), "block"), "1001");
+        });
+        // one that is refused then is as any that did not go: nothing of its being sent is left
+        assert!(n.send(&mine(12)).is_err() && n.s.out.book.lock().unwrap().2.is_empty());
+        assert_eq!((f(&n.tx(&mine(12)), "sent"), f(&n.tx(&mine(12)), "why")), ("null", "null"));
     }
 
     /// (Found by a review, at the door of the rollups: whoever is told that one is refused signs another in its place, and pays twice
