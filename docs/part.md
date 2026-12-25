@@ -272,7 +272,8 @@ slot of it is proved at the view's block, and nobody was asked for that. If not,
 and just these places are asked for: a walk of a few questions, two seconds after the last one at the soonest. It is the same
 after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
 A walk is what matters the least of all that the JSON-RPCs are asked for. While each of them is left alone, for it said "less
-often", it waits, and `shard_whole` says so and for how long that is (`last`, with the `walks`).
+often", it waits, and `shard_whole` says so and for how long that is (`last`, with the `walks`). Else a quarter of the calls that
+one bears is for the takes and walks, even if the forecast wants all of them.
 
 Some contracts are never whole: in every block something changes that nobody foresees, and whenever such a one is looked at
 something is open. (Where no transactions are run, with `--chain-id` or `--no-ahead`, that is each one that every block writes to.)
