@@ -283,8 +283,9 @@ bitmap has 694 words where the ticks are 10 apart, and 6,932 where they are 1 ap
 or `too large`; its `slots`; the `block` that the copy stands at, how many places are `open` there, and the last block at which
 none was (`whole_at`). Of the `views` since it was taken: how many found its root unchanged (`same`), closed with what was known
 to be written (`alone`) or with the nodes that the view had besides (`shown`), left something `open`, or came when the copy was a
-block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost. In `shard_whole` also how it was
-`taken`. Of a v4 pool: its `slots`, and how many of these it `lacks` at the newest view.
+block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost, and what the first take did
+(`taken`): requests, bytes that came (`received`), time; in `shard_whole` more of that. Of a v4 pool: its `slots`, and how many of
+these it `lacks` at the newest view.
 
 **What it costs**, measured on 2026-12-25 on a machine of two small processors, beside the views and out of the same free
 JSON-RPCs, dRPC's among them:
@@ -971,11 +972,12 @@ could enter a block has been sent: that needs its owner's word.
   chains it runs each with its whole limit, though the chain takes the gas for the bytes off that first: one whose limit is so
   tight fails there and not here.
 * **Contracts held whole** (`--whole`) rest on somebody who gives their slots in pages. One free JSON-RPC does, for Arbitrum One
-  and Robinhood, and nothing says for how long, or how much it bears: it was seen to say "less often" after some 45 megabytes in
-  four minutes. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare time, in which
-  slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so late that none
-  may be found: these two are told as not known, and are fetched when somebody asks for them. A PoolManager is too large for either.
-  And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
+  and Robinhood, and nothing says for how long, or how much it bears: it said "less often" three times in the 94 seconds and 43
+  megabytes of one large pool. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare
+  time, in which slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so
+  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. A PoolManager is too
+  large for either. And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do,
+  as without it.
 * **On Base a call sees a pool's own ETH as it was proved the last time**, a minute or two ago at the most: that somebody sent
   it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
   logs, a token that a call read, say, makes every view cost a question for as long as it is held.

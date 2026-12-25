@@ -284,7 +284,7 @@ impl Wholes {
         d.known_spacing().is_some() || found()
     }
 
-    /// How each contract stands. (`all`: with how it was taken; without it as the status has it.)
+    /// How each contract stands. (`all`: with all that is known of how it was taken; without it as the status has it: what that cost.)
     pub fn json(&self, all: bool) -> Vec<String> {
         self.all.iter().map(|o| o.json(all)).collect()
     }
@@ -302,7 +302,10 @@ impl One {
         };
         let ms = |d: Duration, n: u64| d.as_secs_f64() * 1e3 / n.max(1) as f64;
         let views = w.same + w.alone + w.shown + w.open + w.later;
-        let more = if all { format!(",\"name\":{},\"hash\":{},\"root\":{},\"taken\":{}", text(&self.name), at.map_or("null".into(), |a| data(&a.hash)), data(&root), t.json()) } else { String::new() };
+        let more = match all {
+            true => format!(",\"name\":{},\"hash\":{},\"root\":{},\"taken\":{}", text(&self.name), at.map_or("null".into(), |a| data(&a.hash)), data(&root), t.json()),
+            false => format!(",\"taken\":{{\"requests\":{},\"received\":{},\"took_ms\":{}}}", t.requests, t.bytes, t.took.as_millis()),
+        };
         let why = if all && !w.why.is_empty() { format!(",\"last\":{}", text(&w.why)) } else { String::new() };
         format!(
             "{{\"address\":{},\"is\":\"{is}\",\"slots\":{slots},\"block\":{},\"open\":{open},\"whole_at\":{},\"views\":{{\"same\":{},\"alone\":{},\"shown\":{},\"open\":{},\"later\":{},\"ms\":{:.2},\"ms_most\":{:.1}}},\"walks\":{{\"walks\":{},\"requests\":{},\"calls\":{},\"received\":{},\"failed\":{},\"ms\":{:.0}{why}}}{more}}}",
