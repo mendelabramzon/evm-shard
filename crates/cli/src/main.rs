@@ -136,6 +136,7 @@ mod warm;
 mod watch;
 mod web;
 mod whole;
+mod wholes;
 mod ws;
 
 /// What build this is: the commit it was built from (`EVM_SHARD_REV` at build time), or "dev".

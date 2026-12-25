@@ -207,6 +207,12 @@ impl Part {
         self.known.len()
     }
 
+    /// The nodes that are remembered: those on the ways to all watched keys, under the root as it is. Whoever holds more of the same trie learns
+    /// from them where his is another.
+    pub fn shown(&self) -> Nodes {
+        Nodes { by_hash: self.known.values().cloned().collect(), seen: HashSet::new() }
+    }
+
     /// No longer watched. (What is remembered of its way stays true, and goes when that way next moves.)
     pub fn forget(&mut self, key: &[u8; 32]) {
         self.held.remove(key);

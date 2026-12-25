@@ -14,9 +14,13 @@
 //!
 //! What is asked for and not held is fetched with its proof at the view's own block, answered, and held from then on:
 //! the part is what its users read.
+//!
+//! Of a contract that is held whole beside the views ([`crate::wholes`]) a view tells every slot, as far as the copy knows what it is after the
+//! view's own block.
 
 use crate::far::{Ask, Far, Head, Miss, Which};
 use crate::heads::Said;
+use crate::wholes::Wholes;
 use shard_base::header::Header;
 use shard_base::keccak::keccak256;
 use shard_evm::{Acct, BlobFee, Env, Keys};
@@ -197,6 +201,8 @@ pub struct View {
     pub held: u64,
     pub round: u64,
     pub pieces: BTreeMap<Address, Arc<Piece>>,
+    /// The contracts that are held whole beside the views, if any are.
+    pub whole: Option<Arc<Wholes>>,
     extra: Mutex<Extra>,
 }
 
@@ -268,11 +274,16 @@ impl View {
     }
 
     pub fn slot(&self, a: &Address, k: &Word) -> Option<Word> {
-        if let Some(v) = self.pieces.get(a).and_then(|p| p.slot(k)) {
+        if let Some(v) = self.pieces.get(a).and_then(|p| p.slot(k)).or_else(|| self.copied(a, k)) {
             return Some(v);
         }
         let g = self.extra.lock().unwrap();
         g.slots.get(&(*a, *k)).copied().or_else(|| g.accounts.get(a).filter(|x| x.storage_root == EMPTY_ROOT).map(|_| [0; 32]))
+    }
+
+    /// What a contract that is held whole has in the slot after this block. None: it is none of these, or that is not known.
+    pub fn copied(&self, a: &Address, k: &Word) -> Option<Word> {
+        self.whole.as_ref()?.slot(&self.hash(), a, k)
     }
 
     /// The code of an account. None: not held. (Nothing, for an account known to have none.)
@@ -302,7 +313,7 @@ impl View {
                 }
             }
         }
-        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, pieces, extra: Mutex::default() }
+        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, pieces, whole: self.whole.clone(), extra: Mutex::default() }
     }
 
     /// Fetches what is missing, each piece proved against this view's block, and keeps it beside the view: all that is given,
@@ -636,7 +647,7 @@ pub fn bring<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>, more
         }
         pieces.insert(p.address, p);
     }
-    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, pieces, extra: Mutex::default() }, moved, cost))
+    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, pieces, whole: None, extra: Mutex::default() }, moved, cost))
 }
 
 /// A view as a call reads it.

@@ -274,6 +274,11 @@ impl Taker {
         Ok(Taker { heads, sides: sides.into_iter().map(side).collect::<Result<_, String>>()?, ground: Ground::begin(table), most, times })
     }
 
+    /// A contract with more slots than this is not taken.
+    pub fn most(&self) -> usize {
+        self.most
+    }
+
     /// Takes what `held` lacks, until every slot is there: from nothing if nothing is held, what is open if something is. A copy that is whole
     /// is brought to the newest block. `pool`: which one the contract is, if it is a pool of the v3 kind (its layout names most of its
     /// slots). `patience`: how long is waited for keys of places too deep for the table when nothing else is open. `told` says how it
@@ -283,13 +288,14 @@ impl Taker {
         let now = Instant::now();
         let (address, count, about, laid) = {
             let h = held.lock().unwrap();
-            // (how much of all keys lies where nothing is known; and by how many slots there are elsewhere, how many there are)
-            let (tops, all) = (h.tops(), h.contract().storage.len());
-            let open: f64 = tops.iter().map(|p| 16f64.powi(-(p.len() as i32))).sum();
-            let known = all - tops.iter().map(|p| h.below(p)).sum::<usize>();
-            let count = h.at().is_none() || open > 0.5;
+            // (how much of all keys lies where nothing is known. Of a copy that was nearly whole once it is known how many slots there are; else
+            // they are counted, or it is told by how many there are where all is known)
+            let (open, size) = (h.unknown(), h.size());
+            let count = h.at().is_none() || open > 0.5 && size.is_none();
+            let known = || h.contract().storage.len() - h.tops().iter().map(|p| h.below(p)).sum::<usize>();
+            let about = if count { 0.0 } else { size.map_or_else(|| known() as f64 / (1.0 - open), |n| n as f64) };
             let young = h.at().is_some_and(|a| age(&a) < self.times.young && !self.heads.dead(a.number, &a.hash));
-            (h.contract().address, count, if count { 0.0 } else { known as f64 / (1.0 - open) }, young && !count && !h.whole())
+            (h.contract().address, count, about, young && !count && !h.whole())
         };
         let state = State {
             head: None,
@@ -419,14 +425,15 @@ impl Taker {
         self.ground.key(place)
     }
 
-    /// What is asked for at a newer block whatever else is: the words that a pool writes the most often, what was found to change of late,
-    /// and a key below each of the root's children, so that what has changed is open where it is and not at the top.
-    fn always(&self, w: &Work, st: &State, held: &Held) -> Vec<Word> {
+    /// What is asked for at a newer block whatever else is, and where the root itself is not known: the words that a pool writes the most often, what
+    /// was found to change of late (so many of these at the most), and a key below each of the root's children, so that what has changed is
+    /// open where it is and not at the top.
+    fn always(&self, w: &Work, st: &State, held: &Held, moved: usize) -> Vec<Word> {
         let mut all: Vec<Word> = Vec::new();
         if let Some(d) = &w.pool {
             all.extend(d.window(&|s| Some(held.contract().slot(s)), 0));
         }
-        for k in held.moved() {
+        for k in held.moved().take(moved) {
             all.extend(self.number(st, held, &span(k, 0, 64)).or_else(|| self.ground.key(&span(k, 0, self.ground.depth()))));
         }
         all.extend((0..16).filter_map(|n| self.ground.key(&[n])));
@@ -463,7 +470,7 @@ impl Taker {
             if now < st.put + ms(50) * quicker as u32 {
                 return None;
             }
-            let mut slots = self.always(w, st, held);
+            let mut slots = self.always(w, st, held, usize::MAX);
             if !st.laid && st.count {
                 let n = if st.wide { CENSUS.1 } else { CENSUS.0 };
                 slots.extend((0..n).map(|k| k * 4096 / n).filter_map(|k| self.ground.key(&[(k >> 8) as u8, (k >> 4) as u8 & 15, k as u8 & 15])));
@@ -511,9 +518,14 @@ impl Taker {
             open = all.iter().filter(|p| free(st, p, times.again)).cloned().collect();
         }
         let here = !newest && at.number > old && age(&at) < times.young;
-        let mut slots = if here { Vec::new() } else { self.always(w, st, held) };
+        let mut slots = match here {
+            true if open.first().is_some_and(|p| p.is_empty()) && !st.count => self.always(w, st, held, 16),
+            true => Vec::new(),
+            false => self.always(w, st, held, usize::MAX),
+        };
         let (depth, few, before) = (self.ground.depth(), open.len() <= 8, slots.len());
-        if open.last().is_some_and(|p| p.len() > depth) {
+        // (of a copy that was nearly whole before, what is open is what changed, and most likely nothing that the layout names)
+        if st.count && open.last().is_some_and(|p| p.len() > depth) {
             self.layout(w, st, held, now);
         }
         let (mut places, mut none): (Vec<(Place, Word)>, Vec<Place>) = (Vec::new(), Vec::new());
@@ -866,6 +878,16 @@ fn give_back() {
     };
 }
 
+/// The times of the tests: their servers answer at once.
+#[cfg(test)]
+const FAST: Times = Times { ask: ms(4000), first: ms(400), lag: ms(0), young: ms(400), pages: ms(600), busy: ms(1500), again: ms(300), rest: (ms(20), ms(200)), gather: ms(30) };
+
+/// One that is as quick as that, for the tests of whoever has contracts taken.
+#[cfg(test)]
+pub(crate) fn quick(heads: Arc<Heads>, sides: Vec<(String, Arc<Mutex<Manners>>)>, most: usize) -> Arc<Taker> {
+    Arc::new(Taker::with(heads, sides, most, true, FAST, 4).unwrap())
+}
+
 /// What this process holds of the machine's memory, in bytes.
 fn resident() -> u64 {
     let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<u64>().ok());
@@ -974,7 +996,6 @@ mod tests {
     use shard_state::Account;
 
     const A: Address = [0xaa; 20];
-    const FAST: Times = Times { ask: ms(4000), first: ms(400), lag: ms(0), young: ms(400), pages: ms(600), busy: ms(1500), again: ms(300), rest: (ms(20), ms(200)), gather: ms(30) };
     const LONG: Duration = Duration::from_secs(60);
 
     fn number(n: u64) -> Word {
@@ -1004,7 +1025,7 @@ mod tests {
             let chains: Vec<Arc<Mutex<Chain>>> = sides.into_iter().map(|c| Arc::new(Mutex::new(c))).collect();
             let heads = Arc::new(Heads::default());
             let sides = chains.iter().map(|c| (serve(c.clone()), Arc::new(Mutex::new(Manners::new(PURSE.0 * 25.0))))).collect();
-            let t = Trial { taker: Arc::new(Taker::with(heads.clone(), sides, most, true, FAST, 4).unwrap()), chains, heads, told: Mutex::default() };
+            let t = Trial { taker: quick(heads.clone(), sides, most), chains, heads, told: Mutex::default() };
             (t.block(w), t.block(w));
             t
         }

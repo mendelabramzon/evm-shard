@@ -30,8 +30,9 @@
 //!   made, the slots that a view proved. If that was all, the names are equal at the top, and every slot is proved at the new block for the
 //!   price of the hashes on the ways to what was written. If it was not, only what differs is open, and all the rest is proved at the new
 //!   block already. What was believed wrongly is found out as well: its place is named otherwise.
-//! * Nothing goes back: a copy that stands at a block has nothing left of the one before it. A block that the chain left is no matter: the
-//!   root of any other block is laid over it in the same way, be it an older one.
+//! * What was known at the last blocks that the copy stood at before is known still, where that is wanted ([`Held::keeping`]): whoever began to
+//!   read at one of these reads on there ([`Held::slot_at`]), whatever was laid since. It costs what changed since, and nothing for the rest.
+//! * A block that the chain left is no matter: the root of any other block is laid over it in the same way, be it an older one.
 //! * What is open then is asked for by [`crate::take::Taker::take`]. The copy is behind a lock, which that has only while it puts in what came:
 //!   meanwhile others may read it, and lay newer blocks over it. After every step it is right for ONE block, so what is told of it is to be read
 //!   with its block under one lock: [`Held::at`] and each [`Held::slot`].
@@ -39,16 +40,17 @@
 use crate::far::Miss;
 use crate::ground::TABLE;
 use crate::heads::Said;
-use crate::part::{Address, Word};
+use crate::part::{value, Address, Word};
 use shard_base::json::Val;
 use shard_base::keccak::keccak256;
 use shard_state::contract::slot_rlp;
 use shard_state::{Account, Contract};
-use shard_trie::nibbles::{at as nibble, common, pack, span};
+use shard_trie::nibbles::{at as nibble, common, pack, span, starts_with};
 use shard_trie::node::{decode, Node};
 use shard_trie::part::Nodes;
 use shard_trie::{subtree, Bad, Leaf, Link, EMPTY_ROOT};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Included, Unbounded};
 
 /// A place in a contract's trie: the nibbles of the way to it, one a byte.
@@ -80,6 +82,25 @@ pub struct Slot {
 const MOVED: usize = 48;
 /// Numbers remembered at the most (64 bytes each).
 const NUMBERS: usize = 100_000;
+/// Values remembered of past blocks at the most, all of these together. (Where more than that changed the past blocks are known no more.)
+const WAS: usize = 20_000;
+/// A block at which more places than this were open, or more than half of all, is not remembered.
+const OPEN: usize = 1000;
+
+/// A block that the copy stood at before the present one.
+struct Past {
+    at: At,
+    /// What was open when the copy left it ([`Held::tops`]).
+    open: Vec<Place>,
+    /// What slots held then that changed before the copy left the next of these blocks (the last one: up to now), by their keys.
+    was: HashMap<Word, Vec<u8>>,
+}
+
+/// Whether a key begins with one of these places, none of which lies in another; they are in their order.
+fn covered(places: &[Place], key: &Word) -> bool {
+    let way = span(key, 0, 64);
+    places[..places.partition_point(|p| **p <= *way)].last().is_some_and(|p| way.starts_with(p))
+}
 
 pub struct Held {
     /// The account as it is at that block, and the slots held. (The code is not taken: a view has it.)
@@ -94,6 +115,12 @@ pub struct Held {
     moved: VecDeque<Word>,
     /// The numbers of slots, by their keys, that a key made for the purpose would hardly lead to ([`TABLE`]).
     numbers: BTreeMap<Word, Word>,
+    /// How many slots it had when nearly all of it was last known.
+    size: Option<usize>,
+    /// The last blocks it stood at before this one, the last one last; how many of them are wanted; and the values remembered for them.
+    past: VecDeque<Past>,
+    keep: usize,
+    left: usize,
 }
 
 /// The first key that begins with `place` (`with` 0), or the last (15).
@@ -110,7 +137,12 @@ fn under<'a>(of: &'a BTreeMap<Place, Word>, place: &'a [u8]) -> impl Iterator<It
 
 impl Held {
     pub fn new(address: Address) -> Held {
-        Held { c: Contract::new(address), at: None, open: BTreeMap::new(), seen: BTreeMap::new(), moved: VecDeque::new(), numbers: BTreeMap::new() }
+        Held { c: Contract::new(address), at: None, open: BTreeMap::new(), seen: BTreeMap::new(), moved: VecDeque::new(), numbers: BTreeMap::new(), size: None, past: VecDeque::new(), keep: 0, left: 0 }
+    }
+
+    /// The same, and what was known at so many blocks before the present one stays known.
+    pub fn keeping(address: Address, blocks: usize) -> Held {
+        Held { keep: blocks, ..Held::new(address) }
     }
 
     /// The block it stands at. None: no root was laid yet, and nothing is known.
@@ -138,10 +170,36 @@ impl Held {
         self.knows(&keccak256(slot)).then(|| self.c.slot(slot))
     }
 
+    /// What the contract had in the slot after the block of this hash: the one the copy stands at, or one of the last before it. None: that
+    /// is not known, or not any more.
+    pub fn slot_at(&self, block: &Word, slot: &Word) -> Option<Word> {
+        self.had(block, &keccak256(slot)).map(value)
+    }
+
+    /// The same by the slot's key, as the trie had it (empty: nothing).
+    fn had(&self, block: &Word, key: &Word) -> Option<&[u8]> {
+        let now = self.c.storage.get(key).unwrap_or(&[]);
+        if self.at?.hash == *block {
+            return self.knows(key).then_some(now);
+        }
+        let i = self.past.iter().rposition(|p| p.at.hash == *block)?;
+        // (what it held when it first changed after that; or it did not change)
+        let was = || self.past.range(i..).find_map(|p| p.was.get(key)).map_or(now, Vec::as_slice);
+        (!covered(&self.past[i].open, key)).then(was)
+    }
+
     /// Whether what is held at this key, or that nothing is, is proved: the key begins with no open place.
     fn knows(&self, key: &Word) -> bool {
-        let far = self.open.keys().map(Vec::len).max().map_or(0, |d| d + 1);
-        self.at.is_some() && !(0..far).any(|d| self.open.contains_key(&span(key, 0, d)))
+        // (of the places up to the key in their order the last lies below each one that the key begins with; if the key does not begin with
+        // that one, such a place is as short as what the two have in common, or shorter)
+        let mut way = span(key, 0, 64);
+        while let Some((p, _)) = self.open.range::<[u8], _>((Unbounded, Included(&way[..]))).next_back() {
+            if way.starts_with(p) {
+                return false;
+            }
+            way.truncate(way.iter().zip(p).take_while(|(a, b)| a == b).count());
+        }
+        self.at.is_some()
     }
 
     /// How many places are open.
@@ -166,6 +224,11 @@ impl Held {
         all
     }
 
+    /// How much of all keys lies below open places: 1 where nothing is known.
+    pub fn unknown(&self) -> f64 {
+        if self.at.is_none() { 1.0 } else { self.tops().iter().map(|p| 16f64.powi(-(p.len() as i32))).sum() }
+    }
+
     /// The open places that a key is wanted for: those with no other below them, for the way to one of these shows the others. Those
     /// nearest to the root first.
     pub fn wants(&self) -> Vec<Place> {
@@ -185,6 +248,11 @@ impl Held {
         self.c.storage.keys_under(place).len()
     }
 
+    /// How many slots the contract has, or about so many: as many as it had when nearly all of it was last known. None: it never was.
+    pub fn size(&self) -> Option<usize> {
+        self.size
+    }
+
     /// The keys of slots that changed of late, the last first.
     pub fn moved(&self) -> impl Iterator<Item = &Word> {
         self.moved.iter().rev()
@@ -199,16 +267,18 @@ impl Held {
     /// have been written since the block that the copy stood at (each slot's key, and its value as the trie holds it; empty: nothing).
     /// `nodes`: what is there of the trie's nodes, from whatever proof.
     pub fn lay(&mut self, at: At, account: Account, writes: &[(Word, Vec<u8>)], nodes: &Nodes) -> Result<(), Bad> {
+        if let Some(last) = self.at.filter(|a| a.hash != at.hash && self.keep > 0 && self.open.len() <= OPEN && self.unknown() <= 0.5) {
+            self.past.push_back(Past { at: last, open: self.tops(), was: HashMap::new() });
+            if self.past.len() > self.keep {
+                self.left -= self.past.pop_front().map_or(0, |p| p.was.len());
+            }
+        }
         for (key, value) in writes {
             // (what was read above it says how it was before that)
             for d in 0..=64 {
                 self.seen.remove(&span(key, 0, d));
             }
-            match value.is_empty() {
-                true if self.c.storage.remove(key) => self.changed(*key),
-                true => {}
-                false => self.set(*key, value),
-            }
+            if value.is_empty() { self.cut(*key) } else { self.set(*key, value) }
         }
         let top = if account.storage_root == EMPTY_ROOT { Link::None } else { Link::Hash(account.storage_root) };
         (self.at, self.c.account) = (Some(at), account);
@@ -254,7 +324,12 @@ impl Held {
             let leaves: Vec<Leaf> = slots[i..j].iter().map(|s| Leaf { key: &s.key, value: &s.value }).collect();
             let is = subtree(&leaves, place.len()) == Link::Hash(self.open[&place]);
             if is {
-                self.c.storage.remove_under(&place, None);
+                // (what is held there and is not among them goes; the rest of it stays as it is, with the names that were worked out)
+                for k in self.c.storage.keys_under(&place) {
+                    if slots[i..j].binary_search_by(|s| s.key[..].cmp(&k)).is_err() {
+                        self.cut(k[..].try_into().unwrap());
+                    }
+                }
                 self.forget(&place, None);
                 proved += j - i;
             } else {
@@ -266,7 +341,7 @@ impl Held {
                 self.forget_seen(&place);
             }
             for (k, s) in slots.iter().enumerate().take(j).skip(i) {
-                self.c.storage.insert(&s.key, &s.value);
+                self.set(s.key, &s.value);
                 let alike = |b: Option<&Slot>| b.map_or(0, |b| common(&b.key, &s.key, 0));
                 if alike(k.checked_sub(1).map(|b| &slots[b])).max(alike(slots.get(k + 1))) >= TABLE {
                     self.remember(s);
@@ -294,17 +369,44 @@ impl Held {
         self.moved.push_back(key);
     }
 
+    /// What is held at this key is about to be another: the last of the past blocks remembers it, if there is one.
+    fn leaves(&mut self, key: &Word) {
+        let Some(last) = self.past.back_mut() else { return };
+        if let Entry::Vacant(e) = last.was.entry(*key) {
+            e.insert(self.c.storage.get(key).unwrap_or(&[]).to_vec());
+            self.left += 1;
+        }
+        if self.left > WAS {
+            self.past.clear();
+            self.left = 0;
+        }
+    }
+
     fn set(&mut self, key: Word, value: &[u8]) {
-        let had = self.c.storage.get(&key).is_some();
-        if self.c.storage.insert(&key, value) && had {
+        let had = self.c.storage.get(&key).map(|v| v == value);
+        if had == Some(true) {
+            return;
+        }
+        self.leaves(&key);
+        self.c.storage.insert(&key, value);
+        if had.is_some() {
+            self.changed(key);
+        }
+    }
+
+    /// Nothing is held at this key any more.
+    fn cut(&mut self, key: Word) {
+        if self.c.storage.get(&key).is_some() {
+            self.leaves(&key);
+            self.c.storage.remove(&key);
             self.changed(key);
         }
     }
 
     /// Nothing is held below `place` but what is below `keep`.
     fn clear(&mut self, place: &[u8], keep: Option<&[u8]>) {
-        for k in self.c.storage.remove_under(place, keep) {
-            self.changed(k[..].try_into().unwrap());
+        for k in self.c.storage.keys_under(place).into_iter().filter(|k| !keep.is_some_and(|q| starts_with(k, 0, q))) {
+            self.cut(k[..].try_into().unwrap());
         }
         self.forget(place, keep);
     }
@@ -330,6 +432,9 @@ impl Held {
     fn tidy(&mut self) {
         let open = &self.open;
         self.seen.retain(|p, _| under(open, p).next().is_some());
+        if self.unknown() < 0.02 {
+            self.size = Some(self.c.storage.len());
+        }
     }
 
     /// How the node at `place` would be named if what is held below it were all there is.
@@ -618,13 +723,20 @@ mod tests {
         keys.len() - known.len()
     }
 
-    /// Blocks after blocks, proofs of whichever block, writes believed rightly and wrongly: what is said to be known is right at the block
-    /// the copy stands at, always; and asking for what is open comes to an end.
+    fn copy(t: &Trie) -> Trie {
+        Trie::from_sorted(all(t).into_iter().map(|(k, v)| (Box::from(&k[..]), v.into_boxed_slice())).collect()).unwrap()
+    }
+
+    /// Blocks after blocks, now and then one before the last in its place, proofs of whichever block, writes believed rightly and wrongly: what
+    /// is said to be known is right at the block the copy stands at, always, and so is what is said of the blocks before it; and asking for
+    /// what is open comes to an end.
     #[test]
     fn what_no_open_place_covers_is_right_whatever_comes() {
+        let mut past = [0; 2];
         for seed in 1..=60u64 {
             let mut rng = Rng(seed * 0x9e37_79b9);
-            let (mut t, mut h, mut old) = (Trie::new(), Held::new([7; 20]), Trie::new());
+            let (mut t, mut h, mut old) = (Trie::new(), Held::keeping([7; 20], 5), Trie::new());
+            let (mut blocks, mut turned): (Vec<(Word, Trie, bool)>, bool) = (Vec::new(), false);
             let mut keys: Vec<Word> = (0..1 + rng.below(400)).map(|_| rng.key()).collect();
             // (some that part only near their end: their leaves are held whole by the nodes above them)
             for i in 0..keys.len() / 8 {
@@ -655,7 +767,7 @@ mod tests {
                 h.lay(at(number), account(&mut t), &writes, &shown_).unwrap();
                 assert_eq!(h.at(), Some(at(number)));
                 right(&h, &t, &keys);
-                if was && before == all(&t) && writes.is_empty() {
+                if was && !std::mem::take(&mut turned) && before == all(&t) && writes.is_empty() {
                     assert!(h.whole(), "nothing changed");
                 }
                 // some of it is asked for; and proofs of the block before come late
@@ -685,10 +797,65 @@ mod tests {
                     walked(&mut h, &mut t, &mut rng);
                     assert_eq!(right(&h, &t, &keys), 0);
                 }
-                old = Trie::from_sorted(all(&t).into_iter().map(|(k, v)| (Box::from(&k[..]), v.into_boxed_slice())).collect()).unwrap();
+                // what was known when the copy left a block is known still, and it is that block's
+                blocks.push((at(number).hash, copy(&t), h.whole()));
+                for (n, (hash, was, whole)) in blocks.iter().rev().take(9).enumerate() {
+                    for k in keys.iter().skip(rng.below(4)).step_by(4) {
+                        match h.had(hash, k) {
+                            Some(v) => assert_eq!(v, was.get(k).unwrap_or(&[]), "{n} blocks before {number}"),
+                            None => assert!(!whole || n > 5, "it was whole {n} blocks ago"),
+                        }
+                    }
+                    past[(*whole && n > 0) as usize] += h.had(hash, &keys[0]).is_some() as u32;
+                }
+                assert!(h.past.len() <= 5 && h.left == h.past.iter().map(|p| p.was.len()).sum::<usize>());
+                old = copy(&t);
+                // (the chain turns: it goes on from the block before)
+                if rng.below(6) == 0 && number > 0 {
+                    (t, turned) = (copy(&blocks[blocks.len() - 2].1), true);
+                }
             }
             walked(&mut h, &mut t, &mut rng);
         }
+        assert!(past[0] > 1000 && past[1] > 1000, "{past:?}: of blocks at which some was open, and of ones at which nothing was");
+    }
+
+    /// What changed since is remembered up to so much: then the past blocks are known no more, and never told wrongly.
+    #[test]
+    fn past_blocks_are_known_for_as_long_as_little_changed_since() {
+        let mut rng = Rng(3);
+        let (mut t, mut h) = (Trie::new(), Held::keeping([7; 20], 3));
+        let keys: Vec<Word> = (0..WAS + 5).map(|_| rng.key()).collect();
+        for k in &keys {
+            t.insert(k, &[1]);
+        }
+        let mut blocks = Vec::new();
+        for number in 1..=6u64 {
+            let writes: Vec<(Word, Vec<u8>)> = keys.iter().take(if number == 6 { keys.len() } else { 3 }).map(|k| (*k, vec![number as u8 + 1])).collect();
+            for (k, v) in &writes {
+                t.insert(k, v);
+            }
+            h.lay(at(number), account(&mut t), &writes, &Nodes::default()).unwrap();
+            if number == 1 {
+                // (nothing was held: that block was not known, and is not remembered as one that was)
+                assert_eq!((h.whole(), h.unknown()), (false, 1.0));
+                let all: Vec<Slot> = all(&t).into_iter().map(|(key, value)| Slot { key, number: None, value }).collect();
+                h.fill(&[0; 32], None, &all, true);
+            }
+            assert!(h.whole() && h.unknown() == 0.0);
+            blocks.push(at(number).hash);
+            let knows = |i: usize| h.had(&blocks[i], &keys[0]).map(|v| v[0]);
+            let known: Vec<Option<u8>> = (0..blocks.len()).map(knows).collect();
+            match number {
+                5 => assert_eq!(known, [None, Some(3), Some(4), Some(5), Some(6)], "the last three before it"),
+                6 => assert_eq!(known, [None, None, None, None, None, Some(7)], "too much changed"),
+                n => assert_eq!(known, (2..=n as u8 + 1).map(Some).collect::<Vec<_>>()),
+            }
+        }
+        // the block it stands at laid again is no other block
+        h.lay(at(6), account(&mut t), &[], &Nodes::default()).unwrap();
+        assert!(h.whole() && h.past.is_empty());
+        assert_eq!(h.had(&at(9).hash, &keys[0]), None, "a block that it never stood at");
     }
 
     /// What was written and no more: then the root alone says that all is right. If it was not all, only where it differs is asked for.
