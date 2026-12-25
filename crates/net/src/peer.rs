@@ -43,6 +43,8 @@ pub enum Fail {
     OtherNetwork(u64),
     /// No answer in time.
     Timeout,
+    /// An answer larger than is taken in this session ([`Peer::holds`]): it was read past, and the session goes on.
+    Large,
 }
 
 impl std::fmt::Display for Fail {
@@ -54,6 +56,7 @@ impl std::fmt::Display for Fail {
             Fail::NoEth => write!(f, "no eth in common"),
             Fail::OtherNetwork(n) => write!(f, "of network {n}"),
             Fail::Timeout => write!(f, "no answer in time"),
+            Fail::Large => write!(f, "an answer larger than is taken"),
         }
     }
 }
@@ -311,13 +314,15 @@ pub struct Peer {
     frames: Frames,
     buf: Vec<u8>,
     /// The size of the frame whose header was read and whose body has not come whole yet.
-    frame: Option<usize>,
+    frame: Option<(usize, bool)>,
     said_hello: bool,
     request: u64,
     /// The requests whose answers are kept when they come, by their ids.
     laid: HashMap<u64, Laid>,
     /// What is there is read, and nothing waited for.
     looks: bool,
+    /// An answer is waited for.
+    waits: bool,
     pub addr: SocketAddr,
     /// As the node names itself.
     pub client: String,
@@ -412,6 +417,7 @@ impl Peer {
             request: 0,
             laid: HashMap::new(),
             looks: false,
+            waits: false,
             addr,
             client: String::new(),
             eth: 0,
@@ -441,6 +447,9 @@ impl Peer {
     /// From now on a message of more than `largest` bytes ends the session, and so does more of what nobody asked for than `saved`
     /// bytes at once and `each_second` beside: for one who asks for little, of nodes that anybody may have put there. (An Ethereum
     /// node tells of every transaction and every block that it hears of, and rightly.)
+    ///
+    /// A larger one that comes while an answer is waited for is read past, and paid for as if nobody had asked for it ([`Fail::Large`]):
+    /// that a block's receipts are so long is nothing against the node that has them.
     pub fn holds(&mut self, largest: usize, saved: u64, each_second: u64) {
         self.largest = largest;
         self.purse = Some(Purse { left: saved as f64, at: Instant::now(), most: saved as f64, each_second: each_second as f64 });
@@ -544,20 +553,20 @@ impl Peer {
 
     /// The next message: its id and data. Ok(None): none came whole before `until`.
     fn recv(&mut self, until: Instant) -> Result<Option<(u64, Vec<u8>)>, Fail> {
-        let size = match self.frame {
-            Some(size) => size,
+        let (size, waited) = match self.frame {
+            Some(of) => of,
             None => {
                 if !self.fill(32, until)? {
                     return Ok(None);
                 }
                 let head: [u8; 32] = self.buf[..32].try_into().unwrap();
                 let size = self.frames.read_header(&head).ok_or(Fail::Protocol("a frame's header does not authenticate"))?;
-                if size > self.largest {
+                if size > if self.waits { MAX_MESSAGE } else { self.largest } {
                     return Err(Fail::Protocol("a frame larger than is taken"));
                 }
                 self.buf.drain(..32);
-                self.frame = Some(size);
-                size
+                self.frame = Some((size, self.waits));
+                (size, self.waits)
             }
         };
         let total = Frames::body_len(size);
@@ -568,6 +577,10 @@ impl Peer {
         let mut body = std::mem::take(&mut self.buf);
         self.frame = None;
         let data = self.frames.read_body(&mut body, size).ok_or(Fail::Protocol("a frame does not authenticate"))?;
+        // (it is not even unpacked. This counts what came over the line, whatever was made of it)
+        if let Some(p) = self.purse.as_mut().filter(|_| waited && (size > self.largest || wire::unpacked(data).is_some_and(|n| n > self.largest))) {
+            return Err(if p.pays(size + EACH, Instant::now()) { Fail::Large } else { Fail::Protocol("more that nobody asked for than is taken") });
+        }
         let mut parsed = wire::parse_within(data, self.said_hello, self.largest);
         if !self.said_hello {
             // before Hello nothing is compressed -- but a node that is full may say goodbye either way, and a
@@ -737,6 +750,13 @@ impl Peer {
     /// Waits for the answers of requests already sent, all of them, in whatever order they come: each answer where
     /// its request stands in `pending`. Several requests sent and then waited for together cost one round trip.
     pub fn finish(&mut self, pending: &[Pending], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
+        self.waits = true;
+        let got = self.wait_for(pending, wait);
+        self.waits = false;
+        got
+    }
+
+    fn wait_for(&mut self, pending: &[Pending], wait: Duration) -> Result<Vec<Vec<u8>>, Fail> {
         let Some(first) = pending.iter().map(|p| p.sent).min() else { return Ok(Vec::new()) };
         let (until, mut out, mut left, mut held) = (Instant::now() + wait, vec![None; pending.len()], pending.len(), 0usize);
         while left > 0 {
@@ -798,8 +818,14 @@ impl Peer {
     /// Keeps the session for `time`, asking nothing: pings are answered, the rest dealt with.
     pub fn idle(&mut self, time: Duration) -> Result<(), Fail> {
         let until = Instant::now() + time;
-        while let Some((id, msg)) = self.recv(until)? {
-            self.beside(id, msg)?;
+        loop {
+            match self.recv(until) {
+                Ok(Some((id, msg))) => self.beside(id, msg)?,
+                Ok(None) => break,
+                // (one that was waited for, and is whole only now)
+                Err(Fail::Large) => {}
+                Err(e) => return Err(e),
+            }
         }
         if self.ear.as_ref().is_some_and(|e| e.tired()) {
             let _ = self.send(wire::DISCONNECT, &wire::disconnect(0x08), true);
@@ -922,7 +948,7 @@ impl Peer {
 
     /// The receipts of the block of this hash, as they travel: [`receipts::read`] reads them, and nobody has said yet that they
     /// are the block's. None: the node has not that block, or not yet. `most`: the block has so many transactions, and no more
-    /// receipts than that.
+    /// receipts than that. (However many messages they come in, all of them together have the bound of one.)
     pub fn receipts(&mut self, block: &[u8; 32], most: u64, wait: Duration) -> Result<Option<Vec<u8>>, Fail> {
         if self.eth < 69 {
             return Err(Fail::Protocol("receipts of the old form are not read here"));
@@ -935,8 +961,11 @@ impl Peer {
             let Some(list) = lists.first() else { return Ok(None) };
             let here = receipts::count(list).ok_or(Fail::Protocol("receipts do not read"))?;
             n += here;
-            if n > most || all.len() + list.len() > MAX_MESSAGE {
+            if n > most {
                 return Err(Fail::Protocol("more receipts than the block has"));
+            }
+            if all.len() + list.len() > self.largest {
+                return Err(Fail::Large);
             }
             all.extend_from_slice(list);
             if whole {
@@ -1743,6 +1772,54 @@ mod tests {
         let mut p = Purse { left: 10.0, at: Instant::now(), most: 10.0, each_second: 2.0 };
         let at = |p: &Purse, s: u64| p.at + Duration::from_secs(s);
         assert!(p.pays(10, p.at) && p.pays(4, at(&p, 2)) && !p.pays(1, p.at) && p.pays(10, at(&p, 100)) && !p.pays(1, p.at));
+    }
+
+    /// (Found by a review: whoever pays for the gas makes a block log more than is taken, and each node that had it was left for that.) An answer
+    /// that is larger than is taken is read past, whether it is as long on the line or only once it is unpacked, or comes in several messages;
+    /// and the session goes on. What it was on the line is paid for as if nobody had asked for it.
+    #[test]
+    fn an_answer_that_is_larger_than_is_taken_does_not_end_the_session() {
+        let mut noise = vec![0; 60_000];
+        random(&mut noise);
+        let receipt = |data: &[u8]| {
+            let mut log = Vec::new();
+            rlp::put_bytes(&[0x33; 20], &mut log);
+            log.push(0xc0);
+            rlp::put_bytes(data, &mut log);
+            list(&[&[2, 1, 5][..], &list(&list(&log))].concat())
+        };
+        let [dull, loud, half, short] = [&[0; 60_000][..], &noise, &[1; 30_000], &[1; 10]].map(receipt);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(addr) = l.local_addr().unwrap() else { panic!() };
+        let node_key = new_key();
+        let node = Node { key: PublicKey::from_secret_key(secp(), &node_key), addr, udp: addr.port() };
+        let gives = [(0, dull), (0, short.clone()), (0, loud.clone()), (1, half.clone()), (0, half), (0, short.clone()), (0, loud)];
+        let t = std::thread::spawn(move || {
+            let mut p = Node_::accept(l, node_key);
+            p.recv();
+            p.send(wire::HELLO, &caps_hello(&[("eth", 70)]));
+            p.hello = true;
+            p.send(wire::STATUS, &status69(8453, 9, [7; 32]));
+            p.recv();
+            for (more, receipt) in gives {
+                let (id, q) = p.recv();
+                assert_eq!(id, wire::GET_RECEIPTS);
+                let mut a = Vec::new();
+                rlp::put_num(wire::request_id(&q).unwrap(), &mut a);
+                rlp::put_num(more, &mut a);
+                a.extend(list(&list(&receipt)));
+                p.send(wire::RECEIPTS, &list(&a));
+            }
+            p
+        });
+        let mut p = Peer::dial_with(&node, &new_key(), "evm-shard/test", &[70], &[], Some(8453)).unwrap();
+        // (enough for one of the loud ones, and not for two)
+        p.holds(50_000, 90_000, 0);
+        let mut ask = || p.receipts(&[1; 32], 2, Duration::from_secs(5));
+        assert_eq!([ask(), ask(), ask(), ask(), ask()], [Err(Fail::Large), Ok(Some(short.clone())), Err(Fail::Large), Err(Fail::Large), Ok(Some(short))]);
+        assert_eq!(ask(), Err(Fail::Protocol("more that nobody asked for than is taken")));
+        assert_eq!(p.unasked, 0);
+        t.join().unwrap();
     }
 
     /// The first word has to be here within its time, all of it: not each byte.

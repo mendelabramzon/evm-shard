@@ -11,9 +11,10 @@
 //!
 //! What this rests on beside the header is how the contracts' code is written, which is proved with them and which nobody can
 //! change. So it is held to the codes that are known to log whatever they write ([`CODES`]), whatever the list calls a pool. Of v3
-//! no word changes without a log. Of v4 one does: the fee of a pool whose hooks set it (0x800000 in its key), so the first word
-//! of such a pool is asked for each time. A contract that has no way to write at all (one that quotes, say) is as it was as well.
-//! Of any other nothing is known here, and it is asked for each time.
+//! no word changes without a log. Of v4 one does: the fee of a pool whose hooks set it. So the first word of each pool that may have
+//! hooks is asked for each time: only an id that comes of a key without any shows that there are none, whatever fee the list's name for
+//! the pool says. A contract that has no way to write at all (one that quotes, say) is as it was as well. Of any other nothing is known
+//! here, and it is asked for each time.
 //!
 //! All the same nothing is taken for granted for long: each contract is proved again now and then though it is known to be as it
 //! was, and a pool that is found to have changed unsaid is not taken to be as it was from then on.
@@ -43,6 +44,10 @@ const CODES: [&str; 3] = [
 const KEPT: usize = 1024;
 /// A swap that crosses more places for ticks than this is not followed tick by tick: all that is held of the pool is asked for.
 const FAR: i32 = 2000;
+/// Nor is a pool that logged more things than this in one block, or of which more words than this are to be asked for by what it logged. (For
+/// 0.0002 ETH of gas anybody has a v3 pool say three thousand times that somebody was paid nothing for what he never had, and each time
+/// that is five words of which none is held: so many proofs no far side gives, and there would be no view until the block is forgotten.)
+const MANY: usize = 1000;
 /// Receipts that are on their way are waited for as long after their block was heard as half of them took of late, and so many ms
 /// more; and no longer than so.
 const MOST: Duration = Duration::from_millis(300);
@@ -51,8 +56,6 @@ const MORE: f64 = 40.0;
 const LATE: Duration = Duration::from_secs(2);
 /// Among so many of the newest blocks it is looked for ones that came after those that follow them.
 const BACK: u64 = 64;
-/// The fee in the key of a v4 pool whose hooks set it.
-const HOOKS_SET: u32 = 0x80_0000;
 
 /// Each operation of a code: where it is, and what it is. (What a push has behind it is passed over.)
 fn operations(code: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
@@ -293,6 +296,9 @@ pub fn written(d: &Def, get: &dyn Fn(&Word) -> Option<Word>, events: &[(u64, Eve
             Event::Earned => drop(out.insert(d.earned_word())),
             Event::Other => return None,
         }
+        if out.len() > MANY {
+            return None;
+        }
     }
     if lo < hi {
         // every tick in use above the lowest and up to the highest was crossed. (One that was put in use or out of it between is
@@ -501,7 +507,12 @@ impl Touched {
             return;
         }
         for i in b.did.keys().copied().collect::<Vec<_>>() {
-            let events: Vec<Event> = all.iter().flat_map(|r| &r.logs).filter_map(|l| Event::of(&pools.0.defs[i], l)).collect();
+            let mut events: Vec<Event> = all.iter().flat_map(|r| &r.logs).filter_map(|l| Event::of(&pools.0.defs[i], l)).collect();
+            // (what says how its price and its liquidity are is kept, and that there was more)
+            if events.len() > MANY {
+                events.retain(Event::moves);
+                events.push(Event::Other);
+            }
             if events.is_empty() {
                 b.did.remove(&i);
             } else {
@@ -691,7 +702,8 @@ impl Touched {
 fn of_all(p: &Piece, whose: &HashMap<Word, Word>, pools: &Pools, of: &dyn Fn(usize) -> Option<BTreeSet<Word>>) -> BTreeSet<Word> {
     let each: HashMap<Word, (&Def, Option<BTreeSet<Word>>)> = pools.defs.iter().enumerate().filter(|(_, d)| d.v4).map(|(i, d)| (d.id, (d, of(i)))).collect();
     let may = |s: &Word| match whose.get(s).and_then(|id| each.get(id)) {
-        Some((d, _)) if d.fee == HOOKS_SET && *s == d.words[0] => true,
+        // (its hooks, if it may have some, set its fee there without a word)
+        Some((d, _)) if !d.proved && *s == d.words[0] => true,
         Some((_, Some(wrote))) => wrote.contains(s),
         _ => true,
     };
