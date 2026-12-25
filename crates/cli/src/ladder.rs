@@ -835,7 +835,11 @@ impl Climb {
                 (self.claim, self.listed) = (None, 0);
             }
         }
-        self.claimed(factory, registry, &rule, count, every, eth, v).unwrap_or_else(|e| self.lack(e));
+        // (what was found out of the one that is known is told, though no newer one could be judged)
+        self.claimed(factory, registry, &rule, count, every, eth, v).unwrap_or_else(|e| {
+            self.lack(e);
+            self.claims()
+        });
         self.holds(&rule, every, eth, v)
     }
 
@@ -1502,6 +1506,11 @@ mod tests {
         r.rules(second, 77);
         r.plays(77, vec![]);
         assert!(!r.climb.look() && r.lacks() == "games of type 77 are not known here" && r.rungs().0 == Some((Some(123), IN, Some(false))));
+        // and the registry lets none of its time count any more: that is told, whatever else is lacked
+        let mut rule = word(&77u32.to_be_bytes());
+        rule[20..28].copy_from_slice(&1_797_000_102u64.to_be_bytes());
+        r.set(REGISTRY, word(&[6]), rule);
+        assert!(!r.climb.look() && r.lacks() == "games of type 77 are not known here" && r.rungs().0 == Some((Some(123), IN, Some(true))));
         // a registry of other games says nothing of these
         r.set(REGISTRY, word(&[1]), word(&[0x23; 20]));
         assert!(!r.climb.look() && r.lacks().contains("is not that of the chain's games"));

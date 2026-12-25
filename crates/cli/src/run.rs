@@ -30,7 +30,7 @@ use crate::board::Board;
 use crate::calls::Calls;
 use crate::chain::{self, Block};
 use crate::chains::{self, Heads as KnownBy};
-use crate::crew::{wider, Crew};
+use crate::crew::{wider, widely, Crew};
 use crate::guess;
 use crate::heal;
 use crate::hex::{hex, ms, short, size, unhex};
@@ -1045,7 +1045,7 @@ pub fn run(a: &Args) {
                             let had = x.had.clone();
                             x.accounts(places, hashes, &|i| slots_ahead(&held, &moves, i), &mut |sets, want| guess::ask(&crew, root, sets, want, &had))
                         }
-                        None => nodes(&crew, 2, root, places.iter().map(|c| vec![c.clone()]).collect(), hashes.to_vec()),
+                        None => nodes(&crew, widely(asked), root, places.iter().map(|c| vec![c.clone()]).collect(), hashes.to_vec()),
                     });
                     let had = walked.map(|w| {
                         last_bytes += w.bytes;
@@ -1972,7 +1972,8 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
                         let had = x.had.clone();
                         x.storage(sets, hashes, &read, &mut |sets, want| guess::ask(crew, root, sets, want, &had))
                     }
-                    None => nodes(crew, 2, root, sets, hashes),
+                    // (the accounts were had: some node has the state, and one that has it not is behind)
+                    None => wider(2, &mut |n| nodes(crew, n, root, sets.clone(), hashes.clone())),
                 },
                 &read,
             )
