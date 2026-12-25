@@ -682,6 +682,19 @@ mod tests {
         (addr, asked)
     }
 
+    /// One of another chain is told of and passed over where the blocks are signed. If all of them are, or where the blocks are what
+    /// they agree on, the program ends.
+    #[test]
+    fn a_json_rpc_of_another_chain_ends_the_program_only_if_there_is_no_other_or_its_blocks_would_be_believed() {
+        for (says, signed, ends) in [(vec![4663, 1], true, 0), (vec![1, 10], true, 1), (vec![4663, 1], false, 1), (vec![4663], false, 0)] {
+            let fars: Vec<String> = says.iter().map(|n| sequencer(&[(200, &format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{n:#x}\"}}"))]).0).collect();
+            let (tell, told) = channel();
+            let asks = crate::node::same_chain(&fars, 4663, signed, move |why: &str| tell.send(why.to_string()).unwrap());
+            asks.into_iter().for_each(|t| t.join().unwrap());
+            assert_eq!(told.try_iter().count(), ends, "{says:?} {signed}");
+        }
+    }
+
     const TAKES: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x00\"}";
 
     fn refuses(code: i32, why: &str) -> String {

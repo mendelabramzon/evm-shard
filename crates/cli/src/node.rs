@@ -1972,22 +1972,30 @@ fn of_nitros_kind(fars: &[String], need: usize) -> Option<bool> {
 }
 
 /// A far side of another chain is a mistake in how the program was started: nothing it says would ever be taken, and nobody be told
-/// why. So each is asked for its chain's number, beside all else; one that does not say it is left alone.
-fn same_chain(fars: &[String], chain: u64) {
-    for addr in fars.to_vec() {
+/// why. So each is asked for its chain's number, beside all else; one that does not say it is left alone. Where the blocks are
+/// `signed` one that is wrong is no reason to go without the others: only if all of them are there is an `end`. Else what they agree
+/// on is the chain.
+fn same_chain(fars: &[String], chain: u64, signed: bool, end: impl Fn(&str) + Clone + Send + 'static) -> Vec<std::thread::JoinHandle<()>> {
+    let left = Arc::new(AtomicUsize::new(if signed { fars.len() } else { 1 }));
+    let ask = |addr: &String| {
+        let (addr, left, end) = (addr.clone(), left.clone(), end.clone());
         std::thread::spawn(move || {
             for _ in 0..3 {
                 let said = Far::new(&addr).ok().and_then(|mut f| f.one("eth_chainId", String::new(), WAIT).ok());
                 if let Some(n) = said.and_then(|x| u64::from_str_radix(x.trim_matches('"').strip_prefix("0x")?, 16).ok()) {
-                    if n != chain {
-                        crate::die(&format!("{} is a JSON-RPC of chain {n}, and this is chain {chain}", crate::web::shown(&addr)));
+                    let why = format!("{} is a JSON-RPC of chain {n}, and this is chain {chain}", crate::web::shown(&addr));
+                    match n == chain || left.fetch_sub(1, Relaxed) > 1 {
+                        false => end(&why),
+                        true if n != chain => eprintln!("{why}: nothing of what it says will be taken"),
+                        true => {}
                     }
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(10));
             }
-        });
-    }
+        })
+    };
+    fars.iter().map(ask).collect()
 }
 
 /// The flags of `part` that take a value, and the switches.
@@ -2123,7 +2131,7 @@ pub fn run(a: &Args) {
     if a.num("--idle", 0) > 0 && !ahead {
         println!("--idle changes nothing here: which blocks may have reached what is held is known only where their transactions are heard and run");
     }
-    same_chain(&fars, chain);
+    same_chain(&fars, chain, known.is_some(), |why: &str| crate::die(why));
     let heads = Arc::new(Heads::default());
     let mut ethereum = None;
     if let Some(e) = a.get("--ethereum") {
