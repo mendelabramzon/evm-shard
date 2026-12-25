@@ -127,8 +127,10 @@ sessions are being won: only one call in 25 to 60 finds a peer with room (run). 
   it. Its test network's sequencer read one of a key that owns nothing, with its conditions, and refused it for want of funds
   (run). None has been in a block yet: that takes money, if only a test network's.
 * Its access lists will not come: the change that would bring them was closed unmerged (found). Not worth waiting for.
-* **Pools held whole** (section 7) come by proofs alone here: 75,349 slots in 44 s and 30 MB, with 89 places that nobody could
-  show (run, 2026-12-24). WETH/USDC 0.05% has some 422,000, more than is taken unless `--whole-most` says so.
+* **Pools held whole: built** (section 7; `docs/part.md`, "Asked only where something moved"). Nobody was found who gives pages for
+  this chain, so they come by proofs alone: 71,900 slots but for some 300 in 22 s, and most of these in some minutes, for a slot's
+  number has to be found for each that leads there (run, 2026-12-25). They go with the views for nothing: what a pool's logs say was
+  written is proved for the view anyway. WETH/USDC 0.05% has some 412,000, more than is taken unless `--whole-most` says so.
 
 ### 4. Polygon and BSC by their peers alone: built
 
@@ -209,7 +211,8 @@ number, the contract's storage root, says whether all of it is right (**run**, 2
 * **290 bytes of memory a slot.** The PoolManagers stay out: 17.7 million slots on Robinhood, 674,000 on Arbitrum One. A v4 pool
   can be held with all of its ticks inside them, as slots of the views.
 
-Left: Base, where nobody gives pages (section 3).
+On Base, where nobody was found who gives pages, they come by proofs (section 3). Left: somebody there who does, or a node of one's
+own.
 
 ## What was tried and is not proposed
 

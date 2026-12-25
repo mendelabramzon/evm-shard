@@ -43,7 +43,7 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
    for `--keep` (64; on Base 256) views (for fewer where more than 15,000 slots are held). On Base it is known of most blocks
    without a question that they touched nothing of what is held: "Asked only where something moved".
 4. **Answers** at the door from memory. What is asked for and not held is fetched with its proof, answered, and held
-   from one of the next views on, until nobody has asked for it for `--forget` (600) seconds: a slot alone, or the
+   from one of the next views on, until nobody has asked for it for `--forget` (600; on Base 60) seconds: a slot alone, or the
    contract. If nobody proves it at that moment it is taken into one of the next views all the same, and a question at
    `latest` waits up to two seconds for that. At most 150 contracts beside the list's and 50,000 slots are held. Where
    the JSON-RPCs do not bear a call for each contract with every view, fewer are: half of them are let go, and the room
@@ -256,7 +256,10 @@ comes to the hashes that are proved further up, or it does not, and then it is s
 free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. While the one that knows it rests, for
 it said "less often", the others wait. Only where nobody knows it, or that one wants its rest for longer than half a minute, the
 slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open, because
-no slot's number is found whose hash leads there. What lies in these is told as not known.
+no slot's number is found whose hash leads there. What lies in these is told as not known. (Who does not pack away what proofs have in
+common is asked for them only while nobody can be who does. And the numbers are looked for by one thread of the lowest priority: for
+each place with all of a processor for three to five minutes, then with a quarter of one, and for none longer than an hour or so. Two
+contracts with some 300 such places each kept a processor busy for nine minutes.)
 
 **How it is kept.** Each view proves the contract's account, and that has the storage root. What the forecast says that the
 blocks since the last view wrote, and what the view itself proved, is put into the copy. If its root is the account's then, every
@@ -350,22 +353,23 @@ is asked for with each view, as on the other chains.)
    asked. For any other block the question is for what was touched alone: the words of one pool that a swap wrote, and not every
    word of every pool. A block whose receipts are on their way is waited for as long as they usually take (300 ms after it was
    heard at the most).
-4. **Nothing is taken for granted for long.** What is known to be as it was is proved again all the same: each contract within a
-   minute or two, each slot in v4's manager within five to ten, a few of them with each question. If a word is found to have
-   changed though no log said so, the program's log names the pool, the status counts it (`unsaid`), and that pool is asked for
-   with every view from then on.
+4. **Nothing is taken for granted for long.** What is known to be as it was is proved again all the same, a few with each question:
+   each contract within a minute or two, each slot in v4's manager within five to ten (of more than 600 two a second). If a word is
+   found to have changed though no log said so, the program's log names the pool, the status counts it (`unsaid`), and that pool is
+   asked for with every view from then on.
 
 So most views need nobody, and the few questions there are come in twos and threes: one swap follows another. A JSON-RPC that was
 asked for little of late is asked for a few of them 100 ms apart. All together none is asked more often than `--every` says.
 
-What this rests on, beside the signature, is that a pool logs whatever it writes. That is a matter of its code, which nobody can
-change and which is proved like all else. So a pool is known by its logs only if its code is, byte for byte, Uniswap's v3 pool,
-PancakeSwap's, or Uniswap's v4 manager (but for what was put into it when it was made: its tokens, its fee, its own address).
-The log of the program says how many contracts of the list have another code. They are asked for with every view, and so is
-everything of which nothing is known by logs: a contract of the list that is no pool (a token, say), and whatever the door asked
-for, as long as it is held (`--forget`, 600 seconds). **One of these is enough for every view to cost a question**, if a smaller
-one than without all this. (A contract that has no way to write to its storage -- one that quotes, say -- costs none.) Of a v4
-pool whose hooks set its fee the first word can change without a log: that one is asked for each time.
+What this rests on, beside the signature, is that a pool logs whatever it writes. That is a matter of its code, which nobody
+can change and which is proved like all else. So a pool is known by its logs only if its code is, byte for byte, Uniswap's v3
+pool, PancakeSwap's, or Uniswap's v4 manager (but for what was put into it when it was made: its tokens, its fee, its own
+address). The log of the program says how many contracts of the list have another code. They are asked for with every view,
+and so is everything of which nothing is known by logs: a contract of the list that is no pool (a token, say), and whatever
+the door asked for, as long as it is held (`--forget`, 60 seconds here). **One of these is enough for every view to cost a
+question**, if a smaller one than without all this; and the view that lets go of it costs one more, for a single account. (A
+contract that has no way to write to its storage -- one that quotes, say -- costs none.) Of a v4 pool whose hooks set its fee
+the first word can change without a log: that one is asked for each time.
 
 **At the door:**
 
@@ -384,6 +388,41 @@ pool whose hooks set its fee the first word can change without a log: that one i
 
 **Blocks that the gossip did not bring** are asked for from the same nodes, by the hash that the block after them names. What such a
 block did is not known without it: so it is waited for for 200 ms, and only then all that is held is asked for.
+
+**A pool held whole** (`--whole`, the section before this) goes with these views in the same way. A block that did not touch it costs
+nothing. Of one that did, the question names every slot that the pool's logs say was written, near the price or far from it, a
+position's and the oracle's too, and what is proved of these for the view closes the copy as well. So the copy has no question of its
+own, but after a block whose receipts nobody gave, after a silence, and where a log does not say which slots it means (somebody had
+the pool keep more of the oracle's words): there a walk finds them. `whole_at` is the last block at which all of it was proved, a
+minute or two ago at the most; since then the pool is known to be as it was. A contract that is no such pool costs every view a
+question here, held whole or not; and so does a pool of which neither the list nor the switch says which one it is
+(`--whole 0xADDRESS=v3-A-B-FEE`).
+
+Nobody was found who gives pages for Base, so each comes by proofs alone. That is seconds to two minutes for nearly all of it, and
+minutes more for the last few places, whose keys have to be found first (2026-12-25; the first with each of the three JSON-RPCs
+alone, the others with all three and beside the views, the last two at the same time and within what the service is given):
+
+| pool | slots | taken in | received |
+|---|---|---|---|
+| WETH/USDT 0.3% | 3,460 | 3 s but for 8 slots, 45 s with these | 1.1, 1.2 and 1.7 MB |
+| noice/WETH 1% | 9,520 | 36 s | 3.8 MB |
+| WETH/cbBTC 0.05% | 71,900 | a minute but for some 300 slots; after 6 minutes 10 places are open, after 9 minutes 9 | 33 MB (in another trial 31) |
+| USDC/cbBTC 0.05% | 116,800 | two minutes but for some 300; after 7 minutes 27, after 9 minutes 19 | 62 MB (54) |
+
+WETH/USDC 0.05% has some 412,000, more than are taken. How many bytes it is depends on who is asked: for the same 250 neighbouring
+slots Blast sent 545 KB, mainnet.base.org 111 and PublicNode 92. So Blast is asked for a copy's proofs only while neither of the others
+can be; before that was so the last two took 76 and 140 MB, and nearly all of them was there somewhat sooner: after 54 and 84 seconds
+instead of 64 and 134. A v4 pool costs less here than on the other chains, for its slots are not asked for with each view: what the
+logs say was written is proved at once, and of the others two a second, which is 36 to 72 minutes for the 4,300 of both pools of the
+list with all their ticks. (Only after a silence of the gossip all of them are asked for at once: 15 MB.)
+
+In those ten minutes, with `deploy/part-base.args` as it is and on a machine of two small processors, the node had 159 MB of memory
+at the most. The search for numbers took 444 seconds of a processor, and all else 135. There was a view of 2,923 of 3,194 blocks,
+2,037 of them without a question; half were there 5 ms after the block (110 to 130 while the door was asked for contracts of which
+no log tells). The questions for the views were 80 MB beside those for the copies. A view found one of the two copies changed 77
+times, and 75 times closed it with what it had asked for anyway; nine walks of 14 requests and 450 KB did the rest. All that was
+looked at was as another JSON-RPC proved it: 108,434 slots of the views at 19 moments, 5,048 slots of the copies and of the v4 pools
+at 24, and 32 quotes by Uniswap's own quoter beside what `shard_pool` says.
 
 ## Called by others (`--listen 0.0.0.0:PORT`)
 
@@ -518,7 +557,9 @@ tools/box.sh status                                # what each says of itself
 * **`base` may be called** by its network's peers (`--listen`), at port 30304 for TCP and UDP: the only one of these ports
   that is open to the world. "Called by others" says what a stranger can cost.
 * `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
-* It has 500 MB of memory at the most and one processor (a node takes 70 to 200 MB, and 4 to 14% of one).
+* It has 500 MB of memory at the most and one processor (a node takes 70 to 200 MB, and 4 to 14% of one). `base` holds four of its five
+  pools whole, two of them by proofs alone: for these it wanted all of the processor in the first nine minutes after a start, and wants a
+  quarter of it until the last places are found or given up, which by the pace measured is within an hour or so.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
   chain's, and how long ago it was asked).
