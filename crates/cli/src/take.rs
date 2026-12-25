@@ -17,7 +17,8 @@
 //!   too old for the one that is asked, the question is put at the newest, with what changes often among its keys: what was taken stays,
 //!   and what changed is open again. One that proves its newest block and no other is asked for that, whichever it is.
 //! * **Who yields**: a take is what matters the least of all that a far side is asked for ([`For::Whole`]). It pays with what the
-//!   forecast has to spare of its calls, and at the first "less often" it is the one that waits. Several takes ask a far side in turns.
+//!   forecast has to spare of its calls, or with a quarter of them where that wants them all; and at the first "less often" it is the one
+//!   that waits. Several takes ask a far side in turns.
 //! * **Who fails** is left alone, for longer each time in a row, whatever it says: also where it is that it has the block not yet, or its state no more. One
 //!   that lost a contract says that at every block, as soon as it is asked, and would keep all that is open from the others.
 
@@ -96,6 +97,8 @@ const FREE: u32 = 2;
 /// A take that found a far side busy with another's question has the next turn, if it comes for it within this time; and how often it looks.
 const TURN: Duration = ms(200);
 const LOOKS: Duration = ms(20);
+/// The forecast asks the far sides out of the same purse, and may want more than comes into that for minutes on end: then so much of it is for the takes.
+const SHARE: f64 = 0.25;
 /// How long the word of a block is waited for that is here already.
 const HEARD: Duration = Duration::from_secs(2);
 /// After a take that received so many bytes the memory that it is done with goes back to the machine.
@@ -181,6 +184,8 @@ struct Ways {
     after: Instant,
     asked: Option<Instant>,
     quick: Duration,
+    /// When what was asked of it last is paid for out of the takes' share of its purse.
+    paid: Instant,
 }
 
 impl Ways {
@@ -304,7 +309,7 @@ impl Taker {
     fn with(heads: Arc<Heads>, sides: Vec<(String, Arc<Mutex<Manners>>)>, most: usize, pages: bool, times: Times, table: usize) -> Result<Taker, String> {
         apart();
         let now = Instant::now();
-        let ways = || Ways { pages: if pages { now } else { now + HOUR * 24 * 365 * 100 }, page: PAGE, most: PAGE, barren: 0, gave: false, knows: false, keys: KEYS.1, lag: times.lag, old: 0, olds: 0, newest: false, fails: 0, after: now, asked: None, quick: Duration::ZERO };
+        let ways = || Ways { pages: if pages { now } else { now + HOUR * 24 * 365 * 100 }, page: PAGE, most: PAGE, barren: 0, gave: false, knows: false, keys: KEYS.1, lag: times.lag, old: 0, olds: 0, newest: false, fails: 0, after: now, asked: None, quick: Duration::ZERO, paid: now };
         let side = |(url, manners): (String, Arc<Mutex<Manners>>)| Ok(Side { name: crate::web::shown(&url), manners, far: Mutex::new(Far::new(&url)?), waits: Mutex::default(), ways: Mutex::new(ways()) });
         Ok(Taker { heads, sides: sides.into_iter().map(side).collect::<Result<_, String>>()?, ground: Ground::begin(table), most, times })
     }
@@ -428,15 +433,20 @@ impl Taker {
             };
             drop(st);
             let (t, before) = (Instant::now(), [far.bodies, far.calls, far.received()]);
-            self.sides[i].ways.lock().unwrap().asked = Some(t);
-            {
+            // (as a node counts them: a proof of many slots is no small thing)
+            let calls: f64 = match &job {
+                Job::Proofs { slots, .. } => 1.0 + slots.len() as f64 / 60.0,
+                Job::Pages { spans, .. } => spans.iter().map(|s| 1.0 + s.most as f64 / 500.0).sum(),
+            };
+            let rate = {
                 let mut m = self.sides[i].manners.lock().unwrap();
                 m.last[For::Whole as usize] = Some(t);
-                // (as a node counts them: a proof of many slots is no small thing)
-                m.purse.have -= match &job {
-                    Job::Proofs { slots, .. } => 1.0 + slots.len() as f64 / 60.0,
-                    Job::Pages { spans, .. } => spans.iter().map(|s| 1.0 + s.most as f64 / 500.0).sum(),
-                };
+                m.purse.have -= calls;
+                m.purse.rate
+            };
+            {
+                let mut g = self.sides[i].ways.lock().unwrap();
+                (g.asked, g.paid) = (Some(t), t + Duration::from_secs_f64(calls / (SHARE * rate)));
             }
             let (at, got) = self.ask(i, &mut far, w, &job);
             if matches!(got, Err(Miss::Broken(_) | Miss::Silent | Miss::Slow | Miss::False(_))) {
@@ -476,10 +486,10 @@ impl Taker {
 
     /// For how long the side is not to be asked anything here.
     fn rests(&self, i: usize, now: Instant) -> Duration {
-        let after = self.sides[i].ways.lock().unwrap().after;
+        let (after, paid) = { let g = self.sides[i].ways.lock().unwrap(); (g.after, g.paid) };
         let mut m = self.sides[i].manners.lock().unwrap();
-        // (the forecast asks out of the same purse: something is left for it)
-        let thin = if m.purse.has(now) < m.purse.rate { ms(100) } else { Duration::ZERO };
+        // (the forecast asks out of the same purse: something is left for it, and something by it)
+        let thin = if m.purse.has(now) < m.purse.rate { paid.saturating_duration_since(now).min(ms(100)) } else { Duration::ZERO };
         let until = m.until(For::Whole).map_or(after, |t| t.max(after));
         until.saturating_duration_since(now).max(thin)
     }
@@ -1332,6 +1342,40 @@ mod tests {
             let told = t.told();
             assert!(if waited { told.by_pages > 2300 && told.took > rest / 2 } else { told.by_pages == 0 }, "{told:?}");
         }
+    }
+
+    /// Whatever comes into the purse the forecast has a use for: the takes would wait for as long as it lacks something.
+    #[test]
+    fn a_forecast_that_wants_all_that_a_far_side_bears_leaves_a_quarter_of_it_to_the_takes() {
+        let mut w = world(2600);
+        let t = Trial::new(&w, vec![paged(|_| {})], 10_000);
+        let side = &t.taker.sides[0];
+        *side.manners.lock().unwrap() = Manners::new(PURSE.0);
+        let hungry = |w: &World| {
+            t.block(w);
+            let mut m = side.manners.lock().unwrap();
+            let has = m.purse.has(Instant::now());
+            m.purse.have -= has.max(0.0);
+        };
+        hungry(&w);
+        let (held, end) = t.meanwhile(|| hungry(&w), || t.take(Held::new(A), 60_000, LONG));
+        assert_eq!(end, End::Whole, "{:?}", t.told());
+        // and so it is with the few questions of a walk
+        w.contracts.get_mut(&A).unwrap().1.insert(number(7), number(99));
+        t.block(&w);
+        let (mut held, end) = t.meanwhile(|| hungry(&w), || t.take(held, 60_000, LONG));
+        assert!(end == End::Whole && t.told().requests < 10, "{:?}", t.told());
+        right(&t, &mut held, &A);
+        // the next question goes when the last is paid for; at once if enough is left
+        let now = Instant::now();
+        let rests = |have: f64, paid: Duration| {
+            side.manners.lock().unwrap().purse.have = have;
+            let mut g = side.ways.lock().unwrap();
+            (g.after, g.paid) = (now, now + paid);
+            drop(g);
+            t.taker.rests(0, now)
+        };
+        assert_eq!([rests(-20.0, LONG), rests(-20.0, ms(30)), rests(-20.0, Duration::ZERO), rests(PURSE.0, LONG)], [ms(100), ms(30), Duration::ZERO, Duration::ZERO]);
     }
 
     #[test]
