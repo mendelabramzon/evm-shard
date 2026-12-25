@@ -19,9 +19,13 @@
 //!
 //! What is asked for and not held is fetched with its proof at the view's own block, answered, and held from then on:
 //! the part is what its users read.
+//!
+//! Of a contract that is held whole beside the views ([`crate::wholes`]) a view tells every slot, as far as the copy knows what it is after the
+//! view's own block.
 
 use crate::far::{Ask, Far, Head, Miss, Which};
 use crate::heads::Said;
+use crate::wholes::Wholes;
 use shard_base::header::Header;
 use shard_base::keccak::keccak256;
 use shard_evm::{Acct, BlobFee, Env, Keys};
@@ -248,6 +252,8 @@ pub struct View {
     /// be sent to it without a word of its own.
     pub since: BTreeMap<Address, u64>,
     pub pieces: BTreeMap<Address, Arc<Piece>>,
+    /// The contracts that are held whole beside the views, if any are.
+    pub whole: Option<Arc<Wholes>>,
     extra: Mutex<Extra>,
 }
 
@@ -366,11 +372,16 @@ impl View {
     }
 
     pub fn slot(&self, a: &Address, k: &Word) -> Option<Word> {
-        if let Some(v) = self.pieces.get(a).and_then(|p| p.slot(k)) {
+        if let Some(v) = self.pieces.get(a).and_then(|p| p.slot(k)).or_else(|| self.copied(a, k)) {
             return Some(v);
         }
         let g = self.extra.lock().unwrap();
         g.slots.get(&(*a, *k)).copied().or_else(|| g.accounts.get(a).filter(|x| x.storage_root == EMPTY_ROOT).map(|_| [0; 32]))
+    }
+
+    /// What a contract that is held whole has in the slot after this block. None: it is none of these, or that is not known.
+    pub fn copied(&self, a: &Address, k: &Word) -> Option<Word> {
+        self.whole.as_ref()?.slot(&self.hash(), a, k)
     }
 
     /// The code of an account. None: not held. (Nothing, for an account known to have none.)
@@ -403,7 +414,7 @@ impl View {
                 }
             }
         }
-        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, asked: self.asked, since: self.since.clone(), pieces, extra: Mutex::default() }
+        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, asked: self.asked, since: self.since.clone(), pieces, whole: self.whole.clone(), extra: Mutex::default() }
     }
 
     /// The block where a contract was proved the last time.
@@ -421,12 +432,12 @@ impl View {
     /// The view after a block that left all that is held as it was, made of this one and the block's header alone.
     pub fn carried(&self, head: Head, heard: u64) -> View {
         let since = self.pieces.keys().map(|a| (*a, self.proved(a))).collect();
-        View { head, heard, held: shard_base::now_ns(), round: self.round + 1, asked: self.asked, since, pieces: self.pieces.clone(), extra: Mutex::default() }
+        View { head, heard, held: shard_base::now_ns(), round: self.round + 1, asked: self.asked, since, pieces: self.pieces.clone(), whole: self.whole.clone(), extra: Mutex::default() }
     }
 
     /// The same view of the same block with nothing held: what is read of it is fetched, with a proof at that block.
     pub fn bare(&self) -> View {
-        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, asked: self.asked, since: BTreeMap::new(), pieces: BTreeMap::new(), extra: Mutex::default() }
+        View { head: self.head.clone(), heard: self.heard, held: self.held, round: self.round, asked: self.asked, since: BTreeMap::new(), pieces: BTreeMap::new(), whole: None, extra: Mutex::default() }
     }
 
     /// Fetches what is missing, each piece proved against this view's block, and keeps it beside the view: all that is given,
@@ -816,7 +827,7 @@ pub fn bring_known<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>
         }
         pieces.insert(p.address, p);
     }
-    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, asked, since, pieces, extra: Mutex::default() }, moved, cost))
+    Ok((View { head, heard: said.heard, held: shard_base::now_ns(), round, asked, since, pieces, whole: None, extra: Mutex::default() }, moved, cost))
 }
 
 /// What is known now of the blocks up to the view's own: what is held as it was and was touched after all is asked for, and so are

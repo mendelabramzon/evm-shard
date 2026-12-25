@@ -1,0 +1,283 @@
+//! Slot numbers whose keys begin as somebody wants them to.
+//!
+//! A proof (`eth_getProof`) shows the way down a contract's storage trie to one key, and that way is the key's nibbles: the hash of
+//! the slot's number. So whoever wants to see what stands at a place of that trie needs a number whose hash begins with that
+//! place, and finds one by hashing number after number. Whether the slot exists is no matter: the proof that it does not shows the
+//! same way. Nor is it which contract it is, or which chain: what was found once serves all of them.
+//!
+//! * **A table** has a number for every beginning of five nibbles (four megabytes): that takes some 15 million hashes, 2 to 4 seconds
+//!   of one thread. It is made when the first take begins, which has its first answers before it is done, and is kept in no
+//!   file: that would save next to nothing.
+//! * **Deeper places** are looked for when they are wanted, all of them at once: any number tried may be one of them. How many
+//!   hashes that takes does not depend on how long it is looked for already, so a place that is wanted later costs no more. For one place
+//!   it is 16^n on average, n being its nibbles; for m of them together ln m + 0.6 times as many. At 8 million a second (one thread of a
+//!   server of today, [`shard_base::lanes`]; 1.4 million with [`shard_base::keccak`]) one of six nibbles takes 2 seconds, one of seven half a minute, one of
+//!   eight nine minutes.
+//!
+//! One thread does it, of the lowest priority there is: beside a service it takes what is left. It rests when nothing is wanted, and no
+//! place is worth more than [`TRIES`]: whoever wants two slots of a contract to part as deep as he likes can have that made for little.
+
+use crate::part::Word;
+use shard_base::lanes::{begins, LANES};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+/// The nibbles that the table has every beginning of.
+pub const TABLE: usize = 5;
+/// Numbers tried in one go (some ten milliseconds), after which it is looked whether anything is still wanted.
+const GO: u64 = 1 << 16;
+/// A deeper place that was not asked for again for so long is not looked for any more.
+const WANTED: Duration = Duration::from_secs(10);
+/// So many hashes are made for a deeper place at the most: 8.6 billion, which finds six of seven that have eight nibbles, and takes 12 to 18 minutes.
+/// One that none was found for then is given up.
+const TRIES: u64 = 1 << 33;
+/// Deeper places remembered at the most.
+const FOUND: usize = 100_000;
+
+/// A place of up to sixteen nibbles: how many, and they themselves as the highest bits of a number.
+type Start = (u8, u64);
+
+pub struct Ground {
+    /// How many nibbles the table has; for each beginning a number (0: none yet); and how many of them have none.
+    depth: usize,
+    table: Vec<AtomicU32>,
+    left: AtomicUsize,
+    /// Of which beginnings of the table's a deeper place is wanted: a bit each. (So a hash is looked up only if it may be one.)
+    maybe: Vec<AtomicU64>,
+    /// Hashes made for a deeper place at the most.
+    tries: u64,
+    deep: Mutex<Deep>,
+    news: Condvar,
+    /// Hashes made, and nanoseconds spent on them.
+    hashes: AtomicU64,
+    spent: AtomicU64,
+}
+
+#[derive(Default)]
+struct Deep {
+    /// When each was last asked for, and how many hashes were made for it.
+    wanted: HashMap<Start, (Instant, u64)>,
+    found: HashMap<Start, u64>,
+}
+
+fn start(place: &[u8]) -> Start {
+    (place.len() as u8, place.iter().enumerate().fold(0, |s, (i, n)| s | (*n as u64) << (60 - 4 * i)))
+}
+
+/// A slot's number as it is hashed.
+fn word(n: u64) -> Word {
+    let mut w = [0; 32];
+    w[24..].copy_from_slice(&n.to_be_bytes());
+    w
+}
+
+impl Ground {
+    /// With a table of `depth` nibbles ([`TABLE`]; fewer to try it), which is begun at once.
+    pub fn begin(depth: usize) -> Arc<Ground> {
+        Ground::with(depth, TRIES)
+    }
+
+    fn with(depth: usize, tries: u64) -> Arc<Ground> {
+        let n = 1usize << (4 * depth);
+        let g = Arc::new(Ground {
+            depth,
+            table: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            left: AtomicUsize::new(n),
+            maybe: (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            tries,
+            deep: Mutex::default(),
+            news: Condvar::new(),
+            hashes: AtomicU64::new(0),
+            spent: AtomicU64::new(0),
+        });
+        let weak = Arc::downgrade(&g);
+        std::thread::spawn(move || {
+            // SAFETY: it says of the thread that calls it how little it matters, and touches no memory (if it is refused, it is as it was)
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19)
+            };
+            grind(&weak)
+        });
+        g
+    }
+
+    /// How many nibbles a place may have to be in the table.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// The number of a slot whose key begins with `place` (nibbles), if one is known. If none is, it is looked for from now on, for as long
+    /// as it is asked for again.
+    pub fn key(&self, place: &[u8]) -> Option<Word> {
+        if place.len() > 16 {
+            return None;
+        }
+        let id = start(place);
+        if place.len() <= self.depth {
+            let (at, n) = (self.at(id.1), 1usize << (4 * (self.depth - place.len())));
+            return self.table[at..at + n].iter().map(|c| c.load(Relaxed)).find(|c| *c != 0).map(|c| word(c as u64));
+        }
+        let mut g = self.deep.lock().unwrap();
+        if let Some(n) = g.found.get(&id) {
+            return Some(word(*n));
+        }
+        if g.wanted.len() >= FOUND {
+            g.wanted.clear();
+        }
+        let w = g.wanted.entry(id).or_insert((Instant::now(), 0));
+        w.0 = Instant::now();
+        if w.1 < self.tries {
+            let at = self.at(id.1);
+            self.maybe[at / 64].fetch_or(1 << (at % 64), Relaxed);
+            self.news.notify_all();
+        }
+        None
+    }
+
+    /// Whether a number may still be found for a place that has none: it is looked for, and not given up.
+    pub fn seeks(&self, place: &[u8]) -> bool {
+        place.len() <= 16 && self.deep.lock().unwrap().wanted.get(&start(place)).is_none_or(|w| w.1 < self.tries)
+    }
+
+    /// Hashes made, and how long that took.
+    pub fn told(&self) -> (u64, Duration) {
+        (self.hashes.load(Relaxed), Duration::from_nanos(self.spent.load(Relaxed)))
+    }
+
+    /// Where in the table what begins so is.
+    fn at(&self, bits: u64) -> usize {
+        (bits >> (64 - 4 * self.depth)) as usize
+    }
+
+    /// Whether a deeper place is wanted, and how many hashes were made for each that is: so many more now. (What nobody asked for again is not, nor
+    /// what was given up.)
+    fn wanted(&self, deep: &mut Deep, more: u64) -> bool {
+        let mut any = false;
+        for w in deep.wanted.values_mut().filter(|w| w.1 < self.tries && w.0.elapsed() < WANTED) {
+            (any, w.1) = (true, w.1 + more);
+        }
+        any
+    }
+
+    /// Tries the numbers from `from` on.
+    fn go(&self, from: u64) {
+        let fill = self.left.load(Relaxed) > 0 && from + GO <= u32::MAX as u64;
+        for n in (from..from + GO).step_by(LANES) {
+            for (l, hash) in begins(n).into_iter().enumerate() {
+                let (n, at) = (n + l as u64, self.at(hash));
+                if fill && self.table[at].load(Relaxed) == 0 {
+                    self.table[at].store(n as u32, Relaxed);
+                    self.left.fetch_sub(1, Relaxed);
+                }
+                if self.maybe[at / 64].load(Relaxed) >> (at % 64) & 1 == 1 {
+                    let mut g = self.deep.lock().unwrap();
+                    for nibbles in self.depth as u8 + 1..=16 {
+                        let id = (nibbles, hash & u64::MAX << (64 - 4 * nibbles as u32));
+                        if g.wanted.remove(&id).is_some() {
+                            if g.found.len() >= FOUND {
+                                g.found.clear();
+                            }
+                            g.found.insert(id, n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Number after number (from 1 on: slots that contracts do have are among the first), for as long as somebody has the keys.
+fn grind(ground: &Weak<Ground>) {
+    let mut from = 1;
+    while let Some(g) = ground.upgrade() {
+        let mut deep = g.deep.lock().unwrap();
+        if !g.wanted(&mut deep, GO) && g.left.load(Relaxed) == 0 {
+            g.maybe.iter().for_each(|m| m.store(0, Relaxed));
+            // (not for long: whoever has it may be done with it)
+            drop(g.news.wait_timeout(deep, Duration::from_millis(500)));
+            continue;
+        }
+        drop(deep);
+        let t = Instant::now();
+        g.go(from);
+        from += GO;
+        g.hashes.fetch_add(GO, Relaxed);
+        g.spent.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shard_base::keccak::keccak256;
+    use shard_trie::nibbles::starts_with;
+
+    fn until(what: &str, mut is: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !is() {
+            assert!(t.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_number_is_found_whose_key_begins_with_any_place() {
+        let g = Ground::begin(3);
+        until("the table", || g.left.load(Relaxed) == 0);
+        let places = (0..4096u32).map(|i| vec![(i >> 8) as u8, (i >> 4) as u8 & 15, i as u8 & 15]);
+        for p in places.chain([vec![], vec![7], vec![15, 15]]) {
+            assert!(starts_with(&keccak256(&g.key(&p).unwrap()), 0, &p), "{p:?}");
+        }
+        assert!(g.told().0 < 1 << 19, "{:?}: 4,096 beginnings take some 37,000 hashes", g.told());
+        // deeper ones when they are asked for, those that lie in each other too; and what is found stays
+        let deep = [vec![1, 2, 3, 4], vec![1, 2, 3, 4, 5], vec![15, 0, 15, 0], vec![0, 0, 0, 0]];
+        assert!(deep.iter().all(|p| g.key(p).is_none()));
+        until("the deeper ones", || deep.iter().all(|p| g.key(p).is_some()));
+        assert!(deep.iter().all(|p| starts_with(&keccak256(&g.key(p).unwrap()), 0, p)));
+        assert_eq!(g.key(&[3; 17]), None);
+    }
+
+    #[test]
+    fn nothing_is_tried_when_nothing_is_wanted() {
+        let g = Ground::begin(2);
+        until("the table", || g.left.load(Relaxed) == 0);
+        let still = |g: &Ground| {
+            let before = g.told().0;
+            std::thread::sleep(Duration::from_millis(60));
+            g.told().0 == before
+        };
+        until("rest", || still(&g));
+        // (sixteen nibbles: nobody finds that)
+        assert_eq!(g.key(&[9; 16]), None);
+        until("work", || !still(&g));
+        // not asked for again it is let go
+        g.deep.lock().unwrap().wanted.values_mut().for_each(|w| w.0 = w.0.checked_sub(WANTED * 2).unwrap());
+        until("rest again", || still(&g));
+        assert!(g.maybe.iter().all(|m| m.load(Relaxed) == 0));
+        assert_eq!((g.seeks(&[9; 16]), g.key(&[9; 16])), (true, None));
+        until("work again", || !still(&g));
+        // and with whoever had it goes the thread
+        let weak = Arc::downgrade(&g);
+        drop(g);
+        until("the end", || weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_place_that_is_too_deep_is_given_up_after_so_many_tries() {
+        let g = Ground::with(2, GO * 20);
+        until("the table", || g.left.load(Relaxed) == 0);
+        // (four nibbles take one go; sixteen nobody finds)
+        assert_eq!((g.key(&[4; 4]), g.key(&[9; 16]), g.seeks(&[9; 16])), (None, None, true));
+        until("the end of it", || g.key(&[9; 16]).is_none() && !g.seeks(&[9; 16]));
+        assert!(g.key(&[4; 4]).is_some());
+        let tried = g.told().0;
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(g.key(&[9; 16]).is_none() && g.told().0 <= tried + GO, "asked for again it is not looked for");
+        // others are
+        assert_eq!((g.key(&[5; 4]), g.seeks(&[5; 4])), (None, true));
+        until("another", || g.key(&[5; 4]).is_some());
+    }
+}

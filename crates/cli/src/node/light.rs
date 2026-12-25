@@ -188,6 +188,7 @@ impl Follower {
         let new = Arc::new(v.carried(Head::of(&said)?, said.heard));
         touched.carried();
         self.tell(Some(v), &new, Cost::default());
+        self.node.whole_goes(Some(v), &new, &[]);
         self.publish(Some(v), &new, &[], &Wanted::new());
         self.turns.carried(Instant::now());
         self.node.add(new);

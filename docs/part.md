@@ -76,6 +76,7 @@ JSON-RPC over HTTP, single or in batches of up to 100.
 | `shard_status`, `shard_held`, `shard_slots` (address, block) | how it stands; what is held |
 | `shard_ladder` | with `--ladder`: what Ethereum says of the chain's blocks: the newest that is asserted there, the last that is confirmed, and whether they are in the chain that is signed: "The ladder" |
 | `shard_pools` (block) | every Uniswap v3 and v4 pool of the list: price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
+| `shard_pool` (pool, ticks), `shard_whole` | with `--whole` alone: one pool that is held whole, the ticks in use that many ticks either side of its price (2,000), and what moving its price 1, 5, 25 and 100 bp takes; how what is held whole stands: "Contracts held whole" |
 | `eth_getLogs` | on Base, of the list's pools in the last blocks: by receipts held to what the sequencer signed ("Asked only where something moved"). Of all else like anything else: |
 | anything else | refused; or, with `--pass URL`, asked of that JSON-RPC and handed on UNPROVED (receipts, logs) |
 
@@ -93,7 +94,7 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 |---|---|
 | `3` | the call reverted: its data is there |
 | `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction for certain, in its words, or a block has another one of its sender's with its number: what is known here of its sender is told with it, in words and in `data` |
-| `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list; a code that is not held at this moment |
+| `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list, `shard_pool` of one that is not held whole; a code that is not held at this moment |
 | `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
 | `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it needs more gas than a call has here, or hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
 | `-32006`, `-32007` | nowhere to send it; **not known whether it was taken**: it may have been, now or before. Whoever signs another with a later number may pay twice ("Sending" says what tells) |
@@ -222,6 +223,7 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--ladder` | with `--chain` and `--ethereum`: every five minutes that JSON-RPC is asked which of the chain's blocks is asserted on Ethereum, and which confirmed; with `--attested` too nobody's word is taken for it: "The ladder" |
 | `--events URL` (several) | with `--ladder`, on Arbitrum One and Robinhood: who is asked for the events of Ethereum's that the `--ethereum` one does not give (not named: two public JSON-RPCs that gave them on 2026-12-24) |
 | `--ring PATH`, `--status FILE` | every change on a ring, and how the node stands as a line of JSON: below |
+| `--whole 0xADDRESS` or `v4:0xPOOLID` (several), `--whole-most N` (300,000) | every slot of these contracts, every tick of these v4 pools, beside the slots that are followed; a contract with more slots than N is not taken: "Contracts held whole" |
 | `--no-receipts` | on Base alone: all that is held is asked for with each view, and not only what a block is known to have touched, by its header and its receipts: "Asked only where something moved" |
 | `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
@@ -361,7 +363,7 @@ The ring's records are those of `run` (`docs/interface.md`), read by the same ru
 * START says block 0: nothing was held before it, and names the contracts of the list that the first view has. The listing
   of every pool (POOL, bit 8) comes once, with the first block that finds the words of all of them held, some views later;
   a pool whose contract one JSON-RPC refused three times is not waited for (it is told when it comes).
-* No CODE records; the door has neither `shard_pool` nor `shard_attested`.
+* No CODE records; the door has `shard_pool` only for what `--whole` names, and no `shard_attested`.
 * On Base nearly every block has its BLOCK record, most of them with `changed` 0 and no other record before it: the block
   touched nothing that is held.
 

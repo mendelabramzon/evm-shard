@@ -372,6 +372,8 @@ fn room((method, params): &(&str, String)) -> usize {
     match *method {
         "eth_getProof" => (64 << 10) + params.len() * 400,
         "eth_getLogs" => 16 << 20,
+        // (a slot is some 220 bytes; how many are asked for is said last)
+        "debug_storageRangeAt" => (64 << 10) + params.rsplit(',').next().and_then(|n| n.trim().parse().ok()).unwrap_or(0usize).min(1 << 16) * 256,
         _ => 2 << 20,
     }
 }
@@ -903,7 +905,13 @@ pub mod testing {
         pub logs: Vec<(u64, [u8; 20], Vec<[u8; 32]>, Vec<u8>)>,
         pub span: u64,
         pub since: u64,
+        /// It gives a contract's slots one after the other (`debug_storageRangeAt`), each page changed so before it is sent: the slot's
+        /// key, its number, its value. (None: it does not know the method.)
+        pub ranges: Option<fn(&mut Vec<Leaf>)>,
     }
+
+    /// A slot as a page has it: its key, its number, its value.
+    pub type Leaf = ([u8; 32], [u8; 32], [u8; 32]);
 
     impl Chain {
         pub fn add(&mut self, w: World) -> [u8; 32] {
@@ -972,6 +980,24 @@ pub mod testing {
                     let found = |l: &&(u64, [u8; 20], Vec<[u8; 32]>, Vec<u8>)| (from..=to).contains(&l.0) && l.1 == whose && by.iter().zip(&l.2).all(|(t, is)| *t == "null" || *t == word(is));
                     let one = |l: &(u64, [u8; 20], Vec<[u8; 32]>, Vec<u8>)| format!("{{\"address\":\"0x{}\",\"blockNumber\":\"0x{:x}\",\"topics\":[{}],\"data\":\"0x{}\"}}", hex(&l.1), l.0, l.2.iter().map(word).collect::<Vec<_>>().join(","), hex(&l.3));
                     format!("\"result\":[{}]", self.logs.iter().filter(found).map(one).collect::<Vec<_>>().join(","))
+                }
+                "debug_storageRangeAt" if self.ranges.is_some() => {
+                    // (before a block's first transaction: what the block before it left)
+                    let Some(i) = self.blocks.iter().position(|b| list[0].contains(&hex(&b.1))).filter(|i| *i > 0) else {
+                        return "\"error\":{\"code\":-32000,\"message\":\"block not found\"}".into();
+                    };
+                    if self.newest_only && i + 1 != self.blocks.len() {
+                        return "\"error\":{\"code\":27,\"message\":\"Unknown state. First available state is 1\"}".into();
+                    }
+                    let (from, most): ([u8; 32], usize) = (crate::hex::unhex(list[3].trim_matches('"')).unwrap_or_default(), list[4].parse().unwrap());
+                    let mut all: Vec<Leaf> = self.blocks[i - 1].2.contracts.get(&addr(list[2])).map(|c| &c.1).into_iter().flatten().filter(|(_, v)| **v != [0; 32]).map(|(k, v)| (keccak256(k), *k, *v)).collect();
+                    all.sort();
+                    all.retain(|l| l.0 >= from);
+                    let next = all.get(most).map_or("null".into(), |l| word(&l.0));
+                    all.truncate(most);
+                    self.ranges.unwrap()(&mut all);
+                    let one = |l: &Leaf| format!("{}:{{\"key\":{},\"value\":{}}}", word(&l.0), if l.1 == [0xff; 32] { "null".into() } else { word(&l.1) }, word(&l.2));
+                    format!("\"result\":{{\"storage\":{{{}}},\"nextKey\":{next}}}", all.iter().map(one).collect::<Vec<_>>().join(","))
                 }
                 m => format!("\"error\":{{\"code\":-32601,\"message\":\"the method {m} does not exist\"}}"),
             }

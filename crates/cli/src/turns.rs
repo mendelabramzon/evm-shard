@@ -117,6 +117,9 @@ pub enum For {
     Views,
     Door,
     Ahead,
+    /// A contract taken whole (`whole.rs`): much is asked for, and nobody waits for it. What is said to that says nothing of the
+    /// others, but they are why it yields.
+    Whole,
     /// A contract's logs, a hint for the forecast. Many refuse these alone, or bear few of them (mainnet.base.org none, and
     /// says "less often" to the first): what comes of such a question says nothing of the others, nor theirs of it.
     Logs,
@@ -127,8 +130,8 @@ pub enum For {
 pub struct Manners {
     /// When it was last asked something for each of these; until when it is left alone by each, and how long that was. (Who
     /// matters less leaves it alone as well.)
-    pub last: [Option<Instant>; 4],
-    pub rest: [Option<(Instant, Duration)>; 4],
+    pub last: [Option<Instant>; 5],
+    pub rest: [Option<(Instant, Duration)>; 5],
     /// Whether the views leave it alone because another gives them.
     spare: bool,
     /// Who asks nothing for a moment, and until when, because it said nothing for once.
@@ -141,7 +144,7 @@ pub struct Manners {
 
 impl Manners {
     pub fn new(most: f64) -> Manners {
-        Manners { last: [None; 4], rest: [None; 4], spare: false, pause: None, purse: Purse::new(most), named: None }
+        Manners { last: [None; 5], rest: [None; 5], spare: false, pause: None, purse: Purse::new(most), named: None }
     }
 
     /// Until when it is left alone by these, if it is or was.
@@ -223,7 +226,7 @@ impl Manners {
         };
         self.rest[i] = Some((now + long, long));
         self.spare = if i == For::Views as usize { !alone } else { self.spare };
-        if who != For::Logs {
+        if who < For::Whole {
             self.purse.less(now + long);
         }
         (i == who as usize).then_some(long)
@@ -3066,11 +3069,17 @@ mod tests {
         assert_eq!([1, 3, 7, 11].map(|s| m.less_often(For::Door, at(s), false).unwrap().as_secs()), [2, 4, 4, 4], "(somebody waits for the door's)");
         // logs are another matter: said of them it is of nothing else; and where the forecast asks nothing, it asks for no logs
         let mut m = Manners::new(PURSE.0);
-        (m.last[2], m.last[3]) = (Some(t), Some(t));
+        (m.last[For::Ahead as usize], m.last[For::Logs as usize]) = (Some(t), Some(t));
         assert_eq!((m.less_often(For::Logs, t, false), who(&m, 1), m.rests(For::Logs, at(1)), m.purse.rate), (Some(REST.0), [false; 3], true, PURSE.0));
         assert_eq!((m.less_often(For::Views, at(20), false), who(&m, 21), m.rests(For::Logs, at(21))), (Some(REST.0), [true; 3], true));
         let mut m = Manners::new(PURSE.0);
         assert_eq!((m.less_often(For::Ahead, t, false), m.rests(For::Logs, at(1))), (Some(REST.0), true));
+        // who takes a contract whole is the first to yield to anybody; and told so himself he takes nothing from the forecast's purse
+        let mut m = Manners::new(PURSE.0);
+        m.last = [Some(t); 5];
+        assert_eq!((m.less_often(For::Views, at(1), false), who(&m, 1), m.rests(For::Whole, at(1))), (None, [false; 3], true));
+        let mut m = Manners::new(PURSE.0);
+        assert_eq!((m.less_often(For::Whole, t, false), who(&m, 1), m.rests(For::Whole, at(1)), m.purse.rate), (Some(REST.0), [false; 3], true, PURSE.0));
     }
 
     /// Where most views need nobody, a side may be asked for a few of them at once after it was left alone; all together it is asked no

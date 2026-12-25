@@ -55,6 +55,11 @@ impl Nodes {
     pub fn hashes(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.by_hash.keys()
     }
+
+    /// The node of this hash, if it was given.
+    pub fn get(&self, hash: &[u8; 32]) -> Option<&[u8]> {
+        self.by_hash.get(hash).map(|n| n.as_slice())
+    }
 }
 
 /// Why a part was not brought to a root: what is held stays as it was.
@@ -200,6 +205,12 @@ impl Part {
     /// How many places are remembered (each a hash).
     pub fn places(&self) -> usize {
         self.known.len()
+    }
+
+    /// The nodes that are remembered: those on the ways to all watched keys, under the root as it is. Whoever holds more of the same trie learns
+    /// from them where his is another.
+    pub fn shown(&self) -> Nodes {
+        Nodes { by_hash: self.known.values().cloned().collect(), seen: HashSet::new() }
     }
 
     /// No longer watched. (What is remembered of its way stays true, and goes when that way next moves.)

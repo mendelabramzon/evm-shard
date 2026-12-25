@@ -199,6 +199,37 @@ pub(crate) fn pool_json(d: &Def, c: &Contract, spacing: Option<i32>, tokens: &To
 /// The basis points `shard_pool` says the depth at.
 const DEPTHS: [f64; 4] = [1.0, 5.0, 25.0, 100.0];
 
+/// How many ticks either side of the price `shard_pool` shows: as many as are asked for (none said: 2,000, about 20%).
+pub(crate) fn width_of(asked: Option<&str>) -> i32 {
+    asked.and_then(|w| w.parse().ok()).unwrap_or(2000).clamp(1, 2 * uni::MAX_TICK)
+}
+
+/// How far from the price ticks are read for that: the depth is walked across every tick it can reach (100 bp is about 100 ticks),
+/// whatever is shown.
+pub(crate) fn reach_of(width: i32, spacing: Option<i32>) -> i32 {
+    width.max(110 + spacing.unwrap_or(1).min(uni::MAX_SPACING))
+}
+
+/// What `shard_pool` says of a pool after a block (its number, hash and time), by the contract that holds its words: the ticks in use that
+/// many ticks either side of its price, and what moving the price takes.
+pub(crate) fn deep_json(d: &Def, c: &Contract, (block, hash, time): (u64, &[u8; 32], u64), width: i32, tokens: &Tokens) -> String {
+    let (s, reach) = (d.state(c), reach_of(width, d.spacing(c)));
+    let ticks = d.ticks_between(c, s.tick.saturating_sub(reach), s.tick.saturating_add(reach));
+    let root = uni::root_price(&s.sqrt_price);
+    let decimals = |t: Option<[u8; 20]>| t.and_then(|a| tokens.of(&a)).map(|x| x.decimals as i32);
+    let whole = |raw: f64, dec: Option<i32>| dec.map_or("null".to_string(), |d| num(raw / 10f64.powi(d)));
+    let depth: Vec<String> = DEPTHS
+        .iter()
+        .map(|bp| {
+            let (up, down) = (uni::depth(root, s.tick, s.liquidity, &ticks, *bp, true), uni::depth(root, s.tick, s.liquidity, &ticks, *bp, false));
+            format!("{{\"bp\":{bp},\"up\":{{\"token1_raw\":{},\"token1\":{}}},\"down\":{{\"token0_raw\":{},\"token0\":{}}}}}", num(up), whole(up, decimals(d.token1)), num(down), whole(down, decimals(d.token0)))
+        })
+        .collect();
+    let listed: Vec<String> = ticks.iter().filter(|(t, _)| t.abs_diff(s.tick) <= width as u32).map(|(t, net)| format!("[{t},\"{net}\"]")).collect();
+    let one = pool_json(d, c, d.spacing(c), tokens);
+    format!("{{\"block\":{block},\"hash\":{},\"time\":{time},\"pool\":{one},\"width\":{width},\"ticks\":[{}],\"depth\":[{}]}}", data(hash), listed.join(","), depth.join(","))
+}
+
 type Answer = Result<String, (i32, String)>;
 
 /// Why a question is not answered: a code, words, and what a caller may read of it (a revert's bytes, as JSON).
@@ -299,25 +330,7 @@ fn answer(r: &Request, held: &RwLock<Held>) -> Answer {
             let key = param(0).ok_or((-32602, "a pool is asked for: a v3 pool's address, a v4 pool's id, or its name".to_string()))?;
             let d = g.pools.find(key).ok_or((-32001, format!("{key}: no pool this node keeps")))?;
             let c = &g.contracts[*g.by_address.get(&d.holder).ok_or((-32001, "the contract that holds the pool is not held".to_string()))?].c;
-            // the ticks in use this many ticks either side of the price (2,000: about 20%)
-            let width: i32 = param(1).and_then(|w| w.parse().ok()).unwrap_or(2000).clamp(1, 2 * uni::MAX_TICK);
-            let s = d.state(c);
-            // the depth is walked across every tick it can reach (100 bp is about 100 ticks), whatever is shown
-            let reach = width.max(110 + d.spacing(c).unwrap_or(1).min(uni::MAX_SPACING));
-            let ticks = d.ticks_between(c, s.tick.saturating_sub(reach), s.tick.saturating_add(reach));
-            let root = uni::root_price(&s.sqrt_price);
-            let decimals = |t: Option<[u8; 20]>| t.and_then(|a| g.tokens.of(&a)).map(|x| x.decimals as i32);
-            let whole = |raw: f64, dec: Option<i32>| dec.map_or("null".to_string(), |d| num(raw / 10f64.powi(d)));
-            let depth: Vec<String> = DEPTHS
-                .iter()
-                .map(|bp| {
-                    let (up, down) = (uni::depth(root, s.tick, s.liquidity, &ticks, *bp, true), uni::depth(root, s.tick, s.liquidity, &ticks, *bp, false));
-                    format!("{{\"bp\":{bp},\"up\":{{\"token1_raw\":{},\"token1\":{}}},\"down\":{{\"token0_raw\":{},\"token0\":{}}}}}", num(up), whole(up, decimals(d.token1)), num(down), whole(down, decimals(d.token0)))
-                })
-                .collect();
-            let listed: Vec<String> = ticks.iter().filter(|(t, _)| t.abs_diff(s.tick) <= width as u32).map(|(t, net)| format!("[{t},\"{net}\"]")).collect();
-            let one = pool_json(d, c, d.spacing(c), &g.tokens);
-            Ok(format!("{{\"block\":{},\"hash\":{},\"time\":{},\"pool\":{one},\"width\":{width},\"ticks\":[{}],\"depth\":[{}]}}", h.number, data(&h.hash), h.time, listed.join(","), depth.join(",")))
+            Ok(deep_json(d, c, (h.number, &h.hash, h.time), width_of(param(1)), &g.tokens))
         }
         m => refuse(-32601, &format!("{m}: not a method of this node")),
     }
@@ -642,6 +655,8 @@ mod tests {
         assert!(pools.contains("\"price\":0.000000000001") || pools.contains("\"price\":1e-12"), "{pools}");
         let one = ask("shard_pool", &["v3-USDC-WETH-500", "100"]);
         assert!(one.contains("\"width\":100") && one.contains("\"ticks\":[]") && one.contains("\"bp\":25"), "{one}");
+        // (to the byte what it was before `part`'s door said the same by this function: programs read it)
+        assert_eq!(one, r#"{"jsonrpc":"2.0","id":1,"result":{"block":26642995,"hash":"0x0101010101010101010101010101010101010101010101010101010101010101","time":1797390336,"pool":{"key":"0x7777777777777777777777777777777777777777","name":"v3-USDC-WETH-500","v4":false,"holder":"0x7777777777777777777777777777777777777777","fee":500,"spacing":10,"token0":{"symbol":"USDC","address":"0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","decimals":6,"peg":"USD"},"token1":{"symbol":"WETH","address":"0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0","decimals":18,"peg":"ETH"},"tokens_proved":true,"sqrtPriceX96":"0x0000000000000001000000000000000000000000","tick":0,"liquidity":"1000000000000","feeGrowthGlobal0X128":"0x0000000000000000000000000000000000000000000000000000000000000000","feeGrowthGlobal1X128":"0x0000000000000000000000000000000000000000000000000000000000000000","lpFee":500,"protocolFee":0,"price":0.000000000001},"width":100,"ticks":[],"depth":[{"bp":1,"up":{"token1_raw":49998750.06239662,"token1":0.00000000004999875006239662},"down":{"token0_raw":50003750.31261051,"token0":50.00375031261051}},{"bp":5,"up":{"token1_raw":249968757.81013727,"token1":0.00000000024996875781013727},"down":{"token0_raw":250093789.07947522,"token0":250.09378907947521}},{"bp":25,"up":{"token1_raw":1249219725.03933,"token1":0.00000000124921972503933},"down":{"token0_raw":1252348643.5176423,"token0":1252.3486435176424}},{"bp":100,"up":{"token1_raw":4987562112.08895,"token1":0.00000000498756211208895},"down":{"token0_raw":5037815259.212097,"token0":5037.815259212097}}]}}"#);
         assert!(ask("shard_pool", &["0x7777777777777777777777777777777777777777"]).contains("\"depth\":["));
         assert!(ask("shard_pool", &["v3-NONE"]).contains("-32001") && ask("shard_pool", &[]).contains("-32602"));
         // the door itself, over a socket: answered at once, the connection kept for a second question, ended when asked
