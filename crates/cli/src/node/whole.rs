@@ -218,7 +218,7 @@ mod tests {
     use super::super::tests::{follower, n, node, said, view};
     use super::*;
     use crate::far::testing::{serve, Chain, Leaf, World};
-    use crate::take::{quick, End};
+    use crate::take::{alike, quick, End};
     use shard_state::Account;
 
     const A: Address = [0xaa; 20];
@@ -235,6 +235,7 @@ mod tests {
         heads: Arc<Heads>,
         node: Arc<Node>,
         wholes: Arc<Wholes>,
+        taker: Arc<Taker>,
         f: Follower,
         w: World,
     }
@@ -278,7 +279,7 @@ mod tests {
             let pool = |x: &What| list.lines().filter(|l| what(l) == Some(*x)).find_map(|l| Def::of_line(l, &M, &Tokens::default(), &|_| None));
             let contracts = whole.iter().filter_map(|x| if let What::Contract(a) = x { Some((*a, String::new(), pool(x))) } else { None }).collect();
             let pools = whole.iter().filter_map(|x| if let What::Pool(id) = x { Some(*id) } else { None }).collect();
-            let mut wholes = Wholes::new(heads.clone(), Some(taker), contracts, pools, of.keep);
+            let mut wholes = Wholes::new(heads.clone(), Some(taker.clone()), contracts, pools, of.keep);
             wholes.pause = Duration::from_millis(50);
             set(&mut wholes);
             let wholes = Arc::new(wholes);
@@ -286,7 +287,7 @@ mod tests {
             let node = Arc::new(of);
             let mut f = follower(node.clone(), w.contracts.keys().copied().collect());
             (f.list_text, f.manager) = (list.to_string(), M);
-            let mut t = Trial { chain, heads, node, wholes, f, w };
+            let mut t = Trial { chain, heads, node, wholes, taker, f, w };
             t.adds(1);
             t.block(None);
             t
@@ -562,6 +563,38 @@ mod tests {
         // what is not held whole is answered as it always was
         assert!(ask(&t.node, "eth_getStorageAt", &format!("\"0x{}\",\"0x5\"", hex(&large))).contains(&hex(&n(16))));
         assert!(t.wholes.json(true)[3].contains("\"slots\":0,") && t.wholes.lacks(&large).is_some_and(|(code, why)| code == -32001 && why.contains("more than 1500 are not taken")));
+    }
+
+    /// The keys of two slots part so late that none is found that leads there: these two are not known. What changes elsewhere is, though all of the contract is open
+    /// until it is asked for.
+    #[test]
+    fn a_place_that_no_key_leads_to_does_not_hide_what_changes_around_it() {
+        let ((a, b), mut s) = (alike(1000), slots(300));
+        s.extend([(n(a), n(5)), (n(b), n(6))]);
+        let slow = |w: &mut Wholes| (w.longest, w.pause) = (Duration::from_millis(500), Duration::from_secs(20));
+        let mut t = Trial::with(world(vec![(A, s, vec![0])]), "", &[What::Contract(A)], Chain::default(), 10_000, slow);
+        // (both are among the first numbers that are tried for a key: these are over before the place is wanted)
+        while t.taker.tried() <= b {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(t.wholes.first(0, &GO));
+        let all = || (0..300).chain([a, b]).map(n);
+        let v = t.block(None);
+        assert_eq!(t.right(&v, &A, all()), 2, "{:?}", t.wholes.json(true));
+        for i in 1..4 {
+            t.set(A, n(7 * i), n(i));
+            let v = t.block(None);
+            assert_eq!(t.right(&v, &A, all()), 302, "nobody foresaw it, and nobody follows a slot of it");
+            // (on a slow machine the far side may rest for a while)
+            let began = Instant::now();
+            while t.right(&v, &A, all()) > 2 {
+                assert!(began.elapsed() < Duration::from_secs(60), "{:?}", t.wholes.json(true));
+                t.wholes.walk(0, &GO);
+            }
+        }
+        // where no more is open than that no walk begins for a while
+        while !matches!(t.wholes.walk(0, &GO), None | Some(End::TooDeep(1))) {}
+        assert_eq!(t.wholes.walk(0, &GO), None);
     }
 
     /// Each block changes some slots of it that nobody foresaw, and to see which takes some questions, each as long as a block: whenever it is looked at
