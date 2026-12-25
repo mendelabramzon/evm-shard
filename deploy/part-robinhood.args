@@ -9,7 +9,12 @@
 --manager 0x8366a39cc670b4001a1121b8f6a443a643e40951    # Uniswap v4's PoolManager
 --far https://robinhood-rpc.publicnode.com              # who is asked for proofs: strangers, held to the signed block
 --far https://robinhood.rpc.blxrbdn.com
---far https://robinhood.drpc.org
+--far https://robinhood.drpc.org                        # (the one that gives a contract's slots in pages: what is held whole is taken from it)
+# held whole, every slot and so every tick in use: three of the list's pools.
+# 182,000 slots: 53 MB of memory, and at each start 20 MB and half a minute
+--whole 0x52e65b17fb6e5ba00ed806f37afcd2daa50271ca      # WETH/USDG 0.01%
+--whole 0x69bfaf19c9f377bb306a89aed9f6b07e2c1a8d9a      # WETH/USDG 0.05%
+--whole 0x62ab521f71431f78ac374cdbadc6cda3c8916b6c      # WETH/NVDA 0.05%
 --pass https://robinhood.drpc.org                       # receipts and logs: handed on as they come, unproved
 --ethereum https://ethereum-rpc.publicnode.com          # whether the key that signs is the chain's, proved from the state
 --attested                                              # of a block that Ethereum's validators signed

@@ -8,6 +8,13 @@
 --far https://arbitrum-one-rpc.publicnode.com           # who is asked for proofs: strangers, held to the signed block
 --far https://arb-one.api.pocket.network
 --far https://arb1.arbitrum.io/rpc
+--far https://arbitrum.drpc.org                          # (the one that gives a contract's slots in pages: what is held whole is taken from it)
+# held whole, every slot and so every tick in use: four of the list's pools (WETH/USDC 0.05% has 585,000 slots: more than are taken).
+# 397,000 slots: 115 MB of memory, and at each start 27 MB and half a minute
+--whole 0x2f5e87c9312fa29aed5c179e456625d79015299c      # WBTC/WETH 0.05%
+--whole 0x0e4831319a50228b9e450861297ab92dee15b44f      # WBTC/USDC 0.05%
+--whole 0x5969efdde3cf5c0d9a88ae51e47d721096a97203      # WBTC/USDT 0.05%
+--whole v4:0x864abca0a6202dba5b8868772308da953ff125b0f95015adbf89aaf579e903a8   # ETH/USDC 0.05%, inside the PoolManager: proved with the views
 --pass https://arb1.arbitrum.io/rpc                     # receipts and logs: handed on as they come, unproved
 --ethereum https://ethereum-rpc.publicnode.com          # whether the key that signs is the chain's, proved from the state
 --attested                                              # of a block that Ethereum's validators signed
