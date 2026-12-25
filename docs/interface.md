@@ -143,6 +143,10 @@ answer would be another than the chain's.
   has been raised since; one of them, put again, took 2.8 s the first time and 1 ms the second.
 * On Hoodi, where blocks come with their lists: thirteen questions put again at each of eight blocks, among them the counts and
   balances of accounts that had just sent something: 104 answers equal, and nothing asked of the network after the first block.
+* What the rules bound, put to a public node of mainnet too: making a contract of 24,576 bytes and of one more, a contract that makes
+  such a one, 49,153 bytes to make one of, 15.6 million gas and 26 million, the latter with 100 million named and as a call, and
+  the id of another chain. Each time both gave the same answer, or both refused it. What never ends is refused here after 0.2
+  seconds (`-32005`), there after five, or after the 50 million gas that some of its machines allow.
 * What it costs the blocks: 862 calls in two and a half minutes, each needing a slot nobody had asked for. The twelve blocks
   meanwhile were applied in 305 ms in the median, the twelve before, without a question, in 303.
 * An account or a slot comes with some 3 KB of proof. Where calls read many slots of contracts that change with every block, the
@@ -238,6 +242,11 @@ it is not known how soon one from here is in a block of mainnet, nor what the bu
 * There too: one that pays more in the place of another, a number used by a transaction sent elsewhere or by an authorization, a
   block that the chain left and the one that had the transaction then, 25 blocks without it, and the fork with transactions out:
   one whose gas is enough by the rules of today and not by the next is told so with the first block after it.
+* There again, with the program as it was after a review (2026-12-25): the 276 with the same verdicts, and 1,600 in 48 seconds, each found
+  at its place. And: a number that a transaction with a blob used, which is named for it; one that 25 blocks had come without and
+  geth still had, whose number was refused here and there for the same price, and given by both for 10% more; one that the fork
+  made impossible, and its sender's next, which waited until another had taken the place of the first; and a node whose newest block
+  was an hour old, which took nothing until a block of the last two minutes came.
 * On mainnet and Hoodi 351 transactions that had long been in final blocks were put to the door: each was refused for the reason that
   is true. 331 with "nonce too low", which is said after the transaction itself has been looked at; ten for their blobs, ten because
   they offer no tip. The numbers and balances it proved of 80 of their senders were those of a public JSON-RPC at the same block.
@@ -448,7 +457,8 @@ with one a quarter of a second away: a block is some fourteen round trips); 180-
 snapshot of 140 MB, written in 1.4-1.7 s and read in 3.6-4.4 s.
 
 What the three switches add (`--attest --calls --send`; two pools on a machine of two small processors, 2026-12-24): 5 MB of memory
-after 755 calls (53 against 48), five threads (18 against 13), 2.6% of one processor against 1.7. The blocks took what they took
+of its own after 755 calls (53 against 48; the listener's ring, which is mapped, is counted beside that: 16 MB there at the most),
+five threads (18 against 13), 2.6% of one processor against 1.7. The blocks took what they took
 without them: 127 ms in the median while the door was asked five times a second, 135 while it was not. What calls remember is
 bounded (above). It was not tried with the 372 contracts; there the service, with `--attest`, stands at 655 MB and 14 threads after
 five and a half hours, and has room to 1,500.
