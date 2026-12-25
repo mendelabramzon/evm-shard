@@ -198,7 +198,7 @@ impl Node {
         let (uses, went) = (self.uses(s), shard_base::now_ns());
         let before = self.out.book().goes(s.hash, uses, lasts, went);
         let body: Arc<str> = rpc::call_body(method, params).into();
-        let (mut why, mut unsure, mut looked) = (Vec::new(), false, false);
+        let (mut why, mut asked, mut unsure, mut looked) = (Vec::new(), 0, false, false);
         let (tell, told) = channel();
         for to in &self.out.to {
             let (addr, to, tell, body) = (web::shown(&to.addr), to.clone(), tell.clone(), body.clone());
@@ -207,10 +207,16 @@ impl Node {
                 // (nobody waits for it any more)
                 let _ = tell.send((to, posted));
             });
-            // (it did not go there, and that is certain)
-            why.extend(asks.err().map(|e| format!("{addr}: no thread here to send it with: {e}")));
+            match asks {
+                Ok(_) => asked += 1,
+                Err(e) => why.push(format!("{addr}: no thread here to send it with: {e}")),
+            }
         }
         drop(tell);
+        if asked == 0 {
+            self.out.book().refused(&s.hash, went);
+            return refuse(-32010, format!("it has not gone: {}: ask again", why.join("; ")));
+        }
         // (its sender's next transactions are judged by what is held of him; and the next base fee is told with a refusal)
         if let (Some(t), Some(v)) = (&s.tx, self.newest()) {
             let fee = self.nitro.then(|| (nitro::ARBOS, [nitro::arbos_slot(nitro::NEXT_BASE_FEE)].into()));
