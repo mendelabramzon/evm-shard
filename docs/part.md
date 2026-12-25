@@ -94,7 +94,7 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 |---|---|
 | `3` | the call reverted: its data is there |
 | `-32000` | the call ended without an answer (out of gas, a bad instruction), or its sender could not pay for it; or the sequencer refused the transaction for certain, in its words, or a block has another one of its sender's with its number: what is known here of its sender is told with it, in words and in `data` |
-| `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list, `shard_pool` of one that is not held whole; a code that is not held at this moment |
+| `-32001`, `-32004` | `shard_slots` of a contract that is not held, a pool that is not of the list, `shard_pool` of one that is not held whole, or of which nothing says how far apart its ticks are; a code that is not held at this moment |
 | `-32002`, `-32003` | nothing is held yet; not a block that is kept here |
 | `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it needs more gas than a call has here, or hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
 | `-32006`, `-32007` | nowhere to send it; **not known whether it was taken**: it may have been, now or before. Whoever signs another with a later number may pay twice ("Sending" says what tells) |
@@ -132,8 +132,9 @@ is none of 100, 500, 3000 and 10000), `v4:0xPOOLID=v4-A-B-FEE-SPACING` one insid
 is token0 and B token1 as `--tokens` names them, FEE in hundredths of a basis point. Of such a pool its own words are held,
 and every initialised tick within `--window` (300) ticks of the price; as the price moves the window moves, and what it has
 left for two minutes is let go. Of a v4 pool with hooks (`v4-A-B-FEE-kXXXXXXXX`) the spacing is not known, and its words
-alone are held. A line with any other name, or none, is a contract like any other: its account is held, and of its slots
-those that are asked for. (The log says at the start which lines name no pool.)
+alone are held; whoever knows it may write it in that place (`v4-A-B-FEE-SPACING`), and is taken at his word. A line with any
+other name, or none, is a contract like any other: its account is held, and of its slots those that are asked for. (The log
+says at the start which lines name no pool.)
 
 `--tokens FILE` names tokens (symbol, decimals), as for `run`. Given: `data/pools-{arbitrum,robinhood,base}.txt`,
 `data/tokens-{arbitrum,robinhood,base}.txt`.
@@ -254,12 +255,16 @@ the log and `shard_whole` say so. (The PoolManager that `--manager` names is ref
 4,000 slots, from whichever JSON-RPC knows `debug_storageRangeAt`. A page brings no proof and needs none: with its slots the trie
 comes to the hashes that are proved further up, or it does not, and then it is seen where. Few JSON-RPCs know the method: dRPC's
 free ones did on 2026-12-25, for Arbitrum One and for Robinhood; for Base nobody was found. While the one that knows it rests, for
-it said "less often", the others wait. Only where nobody knows it, or that one wants its rest for longer than half a minute, the
+it said "less often", the others wait. (For one that gave no page yet, and may be one that has none, they wait through its first
+rest, 15 seconds, and no longer.) Only where nobody knows it, or that one wants its rest for longer than half a minute, the
 slots come by proofs. These are ten to thirty times the bytes, and minutes instead of seconds; and some places stay open, because
 no slot's number is found whose hash leads there. What lies in these is told as not known. (Who does not pack away what proofs have in
 common is asked for them only while nobody can be who does. And the numbers are looked for by one thread of the lowest priority: for
 each place with all of a processor for three to five minutes, then with a quarter of one, and for none longer than an hour or so. Two
 contracts with some 300 such places each kept a processor busy for nine minutes.)
+
+Three contracts are taken at a time, however many are named; the others wait for their turn. What all of them together may take of
+the memory is told at the start: each as many slots as `--whole-most` allows, of 290 bytes. Nothing else holds them to less.
 
 **How it is kept.** Each view proves the contract's account, and that has the storage root. What the forecast says that the
 blocks since the last view wrote, and what the view itself proved, is put into the copy. If its root is the account's then, every
@@ -267,19 +272,27 @@ slot of it is proved at the view's block, and nobody was asked for that. If not,
 and just these places are asked for: a walk of a few questions, two seconds after the last one at the soonest. It is the same
 after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
 
+Some contracts are never whole: in every block something changes that nobody foresees, and whenever such a one is looked at
+something is open. It is held all the same, and all that is not open is told. But a walk ends after eight answers then, and each
+such walk comes twice as long after the last one as that did, a minute at the most; what is open meanwhile is fetched when
+somebody asks for it. `shard_whole` says `open` of it, and `whole_at` stays where it was.
+
 **What is told is of one block.** What a view has is told as the view has it. The copy tells a slot only as what it is after the
 very block that is asked about, by that block's hash: the one that it stands at, or one of the last `--keep` before that. Where
 something may have changed (the slot shares a place in the trie with one that did, and that place is not walked yet) the copy says
 nothing, and the slot is fetched with its proof, as of any other contract. So an older value is never told as the newest one.
 `shard_pool` names its block: the newest view's; or, if something that it reads is open there, that of a view heard five seconds
-before it at the most; and if there is none, what lacks is fetched.
+before it at the most; and if there is none, what lacks is fetched. To find a pool's ticks it must be known how far apart they are.
+Where neither the fee nor the name says that of a v3 pool, its own code is run for it (`tickSpacing()`, proved like all code
+here); one that does not say it either is refused, and not told as a pool without ticks.
 
 What a call reads of such a contract is not followed slot by slot afterwards: it is held anyway. The ring, `shard_held` and
 `shard_slots` tell of the slots that are followed, as before, and not of all.
 
 **A v4 pool** is no contract, but some slots of the PoolManager. With `--whole v4:0xPOOLID` (of the list, and with `--manager`) the
 views themselves hold all of its bitmap and every tick in use, however far from the price: that is all that a swap reads and
-`shard_pool` tells. They are held and proved as the slots around the price are. (The pool's positions are not among them.) The
+`shard_pool` tells. They are held and proved as the slots around the price are. (The pool's positions are not among them.) Its line
+in the list must say how far apart the ticks are (`v4-A-B-FEE-SPACING`): with `-kXXXXXXXX` there the program ends and says so. The
 bitmap has 694 words where the ticks are 10 apart, and 6,932 where they are 1 apart; what that costs is below.
 
 `shard_whole` tells how each stands, and the status the same in short. `is`: `taking`, `whole`, `open` (something is to be walked)

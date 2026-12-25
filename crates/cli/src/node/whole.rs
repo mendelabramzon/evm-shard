@@ -7,6 +7,7 @@
 //! positions are not among it.)
 
 use super::*;
+use crate::hex::size;
 use crate::take::Taker;
 use std::cell::RefCell;
 
@@ -18,6 +19,8 @@ const ALL: i32 = 2 * crate::uni::MAX_TICK;
 const OLDER: Duration = Duration::from_secs(5);
 /// How often what lacks is asked for, for one answer: the price says where to look in the bitmap, and that which ticks there are.
 const TIMES: usize = 4;
+/// What a slot of a contract that is held whole takes of the memory, in bytes (as it was measured).
+const A_SLOT: u64 = 290;
 
 /// What is to be held whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,26 +66,40 @@ pub(super) fn listed(a: &Args, list: &mut String) {
     }
 }
 
+/// The contracts to be held whole, each with what the list calls it and which pool it is, if it is one of the v3 kind; and the ids of the pools in the PoolManager.
+type ToHold = (Vec<(Address, String, Option<Def>)>, Vec<Word>);
+
+/// Those of `--whole` as the list (with these: [`listed`]) says what each is; or why one of them cannot be held so.
+fn to_hold(a: &Args, list: &str, manager: &Address, tokens: &Tokens) -> Result<ToHold, String> {
+    let pool = |x: &What| list.lines().filter(|l| what(l) == Some(*x)).find_map(|l| Def::of_line(l, manager, tokens, &|_| None)).inspect(Def::by_name);
+    let (mut contracts, mut pools) = (Vec::new(), Vec::new());
+    for (of, line) in named(a)? {
+        match (of, pool(&of)) {
+            (What::Contract(x), d) => contracts.push((x, d.as_ref().map_or(String::new(), |d| d.name.clone()), d)),
+            (What::Pool(id), Some(d)) if d.known_spacing().is_some() => pools.push(id),
+            // (its ticks are found by how far apart they are. One of the v3 kind says that itself: there is no contract to ask here)
+            (What::Pool(id), Some(d)) => return Err(format!("the list calls v4:0x{} {}, and how far apart its ticks are is not known by that: its line there is to be v4:0xID=v4-A-B-FEE-SPACING", hex(&id), d.name)),
+            (What::Pool(_), None) => return Err(format!("{line}: which pool that is says neither the list nor this: {line}=v4-A-B-FEE-SPACING")),
+        }
+    }
+    Ok((contracts, pools))
+}
+
 /// Those of `--whole`, to be taken as soon as there is a view. `keep`: at how many of the last blocks they stay known, as many as there are views.
 /// `sides`: who is asked, and how each is to be asked.
 pub(super) fn begin(a: &Args, list: &str, manager: &Address, tokens: &Tokens, heads: &Arc<Heads>, keep: usize, sides: Vec<(String, Arc<Mutex<Manners>>)>) -> Option<Arc<Wholes>> {
-    let all = named(a).unwrap_or_default();
-    if all.is_empty() {
-        return None;
-    }
     fn die(why: String) -> ! {
         crate::die(&format!("--whole: {why}"))
     }
-    let pool = |x: &What| list.lines().filter(|l| what(l) == Some(*x)).find_map(|l| Def::of_line(l, manager, tokens, &|_| None));
-    let (mut contracts, mut pools) = (Vec::new(), Vec::new());
-    for (of, line) in all {
-        match (of, pool(&of)) {
-            (What::Contract(x), d) => contracts.push((x, d.as_ref().map_or(String::new(), |d| d.name.clone()), d)),
-            (What::Pool(id), Some(_)) => pools.push(id),
-            (What::Pool(_), None) => die(format!("{line}: which pool that is says neither the list nor this: {line}=v4-A-B-FEE-SPACING")),
-        }
+    let (contracts, pools) = to_hold(a, list, manager, tokens).unwrap_or_else(|e| die(e));
+    if contracts.is_empty() && pools.is_empty() {
+        return None;
     }
-    let taker = (!contracts.is_empty()).then(|| Taker::new(heads.clone(), sides, a.num("--whole-most", 300_000) as usize, true).unwrap_or_else(|e| die(e)));
+    let (n, most) = (contracts.len(), a.num("--whole-most", 300_000));
+    if n > 0 {
+        println!("{n} {} to be held whole, of {most} slots at the most{}: that would be {} of memory", if n == 1 { "contract is" } else { "contracts are" }, if n == 1 { "" } else { " each" }, size(n as u64 * most * A_SLOT));
+    }
+    let taker = (n > 0).then(|| Taker::new(heads.clone(), sides, most as usize, true).unwrap_or_else(|e| die(e)));
     let wholes = Arc::new(Wholes::new(heads.clone(), taker, contracts, pools, keep));
     wholes.begin(&STOP);
     Some(wholes)
@@ -140,8 +157,8 @@ impl Node {
         if let Some(why) = wholes.lacks(&d.holder).filter(|_| !d.v4) {
             return Err(why.into());
         }
-        if !wholes.spacing(d) {
-            return refuse(-32010, format!("{key}: what its tick spacing is is not known at this moment: ask again"));
+        if d.known_spacing().is_none() {
+            self.asks_spacing(&newest, d, until)?;
         }
         let width = rpc::width_of(r.params.get(1).map(String::as_str));
         let of = |v: &View| Self::around(v, d, rpc::reach_of(width, d.known_spacing()));
@@ -159,6 +176,21 @@ impl Node {
             }
         }
         refuse(-32010, format!("{key}: not all of it is known at this moment: ask again"))
+    }
+
+    /// How far apart the ticks of a v3 pool are, where neither its fee nor its name says it: by its own code, which is proved, and in which that is a constant. (Its
+    /// bitmap would say it as well, but only where a tick is in use, and all of the bitmap is known. A pool told without it would be one that has no ticks.)
+    fn asks_spacing(&self, v: &View, d: &Def, until: Instant) -> Result<(), Refusal> {
+        let call = Call { to: Some(d.holder), data: keccak256(b"tickSpacing()")[..4].to_vec(), gas: 1_000_000, ..Call::default() };
+        let said = match self.call(v, None, &call, until)?.0.out {
+            Out::Returned(b) => Word::try_from(b).ok().and_then(|w| crate::uni::small(&w)).filter(|s| (1..=crate::uni::MAX_SPACING as u128).contains(s)),
+            _ => None,
+        };
+        let Some(s) = said else {
+            return refuse(-32001, format!("{}: how far apart its ticks are says neither its code nor its name (its line would be 0xADDRESS=v3-A-B-FEE-SPACING)", d.name));
+        };
+        d.set_spacing(s as i32);
+        Ok(())
     }
 
     /// A pool's own words and its ticks so far either side of the price after a view's block, as a contract that the pools' readers read; or
@@ -235,11 +267,11 @@ mod tests {
     impl Trial {
         /// The first view is there, of a list of these lines, and nothing is taken yet of the contracts that are to be held whole.
         fn new(w: World, list: &str, whole: &[What], side: Chain, most: usize) -> Trial {
-            Trial::with(w, list, whole, side, most, Duration::from_secs(300))
+            Trial::with(w, list, whole, side, most, |_| {})
         }
 
-        /// The same, and for a number whose key leads to a place that lies too deep is waited so long and no longer.
-        fn with(w: World, list: &str, whole: &[What], side: Chain, most: usize, patience: Duration) -> Trial {
+        /// The same, with something else set of whoever keeps the copies.
+        fn with(w: World, list: &str, whole: &[What], side: Chain, most: usize, set: impl FnOnce(&mut Wholes)) -> Trial {
             let (chain, heads) = (Arc::new(Mutex::new(side)), Arc::new(Heads::default()));
             let mut of = Arc::into_inner(node(vec![serve(chain.clone())], heads.clone(), vec![])).unwrap();
             of.manners = vec![Arc::new(Mutex::new(Manners::new(PURSE.0 * 25.0)))];
@@ -248,7 +280,8 @@ mod tests {
             let contracts = whole.iter().filter_map(|x| if let What::Contract(a) = x { Some((*a, String::new(), pool(x))) } else { None }).collect();
             let pools = whole.iter().filter_map(|x| if let What::Pool(id) = x { Some(*id) } else { None }).collect();
             let mut wholes = Wholes::new(heads.clone(), Some(taker), contracts, pools, of.keep);
-            (wholes.patience, wholes.pause) = (patience, Duration::from_millis(50));
+            wholes.pause = Duration::from_millis(50);
+            set(&mut wholes);
             let wholes = Arc::new(wholes);
             of.wholes = Some(wholes.clone());
             let node = Arc::new(of);
@@ -408,7 +441,7 @@ mod tests {
         let (a, b) = (1u64 << 40..).find_map(|i| seen.insert(keccak256(&n(i))[..4].try_into().unwrap(), i).map(|j| (n(j), n(i)))).unwrap();
         let mut all = slots(MANY);
         all.extend([(a, n(5)), (b, n(6))]);
-        let mut t = Trial::with(world(vec![(A, all, vec![0])]), "", &[What::Contract(A)], Chain::default(), 10_000, Duration::from_millis(200));
+        let mut t = Trial::with(world(vec![(A, all, vec![0])]), "", &[What::Contract(A)], Chain::default(), 10_000, |w| w.longest = Duration::from_secs(2));
         t.follow(A, 10, 1);
         assert!(t.wholes.first(0, &GO));
         t.block(None);
@@ -601,6 +634,39 @@ mod tests {
         assert!(t.wholes.json(true)[3].contains("\"slots\":0,") && t.wholes.lacks(&large).is_some_and(|(code, why)| code == -32001 && why.contains("more than 1500 are not taken")));
     }
 
+    /// Each block changes some slots of it that nobody foresaw, and to see which takes some questions, each as long as a block: whenever it is looked at
+    /// something is open.
+    #[test]
+    fn a_contract_that_is_never_whole_is_of_use_all_the_same_and_is_not_asked_for_without_end() {
+        const MANY: u64 = 1500;
+        let mut t = Trial::with(world(vec![(A, slots(MANY), vec![0])]), "", &[What::Contract(A)], Chain::default(), 10_000, |w| w.longest = Duration::from_secs(2));
+        // (the views have the ways to these slots, and so they see where something changed)
+        t.follow(A, 40, 37);
+        t.block(None);
+        t.chain.lock().unwrap().halts = Duration::from_millis(100);
+        let mut i = 0;
+        let mut goes = |t: &mut Trial, what: fn(&Wholes) -> bool| {
+            let (w, began) = (t.wholes.clone(), Instant::now());
+            let does = std::thread::spawn(move || what(&w));
+            while !does.is_finished() {
+                assert!(began.elapsed() < Duration::from_secs(90), "{:?}", t.wholes.json(true));
+                i += 1;
+                (0..3).for_each(|k| t.set(A, n((i * 41 + k * 500) % MANY), n(i)));
+                let v = t.block(None);
+                t.right(&v, &A, (0..MANY).map(n));
+            }
+            does.join().unwrap()
+        };
+        assert!(goes(&mut t, |w| w.first(0, &GO)), "it is held, though not all of it");
+        let before = (t.count("walks", "requests"), t.count("walks", "failed"));
+        assert!(goes(&mut t, |w| w.walk(0, &GO).is_some()));
+        let after = (t.count("walks", "requests"), t.count("walks", "failed"));
+        assert!(after.0 - before.0 <= after.1 - before.1 + 10, "{:?}", t.wholes.json(true));
+        // (what is open at the newest block is fetched as any slot that is not held)
+        let v = t.node.newest().unwrap();
+        assert!(t.right(&v, &A, (0..MANY).map(n)) < MANY as usize / 2, "{:?}", t.wholes.json(true));
+    }
+
     /// A pool with a tick spacing of 10 whose price is 1: 10^12 of liquidity in range, and ticks in use, each with what crossing it adds. Its slots are
     /// for its price, its liquidity, its ticks, its bitmap.
     fn laid([price, liquidity, of_ticks, bitmap]: [Word; 4], ticks: &[(i32, i128)]) -> Slots {
@@ -663,6 +729,63 @@ mod tests {
         for (params, code) in [("", "-32602"), ("\"v3-NONE\"", "-32001"), (&*format!("\"0x{}\"", hex(&B)), "-32001")] {
             assert!(ask(&t.node, "shard_pool", params).contains(code), "{params}");
         }
+    }
+
+    /// Its fee is none of those whose tick spacing everybody knows, and its name does not say it: without it a pool looks like one that has no ticks. Its code
+    /// says it, at the view's own block; and what the copy has at another block says nothing of this one.
+    #[test]
+    fn a_pool_whose_tick_spacing_nobody_knows_is_told_as_its_code_says_it_or_not_at_all() {
+        // it returns ten, whatever it is asked; and one that returns nothing
+        const TEN: &[u8] = &[0x60, 10, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+        let (with, without) = (pool(&[(-600, 7), (600, -7)]), pool(&[]));
+        let (list, a) = (format!("0x{}=v3-A-B-300", hex(&A)), format!("\"0x{}\"", hex(&A)));
+        for (code, order) in [TEN, &[0]].into_iter().flat_map(|c| [0, 1, 2].map(|o| (c, o))) {
+            // at the view's block it has ticks, and at the copy's it had none: that is a later one; or one before; or the copy went with the view, and it is known
+            // that something changed, but not what
+            let (first, then) = if order == 0 { (&with, &without) } else { (&without, &with) };
+            let mut t = Trial::new(world(vec![(A, first.clone(), code.to_vec())]), &list, &[What::Contract(A)], pages(), 10_000);
+            let mut v = t.node.newest().unwrap();
+            if order == 2 {
+                assert!(t.wholes.first(0, &GO));
+            }
+            t.w.contracts.get_mut(&A).unwrap().1 = then.clone();
+            if order == 0 {
+                t.adds(2);
+            } else {
+                v = t.block(None);
+            }
+            if order < 2 {
+                assert!(t.wholes.first(0, &GO));
+            }
+            // (else a view of a moment ago might be told, of which all is known)
+            t.node.views.write().unwrap().retain(|x| x.number() == v.number());
+            let (one, told) = (t.wholes.json(true).remove(0), ask(&t.node, "shard_pool", &a));
+            let at: u64 = rpc::member(&one, "block").unwrap().parse().unwrap();
+            assert_eq!((at.cmp(&v.number()) as i8, one.contains("\"is\":\"open\"")), ([1, -1, 0][order], order == 2), "{one}");
+            if code == TEN {
+                assert_eq!(told, whole(&t, &v, 2000));
+                assert!(told.contains("\"ticks\":[[-600,\"7\"],[600,\"-7\"]]"), "{told}");
+            } else {
+                assert!(told.contains("-32001") && told.contains("0xADDRESS=v3-A-B-FEE-SPACING"), "{told}");
+            }
+        }
+    }
+
+    /// What it takes of what a swap pays is in a slot of its own there, and part of what is told of a pool.
+    #[test]
+    fn a_pancakeswap_pool_is_told_with_what_the_protocol_takes() {
+        // (as Uniswap's, but all after the first slot is one later)
+        let mut s = laid([n(0), n(5), n(6), n(7)], &[(-600, 7), (600, -7)]);
+        s.insert(n(1), n(0x0c80_0c80));
+        let mut t = Trial::new(world(vec![(A, s, vec![0])]), &format!("0x{}=pancake3-A-B-500", hex(&A)), &[What::Contract(A)], pages(), 10_000);
+        t.block(None);
+        let v = t.block(None);
+        let told = ask(&t.node, "shard_pools", "");
+        assert!(told.contains(&format!("\"block\":{}", v.number())) && told.contains("\"pancake\":true") && told.contains("\"liquidity\":\"1000000000000\"") && told.contains("\"protocolFee\":209718400,"), "{told}");
+        assert!(t.wholes.first(0, &GO));
+        let v = t.block(None);
+        assert_eq!(ask(&t.node, "shard_pool", "\"pancake3-A-B-500\""), whole(&t, &v, 2000));
+        assert!(whole(&t, &v, 2000).contains("\"protocolFee\":209718400,"));
     }
 
     /// The views themselves hold all that the pool's layout names, however far from the price: so the depth is of all ticks, and a swap finds what it reads.
@@ -763,5 +886,27 @@ mod tests {
         assert_eq!(list, all);
         listed(&of(&format!("--whole {a}=v3-X-Y-500")), &mut list);
         assert_eq!(list, all, "a pool has one name, and is told once");
+    }
+
+    /// The ticks of a pool are found by how far apart they are. A pool in the PoolManager of which that is not known would be told as one that is being taken, for
+    /// ever.
+    #[test]
+    fn a_v4_pool_is_held_whole_only_if_it_is_known_how_far_apart_its_ticks_are() {
+        let (a, id) = (format!("0x{}", hex(&A)), format!("v4:0x{}", "1d".repeat(32)));
+        let of = |whole: &str, list: &str| {
+            let a = Args::of(format!("part --chain base --manager 0x{} --whole {whole}", hex(&M)).split_whitespace().map(str::to_string));
+            let mut list = list.to_string();
+            listed(&a, &mut list);
+            to_hold(&a, &list, &M, &Tokens::default()).map(|(c, p)| (c.iter().map(|x| x.2.as_ref().and_then(Def::known_spacing)).collect::<Vec<_>>(), p.len()))
+        };
+        assert_eq!(of(&id, &format!("{id}=v4-A-B-500-10")), Ok((vec![], 1)));
+        assert_eq!(of(&format!("{id}=v4-A-B-500-10"), ""), Ok((vec![], 1)));
+        // one with hooks, as the lists name it; and it is the list's name that counts, so there it is to be mended
+        for whole in [id.clone(), format!("{id}=v4-A-B-0-60")] {
+            assert!(of(&whole, &format!("{id}=v4-A-B-0-k12ab34cd")).is_err_and(|e| e.contains("v4:0x1d1d") && e.contains("its line there") && e.contains("=v4-A-B-FEE-SPACING")));
+        }
+        assert!(of(&id, "").is_err_and(|e| e.contains("which pool that is")));
+        // one of the v3 kind may say it in its name, or it is asked itself; and any contract may be held
+        assert_eq!([of(&a, &format!("{a}=v3-A-B-300-7")), of(&a, &format!("{a}=v3-A-B-300")), of(&a, &a)], [Ok((vec![Some(7)], 0)), Ok((vec![None], 0)), Ok((vec![None], 0))]);
     }
 }

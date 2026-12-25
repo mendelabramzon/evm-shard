@@ -4,13 +4,16 @@
 //! block. What joins them is the storage root: each view brings the contract's account, proved, and the root in it says whether the copy is right.
 //!
 //! * **Taken** once there is a view, for the views come first ([`Taker::take`]). A copy of which little is still open is of use already, and goes with the views
-//!   from then on; before that nobody looks at it.
+//!   from then on; before that nobody looks at it. A few contracts are seen to at the same time ([`HANDS`]), however many there are: each takes a thread for
+//!   every far side, and they all ask the same ones.
 //! * **Brought to a view's block for nothing.** What the forecast says that the blocks since the view before wrote ([`Written`]), and what the view itself
 //!   proved, is put into the copy. If its root is the account's then, EVERY slot of it is proved at that block, and nobody was asked for that. The nodes of
 //!   the view's proofs are given to it as well: where it is known by a block's logs what a pool wrote ([`crate::touched`]), these have all of that.
 //! * **Walked** where it is not. The nodes that the view has on the ways to its own slots narrow it down; what is still open is asked for, a few keys at a
-//!   time ([`Taker::take`] again), at the copy's own block. A walk begins as soon as something is open, but not before [`PAUSE`] after the last: a contract
-//!   that nobody can forecast would be asked for all the time.
+//!   time ([`Taker::take`] again), at the copy's own block. A walk begins as soon as something is open, but not before [`PAUSE`] after the last.
+//! * **Never whole** is a contract that changes with every block as nobody foresees: something is open whenever it is looked at. So neither the first take nor a walk
+//!   goes on until nothing is, whatever comes. The first take ends a while after the copy is of use, a walk once it has shown what was open when it began ([`ENOUGH`]);
+//!   and the next one comes the later the more of them came to that ([`after`]). What is open meanwhile is fetched when somebody asks for it.
 //! * **Read by a block's hash, never otherwise.** A slot is told as what it is after the block that is asked about: the one the copy stands at, or one of the last
 //!   before it ([`Held::slot_at`]). What lies below an open place is told as not known, and is fetched with its proof then, as any slot that is not held. So an
 //!   older value is never told as a newer one, and what a call reads is all of its own block.
@@ -30,18 +33,27 @@ use crate::whole::{At, Held};
 use shard_base::keccak::keccak256;
 use shard_state::contract::slot_rlp;
 use shard_trie::part::Nodes;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// How long keys are looked for, at the end of a first take, that lead to the places nobody could show yet.
-const PATIENCE: Duration = Duration::from_secs(300);
-/// Between the end of a walk and the next one. (Three times that where no key leads to what is open: one is looked for as long as it is asked for again
-/// within ten seconds.)
+/// Between the end of a walk and the next one, at the least. (Three times that where no key leads to what is open: one is looked for as long as it is asked
+/// for again within ten seconds.) And between the walks of a contract that is never whole, at the most.
 const PAUSE: Duration = Duration::from_secs(2);
-/// A walk that comes to no end is given up after so long, and another begins at the newest block.
+const SELDOM: Duration = Duration::from_secs(60);
+/// A walk that comes to no end is given up after so long, and another begins at the newest block. So long a first take goes on as well once the copy is of use.
 const LONGEST: Duration = Duration::from_secs(10);
+/// A walk that had so many answers is over if no more places than this are open. Each answer shows a node more on every way that was open: what is open by then
+/// came while it went on, and more of that would come.
+const ENOUGH: (u64, usize) = (8, 200);
+/// So many contracts are taken or walked at the same time; and one less are taken for the first time, so that no walk waits for these.
+const HANDS: usize = 4;
+/// So long one is taken for the first time at a stretch, where others wait for their turn. (Whose state nobody gives would keep them waiting for ever.)
+const STRETCH: Duration = Duration::from_secs(120);
+/// How often it is looked whether there is something to do.
+const LOOK: Duration = Duration::from_millis(50);
 /// How much of all keys may lie below open places for a copy to be of use while it is taken; and how many places may be open, for each of them is looked at
 /// with every view. (By proofs a contract of a hundred thousand slots has ten thousand of them for half a minute, and whoever takes it is at it all the time.)
 const LITTLE: (f64, usize) = (0.02, 1000);
@@ -81,9 +93,49 @@ struct Went {
     failed: u64,
     walked: Duration,
     why: String,
+    /// How many of them in a row left something open though they had their answers; and how long the contract is let be after the last one.
+    vain: u32,
+    rest: Duration,
     /// How long the views waited for the copy and its root: in all, and at the most.
     laid: Duration,
     longest: Duration,
+}
+
+impl Went {
+    /// What a walk cost; or a first take that was broken off, for the next one begins to count again.
+    fn adds(&mut self, t: &Told) {
+        // (one that had nothing to ask is none)
+        if t.requests > 0 {
+            (self.walks, self.walked) = (self.walks + 1, self.walked + t.took);
+        }
+        (self.requests, self.calls, self.bytes, self.failed) = (self.requests + t.requests, self.calls + t.calls, self.bytes + t.bytes, self.failed + t.failed);
+        if !t.why.is_empty() {
+            self.why.clone_from(&t.why);
+        }
+    }
+}
+
+/// When a contract is seen to: not before this. Or somebody is at it, taking it for the first time or walking it; or it is let be for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    From(Instant),
+    Taken,
+    Walked,
+    Never,
+}
+
+/// How long a contract is let be after a walk that ended so and took so long; and how many in a row left something open then (`vain`: before this one). `had`: whether it had an
+/// answer; `open`: how many places are.
+fn after(pause: Duration, end: End, took: Duration, had: bool, open: usize, vain: u32) -> (Duration, u32) {
+    match end {
+        End::TooDeep(_) => (3 * pause, 0),
+        // (nobody answered; or much changed, and it is not done with that yet)
+        _ if !had || open > ENOUGH.1 => (pause, 0),
+        _ => {
+            let vain = if end == End::Whole { 0 } else { vain + 1 };
+            ((pause * (1 << vain.min(10))).min(SELDOM).max(3 * took), vain)
+        }
+    }
 }
 
 pub struct Wholes {
@@ -91,11 +143,11 @@ pub struct Wholes {
     /// (None where there is no contract to take.)
     taker: Option<Arc<Taker>>,
     all: Vec<One>,
+    turns: Mutex<Vec<Turn>>,
     /// The v4 pools, by their ids, of which the views themselves hold every tick (`node/whole.rs`): here is only which these are.
     pools: Vec<Word>,
     /// Whether there was a view yet.
     begun: AtomicBool,
-    pub(crate) patience: Duration,
     pub(crate) pause: Duration,
     pub(crate) longest: Duration,
 }
@@ -118,46 +170,79 @@ impl Wholes {
     /// `which`: each contract with what it is called, and the pool that it is, if it is one of the v3 kind. `blocks`: how many of the last blocks stay known.
     pub fn new(heads: Arc<Heads>, taker: Option<Arc<Taker>>, which: Vec<(Address, String, Option<Def>)>, pools: Vec<Word>, blocks: usize) -> Wholes {
         let one = |(address, name, pool): (Address, String, Option<Def>)| One { address, name, pool: pool.filter(|d| !d.v4), held: Arc::new(Mutex::new(Held::keeping(address, blocks))), ready: AtomicBool::new(false), taken: Mutex::new(Told { address, ..Told::default() }), went: Mutex::default() };
-        Wholes { heads, taker, all: which.into_iter().map(one).collect(), pools, begun: AtomicBool::new(false), patience: PATIENCE, pause: PAUSE, longest: LONGEST }
+        let turns = Mutex::new(vec![Turn::From(Instant::now()); which.len()]);
+        Wholes { heads, taker, all: which.into_iter().map(one).collect(), turns, pools, begun: AtomicBool::new(false), pause: PAUSE, longest: LONGEST }
     }
 
-    /// Takes them, and walks them where that is needed, each on a thread of its own, for as long as the program runs.
+    /// Takes them, and walks them where that is needed, for as long as the program runs.
     pub fn begin(self: &Arc<Wholes>, stop: &'static AtomicBool) {
-        for i in 0..self.all.len() {
+        for _ in 0..self.all.len().min(HANDS) {
             let me = self.clone();
             std::thread::spawn(move || {
-                while !me.begun.load(Relaxed) && !stop.load(Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if !me.first(i, stop) {
-                    return;
-                }
                 while !stop.load(Relaxed) {
-                    match me.walk(i, stop) {
-                        None => std::thread::sleep(Duration::from_millis(50)),
-                        Some(End::TooLarge(_)) => return,
-                        Some(End::TooDeep(_)) => std::thread::sleep(me.pause * 3),
-                        Some(_) => std::thread::sleep(me.pause),
+                    match me.turn(Instant::now()) {
+                        Some(i) => me.sees(i, stop),
+                        None => std::thread::sleep(LOOK),
                     }
                 }
             });
         }
     }
 
-    /// Takes the `i`th from nothing. Returns whether it is held from now on.
+    /// Which contract is to be seen to now: the one that waits for the longest. (None before there is a view.)
+    pub(crate) fn turn(&self, now: Instant) -> Option<usize> {
+        let mut turns = self.turns.lock().unwrap();
+        let full = turns.iter().filter(|t| **t == Turn::Taken).count() + 1 >= HANDS;
+        let held = |i: usize| self.all[i].ready.load(Relaxed);
+        let waits = |(i, t): (usize, &Turn)| match t {
+            Turn::From(t) if *t <= now && (held(i) || !full) => Some((*t, i)),
+            _ => None,
+        };
+        let i = turns.iter().enumerate().filter_map(waits).min().filter(|_| self.begun.load(Relaxed))?.1;
+        turns[i] = if held(i) { Turn::Walked } else { Turn::Taken };
+        Some(i)
+    }
+
+    /// Whether one waits to be taken for the first time.
+    fn others(&self, now: Instant) -> bool {
+        self.turns.lock().unwrap().iter().zip(&self.all).any(|(t, one)| matches!(t, Turn::From(t) if *t <= now) && !one.ready.load(Relaxed))
+    }
+
+    /// Takes the `i`th, or walks it if that is needed; and says when it is its turn again.
+    pub(crate) fn sees(&self, i: usize, stop: &AtomicBool) {
+        let one = &self.all[i];
+        let rest = match one.ready.load(Relaxed) {
+            true => self.walk(i, stop).map_or(LOOK, |_| one.went.lock().unwrap().rest),
+            false if self.first(i, stop) => Duration::ZERO,
+            false => self.pause,
+        };
+        let large = matches!(one.taken.lock().unwrap().end, Some(End::TooLarge(_)));
+        self.turns.lock().unwrap()[i] = if large { Turn::Never } else { Turn::From(Instant::now() + rest) };
+    }
+
+    /// Takes the `i`th from nothing, or goes on with that. Returns whether it is held from now on.
     pub(crate) fn first(&self, i: usize, stop: &AtomicBool) -> bool {
         let (one, Some(taker)) = (&self.all[i], &self.taker) else { return false };
-        // (however long that is: whoever does not answer now may do so later)
-        let end = taker.take(&one.held, one.pool.clone(), self.patience, Instant::now() + Duration::from_secs(1 << 30), stop, &one.taken);
+        // (however long that is: whoever does not answer now may do so later. But once the copy is of use the rest is as good for a walk; and others may wait)
+        let (began, of_use) = (Instant::now(), OnceCell::new());
+        let over = |_: &Held, _: &Told| {
+            let ready = one.ready.load(Relaxed) && of_use.get_or_init(Instant::now).elapsed() >= self.longest;
+            ready || stop.load(Relaxed) || began.elapsed() >= STRETCH && self.others(Instant::now())
+        };
+        let end = taker.take(&one.held, one.pool.clone(), self.longest, &over, &one.taken);
         let t = one.taken.lock().unwrap().clone();
         let open = match end {
-            End::Stopped => return false,
+            End::Stopped if stop.load(Relaxed) || !one.ready.load(Relaxed) => {
+                one.went.lock().unwrap().adds(&t);
+                return false;
+            }
             End::TooLarge(n) => {
                 self.refuse(one, n);
                 return false;
             }
             End::Whole => String::new(),
             End::TooDeep(n) => format!(" but for {n} places that no key was found for"),
+            End::Stopped => format!(" but for {} places that are asked for still", t.open),
         };
         if end == End::Whole {
             let mut g = one.went.lock().unwrap();
@@ -172,19 +257,15 @@ impl Wholes {
     pub(crate) fn walk(&self, i: usize, stop: &AtomicBool) -> Option<End> {
         let one = &self.all[i];
         let taker = self.taker.as_ref().filter(|_| !one.held.lock().unwrap().whole())?;
-        let told = Mutex::new(Told::default());
-        let end = taker.take(&one.held, one.pool.clone(), Duration::ZERO, Instant::now() + self.longest, stop, &told);
+        let (told, began) = (Mutex::new(Told::default()), Instant::now());
+        let over = |h: &Held, t: &Told| stop.load(Relaxed) || began.elapsed() >= self.longest || t.requests >= t.failed + ENOUGH.0 && h.places() <= ENOUGH.1;
+        let end = taker.take(&one.held, one.pool.clone(), Duration::ZERO, &over, &told);
         let (t, whole) = (told.into_inner().unwrap(), { let h = one.held.lock().unwrap(); h.at().filter(|_| h.whole()) });
         {
             let mut g = one.went.lock().unwrap();
             g.whole = g.whole.max(whole.map_or(0, |at| at.number));
-            // (one that had nothing to ask is none)
-            g.walks += (t.requests > 0) as u64;
-            (g.requests, g.calls, g.bytes, g.failed) = (g.requests + t.requests, g.calls + t.calls, g.bytes + t.bytes, g.failed + t.failed);
-            g.walked += if t.requests > 0 { t.took } else { Duration::ZERO };
-            if !t.why.is_empty() {
-                g.why = t.why;
-            }
+            g.adds(&t);
+            (g.rest, g.vain) = after(self.pause, end, t.took, t.requests > t.failed, t.open, g.vain);
         }
         if let End::TooLarge(n) = end {
             self.refuse(one, n);
@@ -292,12 +373,6 @@ impl Wholes {
         }
     }
 
-    /// Finds out a pool's tick spacing, where its fee does not say it: from all of its bitmap. Returns whether it is known now, or that no tick is in use.
-    pub fn spacing(&self, d: &Def) -> bool {
-        let found = || self.one(&d.holder).and_then(One::copy).is_some_and(|h| h.whole() && { d.spacing(h.contract()); true });
-        d.known_spacing().is_some() || found()
-    }
-
     /// The copy of the `i`th, as if it were still being taken.
     #[cfg(test)]
     pub(crate) fn taking(&self, i: usize) -> Arc<Mutex<Held>> {
@@ -326,7 +401,9 @@ impl One {
         let (block, hash, open, slots, root) = self.copy().map_or((t.block, None, t.open, t.slots, t.root), |h| of(&h));
         let is = match t.end {
             Some(End::TooLarge(_)) => "too large",
-            None | Some(End::Stopped) => "taking",
+            None => "taking",
+            // (others had their turn: it goes on after them)
+            Some(End::Stopped) if !self.ready.load(Relaxed) => "taking",
             _ if open == 0 => "whole",
             _ => "open",
         };
@@ -341,5 +418,54 @@ impl One {
             "{{\"address\":{},\"is\":\"{is}\",\"slots\":{slots},\"block\":{},\"open\":{open},\"whole_at\":{},\"views\":{{\"same\":{},\"alone\":{},\"shown\":{},\"open\":{},\"later\":{},\"ms\":{:.2},\"ms_most\":{:.1}}},\"walks\":{{\"walks\":{},\"requests\":{},\"calls\":{},\"received\":{},\"failed\":{},\"ms\":{:.0}{why}}}{more}}}",
             data(&self.address), block, w.whole, w.same, w.alone, w.shown, w.open, w.later, ms(w.laid, views), ms(w.longest, 1), w.walks, w.requests, w.calls, w.bytes, w.failed, ms(w.walked, w.walks)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_contract_that_is_never_whole_is_walked_ever_more_seldom() {
+        let (secs, ms) = (Duration::from_secs, Duration::from_millis);
+        let mut vain = 0;
+        let rests: Vec<Duration> = (0..7).map(|_| { let rest; (rest, vain) = after(PAUSE, End::Stopped, secs(1), true, 3, vain); rest }).collect();
+        assert_eq!(rests, [4, 8, 16, 32, 60, 60, 60].map(secs));
+        // one that is whole again is looked after as before; and one whose walks are long rests for longer than these last
+        assert_eq!(after(PAUSE, End::Whole, ms(300), true, 0, vain), (PAUSE, 0));
+        assert_eq!(after(PAUSE, End::Whole, secs(8), true, 0, 0), (secs(24), 0));
+        assert_eq!(after(PAUSE, End::Stopped, LONGEST, true, 3, 0), (secs(30), 1));
+        // where nobody answered, or much is open still, it goes on soon
+        assert_eq!([after(PAUSE, End::Stopped, LONGEST, false, 3, 2), after(PAUSE, End::Stopped, LONGEST, true, 5000, 2)], [(PAUSE, 0); 2]);
+        // a number is looked for only as long as it is asked for again within ten seconds
+        assert!(after(PAUSE, End::TooDeep(1), ms(1), true, 1, vain).0 < secs(10));
+    }
+
+    #[test]
+    fn a_few_contracts_are_taken_at_the_same_time_and_a_walk_waits_for_none_of_these() {
+        let which = (0..6).map(|i| ([i; 20], String::new(), None)).collect();
+        let w = Wholes::new(Arc::default(), None, which, Vec::new(), 1);
+        let next = |n: usize| (0..n).map(|_| w.turn(Instant::now())).collect::<Vec<_>>();
+        let done = |i: usize, ready: bool, next: Turn| {
+            w.all[i].ready.store(ready, Relaxed);
+            w.turns.lock().unwrap()[i] = next;
+        };
+        assert_eq!(next(1), [None], "there is no view yet");
+        w.begun.store(true, Relaxed);
+        assert_eq!(next(4), [Some(0), Some(1), Some(2), None]);
+        assert!(w.others(Instant::now()));
+        // one is held, and walked beside those that are taken. One had its turn and comes after the others that wait
+        done(0, true, Turn::From(Instant::now()));
+        assert_eq!(next(3), [Some(3), Some(0), None]);
+        done(1, false, Turn::From(Instant::now()));
+        assert_eq!(next(2), [Some(4), None]);
+        // one too large is not looked at again
+        done(2, false, Turn::Never);
+        assert_eq!(next(2), [Some(5), None]);
+        done(3, true, Turn::From(Instant::now() + LONGEST));
+        assert_eq!(next(2), [Some(1), None]);
+        assert!(!w.others(Instant::now()));
+        done(0, true, Turn::From(Instant::now()));
+        assert_eq!((next(2), w.turn(Instant::now() + 2 * LONGEST)), (vec![Some(0), None], Some(3)));
     }
 }
