@@ -39,8 +39,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Between the end of a walk and the next one, at the least. (Three times that where no key leads to what is open: one is looked for as long as it is asked
-/// for again within ten seconds.) And between the walks of a contract that is never whole, at the most.
+/// Between the end of a walk and the next one, at the least. (Three times that where nothing is open but places that no key leads to: one is looked for as long
+/// as it is asked for again within ten seconds.) And between the walks of a contract that is never whole, at the most.
 const PAUSE: Duration = Duration::from_secs(2);
 const SELDOM: Duration = Duration::from_secs(60);
 /// A walk that comes to no end is given up after so long, and another begins at the newest block. So long a first take goes on as well once the copy is of use.
@@ -48,6 +48,9 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// A walk that had so many answers is over if no more places than this are open. Each answer shows a node more on every way that was open: what is open by then
 /// came while it went on, and more of that would come.
 const ENOUGH: (u64, usize) = (8, 200);
+/// What the walks of one contract may bring over time, in bytes a second; and so much at once after a while with less. (Of some that are never whole much changes in every
+/// block: each walk of such a one is megabytes, and that would go on day and night.)
+const BEARS: (f64, f64) = (50e3, 20e6);
 /// So many contracts are taken or walked at the same time; and one less are taken for the first time, so that no walk waits for these.
 const HANDS: usize = 4;
 /// So long one is taken for the first time at a stretch, where others wait for their turn. (Whose state nobody gives would keep them waiting for ever.)
@@ -96,6 +99,11 @@ struct Went {
     /// How many of them in a row left something open though they had their answers; and how long the contract is let be after the last one.
     vain: u32,
     rest: Duration,
+    /// How many places were open that no key leads to, when nothing else was; and when that was.
+    deep: Option<(usize, Instant)>,
+    /// What they brought beyond what they may ([`BEARS`]), in bytes, and when that was counted.
+    owed: f64,
+    counted: Option<Instant>,
     /// How long the views waited for the copy and its root: in all, and at the most.
     laid: Duration,
     longest: Duration,
@@ -127,15 +135,18 @@ enum Turn {
 /// How long a contract is let be after a walk that ended so and took so long; and how many in a row left something open then (`vain`: before this one). `had`: whether it had an
 /// answer; `open`: how many places are.
 fn after(pause: Duration, end: End, took: Duration, had: bool, open: usize, vain: u32) -> (Duration, u32) {
-    match end {
-        End::TooDeep(_) => (3 * pause, 0),
-        // (nobody answered; or much changed, and it is not done with that yet)
-        _ if !had || open > ENOUGH.1 => (pause, 0),
-        _ => {
-            let vain = if end == End::Whole { 0 } else { vain + 1 };
-            ((pause * (1 << vain.min(10))).min(SELDOM).max(3 * took), vain)
-        }
+    // (nobody answered; or much changed, and it is not done with that yet; or a key is looked for, and that goes on only while it is asked for now and then)
+    if !had || open > ENOUGH.1 || matches!(end, End::TooDeep(_)) {
+        return (pause, 0);
     }
+    let vain = if end == End::Whole { 0 } else { vain + 1 };
+    ((pause * (1 << vain.min(10))).min(SELDOM).max(3 * took), vain)
+}
+
+/// What the walks of a contract owe after one more that brought so many bytes, `past` after the last one that was counted; and how long the contract is let be for that.
+fn owes(before: f64, past: Duration, bytes: u64) -> (f64, Duration) {
+    let now = (before - past.as_secs_f64() * BEARS.0).max(0.0) + bytes as f64;
+    (now, Duration::from_secs_f64((now - BEARS.1).max(0.0) / BEARS.0))
 }
 
 pub struct Wholes {
@@ -256,7 +267,9 @@ impl Wholes {
     /// Asks for what is open of the `i`th, if anything is, and says how that ended.
     pub(crate) fn walk(&self, i: usize, stop: &AtomicBool) -> Option<End> {
         let one = &self.all[i];
-        let taker = self.taker.as_ref().filter(|_| !one.held.lock().unwrap().whole())?;
+        let (whole, open) = { let h = one.held.lock().unwrap(); (h.whole(), h.places()) };
+        let deep = |g: &Went| g.deep.is_some_and(|(n, t)| n == open && t.elapsed() < 3 * self.pause);
+        let taker = self.taker.as_ref().filter(|_| !whole && !deep(&one.went.lock().unwrap()))?;
         let (told, began) = (Mutex::new(Told::default()), Instant::now());
         let over = |h: &Held, t: &Told| stop.load(Relaxed) || began.elapsed() >= self.longest || t.requests >= t.failed + ENOUGH.0 && h.places() <= ENOUGH.1;
         let end = taker.take(&one.held, one.pool.clone(), Duration::ZERO, &over, &told);
@@ -266,6 +279,10 @@ impl Wholes {
             g.whole = g.whole.max(whole.map_or(0, |at| at.number));
             g.adds(&t);
             (g.rest, g.vain) = after(self.pause, end, t.took, t.requests > t.failed, t.open, g.vain);
+            let past = g.counted.replace(Instant::now()).map_or(Duration::ZERO, |t| t.elapsed());
+            let (owed, dear) = owes(g.owed, past, t.bytes);
+            (g.owed, g.rest) = (owed, g.rest.max(dear));
+            g.deep = matches!(end, End::TooDeep(_)).then(|| (t.open, Instant::now()));
         }
         if let End::TooLarge(n) = end {
             self.refuse(one, n);
@@ -437,8 +454,23 @@ mod tests {
         assert_eq!(after(PAUSE, End::Stopped, LONGEST, true, 3, 0), (secs(30), 1));
         // where nobody answered, or much is open still, it goes on soon
         assert_eq!([after(PAUSE, End::Stopped, LONGEST, false, 3, 2), after(PAUSE, End::Stopped, LONGEST, true, 5000, 2)], [(PAUSE, 0); 2]);
-        // a number is looked for only as long as it is asked for again within ten seconds
-        assert!(after(PAUSE, End::TooDeep(1), ms(1), true, 1, vain).0 < secs(10));
+        // places that no key leads to are no reason to wait for longer: one is looked for only as long as it is asked for again within ten seconds
+        assert_eq!([after(PAUSE, End::TooDeep(1), LONGEST, true, 1, vain), after(PAUSE, End::TooDeep(1), ms(1), false, 1, vain)], [(PAUSE, 0); 2]);
+    }
+
+    #[test]
+    fn what_the_walks_of_a_contract_bring_is_held_to_so_much_over_time() {
+        // (how long all of them take together, and what they bring)
+        let walks = |n: u64, bytes: u64| (0..n).fold((0.0, Duration::ZERO, PAUSE), |(owed, all, rest), _| {
+            let (owed, dear) = owes(owed, rest, bytes);
+            (owed, all + rest, dear.max(PAUSE))
+        }).1.as_secs_f64();
+        // small ones are not held up by it, and nor is a large one now and then
+        assert_eq!(walks(1000, 90_000), 1000.0 * PAUSE.as_secs_f64());
+        assert_eq!((owes(0.0, PAUSE, 18_000_000).1, owes(18e6, Duration::from_secs(400), 18_000_000).1), (Duration::ZERO, Duration::ZERO));
+        // where each is large they come as seldom as that needs
+        let long = walks(100, 18_000_000);
+        assert!((100.0 * 18e6 - BEARS.1 - 18e6..100.0 * 18e6).contains(&(long * BEARS.0)), "{long}");
     }
 
     #[test]
