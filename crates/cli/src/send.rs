@@ -387,9 +387,10 @@ struct Book {
 }
 
 impl Book {
-    /// Whether they were looked at by this head, or by one after it. (By its time: where the chain leaves a block, the next has the same number.)
+    /// Whether they were looked at by this head, or by one after it: a later one with a higher number. (Where the chain leaves blocks the next may have
+    /// the same number, and one with a higher number may be older than what was left: by such a one they were not looked at.)
     fn at(&self, head: &Block) -> bool {
-        self.seen.2 == head.hash || (self.seen.0, self.seen.1) > (head.time, head.number)
+        self.seen.2 == head.hash || self.seen.0 > head.time && self.seen.1 > head.number
     }
 
     /// Those that are followed still.
@@ -431,10 +432,18 @@ impl Book {
     }
 
     /// The number of a sender's next transaction, where the head says `next`: those that went from here come before it, one after
-    /// the other, each with as many numbers as it uses.
+    /// the other, each with as many numbers as it uses. (Also one of which it is known that a block has it, or another with its number: that is one
+    /// after that head, or the number would not be free there: [`Out::free`].)
     fn next(&self, a: &Address, next: u64) -> u64 {
-        let uses = |h: &Word| self.all[h].goods.as_ref().map_or(1, |g| g.uses);
-        self.of(a, next).iter().fold(next, |n, x| if x.0 == n { n.saturating_add(uses(&x.1)) } else { n })
+        let uses = |s: &Sent| match (s.is, &s.goods) {
+            (Where::Out, Some(g)) if s.counts() => Some((0, g.uses)),
+            (Where::In { .. }, Some(g)) => Some((0, g.uses)),
+            (Where::Passed { .. }, Some(_)) => Some((1, 1)),
+            _ => None,
+        };
+        let mut all: Vec<(u64, (u8, u64))> = self.all.values().filter(|s| s.from == *a && s.nonce >= next).filter_map(|s| Some((s.nonce, uses(s)?))).collect();
+        all.sort_unstable();
+        all.iter().fold(next, |n, x| if x.0 == n { n.saturating_add(x.1 .1) } else { n })
     }
 
     /// Of several with one number a block can have one, and the nodes keep the one that pays the most. So of those that are given to
@@ -1050,7 +1059,8 @@ impl Sending {
         self.give(&hash, at, who.nonce, Round::First);
         let told = self.took(&hash, at, who.nonce, until).map_err(|r| {
             // (it was counted itself until now, if it was sent by somebody else as well)
-            let g = self.out.book.lock().unwrap();
+            let mut g = self.out.book.lock().unwrap();
+            self.out.free(&mut g, &from, who.nonce, &head);
             let known = || offer::known(head.number, &who, g.next(&from, who.nonce), &rules, g.beside(&hash, &from, nonce, who.nonce, &head));
             Refusal { data: r.data.or_else(|| Some(known())), ..r }
         })?;
@@ -1585,6 +1595,8 @@ impl Answers for Sending {
                 self.out.free(&mut g, &a, who.nonce, &head);
                 Ok(quantity(g.next(&a, who.nonce)))
             }
+            // (asked for in one body with a transaction, it waits for a block that is being applied as that does, whoever answers the rest)
+            "eth_blockNumber" => self.calls.answer(r, until),
             _ => self.rest.answer(r, until),
         }
     }
@@ -2277,6 +2289,15 @@ mod tests {
         assert!(n.send(&by(Draft { max_fee: 17_501_750, tip: 1, gas: 21_000, ..d })).is_ok());
         // everything else is answered as before; and without --send nothing of this is
         assert_eq!(n.ask("eth_blockNumber", "").unwrap(), "\"0x3e8\"");
+        // (found by a review: while a block is applied that waits, though everything else be answered by what is held alone, which waits for nothing)
+        let head = n.held.write().unwrap().head.take();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| n.ask("eth_blockNumber", ""));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!asked.is_finished() && n.ask("eth_getBalance", &data(&POOL)).unwrap_err().code == -32002);
+            n.held.write().unwrap().head = head;
+            assert_eq!(asked.join().unwrap().unwrap(), "\"0x3e8\"");
+        });
         let r = |m: &str| Request { id: "1".into(), method: m.into(), params: vec![data(&mine(9)).trim_matches('"').into()], written: String::new() };
         for m in ["eth_sendRawTransaction", "shard_tx"] {
             assert!([n.held.answer(&r(m), Instant::now()), n.s.calls.answer(&r(m), Instant::now())].iter().all(|a| a.as_ref().unwrap_err().code == -32601));
@@ -2749,6 +2770,34 @@ mod tests {
         let b = Book { seen: (100, 13, [1; 32]), ..Book::default() };
         // (the first: the chain has left two blocks for one)
         assert_eq!([of(112, 12, 2), of(100, 13, 2), of(100, 13, 1), of(88, 12, 3)].map(|x| b.at(&x)), [false, false, true, true]);
+        // (found by a review: the last: a higher one of another chain that is older than what was left for it)
+        assert!(!b.at(&of(88, 14, 4)));
+    }
+
+    /// (Found by a review: he was told the number that a block had used while his question waited.)
+    #[test]
+    fn the_next_number_is_told_as_the_blocks_have_it_that_came_while_one_waited() {
+        let (n, _heard, go) = net_and_no();
+        go.store(true, Relaxed);
+        assert!(n.send(&mine(9)).is_ok());
+        n.said(&mine(9));
+        go.store(false, Relaxed);
+        n.alone();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| n.ask("eth_sendRawTransaction", &data(&mine(10))).unwrap_err());
+            n.callers(&mine(10), 1);
+            until(|| each(&n.tx(&mine(10)), "is").contains(&"going".to_string()));
+            // a block has the one before it, and leaves nothing to pay this one with
+            n.back();
+            let mut w = world(&[(ME, 10)]);
+            w.contracts.get_mut(&address_of(&key(ME))).unwrap().0.balance = vec![1];
+            n.chain.lock().unwrap().add_with(&w, None, &[mine(9)]);
+            n.apply();
+            go.store(true, Relaxed);
+            let e = asked.join().unwrap();
+            let known = e.data.unwrap();
+            assert!(e.code == -32000 && (f(&known, "next_nonce"), f(&known, "nonce")) == ("10", "9"), "{} {known}", e.why);
+        });
     }
 
     /// The threads of the sessions with these nodes stand at something until `over`, and the sessions end with it.
