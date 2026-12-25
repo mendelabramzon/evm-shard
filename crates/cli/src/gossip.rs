@@ -845,9 +845,21 @@ fn here(to: &SocketAddrV4) -> Option<Ipv4Addr> {
     }
 }
 
+/// Large blocks of memory go back to the system as soon as they are let go of. (Left to itself the allocator stops doing that once it
+/// has seen some of them, and keeps for each of its arenas, which are as many as there were ever threads at once, what the worst
+/// session in it needed. Strangers make threads, and send large messages: under six minutes of the worst that a program of our own
+/// could think of it kept 165 MB, of which a third was in use, and went on rising.)
+fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    for what in [libc::M_MMAP_THRESHOLD, libc::M_TRIM_THRESHOLD] {
+        unsafe { libc::mallopt(what, 128 << 10) };
+    }
+}
+
 /// Listens for as long as the process runs, `want` sessions at once, each block said to `heads`; and is called, where it is
 /// `open` to that.
 pub fn listen(chain: Chain, want: usize, heads: Arc<Heads>, open: Option<Open>, stop: &'static AtomicBool) -> Arc<Net> {
+    give_back();
     let boot: Vec<(SocketAddrV4, secp256k1::PublicKey)> = BOOT
         .iter()
         .filter_map(|e| {

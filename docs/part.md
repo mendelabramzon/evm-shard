@@ -142,17 +142,18 @@ around the pools' prices come in with the next views: 300 slots at first, then a
 long the last ones took, 1,500 at the most.
 
 **Which JSON-RPC is asked.** One at a time: the one that would be the first to have a view, by how long after a block is
-heard it proves that one, and how long it takes. None is asked twice within `--every`: so where blocks come sooner than
-that, those that are about as quick take turns and share the load (two of them with `--every 500` give some three views a
-second in all). One that would come later than the first one's next turn stands by: one question in 24 goes to it if it has
-the blocks within a second (nobody else gives a view meanwhile: so the longer it takes the fewer of them), and one that is
-further behind is looked at every 15 seconds. There is no switch that keeps one for bad days only. How it is with one is
-looked at, not guessed: at the start, after a failure, and where it has not the blocks when it should, it is asked which of
-the last ones it proves (up to nine calls of the smallest kind, the proof of an account that nobody has, beside the views,
-which do not wait for that). One that proves none of those heard in the last ten seconds is asked for nothing else until it
-does, even if there is no other: the log says so. One that proves only its newest block (reth does, where its proof window is
-left at 0) is asked between the moment it has a block and the moment it has the next, and what the door asks for that is not
-held comes with the next view. When a block has waited five seconds for a view, all are asked in turn, the quickest first.
+heard it proves that one, and how long it takes. None is asked twice within `--every` (but once more at once, after a
+question that came to nothing for its block, if the one before it had not): so where blocks come sooner than that, those
+that are about as quick take turns and share the load (two of them with `--every 500` give some three views a second in
+all). One that would come later than the first one's next turn stands by: one question in 24 goes to it if it has the blocks
+within a second (nobody else gives a view meanwhile: so the longer it takes the fewer of them), and one that is further
+behind is looked at every 15 seconds. There is no switch that keeps one for bad days only. How it is with one is looked at,
+not guessed: at the start, after a failure, and where it has not the blocks when it should, it is asked which of the last
+ones it proves (up to nine calls of the smallest kind, the proof of an account that nobody has, beside the views, which do
+not wait for that). One that proves none of those heard in the last ten seconds is asked for nothing else until it does,
+even if there is no other: the log says so. One that proves only its newest block (reth does, where its proof window is left
+at 0) is asked between the moment it has a block and the moment it has the next, and what the door asks for that is not held
+comes with the next view. When a block has waited five seconds for a view, all are asked in turn, the quickest first.
 
 **The newest block as such.** On Base a block is the newest for 200 ms, so a question that names one often comes too late to
 a JSON-RPC that proves no other. On the OP Stack such a one is asked for its newest block, whichever that is: every proof, and
@@ -162,12 +163,16 @@ proved of the older one is asked for once more, by the newer one's hash. So is w
 in most views on Base. That has to come while the block is the newest there still, so the first question is put when the
 JSON-RPC has just got a block: when that is, its answers tell (which block it had, and when that one was heard here). If it is
 too late all the same there is no view this time, and the next asks at once for all that this one was found to need. After two
-in a row that came to nothing the other JSON-RPCs, if there are any, have their turns before it.
+in a row that came to nothing it has its turn no sooner than after any other question, and the other JSON-RPCs, if there are any,
+have theirs before it. And then the question may have been more than can be proved in a block's time: the next is without anything
+new, and of that half as much is asked for at once from then on; where there was nothing new in it, half of what is held for the
+door is let go.
 
 The JSON-RPC may have a block before the gossip brings it here. Then the rest is asked for all the same, by the header that came
 with the first proofs, and the sequencer's word of that block is waited for at the end: until a later one is heard, or for a
-second. A block that nobody told of is no view, for nothing says that the state proved is the chain's; and while no block is
-heard such a JSON-RPC is asked for nothing.
+second. A block that nobody told of is no view, for nothing says that the state proved is the chain's; after three of these in a
+row that JSON-RPC is left alone for three seconds, each time twice as long, to a minute (one second to four if there is no other).
+And while no block is heard at all it is asked for nothing.
 
 This is no switch. It is learned of each JSON-RPC: one is asked so once it has said twice in a row that it has a block's state
 no more (or once, of a block as young as those it had not yet), or was looked at and proved none of the last ones for that
@@ -238,12 +243,33 @@ who calls and brings signed blocks is a session as good as one that was won. Wit
 * **What a stranger can cost** is bounded, for it is he who chooses when and how often he comes. There are 16 callers at once,
   two of one address, and 120 calls let in in a minute; the handshake may take ten seconds. He is left when he has brought no
   block of the present for 20 seconds, at the fourth message that is not the sequencer's, and when he has sent 4 MB more than
-  three times what all blocks weighed since he came. A message of his has 2 MB at the most, packed and unpacked. After a call
-  that came to nothing his address rests for a minute, each time twice as long, to an hour. (Only for ten seconds if he hung up
-  at once: then he is full himself, and may have a place the next time.) Of the discovery's packets 50 a second are read of one
-  address, and 2,000 of all.
-* **Who calls does not decide what is heard.** Three sessions are always of this node's own choosing (all, if fewer are
-  wanted), however many call. Nobody more is dialled once there are `--want` sessions and three of its own among them. A
+  three times what all blocks weighed since he came (of which he can save up 16 MB). A message of his has 2 MB at the most,
+  packed and unpacked, and one of a topic that is not the chain's blocks' is passed over. After a call that came to nothing his
+  address rests for a minute, each time twice as long, to an hour. (Only for ten seconds if he hung up at once: then he is full
+  himself, and may have a place the next time. After five of these in a row that rest doubles too, to 160 seconds.)
+* **To bring blocks** is to bring one of the last 20 seconds that he was not given here. To say again what he was given is
+  nothing, and to say that he has what he was told of is nothing either. So that the others can show what they have, one block
+  every four seconds is given, or told of, a second later than the rest: whoever has the blocks from elsewhere brings that one
+  meanwhile. (Of 4,213 blocks that a second peer brought within ten minutes on 2026-12-24 all but four came within a tenth of a
+  second of the first.) And a block is one block, however often it was sent: one signature can be written in four ways and go
+  under several topics, each time as a message with another id. It weighs once, and only the form that the network uses is
+  passed on. (Who passes on what he has from others only to hold a place here is a peer like any.)
+* **The discovery** reads 50 packets a second of one address, and 2,000 of all; beside these the answers of whomever this node
+  asked itself. Of a flood it looks at 20,000 packets a second and leaves the rest to the system, which drops them for less. It
+  sends ten challenges a second to one address, checks no more handshakes in a second after 200 wrong ones, names others' records
+  for 8 KB a second to one address and 64 KB to all, and knows two nodes of one address. No answer goes to anybody who has not
+  shown that he reads what is sent to his address, but for the challenge, which is no longer than what it answers.
+* **Whom this node calls** is what records name, and anybody can write a record. So nothing is dialled but public addresses at
+  ports from 1024 on, never this machine's own; two at one address at once. A search takes four of the chain's nodes from one answer
+  at the most, and two of one address: a node that names only its friends does not decide what is found. While no blocks are
+  heard, each address is called again after a tenth of the time since the last one, but not before half a minute, and after a
+  quarter of an hour at the latest: a chain that stands still for a day is no reason to knock at 200 doors twice a minute. Up to
+  half of the `--want` sessions stay open meanwhile, if their peers brought blocks before.
+* **If another program has the port** the node says so loudly and goes on without being called: blocks are heard, the views come,
+  and the port is tried again every minute. The status says why meanwhile (`shut`).
+* **Who calls does not decide what is heard.** Strangers who use up all the places and all of a minute's calls keep other
+  callers out, and nothing else. Three sessions are always of this node's own choosing (all, if fewer are wanted), however many
+  call. Nobody more is dialled once there are `--want` sessions and three of its own among them. A
   peer that has this node in its mesh sends it every block whole and at once: with callers it is in the mesh only while there
   are fewer than `--want` such peers, with those of its own choosing always.
 * **What is given back**, with `--listen` and without. Of such places a peer has few, and something is owed for one. So this
@@ -252,6 +278,15 @@ who calls and brings signed blocks is a session as good as one that was won. Wit
   have, and get those they ask for. All together that is 1 MB a second at the most. (Nobody insists on it: by their sources
   neither op-node nor Base's client counts what a peer delivers unless its owner switched that on. What they do count is a
   block told of and then not given, and more than ten peers of one address.)
+* **Tried** on 2026-12-25 on a machine with two processors: eight minutes of Base with `--listen`, and a program of our own that
+  called it on the machine itself, each time from another address, in every bad way that we could think of. Of 51,000 calls 638
+  were let in. Some said nothing, or a byte each half second, or random bytes, or half a handshake; others made a right one and
+  sent without end what was too large, unsigned, of other topics or blown up, thousands of pings, questions and ids, or what they
+  were given. The discovery had 800,000 packets at 20,000 a second and 11 million at 365,000. The views came as often as before
+  (1.2 to 1.3 a second, 493 ms old in the median), and none of 2,495 blocks was missing. Memory: 73 MB at the most. Threads: 33.
+  Of one processor 83% in the worst five seconds and 17% in the mean while the loud ones were let in, 5% under the silent, 9 to
+  11% under the packets, 4% when left alone. (All from one machine, and for minutes. Whoever has a faster line than this machine
+  can fill it, and nothing here helps against that.)
 
 ## The ring and the status
 
@@ -286,7 +321,8 @@ asked of them for the door and the forecast. `send` says
 of each address that transactions go to how many connections stand `ready`, how many were `made`, found to be `over` and `used`,
 how long one may stand (`lasts_s`), and for how long yet they are kept if nobody asks for more (`wanted_s`; 0: nobody sends).
 `gossip`, on the OP Stack: the `sessions` whose peers bring blocks and how many of these are `callers`; where others reach this
-node (`at`; null: not known, or no `--listen`); how many calls were let in (`called`), how many `turned_away`, and how many of
+node (`at`; null: not known, or no `--listen`); `shut`, only while the port of `--listen` is another program's: why nobody can call;
+how many calls were let in (`called`), how many `turned_away`, and how many of
 the callers `stayed` to bring a block; the bytes `received`; the ids `announced` by peers, how many of them were `known` already
 and how many `asked` for; and the blocks `given` to peers with their bytes (`given_bytes`). `ladder`, only with `--ladder`: number
 and age of the newest asserted block and of the last confirmed one, whether the first is in the chain that is signed, whether
