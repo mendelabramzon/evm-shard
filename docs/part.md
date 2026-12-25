@@ -271,6 +271,8 @@ blocks since the last view wrote, and what the view itself proved, is put into t
 slot of it is proved at the view's block, and nobody was asked for that. If not, the hashes in the trie show where the two part,
 and just these places are asked for: a walk of a few questions, two seconds after the last one at the soonest. It is the same
 after the chain turned, or a feed was silent for a while: what differs is found by its hash, and nothing has to be put back first.
+A walk is what matters the least of all that the JSON-RPCs are asked for. While each of them is left alone, for it said "less
+often", it waits, and `shard_whole` says so and for how long that is (`last`, with the `walks`).
 
 Some contracts are never whole: in every block something changes that nobody foresees, and whenever such a one is looked at
 something is open. (Where no transactions are run, with `--chain-id` or `--no-ahead`, that is each one that every block writes to.)
@@ -1051,10 +1053,9 @@ could enter a block has been sent: that needs its owner's word.
   and Robinhood, and nothing says for how long, or how much it bears: it said "less often" three times in the 94 seconds and 43
   megabytes of one large pool. Without pages it is proofs: ten to thirty times the bytes, and minutes of one processor's spare
   time, in which slot numbers are hashed until one leads to where two keys part late. About one pair among 100,000 slots parts so
-  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. While they are, the
-  copy's own root is not the contract's, so whatever changes in it takes a walk, also where the forecast knew all of it. A
-  PoolManager is too large for either. And until all but a fiftieth of a contract is taken, after each start, its copy tells
-  nothing: the views do, as without it.
+  late that none may be found: these two are told as not known, and are fetched when somebody asks for them. (All else goes with
+  the blocks as before, by the nodes that the views have of the contract, or by walks.) A PoolManager is too large for either.
+  And until all but a fiftieth of a contract is taken, after each start, its copy tells nothing: the views do, as without it.
 * **On Base a call sees a pool's own ETH as it was proved the last time**, a minute or two ago at the most: that somebody sent
   it some is in no log. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by
   logs, a token that a call read, say, makes every view cost a question for as long as it is held.

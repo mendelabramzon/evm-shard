@@ -358,6 +358,9 @@ impl Taker {
                 if st.end.is_none() && (none || over(&h, &st.told)) {
                     st.end = Some(End::Stopped);
                 }
+                if st.end == Some(End::Stopped) && st.told.requests == 0 {
+                    st.told.why = self.idle();
+                }
                 self.tell(&w, &mut st, &h);
             }
             told.lock().unwrap().clone_from(&st.told);
@@ -531,6 +534,13 @@ impl Taker {
         self.back(now, ms(1000))
     }
 
+    /// That nobody was asked anything, for whoever looks: and for how long each far side is left alone from now on.
+    fn idle(&self) -> String {
+        let now = Instant::now();
+        let all: Vec<String> = (0..self.sides.len()).map(|i| format!("{} for {:.1} s", self.sides[i].name, self.rests(i, now).as_secs_f64())).collect();
+        format!("nobody was asked: left alone are {}", all.join(", "))
+    }
+
     /// The number of a slot whose key begins with `place`. (None: not yet, if it is looked for.)
     fn number(&self, st: &State, held: &Held, place: &[u8]) -> Option<Word> {
         if place.len() > self.ground.depth() {
@@ -694,7 +704,7 @@ impl Taker {
             if some {
                 places.extend(held.named(&p).map(|name| (p, name)));
             } else if p.len() > depth {
-                // no key leads there. But what it lies in may be open as well, for something changed: be it all of the contract, any key that begins so shows that
+                // no key leads there. But what it lies in may be open as well, for something changed since: that is shown by any key that begins so
                 let around = held.around(&p);
                 match around.iter().find_map(|q| Some((q.clone(), self.number(st, held, q)?))) {
                     Some((q, _)) if shown(st, &q) || places.iter().any(|x| x.0.starts_with(&q)) => {}
@@ -1426,6 +1436,14 @@ mod tests {
             assert_eq!(dear(again, vain, rest), [false, false], "{again:?} {vain} {rest:?}");
         }
         assert_eq!(dear(two, FAILS.0 - 1, ms(500)), [false, true], "that is soon");
+    }
+
+    #[test]
+    fn where_all_are_left_alone_that_is_told() {
+        let t = Trial::new(&world(1), vec![plain(), plain()], 10);
+        t.taker.sides.iter().for_each(|s| s.manners.lock().unwrap().rest[For::Views as usize] = Some((Instant::now() + LONG, LONG)));
+        let (_, end) = t.take(Held::new(A), 0, ms(50));
+        assert!(end == End::Stopped && t.told().requests == 0 && t.told().why.starts_with("nobody was asked: left alone are "), "{:?}", t.told());
     }
 
     /// One never gave a page and failed, or says "less often" after its rest again, or has said nothing for long: it may be one that never gives anything.
