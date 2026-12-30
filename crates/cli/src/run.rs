@@ -75,6 +75,8 @@ pub fn stop_on_signals() {
 pub struct Held {
     pub chain: u64,
     pub head: Option<Block>,
+    /// Since when there is none, where there is none.
+    pub gone: Instant,
     pub contracts: Vec<Watched>,
     pub by_address: HashMap<[u8; 20], usize>,
     /// The line of JSON that says how the node stands.
@@ -84,6 +86,16 @@ pub struct Held {
     pub tokens: crate::uni::Tokens,
     /// What Ethereum's validators signed of late, as JSON (`--attest`).
     pub attested: Option<crate::attest::Say>,
+}
+
+impl Held {
+    /// A block is about to be applied: until it is, what is held is of none.
+    pub fn let_go(&mut self) -> Option<Block> {
+        if self.head.is_some() {
+            self.gone = Instant::now();
+        }
+        self.head.take()
+    }
 }
 
 /// What a block changed of one held contract: its account after (if that changed) and its slots that changed, each
@@ -506,7 +518,7 @@ fn age(path: &str, block: Option<&Block>) -> Duration {
 }
 
 /// Blocks that are so far apart have a line each in the log. Where they come faster (every 0.45 s on BNB Smart Chain: a million lines in
-/// five days) one line tells of all that came in a [`MINUTE`].
+/// five days) one line tells of all the others that came in a [`MINUTE`].
 const APART: u64 = 5;
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -921,7 +933,7 @@ pub fn run(a: &Args) {
     });
     // every contract the file's, brought by the ring to one block: the door answers for that block from now
     let start_head = loaded_block.filter(|_| have.len() == watched.len());
-    let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), contracts: watched, by_address, status: String::new(), pools, tokens, attested }));
+    let held = Arc::new(RwLock::new(Held { chain, head: start_head.clone(), gone: Instant::now(), contracts: watched, by_address, status: String::new(), pools, tokens, attested }));
     // the door; and what is not held, for whoever asks there and for whoever sends (what a block needs of the sessions goes before it)
     let calls = (a.has("--calls") || looked.is_some()).then(|| Calls::new(held.clone(), crew.clone()));
     let answers: Arc<dyn crate::rpc::Answers> = match &calls {
@@ -1831,7 +1843,7 @@ fn prove_all(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, recent: &mut VecDeque<
     };
     let again: Vec<usize> = {
         let mut g = held.write().unwrap();
-        g.head = None;
+        g.let_go();
         accounts.iter().enumerate().filter(|(i, a)| g.contracts[*i].c.account != **a).map(|(i, _)| i).collect()
     };
     let (mut step, mut changed) = (Step::default(), Vec::new());
@@ -1956,7 +1968,7 @@ fn follow_list(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, recent: &mut VecDequ
     {
         let undone: Vec<Done> = recent.iter().rev().take(undo_n).cloned().collect();
         let mut g = held.write().unwrap();
-        g.head = None;
+        g.let_go();
         for d in undone {
             undo_done(&mut g, d, &mut step);
         }
@@ -2040,7 +2052,7 @@ fn apply_walk(held: &Arc<RwLock<Held>>, crew: &Crew<Peer>, b: &Block, proved: &[
         };
         *bytes += plans.iter().map(|(_, h)| h.bytes).sum::<u64>();
         let mut g = held.write().unwrap();
-        g.head = None;
+        g.let_go();
         let mut bad = 0;
         changed.clear();
         code_due.clear();
@@ -2154,7 +2166,7 @@ mod tests {
     fn held(n: u8) -> Held {
         let contracts: Vec<Watched> = (0..n).map(|i| Watched::new([0x10 + i; 20], &format!("c{i}"))).collect();
         let by_address = contracts.iter().enumerate().map(|(i, w)| (w.c.address, i)).collect();
-        Held { chain: 1, head: None, contracts, by_address, status: String::new(), pools: Default::default(), tokens: Default::default(), attested: None }
+        Held { chain: 1, head: None, gone: Instant::now(), contracts, by_address, status: String::new(), pools: Default::default(), tokens: Default::default(), attested: None }
     }
 
     #[test]
@@ -2170,7 +2182,7 @@ mod tests {
         // the next block, half applied
         let mut g = held.write().unwrap();
         g.contracts[1].c.set_slot(&[1; 32], &[8]);
-        g.head = None;
+        g.let_go();
         drop(g);
         assert!(save(&path, &held, &b(5)).is_none() && save(&path, &held, &b(6)).is_none());
         assert!(job.join().unwrap());

@@ -119,7 +119,8 @@ stays pending, and the keeper stops with exit 3. A receipt missing any field the
 On start, the keeper first settles the book's pending transactions:
 - one that settles is written as above (a close's accounting is logged then);
 - one whose nonce another transaction used, and that has had no receipt for a minute, stops the keeper with exit 3: look it up,
-  and take it out of the book if the other took its place;
+  and if the other took its place take it out of the book and set the book's `next_nonce` to one past its nonce (else the next
+  start stops with exit 3 again);
 - one still out there stops the keeper with exit 3. If it never left, remove it from the book.
 
 The keeper also stops with exit 3:
@@ -186,7 +187,7 @@ before a swap, and a dollar's worth at the price.
 - **A close's residual after a crash.** Liquidity someone adds to the NFT between the keeper's reading and its close is
   closed again on the spot. After a crash at that moment, a start watches the residual as an ordinary position instead.
 - **A pending transaction whose nonce another took** is never dropped by the keeper. It stops with exit 3 and says so;
-  a person takes it out of the book.
+  a person takes it out of the book and raises the book's `next_nonce`.
 
 - **Replacing a stuck transaction** (same nonce, higher fee) is an operator action.
 - **A private relay may drop a transaction instead of landing a revert.** The keeper then sees no receipt for 5 minutes

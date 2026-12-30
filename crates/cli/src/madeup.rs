@@ -129,7 +129,7 @@ impl Chain {
     pub fn held(&self, contracts: &[Address]) -> Arc<RwLock<Held>> {
         let watched: Vec<Watched> = contracts.iter().map(|a| Watched::new(*a, "made-up")).collect();
         let by_address = contracts.iter().enumerate().map(|(i, a)| (*a, i)).collect();
-        let held = Arc::new(RwLock::new(Held { chain: 1, head: None, contracts: watched, by_address, status: String::new(), pools: Default::default(), tokens: Default::default(), attested: None }));
+        let held = Arc::new(RwLock::new(Held { chain: 1, head: None, gone: std::time::Instant::now(), contracts: watched, by_address, status: String::new(), pools: Default::default(), tokens: Default::default(), attested: None }));
         self.apply(&mut held.write().unwrap());
         held
     }

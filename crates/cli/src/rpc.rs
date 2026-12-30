@@ -253,17 +253,15 @@ pub(crate) trait Answers: Send + Sync + 'static {
     fn answer(&self, r: &Request, until: Instant) -> Result<String, Refusal>;
 }
 
-/// So long at the most a question waits for the block that is being applied. (It takes some 10 ms, a few times a second on BNB Smart Chain: of
-/// ten thousand questions there six came upon it.)
+/// So long at the most a question waits for the block that is being applied, from when the last one was let go: a hundred in one body wait no longer
+/// than one alone. (It takes some 10 ms, a few times a second on BNB Smart Chain: of ten thousand questions there six came upon it.)
 const MOMENT: Duration = Duration::from_millis(200);
 
 impl Answers for RwLock<Held> {
     fn answer(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
-        let until = until.min(Instant::now() + MOMENT);
         loop {
             match answer(r, self) {
-                // (before the first block is held there is no status, and that lasts longer)
-                Err((-32002, _)) if Instant::now() < until && !self.read().unwrap().status.is_empty() => std::thread::sleep(Duration::from_millis(2)),
+                Err((-32002, _)) if Instant::now() < until.min(self.read().unwrap().gone + MOMENT) => std::thread::sleep(Duration::from_millis(2)),
                 x => return x.map_err(Refusal::from),
             }
         }
@@ -673,7 +671,7 @@ mod tests {
         let tokens = Tokens::read_text("USDC 0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0 6 USD\nWETH 0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0 18 ETH\n").unwrap();
         let code = p.c.code.clone();
         let pools = uni::Pools::of_list("0x7777777777777777777777777777777777777777=v3-USDC-WETH-500\n", [0x44; 20], &tokens, &|a| (*a == [0x77; 20]).then(|| code.clone()));
-        RwLock::new(Held { chain: 1, head: Some(head), by_address: [([0x88; 20], 0), ([0x77; 20], 1)].into_iter().collect(), contracts: vec![w, p], status: "{\"head\":1}".to_string(), pools, tokens, attested: Some(Box::new(|| "{\"attested\":7}".into())) })
+        RwLock::new(Held { chain: 1, head: Some(head), gone: Instant::now(), by_address: [([0x88; 20], 0), ([0x77; 20], 1)].into_iter().collect(), contracts: vec![w, p], status: "{\"head\":1}".to_string(), pools, tokens, attested: Some(Box::new(|| "{\"attested\":7}".into())) })
     }
 
     /// (Found by a review: one that was written behind another counted as having come when that was answered. Meanwhile whoever wrote it had been told
@@ -828,17 +826,18 @@ mod tests {
             assert!(said.starts_with(if is { "HTTP/1.1 200 OK" } else { "HTTP/1.1 415" }) && said.contains("0x1968a33") == is, "{said}");
         }
         // where no block is held whole state is not answered
-        h.write().unwrap().head = None;
+        h.write().unwrap().let_go();
         assert!(ask("eth_getStorageAt", &[pool, "0x0"]).contains("-32002") && ask("eth_blockNumber", &[]).contains("-32002"));
     }
 
     #[test]
     fn a_question_waits_for_the_moment_in_which_a_block_is_applied() {
+        const ONE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
         let h = Arc::new(held());
-        let ask = |h: &RwLock<Held>| reply(r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#, h);
+        let ask = |h: &RwLock<Held>| reply(ONE, h);
         // (a machine that stood still for so long meanwhile says nothing: once more)
         loop {
-            let (t, head, asker) = (Instant::now(), h.write().unwrap().head.take(), h.clone());
+            let (t, head, asker) = (Instant::now(), h.write().unwrap().let_go(), h.clone());
             let asked = std::thread::spawn(move || ask(&asker));
             std::thread::sleep(Duration::from_millis(20));
             let waits = !asked.is_finished();
@@ -849,11 +848,10 @@ mod tests {
                 break;
             }
         }
-        // no longer than that; and for a first block not at all
-        h.write().unwrap().head = None;
+        // no longer than that, and a hundred in one body together no longer than one alone: there is no head since the same moment for all of them
         let t = Instant::now();
-        assert!(ask(&h).contains("-32002") && t.elapsed() >= MOMENT);
-        h.write().unwrap().status.clear();
-        assert!((0..20).any(|_| { let t = Instant::now(); ask(&h).contains("-32002") && t.elapsed() < MOMENT }));
+        h.write().unwrap().let_go();
+        let said = reply(&format!("[{}]", [ONE; 100].join(",")), &*h);
+        assert!(said.matches("-32002").count() == 100 && t.elapsed() >= MOMENT && t.elapsed() < MOMENT * 40, "{:?}: {said}", t.elapsed());
     }
 }

@@ -1439,7 +1439,7 @@ impl Keeper {
             // its nonce taken, and no receipt for a minute: never dropped here (another transaction of this key's may
             // have taken its place, or the node may not have its receipt yet) -- said, for a person to look
             if unseen.elapsed() > Duration::from_secs(60) {
-                return Err(Halt::Unresolved(format!("{} (0x{}, nonce {}): its nonce is taken and it has no receipt: look it up, and take it out of {} if another took its place", p.what, hex(&p.hash), p.nonce, self.book_path)));
+                return Err(Halt::Unresolved(format!("{} (0x{}, nonce {}): its nonce is taken and it has no receipt: look it up, and if another took its place take it out of {} and set next_nonce there to {}", p.what, hex(&p.hash), p.nonce, self.book_path, p.nonce + 1)));
             }
             std::thread::sleep(Duration::from_secs(2));
         }

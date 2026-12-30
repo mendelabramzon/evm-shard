@@ -267,8 +267,9 @@ On BNB Smart Chain:
 * `turn`: whose blocks these are. `trusted`, `trusted_by`: where the chain of proofs begins, and by whose word.
 * `not_yet`: the newest block that does not stand yet, and why. `refused`: blocks that never will. `heimdall.trouble`,
   `validators.trouble`: what is wrong there.
-* The log has a line a minute: how many blocks were held in it, how long after their time, what they changed. A block that is not
-  the child of the one before has a line of its own; with `--verbose` each has one.
+* The log has a line a minute: how many blocks were held in it (those with a line of their own not counted), how long after
+  their time, what they changed. A block that is not the child of the one before has a line of its own; with `--verbose` each
+  has one.
 
 ## Flags of its own
 

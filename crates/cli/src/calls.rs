@@ -1121,8 +1121,8 @@ impl Answers for Calls {
             ("eth_call", _) => self.one(|| self.call(r, until)),
             ("eth_estimateGas", _) => self.one(|| self.estimate(r, until)),
             (_, Some(a)) => self.one(|| self.state(r, &a, until)),
-            // (while a block is being applied the door has no head, and says so. ethers asks for this in one body with the transaction that it sends, and
-            // throws whatever is refused of the two: so this waits for that moment as the transaction does)
+            // (while a block is being applied what is held alone waits a fifth of a second for it, and is refused then; a transaction waits up to four.
+            // ethers asks for this in one body with the transaction that it sends, and throws whatever is refused of the two: so this waits as long)
             ("eth_blockNumber", _) => Ok(quantity(self.head(None, until)?.b.number)),
             _ => self.held.answer(r, until),
         }
@@ -1227,7 +1227,7 @@ mod tests {
                 let mut c = self.chain.lock().unwrap();
                 (c.head().hash, c.add(w, list))
             };
-            self.held.write().unwrap().head = None;
+            self.held.write().unwrap().let_go();
             std::thread::sleep(Duration::from_millis(2));
             {
                 let mut g = self.held.write().unwrap();
@@ -1372,13 +1372,14 @@ mod tests {
             assert_eq!(n.held.answer(&r, Instant::now()).unwrap_err().code, code);
         }
         // no head: it is waited for as long as there is time
-        let head = n.held.write().unwrap().head.take();
+        let head = n.held.write().unwrap().let_go();
         assert_eq!(n.ask_for(Duration::from_millis(50), "eth_getBalance", &data(&TOKEN)).unwrap_err().0, -32002);
         assert_eq!(n.ask_for(Duration::from_millis(50), "eth_blockNumber", "").unwrap_err().0, -32002);
         // (found by a review: ethers asks for the newest block in one body with what it sends, and throws the error of either)
         std::thread::scope(|s| {
             let asked = s.spawn(|| n.ask("eth_blockNumber", ""));
-            std::thread::sleep(Duration::from_millis(50));
+            // (longer than what is held alone waits: 200 ms)
+            std::thread::sleep(Duration::from_millis(300));
             assert!(!asked.is_finished());
             n.held.write().unwrap().head = head;
             assert_eq!(asked.join().unwrap(), Ok("\"0x3e8\"".into()));

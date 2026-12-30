@@ -2299,10 +2299,11 @@ mod tests {
         // everything else is answered as before; and without --send nothing of this is
         assert_eq!(n.ask("eth_blockNumber", "").unwrap(), "\"0x3e8\"");
         // (found by a review: while a block is applied that waits, though everything else be answered by what is held alone, which waits for a moment at the most)
-        let head = n.held.write().unwrap().head.take();
+        let head = n.held.write().unwrap().let_go();
         std::thread::scope(|s| {
             let asked = s.spawn(|| n.ask("eth_blockNumber", ""));
-            std::thread::sleep(Duration::from_millis(50));
+            // (longer than what is held alone waits: 200 ms)
+            std::thread::sleep(Duration::from_millis(300));
             assert!(!asked.is_finished() && n.ask("eth_getBalance", &data(&POOL)).unwrap_err().code == -32002);
             n.held.write().unwrap().head = head;
             assert_eq!(asked.join().unwrap().unwrap(), "\"0x3e8\"");

@@ -121,8 +121,8 @@ is said above.
   comes with its access list says itself what it changed: then nothing is asked again.
 * **Each answer is of one block, the head**: `latest`, its number, or its hash (`{"blockHash": "0x.."}` too). While a block is
   being applied a question waits for it, four seconds at the most (one that is answered by what is held alone a fifth of a second,
-  as above). If the head moves while something is fetched, the question begins again on the new head with all it read by then --
-  eight times at the most.
+  as above; but `eth_blockNumber` four too). If the head moves while something is fetched, the question begins again on the new
+  head with all it read by then -- eight times at the most.
 * **The blocks come first.** What the door needs goes to one session at a time, behind what a block needs of it; of the two
   nearest sessions, which a block's questions go to, one is always left free. With a single session (`--sessions 1`) a
   block's question can wait behind one portion of a call's. Half the processors run calls at a time (one to four), and 16
@@ -183,7 +183,7 @@ what becomes of them. Without it these methods are refused as any that the door 
 | `eth_sendRawTransaction` (bytes) | its hash, once somebody has it |
 | `shard_tx` (hash, wait in ms) | what became of a transaction sent from here: below. With a wait it answers as soon as it is on its way no longer: a block has it, something else used its number, another with that number is out in its place, or it is over. (The last two are no end: the nodes may have it still, and a block may take it yet.) If that is so already, or it is not known here, it answers at once: so pause before you ask again. It waits 30 seconds at the most. Ask for less than your library waits for an answer: web3.py 30 seconds and viem 10, if nobody tells them otherwise. Eight callers wait at once, one more is told to ask again |
 | `eth_getTransactionCount` (address, `pending`) | the number of the sender's next one, those counted that went from here and are in no block yet (one that brings authorizations of his own, by EIP-7702, with a number more for each of them whose number is the next as it runs; those that somebody else's transaction brings are not counted). For any address, with `--calls` or without. What he sent another way is not known here, nor what went before this node began (`started` in `shard_status`): whoever has some out from before sends the same bytes again first, the lowest number first |
-| `eth_blockNumber` | as without `--send`, but while a block is being applied it waits for that, as the two above do. (ethers asks for it in one body with the transaction that it sends, and throws the error of either) |
+| `eth_blockNumber` | as without `--send`, but while a block is being applied it waits up to four seconds for that, as `eth_sendRawTransaction` and the count at `pending` do (without `--send` and `--calls`: a fifth of a second). (ethers asks for it in one body with the transaction that it sends, and throws the error of either) |
 
 * **It is looked at here first.** A node ends its session with whoever gives it a transaction that cannot be valid, and one that
   is given many which it has no use for stops listening. So before anybody is given it, the door looks at its kind (0, 1, 2 and 4;
