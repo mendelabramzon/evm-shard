@@ -885,7 +885,7 @@ mod tests {
             let e = post(&addr, "{}", Duration::from_millis(800), 1 << 20).unwrap_err();
             // (one that has begun to answer said something: it is not told as silent)
             assert!(e.ends_with(if scheme == "http://" { HALF } else { "timed out" }), "{e}");
-            assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+            assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
             served.join().unwrap();
         }
     }

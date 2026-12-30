@@ -1249,7 +1249,8 @@ mod tests {
     use shard_state::Account;
 
     const A: Address = [0xaa; 20];
-    const LONG: Duration = Duration::from_secs(60);
+    /// (Some of these look for numbers with what a machine has left over, which may be little: with 60 seconds eight of them failed on one that was busy.)
+    const LONG: Duration = Duration::from_secs(300);
 
     fn number(n: u64) -> Word {
         word(&n.to_be_bytes())
@@ -1907,7 +1908,7 @@ mod tests {
         w.contracts.get_mut(&A).unwrap().1.extend((0..5).map(|k| (number(k * 7 * 100), number(9))));
         let mut chain = Chain { blocks: t.chains[0].lock().unwrap().blocks.clone(), ..plain() };
         let side = (serve(t.chains[0].clone()), Arc::new(Mutex::new(Manners::new(PURSE.0 * 25.0))));
-        let taker = Arc::new(Taker::with(t.heads.clone(), vec![side], 10_000, false, Times { lag: ms(20), young: ms(4000), ..FAST }, 4).unwrap());
+        let taker = Arc::new(Taker::with(t.heads.clone(), vec![side], 10_000, false, Times { lag: ms(20), young: LONG, ..FAST }, 4).unwrap());
         let (over, root) = (AtomicBool::new(false), w.storage(&A).root());
         std::thread::scope(|s| {
             let _ends = Ends(&over);
@@ -1929,7 +1930,7 @@ mod tests {
             while held.lock().unwrap().whole() {
                 std::thread::sleep(ms(1));
             }
-            let end = taker.take(&held, None, Duration::ZERO, &within(ms(4000)), &t.told);
+            let end = taker.take(&held, None, Duration::ZERO, &within(LONG), &t.told);
             over.store(true, Relaxed);
             assert_eq!(end, End::Whole, "{:?}", t.told());
         });

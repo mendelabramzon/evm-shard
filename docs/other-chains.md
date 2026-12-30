@@ -116,7 +116,8 @@ sessions are being won: only one call in 25 to 60 finds a peer with room (run). 
   peers, open to strangers (209 of 789 answered: found), hand out its receipts some 25 ms after the block is heard
   (run). So which pools a block touched is known before a proof is asked for, and only those are proved. In ten minutes
   three free JSON-RPCs were asked 1,106 times and not 7,708, for 29 MB and not 374, and nearly every block had its view,
-  1 ms old in the median, instead of every second one, 262 ms old (run).
+  1 ms old in the median, instead of every second one, 262 ms old (run). Five days of it: 98 in a hundred of 2.1 million blocks
+  had a view, 92 in a hundred of these without a question, for 1.5 GB a day and not 39 (run, 2026-12-25 to 30).
 * **Ask for the newest block as such: built** (the same day, there: "The newest block as such"). A node of the common kind
   (reth, its proof window left at 0) proves only the block that is its newest, and that lasts 200 ms. Asked for `latest`, all
   in one batch, it gives a view of whichever block it is, held to the root the sequencer signed. That gave less than was hoped:

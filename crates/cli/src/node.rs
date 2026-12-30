@@ -2566,7 +2566,7 @@ mod tests {
         let (two, call) = (format!("\"0x{}\"", "02".repeat(20)), format!("{{\"to\":\"0x{}\",\"data\":\"0x{}\"}}", "01".repeat(20), hex(&n(7))));
         let all = [("eth_getBalance", format!("{two},\"latest\"")), ("eth_getStorageAt", format!("{two},\"0x5\"")), ("eth_call", format!("{call},\"latest\""))];
         let t = Instant::now();
-        assert!(ask(&node, "eth_getBalance", &format!("{two},\"0x64\"")).contains("-32010") && t.elapsed() < Duration::from_secs(1));
+        assert!(ask(&node, "eth_getBalance", &format!("{two},\"0x64\"")).contains("-32010") && t.elapsed() < WAIT / 2);
         // (a machine with much to do may take longer for the views than the door waits for them: then it is asked again, as it says)
         let patient = move |node: &Node, m: &str, p: &str| loop {
             let (since, said) = (Instant::now(), ask(node, m, p));
@@ -3030,7 +3030,7 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(ask(WAIT), Ok(100));
         }
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(t.elapsed() < WAIT / 3, "{:?}", t.elapsed());
         // of two that answer, the one whose views came soonest is asked, and the other when that one has failed
         let sides = [serve(chain.clone()), serve(chain.clone())];
         let node = self::node(sides.to_vec(), Arc::new(Heads::default()), vec![]);
@@ -3527,12 +3527,12 @@ mod tests {
         chain.lock().unwrap().too_often = true;
         let t = Instant::now();
         assert_eq!(node.fetch(&v, &keys(62..64), t + Duration::from_millis(900)).unwrap_err().code, -32010);
-        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(t.elapsed() < WAIT / 2);
         // (nor where enough others wait already; and nobody waits any more when it is over)
         node.waiting.store(WAITING, Relaxed);
         let t = Instant::now();
         assert_eq!(node.fetch(&v, &keys(62..64), t + WAIT).unwrap_err().code, -32010);
-        assert!(t.elapsed() < Duration::from_secs(1) && node.waiting.swap(0, Relaxed) == WAITING);
+        assert!(t.elapsed() < WAIT / 2 && node.waiting.swap(0, Relaxed) == WAITING);
     }
 
     /// A question that is told "less often" is made smaller, whatever others are answered between, down to one contract; and
@@ -3588,12 +3588,12 @@ mod tests {
         chain.lock().unwrap().busy = 8;
         let t = Instant::now();
         assert!(node.fetch(&v, &keys(50..58), t + WAIT).is_ok());
-        assert!(t.elapsed() > REST_DOOR.0 && t.elapsed() < REST_DOOR.0 * 2, "{:?}", t.elapsed());
+        assert!(t.elapsed() > REST_DOOR.0 && t.elapsed() < REST_DOOR.0 * 3, "{:?}", t.elapsed());
         // (the one that is well is not free again in the time there is: then the other is tried)
         chain.lock().unwrap().too_often = true;
         let t = Instant::now();
         assert_eq!(node.fetch(&v, &keys(60..61), t + Duration::from_millis(500)).unwrap_err().code, -32010);
-        assert!(t.elapsed() < Duration::from_millis(600));
+        assert!(t.elapsed() < WAIT / 2);
         // (both failed of late: they are asked all the same)
         node.failed.lock().unwrap().insert(node.fars[0].clone(), Instant::now());
         node.manners(&node.fars[0]).rest = [None; 5];
@@ -4096,8 +4096,8 @@ mod tests {
         };
         assert!(waits());
         node.waiting.store(WAITING, Relaxed);
-        let (t, turned_away) = (Instant::now(), ask("shard_tx", &format!("{hash},300")));
-        assert!(turned_away.contains("-32010") && t.elapsed() < Duration::from_millis(200), "{turned_away}");
+        let (t, turned_away) = (Instant::now(), ask("shard_tx", &format!("{hash},3000")));
+        assert!(turned_away.contains("-32010") && t.elapsed() < Duration::from_millis(2500), "{turned_away}");
         assert!(ask("shard_tx", &hash).contains("\"block\":null") && node.waiting.swap(0, Relaxed) == WAITING, "who does not wait is told how it stands");
         heads.say(Said { number: 55, hash: [1; 32], parent: None, state_root: None, header: None, time: 0, l1_block: 0, heard: shard_base::now_ns(), txs: vec![vec![1], ours] });
         let told = ask("shard_tx", &hash);

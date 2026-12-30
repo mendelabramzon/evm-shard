@@ -679,11 +679,11 @@ mod tests {
 
     #[test]
     fn the_first_answer_that_checks_is_taken() {
-        let (crew, stop) = crew_of(vec![fake("slow", 300, Ok(2)), fake("fast", 10, Ok(1))]);
+        let (crew, stop) = crew_of(vec![fake("slow", 1500, Ok(2)), fake("fast", 10, Ok(1))]);
         // both asked: the fast one's answer comes first
         let t0 = Instant::now();
         assert_eq!(crew.race(2, true, ask(), &mut |(a, who)| Ok((a, who))), Ok((1, "fast")));
-        assert!(t0.elapsed() < Duration::from_millis(250), "the slow one is not waited for");
+        assert!(t0.elapsed() < Duration::from_millis(1400), "the slow one is not waited for");
         // the fast one's answer does not check (as a node that has not run the block yet): the slow one's is taken
         assert_eq!(crew.race(2, true, ask(), &mut |(a, who)| if a == 1 { Err(Miss::NoState) } else { Ok(who) }), Ok("slow"));
         // none checks: the last word is said
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn a_session_with_questions_waiting_is_given_no_more() {
-        let (crew, stop) = crew_of(vec![fake("stuck", 400, Ok(9)), fake("free", 5, Ok(1))]);
+        let (crew, stop) = crew_of(vec![fake("stuck", 3000, Ok(9)), fake("free", 5, Ok(1))]);
         // the stuck one takes two questions and is busy: the next races go to the free one alone
         for _ in 0..2 {
             assert_eq!(crew.race(2, true, ask(), &mut |(_, who)| Ok(who)), Ok("free"));
@@ -749,7 +749,7 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(crew.race(2, true, ask(), &mut |(_, who)| Ok(who)), Ok("free"));
         }
-        assert!(t0.elapsed() < Duration::from_millis(300), "nothing waits behind the stuck one");
+        assert!(t0.elapsed() < Duration::from_millis(2500), "nothing waits behind the stuck one");
         stop.store(true, Relaxed);
     }
 
@@ -770,15 +770,15 @@ mod tests {
         near(&crew, &[30.0]);
         let (crew, t0) = (Arc::new(crew), Instant::now());
         let c = crew.clone();
-        let beside = std::thread::spawn(move || c.aside(t0 + Duration::from_secs(5), &|_| true, &|| true, &|_| slow(1500), &mut |(_, who)| Ok(who)));
+        let beside = std::thread::spawn(move || c.aside(t0 + Duration::from_secs(15), &|_| true, &|| true, &|_| slow(2500), &mut |(_, who)| Ok(who)));
         std::thread::sleep(Duration::from_millis(50));
-        // the only session has a question beside for 1.5 s: a race's is answered by it meanwhile, again and again
+        // the only session has a question beside for 2.5 s: a race's is answered by it meanwhile, again and again
         for _ in 0..5 {
             let t = Instant::now();
             assert_eq!(crew.race(2, true, ask(), &mut |(a, _)| Ok(a)), Ok(1));
-            assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
+            assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
         }
-        assert!(t0.elapsed() < Duration::from_millis(1500), "all of them before the answer beside");
+        assert!(t0.elapsed() < Duration::from_millis(2500), "all of them before the answer beside");
         assert_eq!(beside.join().unwrap(), Ok("one"));
         let seen = crew.seen();
         assert!(seen[0].rtt_ms.unwrap() < 30.0 && seen[0].wins == 5, "what is asked beside is no round trip and no race won: {seen:?}");

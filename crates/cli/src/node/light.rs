@@ -626,7 +626,8 @@ mod tests {
         let ms = Duration::from_millis;
         for wanted in [false, true] {
             let mut b = Base::new(false);
-            b.f.light.as_mut().unwrap().again = Again { contracts: Duration::from_secs(3600), slots: ms(100), pace: f64::INFINITY, most: 1000, mark: ms(5) };
+            // (each view is noted, however soon it comes after the one before)
+            b.f.light.as_mut().unwrap().again = Again { contracts: Duration::from_secs(3600), slots: ms(100), pace: f64::INFINITY, most: 1000, mark: Duration::ZERO };
             // (a word of the window of a pool, so it is asked for again later)
             let slot = b.pools[3].d.words[1];
             for _ in 0..3 {
@@ -800,13 +801,19 @@ mod tests {
     #[test]
     fn a_pool_in_the_manager_is_held_whole_only_while_its_logs_are_known() {
         let mut b = Base::made(false, &[], true);
-        b.f.left = Duration::from_secs(8);
         let is = |b: &Base, what: &str| b.node.whole_json(true).unwrap().contains(&format!("\"is\":\"{what}\""));
         let has = |b: &Base| b.newest().pieces[&MANAGER].len();
         // one block that does something to it: how many slots of the manager were asked for until the view of it
-        let mut does = |b: &mut Base, given: bool| {
-            b.asked();
-            let said = b.block(&[2], &[]);
+        let does = |b: &mut Base, given: bool| {
+            let said = loop {
+                b.asked();
+                let said = b.block(&[2], &[]);
+                // (what is done to it may be nothing at all: such a block has no logs, and nobody's receipts are wanted)
+                if !b.said[1].is_empty() {
+                    break said;
+                }
+                b.view();
+            };
             if given {
                 assert!(b.give(&said));
             } else {
@@ -833,12 +840,13 @@ mod tests {
             // words come with the next view: then it is one that is being taken for a moment)
             let (all, next) = (does(&mut b, false), does(&mut b, true));
             assert!(all > 690 && next < 60 && !is(&b, "waits"), "{all} and then {next}");
-            // and nobody does any more: soon it is held no more, though nothing else is let go within so short a time
+            // and nobody does any more: soon it is held no more, though nothing else is let go within so short a time. (That is looked at once in a while:
+            // here with each view)
             let t = Instant::now();
             while has(&b) > 100 {
-                assert!(t.elapsed() < Duration::from_secs(6), "{}", b.f.say());
+                assert!(t.elapsed() < T, "{}", b.f.say());
+                b.f.swept = Instant::now().checked_sub(b.f.left).unwrap();
                 does(&mut b, false);
-                std::thread::sleep(Duration::from_millis(50));
             }
             assert!(is(&b, "waits") && does(&mut b, false) < 100);
         }
@@ -853,6 +861,7 @@ mod tests {
         let t = Instant::now();
         while b.touched.told().unsaid == 0 || has(&b) > 100 {
             assert!(t.elapsed() < T, "{}", b.f.say());
+            b.f.swept = Instant::now().checked_sub(b.f.left).unwrap();
             let said = b.block(&[3], &[]);
             b.give(&said);
             b.view_anyhow();

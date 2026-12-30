@@ -532,6 +532,12 @@ impl Book {
         }
     }
 
+    /// By which block a number is used that is used by the blocks looked at: he is judged by the head, and it may have been one after it. (Found by a review:
+    /// whoever has to ask somebody else whether it was by his goes by this one, and at an earlier one there is no receipt of it yet: he would pay again.)
+    fn by(&self, head: &Block) -> u64 {
+        head.number.max(self.seen.1)
+    }
+
     /// The refusal of one whose number is used already. That is certain only where another transaction is known to have used it. Else it
     /// may have been this very one: it may have gone another way, or from here before this process began, or so long ago that it is
     /// remembered no more.
@@ -540,7 +546,7 @@ impl Book {
             return (-32000, format!("nonce too low: next nonce {next}, tx nonce {nonce}")).into();
         }
         // (in no words that programs know. A node that stands still has no receipt however long it is asked: so by its own newest block)
-        (-32007, format!("its number, {nonce}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none a minute after it came to block {}", data(hash), head.number)).into()
+        (-32007, format!("its number, {nonce}, is used, and whether by this very one is not known here: a node that has receipts tells, by that of {}, or by still having none a minute after it came to block {}", data(hash), self.by(head))).into()
     }
 
     /// It goes out at this head, if nothing speaks against it: when ([`Sent::at`]), and whether it does so now, or is out already. `came`:
@@ -1045,7 +1051,8 @@ impl Sending {
             self.out.out.store(g.counted() as u64, Relaxed);
             match got {
                 Err(r) => {
-                    let known = || offer::known(head.number, &who, next, &rules, g.beside(&hash, &from, nonce, who.nonce, &head));
+                    let by = if nonce < g.unused(&from, who.nonce) { g.by(&head) } else { head.number };
+                    let known = || offer::known(by, &who, next, &rules, g.beside(&hash, &from, nonce, who.nonce, &head));
                     return Err(Refusal { data: r.data.or_else(|| Some(known())), ..r });
                 }
                 // (what was told of it when it went out an earlier time says nothing of this one)
@@ -2707,7 +2714,10 @@ mod tests {
     fn whoever_is_judged_by_a_block_before_the_last_that_was_looked_at_is_told_what_that_one_has() {
         let ((n, _heard, go), h, until) = (net_and_no(), mine(9), Instant::now() + Duration::from_secs(60));
         let ([x, y], me) = ([6, 7].map(|value| Draft { value, ..Draft::default() }.signed(&key(ME))), address_of(&key(ME)));
+        // (the one after these is of a later second, however soon it comes: that is what a later block is known by)
+        n.chain.lock().unwrap().late = 12;
         (0..10).for_each(|_| _ = n.next(&[], &[]));
+        n.chain.lock().unwrap().late = 0;
         // nobody has it: the only one who was asked says no when nobody waits any more
         n.alone();
         assert_eq!(n.brief(&h, 300), -32007);
@@ -2815,11 +2825,22 @@ mod tests {
         }
         let mut g = n.book();
         assert_eq!([9, 11, 14].map(|next| (g.unused(&me, next), g.next(&me, next))), [(9, 13), (11, 13), (14, 14)]);
+        // (the first is not known here: it went another way)
+        g.all.remove(&keccak256(&mine(9)));
+        assert_eq!((g.unused(&me, 9), g.next(&me, 9)), (9, 9));
         let is = |by| Where::Passed { block: 1001, hash: [1; 32], by };
         g.all.get_mut(&keccak256(&mine(10))).unwrap().is = is(None);
         assert_eq!([9, 11].map(|next| (g.unused(&me, next), g.next(&me, next))), [(11, 13), (11, 13)]);
-        g.all.get_mut(&keccak256(&mine(12))).unwrap().is = is(None);
+        g.all.get_mut(&keccak256(&mine(12))).unwrap().is = Where::In { block: 1001, hash: [1; 32], index: 0 };
         assert_eq!([9, 11, 13].map(|next| (g.unused(&me, next), g.next(&me, next))), [(13, 13); 3]);
+        // whoever sends that first one here now, and is judged by a block in which its number is free, is told of the block that used it: a node that has not
+        // come to that one has no receipt of it
+        g.seen = (u64::MAX, 2000, [1; 32]);
+        drop(g);
+        let e = n.ask("eth_sendRawTransaction", &data(&mine(9))).unwrap_err();
+        let known = e.data.unwrap();
+        assert!(e.code == -32007 && e.why.ends_with("came to block 2000"), "{} {}", e.code, e.why);
+        assert_eq!(["block", "next_nonce", "nonce"].map(|k| f(&known, k)), ["2000", "13", "9"], "{known}");
     }
 
     /// The threads of the sessions with these nodes stand at something until `over`, and the sessions end with it.

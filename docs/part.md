@@ -443,13 +443,15 @@ signed, and a block's body is asked only of a node that gave the header with the
 block's receipts longer than 4 MB. Such an answer is read past, and the node is left for it only if another gives receipts that are
 not so long. What the block did is then asked of the JSON-RPCs, like that of any block whose receipts nobody gives. The blocks
 themselves can be filled as well: of the last thousand the transactions are kept as long as all of them have no more than 48 MB, and
-of the older ones only what else is known of them. `eth_getBlockByNumber` says `transactionsWhole` `false` of such a one.) A node may
-send 8 MB that nobody asked for, and 128 KB more each second (they tell each other of transactions); beyond that it is left. (Looked
-at every ten seconds in two trials of ten minutes on Base, 2026-12-25, none had sent more than 0.06 MB unasked.) One whose session
-ended rests for five minutes, twice as long each time that it did not last. Only while there is no session at all, and blocks are
-heard, nobody rests longer than a tenth of the time since there was one: not less than half a minute, a quarter of an hour at the
-most. The discovery is walked a minute after the last time while sessions lack, and twice as late each time that it finds fewer than
-ten new nodes, up to half an hour; and while no blocks are heard not at all.
+of the older ones only what else is known of them. `eth_getBlockByNumber` says `transactionsWhole` `false` of such a one. `shard_tips`
+counts it among its `blocks` and knows nothing of what was in it; `first.blocks` says of how many it does. And while the newest view is
+older than it, which is a dozen such blocks or more, the count at `pending` does not know what was in it either.) A node may send 8 MB
+that nobody asked for, and 128 KB more each second (they tell each other of transactions); beyond that it is left. (Looked at every ten
+seconds in two trials of ten minutes on Base, 2026-12-25, none had sent more than 0.06 MB unasked.) One whose session ended rests for
+five minutes, twice as long each time that it did not last. Only while there is no session at all, and blocks are heard, nobody rests
+longer than a tenth of the time since there was one: not less than half a minute, a quarter of an hour at the most. The discovery is
+walked a minute after the last time while sessions lack, and twice as late each time that it finds fewer than ten new nodes, up to half
+an hour; and while no blocks are heard not at all.
 
 **A pool held whole** (`--whole`, the section before this) goes with these views in the same way. A block that did not touch it costs
 nothing. Of one that did, the question names every slot that the pool's logs say was written, near the price or far from it, a
@@ -501,6 +503,25 @@ copies changed 405 times, and each time closed it with what it had asked for any
 the last places, whose numbers are found one after the other. All that was looked at was as another JSON-RPC proved it: 128,252 slots of
 the views at 22 moments, 4,968 slots of the copies and of the v4 pools at 24, and 32 quotes by Uniswap's own quoter beside what
 `shard_pool` says.
+
+**Five days of it** (2026-12-25 13:02 to 12-30 09:31 UTC, with the list and the switches of `deploy/part-base.args` but no port, beside the
+service, which was the release of before, without all this):
+
+| | with it | without |
+|---|---|---|
+| blocks heard, and missing | 2,096,510, none | 2,283,628 in 5.3 days, 25 times some were |
+| of them with a view of their own | 98 in a hundred | 40 |
+| views without a question | 92 in a hundred | none |
+| age of a view, the last 600 on the last morning: half, nine in ten, 99 in a hundred | 12, 91 and 254 ms | 217, 489 and 770 |
+| from JSON-RPCs | 7.2 GB, 1.5 a day | 206 GB, 39 a day |
+| memory | 205 MB, which it had after two hours | 118 to 157, 230 at the most |
+| processor, over all of it | 22 in a hundred of one | 7 |
+
+The receipts of 212,031 blocks were asked for, and all came: half within 22 ms, 99 in a hundred within 73, 3.4 GB, and none that did not
+fit the header. What was known to be as it was was proved again 107,271 times, and never had anything changed that no log had said. At the
+end 10,878 slots and eight accounts of the views were as mainnet.base.org gave them at the same block, and so were 691 slots of the four
+pools held whole and the roots of all four. (The two large ones still had 5 and 7 places open, of 72,342 slots and 117,458: the hashes
+of what is there are known, and its numbers are not. A walk had looked for them 1,267 times.)
 
 ## Called by others (`--listen 0.0.0.0:PORT`)
 
