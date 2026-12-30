@@ -3,7 +3,7 @@
 #
 #   tools/box.sh sync              # this working tree -> the box
 #   tools/box.sh build             # sync, then cargo build --release there
-#   tools/box.sh test [ARGS]       # sync, then cargo test --release [ARGS]
+#   tools/box.sh test [ARGS]       # sync, then cargo test --profile tests [ARGS]
 #   tools/box.sh run ARGS          # the built binary there, until it ends; its output here
 #   tools/box.sh start NAME ARGS   # the same left running as container evm-shard-NAME, its output in out/NAME.log
 #   tools/box.sh log NAME [N]      # the last N lines of that output (40)
@@ -11,7 +11,7 @@
 #   tools/box.sh ps                # what of evm-shard runs there
 #
 # The service (Ethereum mainnet, deploy/evm-shard-eth.service):
-#   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- built and tested there from its tree alone
+#   tools/box.sh release           # HEAD -- committed, and on GitHub's main -- tested and built there from its tree alone
 #   tools/box.sh install REV [WHICH]  # that tested binary put in place (/opt/evm-shard/bin), the services that run restarted
 #                                  # (WHICH: one alone -- eth, lp, or another chain's NAME -- or none; the others take the
 #                                  # binary at their next restart)
@@ -71,7 +71,8 @@ flock -w 1800 9 || { echo "box: another build holds the tree" >&2; exit 1; }
 REMOTE
 }
 
-# a release: the tree of HEAD, built and tested there, its binary's checksum written beside it only if every test passed
+# a release: the tree of HEAD, tested and built there, its binary's checksum written beside it only if every test passed (the tests come
+# first: where one fails, nothing is built)
 release() {
     git diff --quiet HEAD -- || die "the working tree has changes: a release is a commit"
     git fetch -q origin main || die "GitHub's main was not fetched"
@@ -95,8 +96,8 @@ rc=0
 ~/bin/rrun --rm --name "evm-shard-release-$$" --oom-score-adj 1000 -m 3g --cpus 2 --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never -e RUSTFLAGS='-C target-cpu=x86-64-v3' -e EVM_SHARD_REV="$rev" \
     -v "$PWD:/w" -v "$HOME/$dir/cargo:/cargo" -w /w "$image" sh -ec '
+        nice -n 10 cargo test --profile tests -j 2
         nice -n 10 cargo build --release -j 2
-        nice -n 10 cargo test --release -j 2
         ./target/release/evm-shard --version' >build.log 2>&1 || rc=$?
 grep -E '^(error|warning: unused|test result)|FAILED|panicked|^evm-shard ' build.log || true
 [ "$rc" = 0 ] || { echo "box: the build or its tests failed: $HOME/$dir/build/$rev/build.log" >&2; exit 1; }
@@ -268,7 +269,7 @@ cmd=${1:-}; [ $# -gt 0 ] && shift
 case "$cmd" in
 sync) sync ;;
 build) sync; cargo_there cargo build --release -j 2 ;;
-test) sync; cargo_there cargo test --release -j 2 "$@" ;;
+test) sync; cargo_there cargo test --profile tests -j 2 "$@" ;;
 run) binary_there "--rm" /bin-shard/evm-shard "$@" ;;
 start)
     n=${1:-}; name "$n"; shift

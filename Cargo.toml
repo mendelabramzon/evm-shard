@@ -27,3 +27,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = false
+
+# What the tests are built with (tools/box.sh): each crate optimised as in a release, without the pass over the whole program that ends
+# one. Every test program had such a pass of its own, and the eleven of them took longer than all the rest.
+[profile.tests]
+inherits = "release"
+lto = "off"
+codegen-units = 16
