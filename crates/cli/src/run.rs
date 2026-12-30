@@ -505,6 +505,37 @@ fn age(path: &str, block: Option<&Block>) -> Duration {
     block.filter(|b| b.time > 0).map_or_else(written, |b| Duration::from_nanos(shard_base::now_ns()).saturating_sub(Duration::from_secs(b.time)))
 }
 
+/// Blocks that are so far apart have a line each in the log. Where they come faster (every 0.45 s on BNB Smart Chain: a million lines in
+/// five days) one line tells of all that came in a [`MINUTE`].
+const APART: u64 = 5;
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// The blocks that no line has told of yet: how long after its time each was held, what they changed, and what came for them.
+#[derive(Default)]
+struct Untold {
+    since: Option<Instant>,
+    held: Vec<f64>,
+    slots: usize,
+    bytes: u64,
+}
+
+impl Untold {
+    /// One more, `held` seconds after its time. The line for all of them, if a minute is over.
+    fn one(&mut self, number: u64, held: f64, slots: usize, bytes: u64, now: Instant) -> Option<String> {
+        let since = *self.since.get_or_insert(now);
+        self.held.push(held);
+        (self.slots, self.bytes) = (self.slots + slots, self.bytes + bytes);
+        let over = now.duration_since(since);
+        if over < MINUTE {
+            return None;
+        }
+        let mut all = std::mem::replace(self, Untold { since: Some(now), ..Untold::default() });
+        all.held.sort_by(f64::total_cmp);
+        let (n, most) = (all.held.len(), all.held.last()?);
+        Some(format!("to #{number}: {n} blocks in {:.0} s, held {:.2} s after their time (median; the slowest {most:.2}); {} slots changed; {}", over.as_secs_f64(), all.held[n / 2], all.slots, size(all.bytes)))
+    }
+}
+
 pub fn run(a: &Args) {
     stop_on_signals();
     crate::crew::SAY.store(a.has("--verbose"), Relaxed);
@@ -916,6 +947,7 @@ pub fn run(a: &Args) {
     // taken back by them
     let mut recent: VecDeque<Done> = VecDeque::new();
     let (mut filled, mut taken_back, mut from_payloads, mut quiet) = (0u64, 0u64, 0u64, false);
+    let mut untold = Untold::default();
     // what is held may be of several blocks until the first block applied (the file's, the ring's, the contracts
     // taken whole at heads that moved meanwhile): that block proves every contract, by a walk or by lists
     let mut all_due = true;
@@ -1292,20 +1324,29 @@ pub fn run(a: &Args) {
             if let Some(s) = &sending {
                 s.wake();
             }
-            let lag = heard.unwrap_or(now) as f64 / 1e9 - b.time as f64;
-            println!(
-                "#{} ({}) {} {:.2} s after its time{}: {} contracts changed, {slots_changed} slots; {} in {}{}",
-                b.number,
-                short(&b.hash),
-                if from_payload { "its payload gossiped" } else if heard.is_some() { "gossiped" } else { "seen" },
-                // (a header's own time is whole seconds; some chains say it finer elsewhere)
-                lag - board.as_ref().map_or(0.0, |x| x.time(&b) - b.time as f64),
-                if turned && followed > 1 { " -- not the child of the block before" } else { "" },
-                changed.len(),
-                size(last_bytes),
-                ms(t_block.elapsed()),
-                if trips > 0 { format!(" ({trips} round trips)") } else { String::new() }
-            );
+            // (a header's own time is whole seconds; some chains say it finer elsewhere)
+            let time = board.as_ref().map_or(b.time as f64, |x| x.time(&b));
+            let after = |ns: u64| ns as f64 / 1e9 - time;
+            // a line of its own: where blocks come slowly, and wherever one is not simply the next
+            let own = turned || followed == 1 || b.time.saturating_sub(head.time) >= APART || a.has("--verbose");
+            if !own {
+                if let Some(line) = untold.one(b.number, after(now), slots_changed, last_bytes, Instant::now()) {
+                    println!("{line}");
+                }
+            } else {
+                println!(
+                    "#{} ({}) {} {:.2} s after its time{}: {} contracts changed, {slots_changed} slots; {} in {}{}",
+                    b.number,
+                    short(&b.hash),
+                    if from_payload { "its payload gossiped" } else if heard.is_some() { "gossiped" } else { "seen" },
+                    after(heard.unwrap_or(now)),
+                    if turned && followed > 1 { " -- not the child of the block before" } else { "" },
+                    changed.len(),
+                    size(last_bytes),
+                    ms(t_block.elapsed()),
+                    if trips > 0 { format!(" ({trips} round trips)") } else { String::new() }
+                );
+            }
             head = b;
 
             // the state on disk, now and then
@@ -2069,6 +2110,18 @@ mod tests {
         assert_eq!(misses.each_ref().map(|m| counted(m, true)), [0, 0, 1, 1]);
         // where the nodes' own headers are followed three of any kind are a reason to go on to the newest
         assert_eq!(misses.each_ref().map(|m| counted(m, false)), [1; 4]);
+    }
+
+    #[test]
+    fn where_blocks_come_fast_a_minute_has_one_line_for_all_of_them() {
+        let (mut untold, t) = (Untold::default(), Instant::now());
+        // 400 blocks, one every 0.45 s: three minutes less half a second
+        let lines: Vec<String> = (0..400).filter_map(|i| untold.one(1000 + i, if i % 10 == 0 { 0.9 } else { 0.25 }, 3, 1000, t + Duration::from_millis(450 * i))).collect();
+        assert_eq!(lines, [
+            "to #1134: 135 blocks in 60 s, held 0.25 s after their time (median; the slowest 0.90); 405 slots changed; 135.0 KB",
+            "to #1268: 134 blocks in 60 s, held 0.25 s after their time (median; the slowest 0.90); 402 slots changed; 134.0 KB",
+        ]);
+        assert_eq!((untold.held.len(), untold.slots), (131, 393), "the rest is told of with the next");
     }
 
     fn held(n: u8) -> Held {

@@ -70,8 +70,9 @@
 //! those the serving node names. Candidates: `--tree NAME` (a DNS node list), `--peers FILE` (enode URLs),
 //! `--bootnodes FILE` (a discv4 walk from them). `--dials N` (400): no more
 //! nodes are knocked at. `--snap 1,2`: the versions of snap offered. `--remember FILE`: the nodes that let this side
-//! in are written there (give it as `--peers` another time). `--verbose`: every session, to stderr. Where a chain's nodes are
-//! known by their fork id, the list is its own if none is named, and the discovery is walked too, `--walk` seconds (60) at a
+//! in are written there (give it as `--peers` another time). `--verbose`: every session, to stderr, and
+//! (`run`) a line for each block even where they come faster than one in five seconds: else one a minute tells of all. Where a chain's nodes
+//! are known by their fork id, the list is its own if none is named, and the discovery is walked too, `--walk` seconds (60) at a
 //! time; `--fork-id 0x..`: the id to go by, after a fork that this program does not know.
 
 mod accounts;
