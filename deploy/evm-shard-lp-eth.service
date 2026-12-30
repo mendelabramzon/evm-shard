@@ -1,9 +1,9 @@
 # evm-shard lp on the Tokyo box: where providing liquidity in the watched pools paid, from the node's ring (its POOL
-# records) -- an hour a row in /var/lib/evm-shard/lp, the board in /dev/shm/evm-shard/eth-lp.json.
+# records) -- an hour a row in /var/lib/evm-shard/lp-swaps, the board in /dev/shm/evm-shard/eth-lp.json.
 # Installed by tools/box.sh unit; the binary by tools/box.sh install REV (a tested build of a pushed commit).
 # On that box no daemon-reload is done (it puts back the swap of Docker's containers that should have none): the unit
 # is enabled with --no-reload and started by name, and a change to THIS file waits for the next reload the box's
-# owner makes. Flags change in eth.args instead.
+# owner makes. Flags change in lp-eth.args instead.
 [Unit]
 Description=evm-shard lp eth: what liquidity in the watched Uniswap pools earned (exactly, from their fee counters) and lost to arbitrage, ranked
 Documentation=https://github.com/mendelabramzon/evm-shard/blob/main/docs/interface.md

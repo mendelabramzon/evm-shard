@@ -27,7 +27,8 @@
 #   tools/box.sh status            # what the services say of themselves
 #
 # Everything runs in containers of the research slice (~/bin/rrun there: capped CPU and memory, below the live
-# services). The machine is named in tools/box.env (not in the repository):
+# services), and is the first that the kernel ends when the machine has no memory left: a build can be begun again, and
+# a live service was killed beside a few of them (2026-12-30). The machine is named in tools/box.env (not in the repository):
 #   BOX=user@host        SSH="ssh -o BatchMode=yes ..."        DIR=scratch/evm-shard (under the home directory there)
 set -eu
 cd "$(dirname "$0")/.."
@@ -64,7 +65,7 @@ dir=$1; image=$2; shift 2
 cd "$HOME/$dir"
 exec 9>build.lock
 flock -w 1800 9 || { echo "box: another build holds the tree" >&2; exit 1; }
-~/bin/rrun --rm --name "evm-shard-build-$$" -m 3g --cpus 2 --user "$(id -u):$(id -g)" \
+~/bin/rrun --rm --name "evm-shard-build-$$" --oom-score-adj 1000 -m 3g --cpus 2 --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never -e RUSTFLAGS='-C target-cpu=x86-64-v3' \
     -v "$PWD/src:/w" -v "$PWD/cargo:/cargo" -w /w/evm-shard "$image" nice -n 10 "$@"
 REMOTE
@@ -91,7 +92,7 @@ tree="$HOME/$tree"    # (named from the home folder, as ssh's commands are)
 rm -rf "build/$rev" && mkdir -p "build/$rev" && tar -x -C "build/$rev" -f "$tree" && rm -f "$tree"
 cd "build/$rev"
 rc=0
-~/bin/rrun --rm --name "evm-shard-release-$$" -m 3g --cpus 2 --user "$(id -u):$(id -g)" \
+~/bin/rrun --rm --name "evm-shard-release-$$" --oom-score-adj 1000 -m 3g --cpus 2 --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never -e RUSTFLAGS='-C target-cpu=x86-64-v3' -e EVM_SHARD_REV="$rev" \
     -v "$PWD:/w" -v "$HOME/$dir/cargo:/cargo" -w /w "$image" sh -ec '
         nice -n 10 cargo build --release -j 2
@@ -258,7 +259,7 @@ rings=; [ -d /dev/shm/cochain ] && rings="-v /dev/shm/cochain:/rings:ro"
 # HOSTNET=1: the host's network (to reach the service's door on 127.0.0.1)
 [ "${HOSTNET:-}" = 1 ] && rings="$rings --network host"
 # shellcheck disable=SC2086
-~/bin/rrun $how $rings -m 2g --cpus 1.5 --user "$(id -u):$(id -g)" -e HOME=/tmp \
+~/bin/rrun $how $rings --oom-score-adj 1000 -m 2g --cpus 1.5 --user "$(id -u):$(id -g)" -e HOME=/tmp \
     -v "$PWD/src/evm-shard/target/release:/bin-shard:ro" -v "$PWD/out:/out" -w /out "$image" "$@"
 REMOTE
 }

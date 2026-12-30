@@ -536,7 +536,18 @@ impl Untold {
     }
 }
 
+/// The flags of `run`. Another one does nothing, and is named at the start: somebody counts on it.
+const FLAGS: [&str; 37] = [
+    "--attest", "--beacon", "--bootnodes", "--calls", "--chunk", "--contract", "--contracts", "--dials", "--eth", "--fork-id",
+    "--heads", "--heal", "--heimdall", "--known", "--named", "--network", "--peers", "--proofs", "--remember", "--ring", "--ring-mb",
+    "--rpc", "--save-at-stop", "--send", "--send-to", "--sessions", "--snap", "--snapshot", "--snapshot-every", "--status",
+    "--tokens", "--tree", "--trust", "--trust-by", "--trust-file", "--verbose", "--walk",
+];
+
 pub fn run(a: &Args) {
+    for f in a.names().filter(|f| !FLAGS.contains(f)) {
+        eprintln!("run: {}: not a flag of run's: it does nothing", crate::web::shown(f));
+    }
     stop_on_signals();
     crate::crew::SAY.store(a.has("--verbose"), Relaxed);
     let mut pool = Pool::new(a);
@@ -2110,6 +2121,22 @@ mod tests {
         assert_eq!(misses.each_ref().map(|m| counted(m, true)), [0, 0, 1, 1]);
         // where the nodes' own headers are followed three of any kind are a reason to go on to the newest
         assert_eq!(misses.each_ref().map(|m| counted(m, false)), [1; 4]);
+    }
+
+    #[test]
+    fn every_flag_that_is_read_is_known_so_that_only_one_that_does_nothing_is_named() {
+        let files = [include_str!("run.rs"), include_str!("pool.rs"), include_str!("board.rs"), include_str!("polygon.rs"), include_str!("bsc.rs"), include_str!("chains.rs"), include_str!("attest.rs")];
+        // (`--seconds` is `attest`'s alone)
+        let read: HashSet<&str> = files.into_iter().flat_map(crate::args::read_in).filter(|f| *f != "--seconds").collect();
+        assert!(read.len() > 30 && read.contains("--attest"), "{read:?}");
+        read.iter().for_each(|f| assert!(FLAGS.contains(f), "{f}"));
+        FLAGS.iter().for_each(|f| assert!(read.contains(f), "{f} is read nowhere"));
+        // and the services' are all of them
+        for service in [include_str!("../../../deploy/eth.args"), include_str!("../../../deploy/peers-polygon.args"), include_str!("../../../deploy/peers-bsc.args")] {
+            let words = Args::words(service);
+            let theirs: Vec<&String> = words.iter().filter(|w| w.starts_with("--")).collect();
+            assert!(theirs.len() > 5 && theirs.iter().all(|w| FLAGS.contains(&w.as_str())), "{theirs:?}");
+        }
     }
 
     #[test]

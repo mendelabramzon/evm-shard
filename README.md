@@ -34,8 +34,9 @@ sign is not followed (2026-12-24).
 **Calls and sending at the same door** (2026-12-24): `--calls` runs `eth_call` and `eth_estimateGas`, and answers for any
 account: what is not held is fetched from the peers with its proof. A quote by Uniswap's own quoter takes a quarter of a second the
 first time and a millisecond at the next blocks. `--send` takes a signed transaction, looks at it by the rules and its sender's proved
-account, gives it to the peers (and to the builders named), and tells which block has it. With both, a wallet or a bot can live on this
-node without any provider; no transaction has been sent on a public network with it yet (`docs/interface.md`).
+account, gives it to the peers (and to the builders named), and tells which block has it. With both, a wallet or a bot reads the
+newest state, calls and sends by this node alone; for receipts, logs, older blocks and what others pay for gas it still asks a
+provider. No transaction has been sent on a public network with it yet (`docs/interface.md`).
 
 **Polygon and BNB Smart Chain by their peers alone** (2026-12-24): `evm-shard run --network 137`, or `56`, is one process
 that joins the chain's network, hears its blocks from its nodes and holds each to its maker's signature, takes whole
@@ -285,7 +286,8 @@ hears already:
   sign; which blocks are final is proved from Heimdall, its second chain, and said at `shard_attested`.
 * BSC: `run --network 56` (the same document). No block is followed that none of the 21 validators sealed; which are final is
   proved by the votes of two thirds of them, which stand in the headers of the blocks that come next. On both chains what is
-  followed is built on the last final block.
+  followed is built on the last final block, as long as one that is so built is heard of. Where none is known yet (at a start), or
+  none was heard of for 30 seconds (10 on BNB Smart Chain), the highest sealed one is followed until there is one again.
 
 What a part-node cannot prove alone, ever: that the block as a whole was executed rightly -- it lacks the rest of the
 state. It trusts the chain's validators for that, as every light client does. (Zero-knowledge proofs of whole blocks
@@ -338,8 +340,10 @@ The rows from Gnosis down are what the research of 2026-12-22 measured with prog
    comparing with what the block claims -- becomes possible with access lists (they say which transactions wrote
    which slots, and give every value written), needs an EVM (revm), and for chains without lists has no complete
    answer: nothing says which transactions touched a contract except running all of them.
-4. **Before the fork, round trips.** Five to nine a changed contract. All contracts are walked together already;
-   asking in the first trip for the paths of the slots a swap always writes would cut a plain swap block to one.
+4. **Before the fork, round trips.** Five to nine a changed contract. All contracts are walked together already. On Polygon and
+   BNB Smart Chain, where blocks come faster than that, the paths of the slots that a swap always writes are asked for
+   beforehand, by guess (`crates/cli/src/guess.rs`): two round trips for a block that changes a pool if all was guessed, else
+   three or four, seldom more. On Ethereum this is not switched on.
 5. **Hashes of slots.** `snap` gives Keccak-256 of each slot's number, not the number. Enough to answer "slot N of
    contract C"; to *list* a pool's ticks one computes their slot numbers from the layout and looks each up.
 
@@ -373,8 +377,11 @@ docs/attest.md               which of Ethereum's newest blocks its validators si
 docs/other-chains.md         chain by chain: what works, what is proposed, in what order; what is not worth it
 docs/research/2026-12-22/    the research under it: seven reports with their sources, and what two checkers corrected
 docs/lp.md                   the LP board: what it reads, what it says, its files, what it does not say
+docs/keep.md                 the keeper (`keep`): one Uniswap v3 position opened, moved, and closed at a stop: what it checks,
+                             when it gives up; with `--send` it signs and sends, with real money
 docs/full-node-for-a-part.md what each function of a full node takes when a part is kept; how peers are got and kept
-deploy/                      the system services (the node; the LP board): their units, their flags, their folder
+deploy/                      the system services (the node; the LP board; the node for a rollup; the node on Polygon and BNB Smart
+                             Chain; the keeper, with an example of its flags): their units, their flags, their folders
 tools/box.sh                 build, test and run on the box (never on the laptop); release, install, the service
 ```
 

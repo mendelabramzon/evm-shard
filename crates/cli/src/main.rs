@@ -38,7 +38,7 @@
 //! evm-shard gloas --dir DIR
 //!     beacon blocks and payload envelopes of Glamsterdam (SSZ, as a beacon node's API serves them): each read, its
 //!     header rebuilt and hashed, set against its block's bid
-//! evm-shard keep --pool 0xPOOL --token0 0x.. --token1 0x.. --fee 3000 --key FILE --rpc ADDR [--state ADDR] [--send]
+//! evm-shard keep --pool 0xPOOL --chain-id 1 --key FILE --book FILE --rpc ADDR [--state ADDR] [--send]
 //!     one Uniswap v3 position kept: opened around the price, re-centred, its fees collected, closed at a day stop
 //! evm-shard feed --dir DIR --ring PATH --network N
 //!     a stand-in for a consensus listener: the blocks and envelopes tools/beacon-poll.py leaves in DIR, on a ring

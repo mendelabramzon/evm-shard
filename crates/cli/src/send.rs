@@ -2298,7 +2298,7 @@ mod tests {
         assert!(n.send(&by(Draft { max_fee: 17_501_750, tip: 1, gas: 21_000, ..d })).is_ok());
         // everything else is answered as before; and without --send nothing of this is
         assert_eq!(n.ask("eth_blockNumber", "").unwrap(), "\"0x3e8\"");
-        // (found by a review: while a block is applied that waits, though everything else be answered by what is held alone, which waits for nothing)
+        // (found by a review: while a block is applied that waits, though everything else be answered by what is held alone, which waits for a moment at the most)
         let head = n.held.write().unwrap().head.take();
         std::thread::scope(|s| {
             let asked = s.spawn(|| n.ask("eth_blockNumber", ""));

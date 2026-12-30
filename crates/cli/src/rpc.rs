@@ -9,7 +9,7 @@
 //!
 //! An address that is not held is REFUSED (-32001), never answered with zeros: a node of a part does not know what
 //! the rest of the state holds, and says so. While a block is being applied, or before the first one is, there is no
-//! head and every question of state is refused (-32002): what is answered is always all of one block.
+//! head: a question waits for that [`MOMENT`], and is refused if it lasts longer (-32002): what is answered is always all of one block.
 //!
 //! One request a body, or a batch of them (100 at the most); a connection is kept for more. Meant for this machine and
 //! its private network: there is no key, and whoever asks may keep it busy. What one body can take is bounded: half a
@@ -253,9 +253,20 @@ pub(crate) trait Answers: Send + Sync + 'static {
     fn answer(&self, r: &Request, until: Instant) -> Result<String, Refusal>;
 }
 
+/// So long at the most a question waits for the block that is being applied. (It takes some 10 ms, a few times a second on BNB Smart Chain: of
+/// ten thousand questions there six came upon it.)
+const MOMENT: Duration = Duration::from_millis(200);
+
 impl Answers for RwLock<Held> {
-    fn answer(&self, r: &Request, _: Instant) -> Result<String, Refusal> {
-        answer(r, self).map_err(Refusal::from)
+    fn answer(&self, r: &Request, until: Instant) -> Result<String, Refusal> {
+        let until = until.min(Instant::now() + MOMENT);
+        loop {
+            match answer(r, self) {
+                // (before the first block is held there is no status, and that lasts longer)
+                Err((-32002, _)) if Instant::now() < until && !self.read().unwrap().status.is_empty() => std::thread::sleep(Duration::from_millis(2)),
+                x => return x.map_err(Refusal::from),
+            }
+        }
     }
 }
 
@@ -816,8 +827,33 @@ mod tests {
             s.read_to_string(&mut said).unwrap();
             assert!(said.starts_with(if is { "HTTP/1.1 200 OK" } else { "HTTP/1.1 415" }) && said.contains("0x1968a33") == is, "{said}");
         }
-        // while a block is applied there is no head: state is not answered
+        // where no block is held whole state is not answered
         h.write().unwrap().head = None;
         assert!(ask("eth_getStorageAt", &[pool, "0x0"]).contains("-32002") && ask("eth_blockNumber", &[]).contains("-32002"));
+    }
+
+    #[test]
+    fn a_question_waits_for_the_moment_in_which_a_block_is_applied() {
+        let h = Arc::new(held());
+        let ask = |h: &RwLock<Held>| reply(r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#, h);
+        // (a machine that stood still for so long meanwhile says nothing: once more)
+        loop {
+            let (t, head, asker) = (Instant::now(), h.write().unwrap().head.take(), h.clone());
+            let asked = std::thread::spawn(move || ask(&asker));
+            std::thread::sleep(Duration::from_millis(20));
+            let waits = !asked.is_finished();
+            h.write().unwrap().head = head;
+            let said = asked.join().unwrap();
+            if t.elapsed() < MOMENT {
+                assert!(waits && said.contains("0x1968a33"), "{said}");
+                break;
+            }
+        }
+        // no longer than that; and for a first block not at all
+        h.write().unwrap().head = None;
+        let t = Instant::now();
+        assert!(ask(&h).contains("-32002") && t.elapsed() >= MOMENT);
+        h.write().unwrap().status.clear();
+        assert!((0..20).any(|_| { let t = Instant::now(); ask(&h).contains("-32002") && t.elapsed() < MOMENT }));
     }
 }

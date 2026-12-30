@@ -1417,7 +1417,7 @@ impl Keeper {
     }
 
     /// A pending transaction settled at a start: in a block and settled (a close's accounting written, with what it
-    /// was counted to bring); its nonce taken by another and itself nowhere for a minute (dropped); or out there (exit 3).
+    /// was counted to bring); its nonce taken by another and itself nowhere for a minute, or out there (exit 3: a person looks).
     fn settle(&mut self, p: Pending) -> Result<(), Halt> {
         let (began, mut unseen) = (Instant::now(), Instant::now());
         loop {

@@ -118,7 +118,8 @@ stays pending, and the keeper stops with exit 3. A receipt missing any field the
 
 On start, the keeper first settles the book's pending transactions:
 - one that settles is written as above (a close's accounting is logged then);
-- one whose nonce another transaction used, and that has had no receipt for a minute, is dropped;
+- one whose nonce another transaction used, and that has had no receipt for a minute, stops the keeper with exit 3: look it up,
+  and take it out of the book if the other took its place;
 - one still out there stops the keeper with exit 3. If it never left, remove it from the book.
 
 The keeper also stops with exit 3:

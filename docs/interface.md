@@ -19,7 +19,8 @@ evm-shard run --network 1 --tree all.mainnet.ethdisco.net --snap 1 --peers peers
 Three switches more, each off unless it is given. `--attest` (with `--trust-file FILE`): a gossiped block that the validator whose
 turn it was did not sign is not followed, and `shard_attested` says which blocks the validators signed (`docs/attest.md`).
 `--calls`: the door runs calls, and answers for any account. `--send` (with `--send-to URL`): it takes signed transactions and
-follows them into their block. Without them the door, the ring and the snapshot are what they were.
+follows them into their block. Without them the door, the ring and the snapshot are what they were. A flag that `run` does not
+know does nothing: the log names it at the start.
 
 On the box it is the system service `evm-shard-eth` (`deploy/`), with all three: its flags are `/etc/evm-shard/eth.args`, its ring
 and status in `/dev/shm/evm-shard/`, its snapshot and remembered nodes in `/var/lib/evm-shard/`, the door on
@@ -62,11 +63,25 @@ a web page in a browser asks is answered 415.
 | `eth_getCode`, `eth_getBalance`, `eth_getTransactionCount` (address) | of a held contract's account |
 | `eth_call`, `eth_estimateGas` | with `--calls` only, and with it the two lines above for any address: see below |
 | `eth_sendRawTransaction`, `shard_tx`, and `eth_getTransactionCount` at `pending` | with `--send` only: see below |
-| `shard_status` | the status line below |
+| `shard_status` | the status line below; `null` until this run has applied its first block (until then the file, if there is one, is the last run's) |
 | `shard_attested` | with `--attest`: the newest block signed by its proposer, the newest signed by two thirds of the sync committee, each with its slot, root, execution block and how long into the slot that was known; and the final one, its slot and root (`docs/attest.md`); without the switch `null`. What is held is served before it is attested: who needs that waits until the block named here is the one he read, or a later one |
 | `shard_held` | every held contract: address, name, slots, storage root |
 | `shard_pools` | every Uniswap pool of the watch list at the head: what it is and its words (below) |
 | `shard_pool` (pool, ticks) | one pool, the ticks in use that many ticks either side of its price (2,000), and what moving its price 1, 5, 25, 100 bp takes |
+
+`shard_attested` on Ethereum (on the other two chains: `docs/peers-only.md`), each of the first three `null` until it is known:
+
+```json
+{"proposed":{"slot":15886362,"root":"0x..","block":26645900,"hash":"0x..","votes":0,"after_ms":1650},
+ "attested":{"slot":15886361,"root":"0x..","block":26645899,"hash":"0x..","votes":431,"after_ms":8400},
+ "final":{"slot":15886272,"root":"0x.."},"attested_after_ms":{"p50":8300,"p90":9000}}
+```
+
+`slot` and `root` are the beacon block's, `block` and `hash` the execution block's. `votes`: how many of the committee's 512 are
+known to have signed it (of `proposed` always 0). `after_ms`: how long after its slot began the block was heard, or (`attested`)
+two thirds were known to have signed it. `attested_after_ms`: the latter for the last 300 attested ones, half of them no later
+(`p50`) and nine in ten (`p90`); 0 until there is one. From Glamsterdam on there is no `block`: `hash` is the execution block
+before it, which is what a vote for this beacon block vouches for, and `bids` the one that it bids for.
 
 What makes it a node of a PART:
 
@@ -75,13 +90,17 @@ What makes it a node of a PART:
   that holds nothing is zero, and that is known: the contract is held whole.
 * **The state is the head's.** A block tag may be left out, be `latest`, or be the head's own number; any other is
   refused (`-32003`). Nothing older is kept (the ring, kept by an archive, is the history).
-* **Each answer is all of one block** (the answers of one batch may be of two). While a block is being applied, state is
-  refused (`-32002`) rather than answered half-way; applying takes a few milliseconds. Before the first block is applied: the block the ring
-  brought the snapshot to (or the snapshot's own block, as the ring told it), if every contract is the snapshot's;
-  otherwise refused until the first block.
+* **Each answer is all of one block** (the answers of one batch may be of two). While a block is being applied (some 10 ms;
+  longer where a contract is taken whole again) a question waits for it, a fifth of a second at the most, and is refused after
+  that (`-32002`) rather than answered half-way. Before the first block is applied: the block the ring brought the snapshot to
+  (or the snapshot's own block, as the ring told it), if every contract is the snapshot's; otherwise refused until the first
+  block.
 
 Not yet behind the door: `eth_getProof` (the storage half is ready, the account half needs the trie nodes on the
-watched accounts' ways kept), logs, receipts.
+watched accounts' ways kept), logs, receipts, transactions. Nor is what a library asks before it signs (`-32601`, no such
+method): `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `net_version`, `eth_getBlockByHash`; and the head as told
+here has no `baseFeePerGas`. So whoever signs sets the fees himself: the head's base fee stands on the ring (BLOCK), the next
+block's in the `data` of what `--send` refuses with `-32000` (`base_fee`).
 
 ### Calls, and any account (`--calls`)
 
@@ -89,19 +108,21 @@ With `--calls` (it needs `--rpc`) the door runs `eth_call` and `eth_estimateGas`
 `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode` of addresses that are not held too. Without it, the door is what
 is said above.
 
-* **A call is run here** (revm: Osaka's rules, Amsterdam's from the first header that names an access list), in the head
-  block as its header says it. What is held answers at once. What the call touches beside it -- the token a pool pays out,
-  its code, its balance of the pool -- is asked of the sessions by `snap`: each account and slot with its proof against the
-  head's state root, each code by its hash. A run that lacked something is no answer: all it lacked is fetched, up to 128 things
-  together, and it is run again, up to 256 times. So the first call of a kind costs a round trip for each step of its way (an
-  account, its code, the slots that code reads, the account that a slot names), not one for each slot.
+* **A call is run here** (revm: Osaka's rules, Amsterdam's from the first header that names an access list), in the head block
+  as its header says it (but the base fee is 0 to a call that names no price, as with other nodes). What is held answers at
+  once. What the call touches beside it -- the token a pool pays out, its code, its balance of the pool -- is asked of the
+  sessions by `snap`: each account and slot with its proof against the head's state root, each code by its hash. A run that
+  lacked something is no answer: all it lacked is fetched, up to 128 things together, and it is run again, up to 256 times. So
+  the first call of a kind costs a round trip for each step of its way (an account, its code, the slots that code reads, the
+  account that a slot names), not one for each slot.
 * **The next call of the kind asks nobody.** What the answers read is remembered for ten minutes after the last of them (200
   accounts, 20,000 slots, 16 MB of code at the most) and proved again at every new block, before anybody asks: the
   accounts, and of those whose storage moved the slots (the 512 used last; the others when a call reads them). A block that
   comes with its access list says itself what it changed: then nothing is asked again.
 * **Each answer is of one block, the head**: `latest`, its number, or its hash (`{"blockHash": "0x.."}` too). While a block is
-  being applied a question waits for it. If the head moves while something is fetched, the question begins again on the new head
-  with all it read by then -- eight times at the most.
+  being applied a question waits for it, four seconds at the most (one that is answered by what is held alone a fifth of a second,
+  as above). If the head moves while something is fetched, the question begins again on the new head with all it read by then --
+  eight times at the most.
 * **The blocks come first.** What the door needs goes to one session at a time, behind what a block needs of it; of the two
   nearest sessions, which a block's questions go to, one is always left free. With a single session (`--sessions 1`) a
   block's question can wait behind one portion of a call's. Half the processors run calls at a time (one to four), and 16
@@ -124,7 +145,7 @@ is said above.
 |---|---|
 | `3` | the call reverted: its data is there |
 | `-32000` | the call ended without an answer (out of the gas it named, a bad instruction) or could not begin; no transaction can have the gas it needs; it names another chain; or its sender could not pay for it |
-| `-32002`, `-32003` | no block is held whole (a question waits up to four seconds for one); not the head |
+| `-32002`, `-32003` | no block is held whole (a call, `eth_blockNumber`, or a question about what is not held waits up to four seconds for one); not the head |
 | `-32005` | **not answered here, whatever is asked again**: it reads more than 3,000 accounts and slots that are not held, needs more gas than a call has here, hands back more than 1 MB, or asks what a blob costs or for the hash of a block that is known nowhere |
 | `-32010` | not to be had with a proof at this moment, or too many questions at once, or the time was over, or something was lacking still after 256 runs, or the head moved each time: **ask again** |
 | `-32602` | not such parameters (state and block overrides, access lists and authorizations are refused, not passed over) |
@@ -248,7 +269,7 @@ the chain leaves in that moment is named still):
 | `-32602` | it is no transaction that could be sent from here: not signed for this chain, of a kind that is not passed on, too large, or it does not read |
 | `-32000` | **refused for certain**: the rules or its sender's account speak against it, in geth's words where geth has some, and it did not go from here before; or its number was used by another that is known here (in the chain as it stands: should it leave that block within the next 32, this one may come in after all); or there is no session, and every builder refused it for certain (what counts as his no: `--send-to`, above); or another with its number was sent at the same moment and took its place before anybody had this one (`out`). `data` tells what is known: `next_nonce`, `block`, `nonce`, `balance`, `base_fee` (the next block's); and where another of its sender's with the same number is known here, `used_by`: that one used the number; or `out`: it went from here, and a block may have it yet. **`next_nonce` comes after all that count here (`counted`): it is right for another payment**, and for the same one only as told below. (Not where it is the number of the one that `out` names: that one is over, since 25 blocks came without it, and may come into a block yet. Another payment with this number takes its place, for 10% more of both, and what that one was for is not paid then. To have both, send the bytes of that one again first: it counts again, and the next number is the one after it.) (Of what went before this process began, or another way, or so long ago that it is remembered no more, only its number tells here: of such a one `-32000` for its price or its sender's money says that it does not go now, and not that nobody has it) |
 | `-32002` | no block is held whole yet; or the newest one here is more than two minutes old, by which nothing can be said of the next: this node has just begun, or was cut off. **Ask again** |
-| `-32006` | there is no session with a node at this moment: it has not gone |
+| `-32006` | there is no session with a node at this moment: it has not gone. `data` is as with `-32000` |
 | `-32007` | **not known: a block may have it, or come to have it.** Nobody said that he has it, and somebody may (it is followed, `shard_tx` tells, and its number counts as used until then); or it is refused now, but went from here before, and somebody may have it of that time: `data` is `{"hash", "said"}`. Or its number is used, and it may have been this very one that did, sent another way or before this process began: `data` is as with `-32000`, but that its `block` is the one that used the number, or a later one, also where he was judged by one before it. What to do then is told below |
 | `-32010` | **ask again**: as many are out as may be (above), as many wait for the network as may, his account is not to be had with a proof at this moment, or the same was refused for another who sent it while this question waited here |
 
@@ -386,9 +407,11 @@ bytes is an older writer's, with no base fee.
   every watched pool with the first block after a START): `holder` the v3 pool or the v4 PoolManager, `id` zero or
   the v4 pool's id; `sqrt_price` (Q64.96) and the fee counters (`fee_growth`, Q128.128: what a unit of liquidity in
   range earned since the pool began) big endian as the chain keeps them; `tick`; `liquidity` in range; `lp_fee` the
-  fee its liquidity is paid and `protocol_fee` the protocol's (hundredths of a basis point; v3: the pool's fee and
-  its `feeProtocol` byte; PancakeSwap: the pool's fee and its `feeProtocol`, which is what the protocol keeps of that fee in
-  ten-thousandths, the low 16 bits for what is paid in token 0 and the high 16 for token 1).
+  fee its liquidity is paid and `protocol_fee` the protocol's (hundredths of a basis point; v4: `protocol_fee` is two such rates
+  in one number, each a part of the amount paid in: the low 12 bits for what is paid in token 0, the 12 above them for token 1;
+  v3: the pool's fee and its `feeProtocol` byte; PancakeSwap: the pool's fee and its `feeProtocol`, which is what the protocol
+  keeps of that fee in ten-thousandths, the low 16 bits for what is paid in token 0 and the high 16 for token 1). The door's
+  `lpFee` and `protocolFee` are the same numbers.
   `flags`: which words changed (bit 0 the price word, 1 liquidity, 2 and 3 the counters),
   bit 8 a listing of every pool. Read from the held state after the block, so said even of a contract the block
   calls HELD: a reader of pools needs nothing else of the ring.
@@ -418,30 +441,43 @@ The POOL records say all of this decoded; the door's `shard_pools` says each poo
 ```json
 {"block":26645900,"hash":"0x..","time":1797460367,"pools":[{"key":"0x88e6..","name":"v3-USDC-WETH-500","v4":false,
  "holder":"0x88e6..","fee":500,"spacing":10,"token0":{"symbol":"USDC","address":"0xa0b8..","decimals":6,"peg":"USD"},
- "token1":{..},"sqrtPriceX96":"0x..","tick":195000,"liquidity":"…","feeGrowthGlobal0X128":"0x..",
+ "token1":{..},"tokens_proved":true,"sqrtPriceX96":"0x..","tick":195000,"liquidity":"…","feeGrowthGlobal0X128":"0x..",
  "feeGrowthGlobal1X128":"0x..","lpFee":500,"protocolFee":0,"price":0.000333}]}
 ```
 
 `price` is token1 a token0 in whole tokens (null where a token's decimals are not known: `--tokens FILE`,
-`data/tokens-ethereum.txt`). A pool's tokens are what its own code says (a v3 pool's addresses are immutables in its
-code, looked for there) or what its id proves (a v4 pool's key hashed again); a v4 pool with hooks whose name is not
-one token's alone has none (`null`). `shard_pool` adds `ticks` (`[tick, liquidityNet]` each, from the pool's
-bitmap and tick table) and `depth`: for 1, 5, 25 and 100 bp, the token1 paid in to move the price up that far and
-the token0 to move it down, walked across those ticks as a swap would.
+`data/tokens-ethereum.txt`). A pool's tokens are looked for among those of that file; without it no pool has any. They are what
+its own code says (a v3 pool's addresses are immutables in its code, looked for there) or what its id proves (a v4 pool's key
+hashed again): then `tokens_proved` is `true`. Of a v4 pool with hooks they are what its name says, where each symbol in it is
+one token's alone, and nothing proves them: `tokens_proved` is `false`. Every other pool has none (`null`; and it is `false`).
+
+`shard_pool` is asked for a pool by its `key`, or by its `name` where no other pool has the same. It has the pool as above under
+`pool`, and beside it `ticks` (`[tick, liquidityNet]` each, from the pool's bitmap and tick table) and `depth`: for 1, 5, 25 and
+100 bp, the token1 paid in to move the price up that far and the token0 to move it down, walked across the ticks as a swap would
+(the pool's fee comes on top):
+
+```json
+{"block":26645900,"hash":"0x..","time":1797460367,"pool":{"key":"0x88e6..",..},"width":2000,"ticks":[[194990,"-1234"],..],
+ "depth":[{"bp":1,"up":{"token1_raw":..,"token1":..},"down":{"token0_raw":..,"token0":..}},..]}
+```
+
+`width`: how many ticks either side of the price are listed. `token1` and `token0` are in whole tokens (`null` where the decimals
+are not known), `_raw` in the smallest units.
 
 ## The status (`--status FILE`, `shard_status`)
 
 One line of JSON, rewritten every block: `chain`, `head`, `hash`, `state_root`, `head_time`; `contracts`, `slots`;
-`blocks_followed`; `blocks_between` (blocks passed over between two followed ones: a gap is walked over, or filled
-in by the blocks' lists, not lost); `blocks_filled` (of those, filled in by their access lists); `blocks_taken_back`
-(blocks the chain left, undone by what they replaced: the last 64 followed by lists are kept for it);
-`from_payloads` (blocks that came whole from the gossip's envelopes); `gossiped_never_held` (blocks the gossip named
-and no node came to hold); `walked_again` (a contract that came out with another root than the chain's and was taken
-again -- by a walk, or whole: should stay 0 but at a start from an old file); `last_block_ms`, `last_block_bytes`;
-`by` (trie nodes, or access lists: the block's own); `heads` (gossip; peers; node; or "node (the gossip silent)": no block
-gossiped for 36 s, the serving nodes' headers followed until it speaks again); `sessions` (each: `node`, `client`, `eth`, `snap`,
-`lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`, `sessions_let_go` (slow
-ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`. With `--calls`, at its end,
+`blocks_followed`; `blocks_between` (blocks passed over between two followed ones: a gap is walked over, or filled in by the
+blocks' lists, not lost); `blocks_filled` (of those, filled in by their access lists); `blocks_taken_back` (blocks the chain
+left, undone by what they replaced: the last 64 followed by lists are kept for it); `from_payloads` (blocks that came whole from
+the gossip's envelopes); `gossiped_never_held` (blocks the gossip named and a node had the header of, whose state or list no
+node came to hold; one whose header no node asked had is told in the log alone); `walked_again` (a contract that came out with
+another root than the chain's and was taken again -- by a walk, or whole: should stay 0 but at a start from an old file);
+`last_block_ms`, `last_block_bytes`; `by` (trie nodes, or access lists: the block's own); `heads` (gossip; peers; node; or "node
+(the gossip silent)": no block gossiped for 36 s, the serving nodes' headers followed until it speaks again); `sessions` (each:
+`node`, `client`, `eth`, `snap`, `lists`, `rtt_ms`, `wins` -- questions it answered first --, `secs`); `sessions_taken`,
+`sessions_let_go` (slow ones culled, and ones whose answer did not check); `snapshot_block`; `build`; `started`, `at`. With
+`--calls`, at its end,
 `calls`: the door's questions of that kind `answered` (a revert is an answer) and `refused`, those `begun_again` because the
 head had moved; the accounts, slots and codes `asked` of the network, those proved again at each block among them, and the
 `asked_bytes` that came; the `accounts` and `slots` remembered when the last block came. With `--send`, after that, `sending`:
@@ -500,8 +536,9 @@ Nothing is changed by hand. The node follows each block by what its header commi
 
 ## The snapshot (`--snapshot FILE`)
 
-The whole held state as of one block, written every `--snapshot-every` seconds (600) -- and at a stop when there is
-no ring: `crates/cli/src/store.rs` says the format. It ends in its own hash; a file cut short is not read. A node
+The whole held state as of one block, written every `--snapshot-every` seconds (600) -- and at a stop, unless a ring holds every
+block since this run last wrote it ("It stops when told to", above), or this run applied none: `crates/cli/src/store.rs` says the
+format. It ends in its own hash; a file cut short is not read. A node
 started from it brings it forward by its ring, then -- on a chain without access lists -- walks from the chain's head
 down to what changed since, however old it is. On a chain with them (Glamsterdam on) the blocks between are filled in
 by their lists, up to 1,024 blocks (~3.4 hours of mainnet; nodes keep lists about two months); further, or across
