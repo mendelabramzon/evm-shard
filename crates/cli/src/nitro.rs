@@ -22,9 +22,9 @@ use crate::ws::{Msg, Ws};
 use shard_base::json::Val;
 use shard_base::keccak::keccak256;
 use shard_base::{b64, rlp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A chain with a sequencer feed: where it is heard, the block of its first message, the key that signs.
@@ -284,11 +284,82 @@ pub struct Line {
     pub told: AtomicU64,
     pub first: AtomicU64,
     pub up: AtomicBool,
+    /// How long after whoever said it first each of its last messages came (ms; 0: it said it first itself), and when the last of them came.
+    after: Mutex<(VecDeque<u32>, Option<Instant>)>,
+}
+
+/// So many of a feed's last messages tell how far behind it is: they take half a minute on Robinhood, a minute on Arbitrum One.
+const LATELY: usize = if cfg!(test) { 50 } else { 200 };
+
+impl Line {
+    fn came(&self, after_ms: u64) {
+        let mut a = self.after.lock().unwrap();
+        a.1 = Some(Instant::now());
+        a.0.push_back(after_ms.min(u32::MAX as u64) as u32);
+        if a.0.len() > LATELY {
+            a.0.pop_front();
+        }
+    }
+
+    /// How long after whoever is first it says a message (ms, the median of the last). None: it said too few yet since that is counted.
+    pub fn behind(&self) -> Option<u32> {
+        let mut all: Vec<u32> = self.after.lock().unwrap().0.iter().copied().collect();
+        all.sort_unstable();
+        (all.len() >= LATELY).then(|| all[all.len() / 2])
+    }
+
+    /// The same, of one that says something: a feed that has been silent for two seconds may be gone, and what it said before is no measure.
+    fn behind_now(&self) -> Option<u32> {
+        let last = self.after.lock().unwrap().1;
+        last.filter(|t| t.elapsed() < Duration::from_secs(2)).and_then(|_| self.behind())
+    }
+
+    fn count_anew(&self) {
+        *self.after.lock().unwrap() = Default::default();
+    }
+}
+
+/// A chain's second feed is meant to be behind its first: 460 ms on Robinhood, 740 on Arbitrum One (2026-12-30). Where it is behind by
+/// less than this, the connection to the first is late.
+const MEANT: u32 = 150;
+/// For so long without a break it has to be late: what was missed in a break of both, or while this process stood still, comes over both at
+/// once, and says nothing of either.
+const SURE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// For so long after one was given up no other is, late or not; and for twice as long each time that none since was ahead, up to the most.
+const KEPT: Duration = Duration::from_secs(600);
+const KEPT_MOST: Duration = Duration::from_secs(3600);
+
+/// When a connection to a chain's first feed is given up because it is late.
+#[derive(Default)]
+struct Late {
+    /// When the last one was, and for how long none is after it.
+    last: Option<(Instant, Duration)>,
+    /// Whether the first feed was ahead of the second since then.
+    ahead: bool,
+    /// Since when it is late without a break.
+    since: Option<Instant>,
+}
+
+impl Late {
+    /// The second feed is `behind` the first by so many ms: whether to give the first one's connection up now.
+    fn is(&mut self, behind: u32, now: Instant) -> bool {
+        if behind >= MEANT {
+            (self.ahead, self.since) = (true, None);
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < SURE || self.last.is_some_and(|(at, kept)| now.duration_since(at) < kept) {
+            return false;
+        }
+        let kept = self.last.filter(|_| !self.ahead).map_or(KEPT, |(_, kept)| (2 * kept).min(KEPT_MOST));
+        *self = Late { last: Some((now, kept)), ahead: false, since: None };
+        true
+    }
 }
 
 /// All that messages of the feed say, whoever passed them on (as JSON: `messages`), said to `heads`: how many there were, and how
-/// many of them nobody had said before.
-fn take(text: &[u8], chain: &Chain, heads: &Heads, by: By) -> (u64, u64) {
+/// many of them nobody had said before. `came` is told of each how long before it was said first (ms; 0: just now).
+fn take(text: &[u8], chain: &Chain, heads: &Heads, by: By, came: impl Fn(u64)) -> (u64, u64) {
     let now = shard_base::now_ns();
     let Some((v, _)) = Val::parse(text) else {
         heads.tally(|t| t.not_read += 1);
@@ -299,17 +370,27 @@ fn take(text: &[u8], chain: &Chain, heads: &Heads, by: By) -> (u64, u64) {
         told += 1;
         // (what is known already, by its number and its block's hash, is not looked at again)
         let number = fm.get("sequenceNumber").and_then(|s| s.u64()).and_then(|s| s.checked_add(chain.genesis));
-        if number.is_some_and(|n| heads.knows(n, fixed(fm.get("blockHash")), by)) {
-            continue;
-        }
-        match read(&fm, chain, now) {
-            Heard::Block(b) => first += heads.fed(b, by, true) as u64,
+        let theirs = number.is_some_and(|n| heads.knows(n, fixed(fm.get("blockHash")), by)) || match read(&fm, chain, now) {
+            Heard::Block(b) => {
+                first += heads.fed(b, by, true) as u64;
+                true
+            }
             Heard::Odd(b) => {
                 heads.tally(|t| t.odd += 1);
                 first += heads.fed(b, by, false) as u64;
+                true
             }
-            Heard::NotTheirs => heads.tally(|t| t.not_theirs += 1),
-            Heard::NotRead => heads.tally(|t| t.not_read += 1),
+            Heard::NotTheirs => {
+                heads.tally(|t| t.not_theirs += 1);
+                false
+            }
+            Heard::NotRead => {
+                heads.tally(|t| t.not_read += 1);
+                false
+            }
+        };
+        if let Some(heard) = number.filter(|_| theirs).and_then(|n| heads.heard(n)) {
+            came(now.saturating_sub(heard) / 1_000_000);
         }
     }
     (told, first)
@@ -324,16 +405,22 @@ pub fn listen(chain: &Chain, urls: &[String], archive: Option<String>, heads: &A
     }
     let lines: Vec<Arc<Line>> = urls.iter().map(|u| Arc::new(Line { url: u.clone(), ..Line::default() })).collect();
     for line in &lines {
+        // (of the chain's own two it is known which is meant to be behind; of others it is not)
+        let second = lines.iter().find(|l| l.url == chain.feeds[1] && line.url == chain.feeds[0]).cloned();
         let (chain, line, heads) = (chain.clone(), line.clone(), heads.clone());
-        std::thread::spawn(move || hear(&chain, &line, &heads, stop));
+        std::thread::spawn(move || hear(&chain, &line, second.as_deref(), &heads, stop));
     }
     lines
 }
 
 /// One feed. After a break it is asked for the messages from the first that did not come: a relay keeps some.
-fn hear(chain: &Chain, line: &Line, heads: &Heads, stop: &AtomicBool) {
-    // (`not`: the one of the server's addresses that brought nothing the last time: the next try begins with another)
-    let (mut wait, mut not) = (1u64, None);
+///
+/// `second`: the feed that is meant to be behind this one. A connection can come to be as late as that one is, and stay so (the service's
+/// to Robinhood's were, for days up to 2026-12-30, while new ones were on time). It brings nothing then that the second does not, so it
+/// is given up for a new one.
+fn hear(chain: &Chain, line: &Line, second: Option<&Line>, heads: &Heads, stop: &AtomicBool) {
+    // (`not`: the one of the server's addresses that brought nothing the last time, or all of it late: the next try begins with another)
+    let (mut wait, mut not, mut late) = (1u64, None, Late::default());
     while !stop.load(Relaxed) {
         let (missing, high) = heads.missing();
         let from = missing.first().map_or(high + 1, |n| *n).saturating_sub(chain.genesis).to_string();
@@ -346,10 +433,22 @@ fn hear(chain: &Chain, line: &Line, heads: &Heads, stop: &AtomicBool) {
             Ok(mut ws) => {
                 heads.tally(|t| t.connects += 1);
                 line.up.store(true, Relaxed);
-                let (mut last, mut any) = (Instant::now(), false);
+                // (while this one was away the second was the first with everything)
+                [Some(line), second].into_iter().flatten().for_each(Line::count_anew);
+                late.since = None;
+                let (mut last, mut any, mut is_late) = (Instant::now(), false, false);
                 let why = loop {
                     if stop.load(Relaxed) {
                         return ws.close();
+                    }
+                    match second.filter(|s| s.up.load(Relaxed)).and_then(Line::behind_now) {
+                        Some(ms) if late.is(ms, Instant::now()) => {
+                            is_late = true;
+                            break format!("it is late: the second feed is meant to be half a second behind it, and is {ms} ms behind");
+                        }
+                        Some(_) => {}
+                        // (nobody can tell now: the minute begins again)
+                        None => late.since = None,
                     }
                     match ws.recv(Duration::from_secs(1)) {
                         Err(e) => break e.to_string(),
@@ -357,15 +456,19 @@ fn hear(chain: &Chain, line: &Line, heads: &Heads, stop: &AtomicBool) {
                         Ok(None) | Ok(Some(Msg::Binary(_))) => {}
                         Ok(Some(Msg::Text(text))) => {
                             (last, wait, any) = (Instant::now(), 1, true);
-                            let (told, first) = take(&text, chain, heads, By::Feed);
+                            let (told, first) = take(&text, chain, heads, By::Feed, |ms| line.came(ms));
                             line.told.fetch_add(told, Relaxed);
                             line.first.fetch_add(first, Relaxed);
                         }
                     }
                 };
                 line.up.store(false, Relaxed);
-                if !any {
+                line.count_anew();
+                if !any || is_late {
                     not = Some(ws.to());
+                }
+                if is_late {
+                    ws.close();
                 }
                 why
             }
@@ -414,7 +517,7 @@ fn fill(chain: &Chain, archive: &str, heads: &Heads, stop: &AtomicBool) {
         let got = crate::web::get(archive, &format!("/feed/v1/chunk/{p}"), "application/json", Duration::from_secs(10), 64 << 20);
         let why = match got {
             // (what is not in a whole piece never will be)
-            Ok((200, text)) if take(&text, chain, heads, By::Archive).0 == PIECE => {
+            Ok((200, text)) if take(&text, chain, heads, By::Archive, |_| ()).0 == PIECE => {
                 heads.give_up(missing.iter().filter(|n| (p..p + PIECE).contains(n)).map(|n| n + chain.genesis));
                 continue;
             }
@@ -594,12 +697,12 @@ mod tests {
             }
         });
         let heads = Arc::new(Heads::default());
-        assert_eq!(take(say(&[120, 121, 160, 162, 200]).as_bytes(), &chain, &heads, By::Feed), (5, 5));
+        assert_eq!(take(say(&[120, 121, 160, 162, 200]).as_bytes(), &chain, &heads, By::Feed, |ms| assert_eq!(ms, 0)), (5, 5));
         assert_eq!((heads.told().gaps, heads.missing().1), (76, 1200));
         // the feed that is behind: what is known is not taken again
-        assert_eq!(take(say(&[160, 161, 162]).as_bytes(), &chain, &heads, By::Feed), (3, 1));
+        assert_eq!(take(say(&[160, 161, 162]).as_bytes(), &chain, &heads, By::Feed, |_| ()), (3, 1));
         // the sequencer signs another at the newest number: the archive has the one before
-        assert_eq!(take(format!("{{\"messages\":[{},{}]}}", message(199, 7), message(200, 8)).as_bytes(), &chain, &heads, By::Feed), (2, 2));
+        assert_eq!(take(format!("{{\"messages\":[{},{}]}}", message(199, 7), message(200, 8)).as_bytes(), &chain, &heads, By::Feed, |_| ()), (2, 2));
         static STOP: AtomicBool = AtomicBool::new(false);
         let (c, h) = (chain.clone(), heads.clone());
         let filler = std::thread::spawn(move || fill(&c, &at, &h, &STOP));
@@ -614,6 +717,117 @@ mod tests {
         assert_eq!((t.gaps, t.late, t.not_theirs, t.not_read, t.turned), (28, 48, 0, 0, 1), "122 .. 149 are gone");
         assert!((1150..1199).all(|n| heads.hash_of(n) == Some([(n - 1000) as u8; 32])) && heads.hash_of(1140).is_none());
         assert_eq!([1199, 1200].map(|n| heads.hash_of(n)), [Some([7; 32]), Some([8; 32])]);
+    }
+
+    /// A feed is as far behind as half of its last messages say; nothing is said while they are too few, nor after they are counted anew.
+    #[test]
+    fn a_feed_is_as_far_behind_as_half_of_its_last_messages_say() {
+        let l = Line::default();
+        (1..LATELY).for_each(|_| l.came(460));
+        assert_eq!(l.behind(), None);
+        l.came(460);
+        assert_eq!(l.behind(), Some(460));
+        l.after.lock().unwrap().1 = Instant::now().checked_sub(Duration::from_secs(3));
+        assert_eq!((l.behind(), l.behind_now()), (Some(460), None), "it has been silent for three seconds");
+        (0..LATELY / 2 + 1).for_each(|_| l.came(0));
+        assert_eq!(l.behind(), Some(0));
+        l.count_anew();
+        assert_eq!(l.behind(), None);
+    }
+
+    /// A connection that was late for a while is given up, the next one after ten minutes, and then each time after twice as long, up to an
+    /// hour. Where one was ahead meanwhile, the next is kept for ten minutes again (the time that runs already goes on to its end).
+    #[test]
+    fn a_late_connection_is_given_up_less_often_where_the_next_is_no_better() {
+        let (t, min, mut late) = (Instant::now(), |n: u64| Duration::from_secs(60 * n), Late::default());
+        assert!(!late.is(460, t) && !late.is(MEANT, t + min(1)), "the second is as far behind as it is meant to be");
+        // (looked at every minute for ten hours, late all the while)
+        let gone: Vec<u64> = (2..602).filter(|m| late.is(12, t + min(*m))).collect();
+        assert_eq!(gone, [3, 13, 33, 73, 133, 193, 253, 313, 373, 433, 493, 553]);
+        assert!(!late.is(400, t + min(603)) && !late.is(0, t + min(611)));
+        assert_eq!((612..640).filter(|m| late.is(0, t + min(*m))).collect::<Vec<_>>(), [613, 623], "one was ahead: ten minutes again");
+        // (what comes over both at once after a break is late for a moment)
+        let mut late = Late::default();
+        assert!(!(0..100).any(|i| late.is(if i % 10 < 9 { 20 } else { 460 }, t + SURE / 10 * i)));
+    }
+
+    /// Two feeds of a chain, one meant to be 0.4 s behind the other. The first connection to the first is as late as the second: it is given up
+    /// for another, which asks for what it has not heard. That one is ahead, and is kept; and no block was missed.
+    #[test]
+    fn a_connection_that_is_as_late_as_the_second_feed_is_given_up_for_a_new_one() {
+        use secp256k1::{Message, Secp256k1, SecretKey};
+        use std::io::{Read, Write};
+        let key = SecretKey::from_slice(&[0x44; 32]).unwrap();
+        let signer = crate::keep::address_of(&key);
+        // (its time is when it is passed on: a block of a minute ago is no head, and this may take longer on a busy machine)
+        let message = move |seq: u64| {
+            let l2 = [&[SIGNED][..], &[0xc3, 1, (seq % 100) as u8, (seq / 100 % 100) as u8]].concat();
+            let m = FeedMessage { seq, block_hash: Some(keccak256(&seq.to_be_bytes())), metadata: &[], delayed_read: 900, kind: 3, poster: SEQUENCER, l1_block: 77, timestamp: shard_base::now_ns() / 1_000_000_000, request_id: None, l1_base_fee: 0, l2msg: &l2 };
+            let (rec, sig) = Secp256k1::signing_only().sign_ecdsa_recoverable(&Message::from_digest(m.signature_hash(CHAINS[1].id)), &key).serialize_compact();
+            format!("{{\"version\":1,\"messages\":[{}]}}", written(&m, &[&sig[..], &[rec.to_i32() as u8]].concat()))
+        };
+        // a message every 20 ms, the first of them two seconds from now (both feeds are listened to by then); each connection is so much
+        // behind that as `delay` says of it, by its number
+        let (begin, every) = (Instant::now() + Duration::from_secs(2), Duration::from_millis(20));
+        let feed = |delay: fn(usize) -> u64| {
+            let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}/", door.local_addr().unwrap());
+            let asked: Arc<Mutex<Vec<Option<u64>>>> = Arc::default();
+            let told = asked.clone();
+            std::thread::spawn(move || {
+                for (i, mut s) in door.incoming().flatten().enumerate() {
+                    let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+                    while !head.ends_with(b"\r\n\r\n") {
+                        s.read_exact(&mut b).unwrap();
+                        head.push(b[0]);
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    let field = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string());
+                    let from: Option<u64> = field("Arbitrum-Requested-Sequence-Number:").map(|n| n.parse().unwrap());
+                    told.lock().unwrap().push(from);
+                    let yes = crate::ws::accept_of(&field("Sec-WebSocket-Key:").unwrap());
+                    s.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {yes}\r\n\r\n").as_bytes()).unwrap();
+                    let delay = Duration::from_millis(delay(i));
+                    std::thread::spawn(move || {
+                        let now = (begin.elapsed().saturating_sub(delay).as_millis() / every.as_millis()) as u64 + 1;
+                        for seq in from.map_or(now, |f| f.min(now)).. {
+                            std::thread::sleep((begin + every * seq as u32 + delay).saturating_duration_since(Instant::now()));
+                            let m = message(seq);
+                            let long = [&[0x81, 126][..], &(m.len() as u16).to_be_bytes()].concat();
+                            if s.write_all(&[&long[..], m.as_bytes()].concat()).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            (url, asked)
+        };
+        let ((first, asked), (second, asked_second)) = (feed(|i| if i == 0 { 400 } else { 0 }), feed(|_| 400));
+        let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
+        let chain = Chain { signer, feeds: [leak(&first), leak(&second)], ..CHAINS[1].clone() };
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let heads = Arc::new(Heads::default());
+        let lines = listen(&chain, &[first, second], None, &heads, &STOP);
+        let within = |s: u64, what: &str, is: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(s);
+            while !is() {
+                if Instant::now() > until {
+                    STOP.store(true, Relaxed);
+                    panic!("{what}: {:?}, {:?}", asked.lock().unwrap(), lines.iter().map(|l| l.behind()).collect::<Vec<_>>());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        within(60, "another connection", &|| asked.lock().unwrap().len() == 2);
+        let from = asked.lock().unwrap().clone();
+        assert!(from[1].is_some_and(|n| n > LATELY as u64), "it asks for what it did not hear: {from:?}");
+        within(60, "ahead", &|| lines[1].behind().is_some_and(|ms| ms >= MEANT) && lines[0].behind().is_some_and(|ms| ms < MEANT));
+        // (as many messages again: it is kept)
+        let told = lines[1].told.load(Relaxed);
+        within(60, "as many again", &|| lines[1].told.load(Relaxed) > told + LATELY as u64);
+        STOP.store(true, Relaxed);
+        assert_eq!((asked.lock().unwrap().len(), asked_second.lock().unwrap().len(), heads.told().gaps), (2, 1, 0));
     }
 
     /// A message as JSON, signed by `key` (v: 27, 28), with the borders between its fields as `m` has them.

@@ -1976,7 +1976,7 @@ impl Follower {
         };
         let sides: Vec<String> = self.turns.sides.iter().enumerate().map(side).collect();
         let aside = self.node.aside.each_ref().map(|n| n.load(Relaxed));
-        let feed = |l: &Arc<nitro::Line>| format!("{{\"url\":{},\"up\":{},\"told\":{},\"first\":{}}}", text(&crate::web::shown(&l.url)), l.up.load(Relaxed), l.told.load(Relaxed), l.first.load(Relaxed));
+        let feed = |l: &Arc<nitro::Line>| format!("{{\"url\":{},\"up\":{},\"told\":{},\"first\":{},\"behind_ms\":{}}}", text(&crate::web::shown(&l.url)), l.up.load(Relaxed), l.told.load(Relaxed), l.first.load(Relaxed), l.behind().map_or("null".into(), |ms| ms.to_string()));
         let feeds: Vec<String> = self.node.feeds.iter().map(feed).collect();
         let gossip = self.node.gossip.as_ref().map_or(String::new(), |g| format!(",\"gossip\":{}", g.json()));
         let ladder = self.node.ladder.as_ref().map_or(String::new(), |l| format!(",\"ladder\":{}", l.short()));

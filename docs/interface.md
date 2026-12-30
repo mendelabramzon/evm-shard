@@ -51,9 +51,9 @@ and changes nothing of what the node holds. A contract is held whole or not at a
 
 ## The door (`--rpc ADDR`)
 
-JSON-RPC over HTTP, one request a body or a batch of up to 100, answered as a node answers (32 connections, a request of 1
-MB; a batch whose answers pass 16 MB has the rest of it refused, `-32010`: ask for it in another). It is for programs: what
-a web page in a browser asks is answered 415.
+JSON-RPC over HTTP, one request a body or a batch of up to 100 (a longer one is refused whole, with one error, `-32700`), answered as a
+node answers (32 connections, a request of 1 MB; a batch whose answers pass 16 MB has the rest of it refused, `-32010`: ask for it in
+another). It is for programs: what a web page in a browser asks is answered 415.
 
 | method | answer |
 |---|---|

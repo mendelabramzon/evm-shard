@@ -384,6 +384,12 @@ impl Heads {
         }
     }
 
+    /// When the block of this number was heard first (ns), if it is one of the last.
+    pub fn heard(&self, number: u64) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        g.recent.get(g.at(number)).filter(|x| x.number == number).map(|x| x.heard)
+    }
+
     /// Which blocks did not come, and the newest that did (0: none did).
     pub fn missing(&self) -> (Vec<u64>, u64) {
         let g = self.inner.lock().unwrap();

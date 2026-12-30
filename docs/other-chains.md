@@ -31,8 +31,8 @@ Two things follow, and the design rests on them.
 
 1. **Rollups have no public network that gives state, and no public mempool.** Nitro has no peer protocol at all; op-reth
    refuses to serve `snap`, and of some 385 OP Stack nodes that answered none offered it (found). So "hear the
-   messages of all nodes" is, on a rollup, "hear the one who makes the blocks" -- which is better: signed, complete, and
-   first.
+   messages of all nodes" is, on a rollup, "hear the one who makes the blocks" -- which is better: signed, complete, and on
+   Arbitrum One and Robinhood about as early as a public node says that there is a block ("How soon", below).
 2. **State can be taken from anybody if the root is signed.** A public JSON-RPC is a stranger who hands over slots with
    proofs. It can refuse or be late; it cannot lie. So no provider is trusted, and any can be swapped for another.
 
@@ -249,6 +249,40 @@ own.
 * **Helios** (Ethereum, OP Stack), **Colibri** (also Arbitrum One): check single answers of a JSON-RPC; hold nothing.
 
 (All found: `docs/research/2026-12-22/prior.md`.)
+
+## How soon
+
+Measured on 2026-12-30 on the machine that the services run on, while other programs there wanted more than all of its processors: the
+time from when a public node (PublicNode's, `newHeads` over a WebSocket) told of a block until `latest` at the door here was that block or
+a later one. The door was asked every 25 ms (**checked**, by scripts beside the services; those were of the release of 2026-12-25).
+
+| | median | nine in ten within | blocks | from when a block was known here until its state was held |
+|---|---|---|---|---|
+| Ethereum, 372 contracts whole | 128 ms | 391 ms | 21 | 102 ms |
+| BSC, ten pools whole | 191 ms | 328 ms | 132 | 118 ms |
+| Polygon, eight pools and all of v4 whole | 192 ms | 236 ms | 38 | 10 ms |
+| Arbitrum One, some 1,300 slots | 393 ms | 740 ms | 154 | 221 ms |
+| Base, some 900 slots, asked for with every view | 493 ms | 887 ms | 223 | 290 ms |
+| Robinhood, some 1,100 slots, its feed half a second late | 784 ms | 1,034 ms | 384 | 198 ms |
+
+(The last column is a median that each program keeps itself, and no part of the first. For the first three chains it is the time from when
+the node took a block up until its state was held, the peers' answers in it. For the rollups it is the age of a view, and that is mostly the
+JSON-RPC's time: how soon it has the block and answers for it. A block that gets no view of its own waits for the next one.)
+
+* **So this is no way to know of a block first.** A public node says that there is a block some tenths of a second before what that block
+  did to the contracts held here is proved. What one has for the wait: the values are proved, all are of one block, and they are here. An
+  answer at the door took 1 ms in the median (nine in ten within 3), the same question to the same public node 14 to 19 ms, and seconds on
+  BSC (`eth_getStorageAt`, 25 times each, over one kept connection).
+* **The forecast is as early as the public node.** On Arbitrum One `pending` answered for a block 5 ms before the public node told of
+  it, in the median (nine in ten within 22 ms after). The feed itself, read by a script on the same machine, was 25 ms before the public
+  node there; on Robinhood it was 29 ms after it, by a new connection from another machine.
+* **Robinhood's was late for a reason of its own**: the service's connection to its feed, eight hours old, brought every block half a
+  second later than that new one, as late as the feed that is meant to be behind; and so had those before it, for days. So `pending`
+  came 487 ms after the public node. Such a connection is found out now and given up for a new one (`docs/part.md`, "What it does,
+  block by block").
+* **Base's row is of the program as it was.** That service asks for all that is held with every view. By now the program asks only where
+  something moved: run beside that service for five days, its views were 12 ms old in the median on the last morning, and not 217
+  (`docs/part.md`, "Asked only where something moved").
 
 ## What it costs
 

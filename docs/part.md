@@ -30,7 +30,14 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
    than a minute is no newest block either, but
    its transactions are in the chain, and `shard_tx` tells where. Arbitrum and Robinhood are heard from two feeds at once
    (`--feed URL`, several times, for others): the second is some half a second behind the first, and takes its place where that
-   breaks off. What neither said within two seconds is fetched from the feed's archive (`--archive URL`, or `none`). That has
+   breaks off. A connection to the first can come to be as late as the second is, and stay so. The service's to Robinhood's were, for
+   days: the one looked at on 2026-12-30 was eight hours old and half a second late. New ones were on time: in 22 trials of some
+   minutes on the same machine, the week before, and one from another address that day. (Why is not known, nor for how long a
+   new one stays on time.) So where the second feed was less than 150 ms behind in the median of its last two hundred messages, and
+   that for a minute, the connection to the first is given up for a new one; the next not before ten minutes, and where none was
+   ahead since, after twice as long each time, up to an hour. (Not with feeds of one's own: which of those is meant to be behind is
+   not known. Nor is it found out where the first is late by less than some 300 ms on Robinhood and 600 on Arbitrum One.)
+   What neither said within two seconds is fetched from the feed's archive (`--archive URL`, or `none`). That has
    whole pieces of fifty messages, so it is asked once the piece is full: up to 13 seconds later on Arbitrum One, up to 5 on
    Robinhood. (On 2026-12-24 it had the last 800 messages of either and not the last 1,600: at least three and a half
    minutes, and one and a half.) Each message is signed, whoever passes it on. If the sequencer signs a number again, the
@@ -104,7 +111,7 @@ excess of blobs; it is no instruction on Arbitrum's chains; anywhere else the ca
 | `-32005` | **not run here, whatever is asked again**: it needs a Stylus program, one of ArbOS's own contracts (of `ArbSys` the block number and the chain id are answered), one of Base's own (its B20 tokens, their factory and registries), `NodeInterface`, or an older block's hash (on Arbitrum and Robinhood any; elsewhere its parent's is always known, and older ones as far back as every block was heard), or what a blob costs where the header says an excess; it needs more gas than a call has here, or hands back more than 1 MB; or a block is asked for with its whole transactions; `shard_cost` of a transaction that names beforehand what it touches or gives accounts code; `shard_tips` where no transactions are heard; conditions elsewhere than on Base |
 | `-32006`, `-32007` | nowhere to send it; **not known whether it was taken**: it may have been, now or before. Whoever signs another with a later number may pay twice ("Sending" says what tells) |
 | `-32010` | not to be had with a proof at this moment, or too many wait: **ask again**, some seconds later. (It is tried for up to 8 seconds, in smaller parts where a JSON-RPC says "less often", and for two or three where each says that it has not the block, its state or the contract; where all of them are left alone for longer than that -- a single one for 15 seconds, one of several for two minutes at the most -- it is refused at once.) The same where a call took 30 seconds, or had no turn in them, or lacked something still after 24 runs, and for the rest of a batch that took 30 seconds or 16 MB: ask for that in another |
-| `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over; so are conditions that are not well formed); not a request |
+| `-32601`, `-32602`, `-32700` | no such method; not such parameters (state and block overrides, access lists and authorizations are refused, not passed over; so are conditions that are not well formed); not a request, or more than 100 in one batch |
 
 In two cases asking again does not help at once. What is not held of a **kept block that no JSON-RPC proves any more** is not
 to be had: ask at `latest`. And a call that reads **more contracts that are not held than the JSON-RPCs bear in 8 seconds**
@@ -617,7 +624,11 @@ yet, stays small where nothing is heard any more, and `heard_ms_ago` where only 
 newest that were heard (the feed's messages, a gossip's blocks): their transactions are not known here, what they changed
 is, by the next proof. `feed.late` counts what did not come in its turn and came later: by the other feed or from the archive; on
 the OP Stack by the gossip itself, and on Base also from a node of its execution network (not with `--no-receipts`).
-`feeds` says of each feed whether it is connected (`up`), how many messages it `told` and how many of these were not known (`first`). `feed.untimely` counts blocks signed by the right key and of another time, `feed.off_s` how far the
+`feeds` says of each feed whether it is connected (`up`), how many messages it `told`, how many of these were not known (`first`), and
+how long after whoever was first it said them (`behind_ms`: the median of the last two hundred; null: not so many yet). The first feed's
+is 0 and the second's some 460 on Robinhood and 740 on Arbitrum One: where that is near 0 too, the first one is late, or not
+connected (`up`).
+`feed.untimely` counts blocks signed by the right key and of another time, `feed.off_s` how far the
 last one was off (after a break: those that were missed; many of them, and nothing else heard: this machine's clock is
 wrong, or the relay is behind); `feed.odd` blocks whose message is signed and not written as the sequencer writes one (the
 block is taken, its transactions are not); `feed.turned` numbers signed twice. With `--chain-id`, `feed.not_theirs` counts
@@ -1118,7 +1129,9 @@ could enter a block has been sent: that needs its owner's word.
 ## Known limits
 
 * **One program a machine on Robinhood**, or two: its feed takes two connections from one address and answers a third
-  429 (seen 2026-12-23). Whoever needs more runs one node and lets the others read its ring or its door.
+  429 (seen on 2026-12-23 and on 2026-12-30). Whoever needs more runs one node and lets the others read its ring or its door. (A
+  place that is given up for a new connection can be taken by another program meanwhile: then the second feed is all there is, half a
+  second late, until that program goes.)
 * **Free JSON-RPCs tire.** They answer 429 ("less often") after some minutes of a view or two a second. They count the
   calls of a machine, not what each is for, so what matters least yields first (and after it, if it is quiet and that did not
   help, the next):

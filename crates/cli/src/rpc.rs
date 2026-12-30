@@ -379,6 +379,9 @@ fn reply_until<A: Answers + ?Sized>(body: &str, who: &A, until: Instant, most: u
             out.push(']');
             return out;
         }
+        if all.len() > MAX_BATCH {
+            return format!("{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32700,\"message\":\"a batch of {}: {MAX_BATCH} requests at the most\"}}}}", all.len());
+        }
     }
     reply_one(body, who, until, late("the requests written before this one over the same connection took all the time: ask again"), &mut out);
     out
@@ -769,7 +772,7 @@ mod tests {
         // a batch: each answered in its place; an empty one is no request
         let q = |i: u32, m: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"{m}\",\"params\":[]}}");
         assert_eq!(reply(&format!("[{}, {}]", q(1, "eth_chainId"), q(2, "eth_no")), &h), r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"eth_no: not a method of this node"}}]"#);
-        assert!(reply("[]", &h).contains("-32700") && reply("[1]", &h).starts_with("[{") && reply(&format!("[{}]", vec![q(1, "eth_chainId"); 101].join(",")), &h).contains("-32700"));
+        assert!(reply("[]", &h).contains("-32700") && reply("[1]", &h).starts_with("[{") && reply(&format!("[{}]", vec![q(1, "eth_chainId"); 101].join(",")), &h).contains("-32700,\"message\":\"a batch of 101: 100 requests at the most"));
         // what a batch may take: past its size or its time the rest is refused, each in its place. (One alone, too: it may have waited behind others)
         let four = format!("[{}]", [1, 2, 3, 4].map(|i| q(i, "eth_chainId")).join(","));
         let later = Instant::now() + Duration::from_secs(5);
