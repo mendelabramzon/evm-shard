@@ -70,8 +70,8 @@ const PATIENCE: Duration = Duration::from_millis(2500);
 const OTHERS: Duration = Duration::from_millis(300);
 /// One question's time.
 const ANSWER: Duration = Duration::from_millis(1500);
-/// Blocks whose receipts are kept (some 20 KB each on Base), and for how long: no longer than the blocks themselves are remembered
-/// ([`crate::touched`]).
+/// Blocks whose receipts are kept (some 20 KB each on Base), and for how long: somewhat longer than the blocks themselves are
+/// remembered by their number ([`crate::heads`]: 1,024 of them, some 205 s there).
 const KEPT: (usize, Duration) = (256, Duration::from_secs(240));
 /// And all of them together have no more bytes than these: past that the oldest are let go. (They have some 5 MB. But whoever pays for the gas
 /// makes a block log four million noughts, and the next one too.)

@@ -20,9 +20,12 @@ A node of a part needs five things. No chain gives all five the same way.
 |---|---|---|---|---|---|
 | HEAD | the newest block, and proof that it is the chain's | beacon gossip; validators' signatures | the sequencer's feed: every block's hash, signed | gossip: every block, signed | block gossip; a validator's seal, then the votes of two thirds (BSC: in the next headers; Polygon: the stake's milestones) |
 | TAKE | the slots, with proof | peers (`snap`) | **no peers**: `eth_getProof` of any JSON-RPC | **no peers**: the same | peers (`snap`) |
-| FOLLOW | what each block changed | peers' trie nodes; from 2027-01-26 each block's access list | run the transactions, and prove what came of it | the same | peers' trie nodes |
+| FOLLOW | what each block changed | peers' trie nodes; from 2027-01-26 each block's access list | run the transactions, and prove what came of it | the same; on Base the blocks' receipts say what they touched, and that is proved | peers' trie nodes |
 | RUN | `eth_call`, gas | an EVM here | an EVM here | an EVM here | an EVM here |
 | SEND | get a transaction in | peers and builders | the sequencer's HTTPS, nothing else | the same | peers and builders |
+
+(Of the last column HEAD, TAKE and FOLLOW are built, for Polygon and BSC: proposal 4. RUN and SEND are not, and for Gnosis
+nothing is.)
 
 Two things follow, and the design rests on them.
 
@@ -48,22 +51,23 @@ Two things follow, and the design rests on them.
   nine in ten of the changes on Arbitrum One and three to seven in ten on Robinhood were foretold to the last digit, by
   the hour.
 * **RUN**: `eth_call` and `eth_estimateGas` on the held state; what a call lacks is fetched with its proof, and held
-  from then on.
+  until nobody has asked for it for ten minutes (on Base for one: `--forget`).
 * **SEND**: to the sequencer, and told when the signed feed has it in a block.
 
 ## The proposals, best first
 
-### 1. Arbitrum One and Robinhood Chain as a service
+### 1. Arbitrum One and Robinhood Chain as a service: built
 
 **Why first**: it is what was asked for, nobody else was found to do it (Colibri checks single answers on Arbitrum One;
 Tycho indexes pools of both chains without proofs; Helios does neither: found), and it is built.
 
 **What is missing for a service that is relied on**
 
-* **A source of proofs that does not tire.** Free JSON-RPCs answer 429 after minutes at two views a second (run). Three
-  ways: a paid plan of one provider beside the free ones (the program needs only `eth_getProof`, `eth_getCode` and
-  `eth_getBlockByHash`); fewer views (`--idle`, `--every`: a pool that nobody trades costs next to nothing); a node of
-  one's own (pruned: Arbitrum 2.87 TB, Robinhood 1.32 TB, 64 GB of memory; found).
+* **A source of proofs that does not tire.** Free JSON-RPCs answer 429 after minutes at two views a second (run). Three ways: a
+  paid plan of one provider beside the free ones (the program needs only `eth_getProof`, `eth_getCode` and `eth_getBlockByHash`;
+  where a plan has them it makes use of `debug_storageRangeAt` too, which gives what `--whole` holds in pages, and of
+  `eth_getLogs`, which tells the forecast whose transactions it missed); fewer views (`--idle`, `--every`: a pool that nobody
+  trades costs next to nothing); a node of one's own (pruned: Arbitrum 2.87 TB, Robinhood 1.32 TB, 64 GB of memory; found).
 * **Gaps in the feed: built** (2026-12-24). Two feeds are listened to at once, and what neither brought comes from the archive of
   signed messages (`GET /feed/v1/chunk/N`: at least 800 messages back on both). A longer gap needs no filling for
   the state: the next signed head is proved by itself.
@@ -101,12 +105,13 @@ block's payload; gas is priced anew, so gas limits written into code break; the 
 fork id in the handshake must be the new one (found). What was tried of each part under its rules is in `docs/interface.md`,
 "At the fork".
 
-### 3. Base
+### 3. Base: built
 
-The most traded chain here after Ethereum ($916M a day; Arbitrum $124M, Robinhood $279M: checked, DefiLlama). `part
---chain base` hears its gossip and proves slots: with one free JSON-RPC a view every 0.9 s, 0.4 to 0.5 s old, for 25
-minutes (run). What is not good there yet is the forecast (one change in twenty, or none) and the first minutes, while
-sessions are being won: only one call in 25 to 60 finds a peer with room (run). Where a port can be opened others call as well.
+The most traded chain here after Ethereum ($916M a day; Arbitrum $124M, Robinhood $279M: checked, DefiLlama). `part --chain
+base` hears its gossip and proves slots, and is a service (`deploy/part-base.args`). Before what stands below was built it had,
+with one free JSON-RPC, a view every 0.9 s, 0.4 to 0.5 s old, for 25 minutes (run). What is not good there yet is the forecast
+(one change in twenty, or none) and the first minutes, while sessions are being won: only one call in 25 to 60 finds a peer with
+room (run). Where a port can be opened others call as well.
 
 * **Be called, too: built** (2026-12-24, `--listen 0.0.0.0:PORT`; `docs/part.md`, "Called by others"). Peers that are full for a
   stranger still call others themselves. In three times 15 minutes two, five and three callers brought blocks, once three of
@@ -128,10 +133,11 @@ sessions are being won: only one call in 25 to 60 finds a peer with room (run). 
   it. Its test network's sequencer read one of a key that owns nothing, with its conditions, and refused it for want of funds
   (run). None has been in a block yet: that takes money, if only a test network's.
 * Its access lists will not come: the change that would bring them was closed unmerged (found). Not worth waiting for.
-* **Pools held whole: built** (section 7; `docs/part.md`, "Asked only where something moved"). Nobody was found who gives pages for
-  this chain, so they come by proofs alone: 71,900 slots but for some 300 in 22 s, and most of these in some minutes, for a slot's
-  number has to be found for each that leads there (run, 2026-12-25). They go with the views for nothing: what a pool's logs say was
-  written is proved for the view anyway. WETH/USDC 0.05% has some 412,000, more than is taken unless `--whole-most` says so.
+* **Pools held whole: built** (section 7; `docs/part.md`, "Asked only where something moved"). Nobody was found who gives pages
+  for this chain, so they come by proofs alone: 71,900 slots but for some 300 in 22 s where nothing else is asked for
+  (`evm-shard whole`), in a minute beside the views and another pool; and most of these in some minutes more, for a slot's
+  number has to be found for each that leads there (run, 2026-12-25). They go with the views for nothing: what a pool's logs say
+  was written is proved for the view anyway. WETH/USDC 0.05% has some 412,000, more than is taken unless `--whole-most` says so.
 
 ### 4. Polygon and BSC by their peers alone: built
 
@@ -163,7 +169,11 @@ day, Polygon $97M.
 What it took was less than thought: the Ethereum node's code carried over, and what differs by chain is in one place
 (`crates/cli/src/chains.rs`).
 
-### 5. What a transaction's sender needs, on every chain: built
+Left: calls and sending. How these chains run a transaction, and what its gas costs, was not looked at. So `--calls` and `--send`
+are refused there, and the door answers for the contracts that are held and for no others (`docs/peers-only.md`, "Limits"). For
+Gnosis, the third of their column in the table above, nothing was built, and this program was not tried there.
+
+### 5. What a transaction's sender needs, on the rollups: built
 
 `part` tells a sender what he has to know before he signs (2026-12-24; `docs/part.md`, "Sending", "Tips", "What a
 transaction costs"): the number of his next transaction, counted with those that went from here and are in no block
@@ -172,6 +182,9 @@ bytes. It sends over connections that stand ready, and tells from the signed fee
 of both of Arbitrum's chains, and that of Base's test network, read a transaction of a key that owns nothing and
 refused it for want of funds (run); its way into a block was tried against a sequencer of the tests' own. **A real
 transaction needs the owner's word.**
+
+(On Ethereum `run --send` counts the next number too, and tells which block has the transaction. But its door has neither
+`shard_tips` nor `shard_cost`, nor `eth_gasPrice`. On Polygon and BSC nothing is sent: `--send` is refused.)
 
 ### 6. A ladder of trust down from Ethereum: built
 
@@ -189,7 +202,9 @@ block that two thirds of Ethereum's sync committee signed (2026-12-24; `docs/par
   a contract, so one slot says whether the asserted block is in the chain that is signed now. It was on all seven
   (run). Walking there by the blocks' parents would have been 14,000 headers an hour on Arbitrum One. Of the confirmed
   block it is known once the node has run for as long as that took: nobody proves a state so old for nothing (run).
-* It costs an Ethereum JSON-RPC two to four calls every five minutes, and one of the chain's a single one.
+* It costs an Ethereum JSON-RPC two calls every five minutes on Arbitrum's two chains and four on Base, with up to six more when
+  one more was asserted or confirmed, and one of the chain's own mostly one or two. The first look takes more (`docs/part.md`,
+  "The ladder").
 * What was thought to be missing is not: the claims of OP Mainnet, Unichain and Ink, which are for several chains at
   once, are read too (their code holds the list of the roots; run).
 * Not had: old states of Base from more than one free JSON-RPC (the chain's own has half an hour of them). So where
@@ -239,8 +254,9 @@ own.
 
 | | memory | network | disk |
 |---|---|---|---|
-| `part`, 4 to 6 pools of one rollup | 30-105 MB after five minutes, 80-140 MB after half an hour | 125-505 KB/s of proofs, a third to a half of it for the forecast; the feed beside | none |
-| the same, some of them whole | 29 MB more for 100,000 slots | 7 to 12 MB once for 100,000 slots, then next to nothing more | none |
+| `part`, 4 to 6 pools of Arbitrum One or Robinhood | 30-105 MB after five minutes, 80-140 MB after half an hour | 125-505 KB/s of proofs, a third to a half of it for the forecast; the feed beside | none |
+| the same, some of them whole | 29 MB more for 100,000 slots | 7 to 12 MB once for 100,000 slots where a JSON-RPC gives pages (dRPC's does), then next to nothing more | none |
+| `part`, five pools of Base, four of them whole | 205 MB | 1.5 GB a day from JSON-RPCs (17 KB/s), 0.7 of receipts, the gossip beside; and at each start 40 to 54 MB for 100,000 slots held whole, which come by proofs | none |
 | `run`, Ethereum, 372 contracts whole | 0.6 GB | 260 KB a block | a snapshot file |
 | `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 40 KB a block; 85 KB/s with the gossip | a snapshot file |
 | `run`, BSC, ten v3 pools whole | 0.24 GB | 50 KB a block; 280 KB/s with the gossip | a snapshot file |

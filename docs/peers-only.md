@@ -17,8 +17,13 @@ evm-shard run --network 56 --contracts data/pools-bsc.txt --tokens data/tokens-b
 ```
 
 What it gives is what it gives on Ethereum: `docs/interface.md` says it for the door, the ring, the status and the
-snapshot (`--calls` and `--send` are not to be had here: below, under limits). What differs is told here. `deploy/peers-polygon.args` and `deploy/peers-bsc.args` have the flags for a service
-(`evm-shard-peers@polygon`, `evm-shard-peers@bsc`).
+snapshot (`--calls` and `--send` are not to be had here: below, under limits). What differs is told here.
+
+`deploy/peers-polygon.args` and `deploy/peers-bsc.args` have the flags for a service (`evm-shard-peers@polygon`,
+`evm-shard-peers@bsc`). `tools/box.sh peers-unit polygon bsc` puts both in place, enabled and not started, once a binary is there
+(`tools/box.sh install REV`); `tools/box.sh svc start polygon` starts one (or stop, restart). The doors are 127.0.0.1:8561 and, of
+`bsc`, 8562. Ring and status are in `/dev/shm/evm-shard-peers/`, and what the next start goes on from is in
+`/var/lib/evm-shard-peers/NAME/`. Each has 1,500 MB of memory at the most.
 
 | | Polygon PoS (137) | BNB Smart Chain (56) |
 |---|---|---|
@@ -38,11 +43,11 @@ the two was heard, and each names the one before it by its hash. Every slot is p
 by the Merkle proofs of `snap/1` when a contract is taken and by the trie's nodes, each by its hash, from then on. So a
 wrong value can come only with a wrong block.
 
-A seal alone is not enough: whoever may make blocks can seal any number of them on parents that he made up, and it costs
-him nothing. So a header that is missing between is asked for by its hash. Only if no block that is built on the final one
-was heard of for a while (30 seconds on Polygon, 10 on BNB Smart Chain) is one followed whose way down is not known. The
-block that is held is left if the final one turns out not to be among its forebears, because a newer block became final;
-or if nobody gives what it is built on while others come that are linked. Then the highest block that is built on the
+A seal alone is not enough: whoever may make blocks can seal any number of them on parents that he made up, and it costs him
+nothing. So a header that is missing between is asked for by its hash. Only if no block that is built on the final one was heard
+of for a while (30 seconds on Polygon, 10 on BNB Smart Chain), or at a start none at all yet, is one followed whose way down is
+not known. The block that is held is left if the final one turns out not to be among its forebears, because a newer block became
+final; or if nobody gives what it is built on while others come that are linked. Then the highest block that is built on the
 final one is gone to, be it higher or lower: a walk goes from any state to any other.
 
 Whoever acts on a value decides which rung it needs, as with any node's head: the door serves the newest at once.
@@ -185,10 +190,11 @@ Every session listens. A node sends a new block whole to a few of its peers befo
 hash to the rest once it has. All sessions write on one board: which block, named by whom, since when. The first two who
 name one are asked for its header; if it does not come within a quarter of a second, the next who named it.
 
-A block is followed once `--named` sessions named it, its seal is that of somebody who may make it, and it is linked to the
-last final one. One after the other as long as the node is no more than two behind; further behind it goes on to the newest
-at once. The chain may turn at any time: a higher block on another branch of the final one's is followed as any other. A
-block whose number the chain cannot have come to since the last final one is not followed, whoever sealed it.
+A block is followed once `--named` sessions named it, its seal is that of somebody who may make it, and it is linked to the last
+final one. On BNB Smart Chain the newest of these is gone to each time, and those between are passed over. On Polygon one
+follows after the other as long as the node is no more than two behind; further behind it goes on to the newest at once. The
+chain may turn at any time: a higher block on another branch of the final one's is followed as any other. A block whose number
+the chain cannot have come to since the last final one is not followed, whoever sealed it.
 
 `--named` is 2 on Polygon, where the seal is all that a block brings with it. On BNB Smart Chain it is 1: a block there has
 the votes of two thirds of the validators for the one before it. A block is refused there that was sealed by nobody of its
@@ -206,13 +212,14 @@ and two of them together keep no others' blocks out.
   longer than three quarters of the time for which its nodes have a state (2.4 minutes on Polygon, 43 seconds on BNB Smart
   Chain) is gone on with at the state of a newer block, from where it was; what moved between the two is healed at the end
   by the trie's nodes, and the whole must hash to the account's storage root as ever.
-* **Following.** To walk down a trie level by level takes a dozen round trips. Here most of the places are asked for
-  with the first question: the levels that move with every block, the ways to the watched accounts, and in a changed
-  contract the slots that are likely to have moved (`crates/cli/src/guess.rs`). A wrong guess costs its bytes and
-  nothing else, since a node counts only by the hash that its parent has for it. A block that changes nothing here is
-  one round trip, at times two; one that changes a pool is two if all was guessed (half of them). What was not guessed
-  is looked for two levels at a time, each node that is needed with those held below it: four round trips, seldom more.
-* **Whom to ask.** Each question goes to the two nearest sessions, and the first answer counts. A node may be some
+* **Following.** To walk down a trie level by level takes a dozen round trips. Here most of the places are asked for with the
+  first two questions: with the first the levels that move with every block, with the second the ways to the watched accounts
+  and, in the contracts that change, the slots that are likely to have moved (`crates/cli/src/guess.rs`). A wrong guess costs
+  its bytes and nothing else, since a node counts only by the hash that its parent has for it. A block that changes nothing here
+  is one round trip, at times two; one that changes a pool is two if all was guessed (half of them). What was not guessed is
+  looked for two levels at a time, each node that is needed with those held below it: four round trips, seldom more.
+* **Whom to ask.** Each question goes to the two nearest sessions, and the first answer counts. (The portions of a contract that
+  is being taken go to the nearest alone, and to all if that one has them not.) A node may be some
   seconds behind the chain, and stay so: what the two nearest have nothing of is asked of all sessions, for as long as it
   is this block that is walked to.
 * **Falling behind.** With nodes far away a block can take longer than the next one takes to come, on BNB Smart Chain
@@ -270,7 +277,7 @@ On BNB Smart Chain:
 | `--trust HEIGHT:0xHASH` | Polygon: the header of Heimdall's to begin with |
 | `--trust 0xHASH` | BNB Smart Chain: the first block of an epoch to begin with |
 | `--trust-file FILE` | the last one that was proved: read at the start; written every minute, or with each epoch |
-| `--heimdall URL` | Polygon: a CometBFT RPC of Heimdall's, once or more (else two public ones) |
+| `--heimdall URL` | Polygon: a CometBFT RPC of Heimdall's, once or more (else two public ones). One alone needs `--trust`, or a `--trust-file` of the last 18 hours: else nodes on two hosts have to name the same header to begin with |
 | `--trust-by URL` | BNB Smart Chain: a JSON-RPC that is asked for the hash to begin with, if there is none; once or more (else five public ones). Three have to agree, or all if there are fewer |
 | `--named N` (2; 1 on BNB Smart Chain) | so many sessions name a block before it is followed |
 | `--walk SECONDS` (60; 180) | how long the discovery is walked |
@@ -384,12 +391,14 @@ Live on 2026-12-24, on the same machine. A block's time is the one in its header
   round trips, at times up to seven. With nodes 25 ms away that is a tenth of a second; with nodes 200 ms away the
   better part of one. What would save one more: contracts that change in most blocks asked for with the first question,
   for some 30 KB more a block (not built).
-* **A contract is taken from one end to the other**, each portion asked of the two nearest nodes. The largest in these lists,
-  439,000 slots, is there in seconds. One of tens of millions would take many minutes, going on from state to state; to ask
-  several nodes for several parts of it at once would shorten that (not built).
+* **A contract is taken from one end to the other**, each portion asked of the nearest node, and of all if that one has it not
+  (one question in sixteen goes to all anyway). The largest in these lists, 439,000 slots, is there in seconds. One of tens of
+  millions would take many minutes, going on from state to state; to ask several nodes for several parts of it at once would
+  shorten that (not built).
 * **The next fork.** Without `--fork-id` a node that does not know it finds nobody after it.
-* **Heimdall is asked over HTTPS**, not by its own peers. For whom that is one house too many: `--heimdall` with a node
-  of one's own.
+* **Heimdall is asked over HTTPS**, not by its own peers. For whom that is one house too many: `--trust HEIGHT:0xHASH` to begin
+  with (without it, and without a `--trust-file` of the last 18 hours, nodes on two hosts have to name the same header: one alone
+  never begins, no block is followed, and the log says why), and `--heimdall` with a node of one's own.
 * **The first start on BNB Smart Chain** asks public JSON-RPCs over HTTPS, unless `--trust` is given: once, for one hash.
 * **PancakeSwap's Infinity** (one contract that has all of its pools, as Uniswap's v4) is not read; its contract can be held
   like any other. And `evm-shard lp` and `check-fees` do not reckon PancakeSwap's pools: they say so and end.

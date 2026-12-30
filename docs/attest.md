@@ -77,12 +77,16 @@ Nothing here is believed; everything is checked against the root that is trusted
   block's gas pays for so many, and to hash them would take long.
 * **The root to begin from**: `--trust-file` if it is there (each final block's root is written to it, so a restart needs
   nobody); else `--trust 0xROOT`; else, on mainnet, what four of five public checkpoint servers call final. A root older
-  than two weeks is refused: validators who have left since could sign another history for nothing.
+  than two weeks is refused: validators who have left since could sign another history for nothing. So is the one in the file, if
+  no run has written to it for so long. Then a fresh `--trust 0xROOT` beside the file is taken; or take the file away, and (on
+  mainnet) those servers are asked. Until then `run` tries again every minute, says so in the log, and does not know whose a
+  block is (`not_known`); `attest` and `part --attested` end at the start.
 
 ## What it is not
 
 * **What is not gossip is not held to this.** While the listener is silent the serving nodes' headers are followed, and those are
-  their word alone. `shard_attested` then stands still, which is the sign of it; so does `heads` in the status.
+  their word alone. Two things tell it: `heads` in the status is `node (the gossip silent)`, and `proposed` and `attested` in
+  `shard_attested` stand still. (`final` goes on: beacon nodes are asked for that.)
 * A proposer can sign two blocks for one slot. Both are his, so either may be followed; the next block says which the chain kept, and the
   log says that there were two. That he may lose his stake for it is what holds him back, nothing here.
 * After the fork, who sent an envelope is not looked at: it is taken only for the block that a rightly signed bid names, by its hash.

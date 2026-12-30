@@ -45,11 +45,11 @@ It is one process, needs no disk and no key, and has been run on a machine of tw
    is 39 seconds.) On Base it is known of most blocks without a question that they touched nothing of what is held: "Asked only
    where something moved".
 4. **Answers** at the door from memory. What is asked for and not held is fetched with its proof, answered, and held
-   from one of the next views on, until nobody has asked for it for `--forget` seconds (600; on Base 60): a slot alone, or the
-   contract. If nobody proves it at that moment it is taken into one of the next views all the same, and a question at
-   `latest` waits up to two seconds for that. At most 150 contracts beside the list's and 50,000 slots are held. Where
-   the JSON-RPCs do not bear a call for each contract with every view, fewer are: half of them are let go, and the room
-   comes back by one doubling in five minutes. What is asked for beyond is answered all the same, fetched each time, if
+   from one of the next views on, until nobody has asked for it for `--forget` seconds (600; on Base 60, with `--no-receipts`
+   600): a slot alone, or the contract. If nobody proves it at that moment it is taken into one of the next views all the same,
+   and a question at `latest` waits up to two seconds for that. At most 150 contracts beside the list's and 50,000 slots are
+   held. Where the JSON-RPCs do not bear a call for each contract with every view, fewer are: half of them are let go, and the
+   room comes back by one doubling in five minutes. What is asked for beyond is answered all the same, fetched each time, if
    that takes no more than 8 seconds.
 
 A view is all of one block and never changes. Blocks may be passed over: a view goes from any block to any later one.
@@ -77,15 +77,16 @@ JSON-RPC over HTTP, single or in batches of up to 100.
 | `shard_sendIf` (signed transaction, conditions), `shard_ifPrice` (pool, lowest price, highest, blocks) | on Base alone: a transaction that is run only while the conditions hold; and the usual condition, written out: "Only while a price holds" |
 | `shard_status`, `shard_held`, `shard_slots` (address, block) | how it stands; what is held |
 | `shard_ladder` | with `--ladder`: what Ethereum says of the chain's blocks: the newest that is asserted there, the last that is confirmed, and whether they are in the chain that is signed: "The ladder" |
-| `shard_pools` (block) | every Uniswap v3 and v4 pool of the list: price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
+| `shard_pools` (block) | every pool of the list, Uniswap's v3 and v4 and PancakeSwap's v3 (these with `"pancake":true`): price, tick, liquidity, fees; `not_held` names those whose words are not all held (in the first seconds, and while nobody gives their contract) |
 | `shard_pool` (pool, ticks), `shard_whole` | with `--whole` alone: one pool that is held whole, the ticks in use that many ticks either side of its price (2,000), and what moving its price 1, 5, 25 and 100 bp takes; how what is held whole stands: "Contracts held whole" |
 | `eth_getLogs` | on Base, of the list's pools in the last blocks: by receipts held to what the sequencer signed ("Asked only where something moved"). Of all else like anything else: |
 | anything else | refused; or, with `--pass URL`, asked of that JSON-RPC and handed on UNPROVED (receipts, logs) |
 
 Block tags: `latest`, `pending`, a kept block's number or hash. At `pending` a slot that is not held is told as the last
 proved block has it: it is held from one of the next views on, and forecast from then. Where nothing is run ahead (`--no-ahead`, as
-on Base) `pending` says of every slot, and of whatever a call reads, what `latest` says; only `shard_pools` knows more there: "Asked
-only where something moved".
+`base` is deployed) `pending` says of every slot, and of whatever a call reads, what `latest` says. Two know more there:
+`eth_getTransactionCount` counts what was heard and what went from here ("Sending"), and on Base `shard_pools` knows by the
+receipts what the pools logged ("Asked only where something moved").
 
 Calls run by Osaka's rules, and by Amsterdam's where the header names the block's access list (Ethereum's networks after
 Glamsterdam). Arbitrum's chains have two switches of their own, read from their state every five minutes: whether a
@@ -132,13 +133,16 @@ not looked at. (Asked of the public nodes of seven chains on 2026-12-24.)
 ## The list (`--list FILE`, `--contract 0x..`)
 
 One a line, and **the name says what it is**: `0xADDRESS=v3-A-B-FEE` is a Uniswap v3 pool (`-SPACING` after it where the fee
-is none of 100, 500, 3000 and 10000), `v4:0xPOOLID=v4-A-B-FEE-SPACING` one inside Uniswap v4's PoolManager (`--manager`): A
-is token0 and B token1 as `--tokens` names them, FEE in hundredths of a basis point. Of such a pool its own words are held,
-and every initialised tick within `--window` (300) ticks of the price; as the price moves the window moves, and what it has
-left for two minutes is let go. Of a v4 pool with hooks (`v4-A-B-FEE-kXXXXXXXX`) the spacing is not known, and its words
-alone are held; whoever knows it may write it in that place (`v4-A-B-FEE-SPACING`), and is taken at his word. A line with any
-other name, or none, is a contract like any other: its account is held, and of its slots those that are asked for. (The log
-says at the start which lines name no pool.)
+is none of 100, 500, 3000 and 10000), `0xADDRESS=pancake3-A-B-FEE` one of PancakeSwap's v3 (there the four are 100, 500, 2500
+and 10000), and `v4:0xPOOLID=v4-A-B-FEE-SPACING` one inside Uniswap v4's PoolManager (`--manager`): A is token0 and B token1 as
+`--tokens` names them, FEE in hundredths of a basis point. Of such a pool its own words are held, and every initialised tick
+within `--window` (300) ticks of the price; as the price moves the window moves, and what it has left for two minutes is let go.
+Of a v4 pool with hooks (`v4-A-B-FEE-kXXXXXXXX`) the spacing is not known, and its words alone are held; whoever knows it may
+write it in that place (`v4-A-B-FEE-SPACING`), and is taken at his word. (But then `shard_pools` tells neither its tokens nor
+its `price`, for its id does not prove them, and `shard_ifPrice` takes a price only as the pool has it. With `-kXXXXXXXX` they
+are those that the name says, if `--tokens` has each of the two once.) A line with any other name, or none, is a contract like
+any other: its account is held, and of its slots those that are asked for. (The log says at the start how many lines name no
+pool, and which: the first five of them.)
 
 `--tokens FILE` names tokens (symbol, decimals), as for `run`. Given: `data/pools-{arbitrum,robinhood,base}.txt`,
 `data/tokens-{arbitrum,robinhood,base}.txt`.
@@ -220,10 +224,11 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 
 | switch | |
 |---|---|
+| `--chain NAME` | the chain, if it is one whose signed blocks are heard: `arbitrum` (Arbitrum One), `robinhood`, `base`, `optimism` (OP Mainnet), `unichain`, `ink` or `world` (World Chain); its number does as well (`8453`). Anything else ends the program: for other chains there is `--chain-id` |
 | `--far URL` (several) | the JSON-RPCs asked for proofs. They must answer `eth_getProof` for a block named by its hash (on the OP Stack for their newest one is enough). None named: the chain's own public one, alone, which on Robinhood and Base bears the fewest calls of all that were tried (Base's 25 a second, Robinhood's at times under 10; with that one alone 81 views came in 150 s, 0.9 s old, the whole list after 50 s): name others. One that is another chain's is named in the log, and nothing of what it says is taken; if all of them are, or where nobody signs the blocks (`--chain-id`), the program ends, as it does if the same one is named twice |
 | `--every MS` (500) | the shortest time between two views asked of one of them. The forecast asks up to 64 calls a second of each beside them (a busy list wants some 40 in all); one that said "less often" is asked nothing for it for 15 seconds, then half as many, and all of them again after some minutes (`--no-ahead`: none). 0 with a node of one's own and no public one beside it: the forecast may then ask 1,600 a second of each |
 | `--idle MS` (0) | wait this long for the next proof while no transaction heard may have reached what is held: far fewer questions for a quiet list. Only where transactions are heard and run: not with `--chain-id` or `--no-ahead` |
-| `--ethereum URL` | an Ethereum JSON-RPC: asked at the start and every five minutes whether the signing key is still the chain's. If not, nothing more is taken; no answer at the start ends the program (exit 2), later it changes nothing and is asked for again in a minute. Its word is taken: name one that proves what it says (`evm-shard run`, holding the contract named below) -- or add `--attested` |
+| `--ethereum URL` | an Ethereum JSON-RPC: asked at the start and every five minutes whether the signing key is still the chain's. If not, the program ends (exit 2) where that is so at the start, and later nothing more is taken until the answer is yes again. No answer at the start ends it too; later that changes nothing, and it is asked again in a minute. Its word is taken: name one that proves what it says (`evm-shard run`, holding the contract named below) -- or add `--attested` |
 | `--attested` | with `--ethereum`: that JSON-RPC, any at all, is asked for a PROOF, which is held to a block that two thirds of Ethereum's sync committee signed. What is trusted is then one root: `--trust 0xROOT`, `--trust-file FILE` (kept fresh by the program, and taken before `--trust` unless it is older than two weeks), or what four of five public servers call final (`docs/attest.md`; `--beacon URL` for other beacon nodes) |
 | `--ladder` | with `--chain` and `--ethereum`: every five minutes that JSON-RPC is asked which of the chain's blocks is asserted on Ethereum, and which confirmed; with `--attested` too nobody's word is taken for it: "The ladder" |
 | `--events URL` (several) | with `--ladder`, on Arbitrum One and Robinhood: who is asked for the events of Ethereum's that the `--ethereum` one does not give (not named: two public JSON-RPCs that gave them on 2026-12-24) |
@@ -232,14 +237,15 @@ JSON-RPC refuses it, but fetched from another each time it is asked for.
 | `--no-receipts` | on Base alone: all that is held is asked for with each view, and not only what a block is known to have touched, by its header and its receipts: "Asked only where something moved" |
 | `--no-ahead`, `--near N` (40) | no forecast; how many contracts beside the list's are followed by running, for the forecast's sake |
 | `--explain FILE` | a line for every forecast that was not right: what was said, what is, how each transaction went |
-| `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest`, `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
+| `--chain-id N --far URL ..` | any other chain: the newest block is then the newest that more than `--agree N` of the JSON-RPCs name by the same hash (1 where several are named, else 0). As many as must agree are asked every `--poll` (500 ms), all at once and none waiting for another; the rest every eighth time, or each time while a block that one of them named waits for more than a second. Nobody's signature is checked, and no transactions are heard: `pending` is `latest` (but `eth_getTransactionCount` counts there what went from here), `shard_tx` finds nothing, sending needs `--send-to`. One of Arbitrum's kind is known by its ArbSys and run as one: as many must say the same of that at the start, or the program ends. `latest` goes back to a lower block where as many as must agree say so with their last word (the chain was put back; or, with `--agree 0`, one JSON-RPC had said one that nobody has): ten to twenty seconds later. Those that are only behind put nothing back, however many they are, as long as one that has the block goes on from it. Where blocks come faster than `--poll`, or one of the JSON-RPCs is some blocks behind the others, a kept block asked for by its NUMBER may be of a branch given up since: compare its hash, or ask at `latest` |
 | `--send-to URL` (several), `--warm N` (2) | where transactions go, instead of the chain's own sequencer; how many connections to each stand ready for them while somebody sends (0: none ever, one is made for each transaction; 8 at the most; only with `--rpc`): "Sending" |
 | `--feed URL`, `--want N` (8), `--lag MS` (500), `--ring-mb N` (16), `--seconds N` | another relay of the sequencer's feed; how many peers of a gossip to keep (1 to 32); how long after a block is heard a JSON-RPC is taken to have it before it was looked at; the ring's size; the time to run |
 | `--listen 0.0.0.0:PORT`, `--at IP` | the OP Stack's chains alone: others may call this node at that port (UDP and TCP), and the address they reach it at, if it is not to be found out: the next section |
 
 A switch that is none of these ends the program, and so does one that could do nothing beside the others (`--attested` or
 `--ladder` without `--ethereum`, `--send-to` without `--rpc`, `--archive` where no sequencer has a feed): what somebody counts on is
-not passed over in silence.
+not passed over in silence. (Not each is looked at so: `--ring-mb` without `--ring`, say, and `--near` and `--explain` with
+`--no-ahead` or `--chain-id` are of no use, and nothing says so. `--idle` is of none there either, and the log says it.)
 
 ## Contracts held whole (`--whole 0xADDRESS`)
 
@@ -305,23 +311,24 @@ here); one that does not say it either is refused, and not told as a pool withou
 What a call reads of such a contract is not followed slot by slot afterwards: it is held anyway. The ring, `shard_held` and
 `shard_slots` tell of the slots that are followed, as before, and not of all.
 
-**A v4 pool** is no contract, but some slots of the PoolManager. With `--whole v4:0xPOOLID` (of the list, and with `--manager`) the
-views themselves hold all of its bitmap and every tick in use, however far from the price: that is all that a swap reads and
-`shard_pool` tells. They are held and proved as the slots around the price are. (The pool's positions are not among them.) Its line
-in the list must say how far apart the ticks are (`v4-A-B-FEE-SPACING`): with `-kXXXXXXXX` there the program ends and says so. The
-bitmap has 694 words where the ticks are 10 apart, and 6,932 where they are 1 apart; what that costs is below. On Base, where only
-what a block touched is asked for, such a pool is held so while its logs are known: until a few blocks have come with their receipts,
-and again when nobody gives these any more or something of it changed without a log, it goes by its window like every other pool
-(each block that touched it would cost all of its slots), and is told as one that `waits`.
+**A v4 pool** is no contract, but some slots of the PoolManager. With `--whole v4:0xPOOLID` (one of the list, or one more with
+its name after it, `v4:0xPOOLID=v4-A-B-FEE-SPACING`; and with `--manager`) the views themselves hold all of its bitmap and every
+tick in use, however far from the price: that is all that a swap reads and `shard_pool` tells. They are held and proved as the
+slots around the price are. (The pool's positions are not among them.) Its line in the list must say how far apart the ticks are
+(`v4-A-B-FEE-SPACING`): with `-kXXXXXXXX` there the program ends and says so. The bitmap has 694 words where the ticks are 10
+apart, and 6,932 where they are 1 apart; what that costs is below. On Base, where only what a block touched is asked for, such a
+pool is held so while its logs are known: until a few blocks have come with their receipts, and again when nobody gives these
+any more or something of it changed without a log, it goes by its window like every other pool (each block that touched it would
+cost all of its slots), and is told as one that `waits`.
 
-`shard_whole` tells how each stands, and the status the same in short. `is`: `taking`, `whole`, `open` (something is to be walked)
-or `too large`; its `slots`; the `block` that the copy stands at, how many places are `open` there, and the last block at which
-none was (`whole_at`). Of the `views` since it was taken: how many found its root unchanged (`same`), closed with what was known
-to be written (`alone`) or with the nodes that the view had besides (`shown`), left something `open`, or came when the copy was a
-block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost, and what the first take did
-(`taken`): requests, bytes that came (`received`), time; in `shard_whole` more of that. (A first take that was broken off after two
-minutes, for others waited, is counted among the walks.) Of a v4 pool: its `slots`, and how many of these it `lacks` at the newest
-view; `is` of it is `whole`, `taking` or `waits` (above).
+`shard_whole` tells how each stands, and the status the same in short. `is`: `taking`, `whole`, `open` (something is to be
+walked) or `too large`; its `slots`; the `block` that the copy stands at, how many places are `open` there, and the last block
+at which none was (`whole_at`). Of the `views` since it was taken: how many found its root unchanged (`same`), closed with what
+was known to be written (`alone`) or with the nodes that the view had besides (`shown`), left something `open`, or came when the
+copy was a block ahead (`later`); and how long they waited for it (`ms`, `ms_most`). What the `walks` cost, and what the first
+take did (`taken`): requests, bytes that came (`received`), time; in `shard_whole` more of that. (A first take that was broken
+off after two minutes, for others waited, is counted among the walks.) Of a v4 pool: how many of its `slots` are here, and how
+many more it `lacks`, at the newest view; `is` of it is `whole`, `taking` or `waits` (above).
 
 **What it costs**, measured on 2026-12-25 on a machine of two small processors, beside the views and out of the same free
 JSON-RPCs, dRPC's among them:
@@ -423,12 +430,15 @@ has none, whatever fee and spacing the list's name for it says.
   the tick and the liquidity in range: the counters of fees are the last view's. And it is `shard_pools` alone: `eth_call`,
   `eth_getStorageAt` and `shard_pool` know nothing of these logs, and `pending` is `latest` for them where nothing is run ahead.
 * `eth_getLogs` is answered from the same receipts where they say all that is asked for: what the list's pools logged, one block
-  or many, as far back as their receipts are kept: four minutes, or the last 256 blocks that may have touched a pool. None can be
-  missing, for the root in the header is that of all receipts. With a `blockHash` it is that very block, and not another that the
-  chain has at its height by now. If one of the blocks lacks its receipts (nobody gave them; it was heard before there was a session;
-  all that are kept had more than 48 MB together, and it was among the oldest), the question goes on to `--pass`, and nothing in the
-  answer says that it is unproved: whoever wants only what is proved starts the node without `--pass`, and is refused then
-  (`-32601`). Such a block's are asked for again after 5 seconds, after 20 more, and after another 60.
+  or many, as far back as the blocks are remembered (the last 1,024 that were heard: three minutes and a half) and their
+  receipts are kept (those of the last 256 blocks that may have touched a pool). None can be missing, for the root in the header
+  is that of all receipts. With a `blockHash` it is that very block, and not another that the chain has at its height by now;
+  but a hash is known here only while a view of that block is kept (`--keep`: about a minute if nothing else is said). An older
+  block, or one that was passed over, is asked for by its number: by its hash the question goes on to `--pass`. If one of the
+  blocks lacks its receipts (nobody gave them; it was heard before there was a session; all that are kept had more than 48 MB
+  together, and it was among the oldest), the question goes on to `--pass`, and nothing in the answer says that it is unproved:
+  whoever wants only what is proved starts the node without `--pass`, and is refused then (`-32601`). Such a block's are asked
+  for again after 5 seconds, after 20 more, and after another 60.
 * `eth_getBalance` of a contract that nobody was asked for in the newest view is fetched each time: money can be sent to a contract
   without a word.
 
@@ -605,7 +615,8 @@ own time, in seconds (the one number that tells whether `latest` is the present:
 yet, stays small where nothing is heard any more, and `heard_ms_ago` where only the proofs are missing); `age_ms` and
 `apart_ms` are of the last 600 views, the other counts of all; `feed.gaps` counts what did not come between the first and the
 newest that were heard (the feed's messages, a gossip's blocks): their transactions are not known here, what they changed
-is, by the next proof. `feed.late` counts what did not come in its turn and came later, by the other feed or from the archive.
+is, by the next proof. `feed.late` counts what did not come in its turn and came later: by the other feed or from the archive; on
+the OP Stack by the gossip itself, and on Base also from a node of its execution network (not with `--no-receipts`).
 `feeds` says of each feed whether it is connected (`up`), how many messages it `told` and how many of these were not known (`first`). `feed.untimely` counts blocks signed by the right key and of another time, `feed.off_s` how far the
 last one was off (after a break: those that were missed; many of them, and nothing else heard: this machine's clock is
 wrong, or the relay is behind); `feed.odd` blocks whose message is signed and not written as the sequencer writes one (the
@@ -654,22 +665,26 @@ tools/box.sh status                                # what each says of itself
 
 * **An address with a key in it** (a paid JSON-RPC) does not go into `deploy/`: it goes into
   `/etc/evm-shard/private/part-NAME.args` on the machine, as `--far https://...`, beside the free ones. Only root and the
-  service can read that folder. `--args-if FILE` reads it if it is there.
+  service can read that folder. The unit names `part-NAME.args` by `--args FILE` and this one by `--args-if FILE`: the words of
+  such a file stand where the switch does, and `#` to the end of a line is a comment. If there is no such file the first ends the
+  program, and the second is passed over.
 * It runs as a user of its own (`evm-shard-part`), which can write nothing that is the Ethereum node's.
 * **`base` may be called** by its network's peers (`--listen`), at port 30304 for TCP and UDP: the only one of these ports
   that is open to the world. "Called by others" says what a stranger can cost.
 * `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
-* It has 500 MB of memory at the most and one processor (a node takes 70 to 230 MB, and 4 to 14% of one). `base` holds four of its five
-  pools whole, two of them by proofs alone: for these it wants two thirds of the processor for some ten minutes after a start, and a
-  quarter of it until the last places are found or given up, which by the pace measured is within an hour or so.
+* It has 500 MB of memory at the most and one processor (a node takes 70 to 230 MB, and 4 to 14% of one; `base`, with pools held
+  whole, took 22% over five days). `base` holds four of its five pools whole, two of them by proofs alone: for these it wants
+  two thirds of the processor for some ten minutes after a start, and a quarter of it until the last places are found or given
+  up, which by the pace measured is within an hour or so.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
   chain's, and how long ago it was asked).
 * `--ladder` is on for all of them: `shard_ladder` says which of the chain's blocks Ethereum has by now, asserted or confirmed
   ("The ladder").
-* It starts from nothing each time: the first view after a second or two, the list whole after some more, and what `--whole` names
-  after that (seconds where somebody gives pages, minutes where nobody does). Nothing is kept on disk but the root of Ethereum's
-  last final block (`--trust-file`).
+* It starts from nothing each time: the first view after a second or two (of `base` after some seconds to two minutes, for there
+  a session must be won first: "Known limits"), the list whole after some more, and what `--whole` names after that (seconds
+  where somebody gives pages, minutes where nobody does). Nothing is kept on disk but the root of Ethereum's last final block
+  (`--trust-file`).
 
 ## What is proved, and what is taken on trust
 
@@ -695,8 +710,14 @@ chain's `SystemConfig` (slot `0x65a7ed54..81c08`). All seven were read on Ethere
 | Robinhood | `0xdaa526086787d9debe1d7f3ffdb1fe50cf8687f4` | `0xbd0d173eeb87d57a09521c24388a12789f33ba96` |
 | Base | `0xaf6e19be0f9ce7f8afd49a1824851023a8249e8a` | `0x73a79fab69143498ed3712e519a88a918e1f4072` |
 | OP Mainnet | `0xaaaa45d9549eda09e70937013520214382ffc4a2` | `0x229047fed2591dbec1ef1118d64f7af3db9eb290` |
+| Unichain | `0xfaaca0a10e4a23c5e01485de07767547d4d8056d` | `0xc407398d063f942febbcc6f80a156b47f3f1bda6` |
+| Ink | `0x7b322282df45e537e5de76d60e1432db3cf3f8e1` | `0x62c0a111929fa32cec2f76adba54c16afb6e8364` |
+| World Chain | `0x2270d6ec8e760daa317dd978cfb98c8f144b1f3a` | `0x6ab0777fd0e609ce58f939a7f70fe41f5aa6300a` |
 
-`pending` is a forecast. It is right or wrong as the status says (`ahead`), and nothing proved rests on it.
+`pending` is a forecast, and nothing proved rests on it. How often it is right the status says (`ahead`; `null` where nothing is run
+ahead). Of the changes of the list's contracts from one view to the next so many were foretold in every slot (`right`), came
+otherwise (`wrong`) or were not foretold at all (`missed`), and so many were foretold and did not come (`vain`). `lately` says the
+same of the last 300 views, and `after_ms` how long after a block was heard its forecast stood.
 
 ## The ladder
 
@@ -764,8 +785,10 @@ chains' own registry names as the last that held.
 | World Chain, Unichain | 8 with 44 to 46 KB | 3 with 8 to 17 KB |
 | Ink | 8 with 49 KB | 11 with 82 KB (five steps) |
 
-With `--attested` each look asks a beacon node as well for the newest block that is signed: an answer of 2 to 5 KB. A look
-that lacked something is made again after a minute, five times at the most, and then every five minutes.
+(Those were trials of five minutes. A look at an OP Stack chain that finds a new claim takes 8 calls of Ethereum's side, and 10
+if another one was confirmed as well.) With `--attested` each look asks a beacon node as well for the newest block that is
+signed: an answer of 2 to 5 KB. A look that lacked something is made again after a minute, five times at the most, and then
+every five minutes.
 
 **What it does not say, and what it needs**
 
@@ -1078,7 +1101,10 @@ prices as `shard_pools` tells them, or as the pool has them (`sqrtPriceX96`, `0x
 conditions, Base's own words for them (`storage`, `balance`, `nonce`, `block_number`), and passes on only what is well formed: a
 field that is none of theirs, a sign that is none, a mask that says nothing, a value with bits outside its mask, more than 64, no
 last block or one that has been or is more than 60 seconds away are refused here (`-32602`), with the reason. What is passed on is
-written anew from what was read. The answer means what it does for any other: taken, not in a block.
+written anew from what was read. The answer means what it does for any other: taken, not in a block. But where the sequencer has
+the transaction from before (`already known`), and no block has it or another with its number, the answer is `-32007` and not its
+hash: with which conditions it has it nobody says. And one that carries blobs or gives accounts code is refused here (`-32602`):
+Base takes none of these with conditions.
 
 It was tried on Base's test network (`--chain-id 84532 --send-to https://sepolia-sequencer.base.org`) on 2026-12-24, as far as goes
 without money: a transaction of a random key that owns nothing, only while a pool there has its price to 1% and for 50 blocks. The
@@ -1151,16 +1177,17 @@ could enter a block has been sent: that needs its owner's word.
   says the block. (Its tokens are not its own storage: those contracts are asked for with each view.) What is not known by logs, a
   token that a call read, say, makes every view cost a question for as long as it is held. (With USDC held, 81 and 82 in a hundred
   of the blocks that came in order had a view, two runs of a minute and a half; without it nearly all have.)
-* **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were
-  answered so; one call in 25 to 60 wins a session). The search goes on until blocks are heard, and again as long as
-  fewer than three sessions are open. Of 63 starts 41 took up to 12 s to the first view, 17 up to 27 s, five 34 to
-  114 s; and in the first minutes the last session may be lost again (27 to 81 s without a block were seen). After ten
-  minutes four or five were open, and none was lost. It can be worse: in two starts on the afternoon of 2026-12-25 sessions came and
-  went for three and for four minutes before blocks came steadily, one to five were open after that, and of all blocks of these ten
-  minutes 1,642 of 2,849 and 1,290 of 2,930 had a view, against 78 to 92 in a hundred in three trials of that morning. (What comes
-  late, or many at once, is passed over for the newest. The program of the morning, run in turns with the new one in that same hour,
-  had no better sessions and no more views.) `--want` says how many sessions are sought, and `--listen` lets others
-  call beside that: above it is told what came of it.
+* **On the OP Stack a session must be won**: most peers are full (536 of some 600 calls in 25 minutes on Base were answered so;
+  one call in 25 to 60 wins a session). The search goes on until blocks are heard; again as long as fewer than three sessions of
+  its own choosing are open (or fewer than `--want`, if that is less), every half minute; and as long as fewer than `--want` are
+  open in all, every five minutes. Of 63 starts 41 took up to 12 s to the first view, 17 up to 27 s, five 34 to 114 s; and in
+  the first minutes the last session may be lost again (27 to 81 s without a block were seen). After ten minutes four or five
+  were open, and none was lost. It can be worse: in two starts on the afternoon of 2026-12-25 sessions came and went for three
+  and for four minutes before blocks came steadily, one to five were open after that, and of all blocks of these ten minutes
+  1,642 of 2,849 and 1,290 of 2,930 had a view, against 78 to 92 in a hundred in three trials of that morning. (What comes late,
+  or many at once, is passed over for the newest. The program of the morning, run in turns with the new one in that same hour,
+  had no better sessions and no more views.) `--want` says how many sessions are sought, and `--listen` lets others call beside
+  that: above it is told what came of it.
 * **Of `--listen`**: IPv4 alone. The node has a new key at every start, so to the network it is a new node each time, and those
   who have its old record call in vain for a while. Whoever calls 120 times a minute from many addresses keeps other callers
   out for as long as he does (the sessions there are, and those this node wins itself, are not touched). The address is what

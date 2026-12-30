@@ -489,13 +489,14 @@ how long they waited for it (`waited_ms`: next to nothing, for it is done while 
 
 ## Sessions
 
-The node keeps `--sessions` (3) sessions with serving nodes. Each question goes to the two nearest that are not
-busy, and the first answer that checks against the block's roots is taken; every sixteenth question goes to all, so
-that a node grown nearer is found. What these two do not have of a block yet is asked of all: the accounts at every
-eighth try, the storage at once. A node whose answer does not check is let go, and the slowest is let go now and then
-for another, until two are within 150 ms; one that takes a second for a small answer is let go even then. The nodes
-that let it in are remembered (`--remember`, the newest 32) and knocked at first; the nodes the DNS list named
-(`--known`, the newest 3,000) next, so that a start does not wait for a walk of the list.
+The node keeps `--sessions` (3) sessions with serving nodes. Each question goes to the two nearest that are not busy, and the
+first answer that checks against the block's roots is taken; every sixteenth question goes to all, so that a node grown nearer
+is found. (The portions of a contract that is being taken go to the nearest alone, and to all if that one has them not; what the
+door needs goes to one at a time.) What these two do not have of a block yet is asked of all: the accounts at every eighth try,
+the storage at once. A node whose answer does not check is let go, and the slowest is let go now and then for another, until two
+are within 150 ms; one that takes a second for a small answer is let go even then. The nodes that let it in are remembered
+(`--remember`, the newest 32) and knocked at first; the nodes the DNS list named (`--known`, the newest 3,000) next, so that a
+start does not wait for a walk of the list.
 
 ## At the fork (Glamsterdam: mainnet targeted 2027-01-26; Hoodi since 2026-12-15)
 
@@ -521,7 +522,7 @@ Nothing is changed by hand. The node follows each block by what its header commi
 * **`--attest`**: whose turns the first slots after the fork are is said by the state before it, so the first block is checked as the
   last one was. Both names under which validators sign are tried for every block: a fork that comes sooner or later than the
   time written in the program has nothing refused. While the listener does not know the fork there is nothing to check,
-  and `shard_attested` stands still.
+  and `proposed` and `attested` in `shard_attested` stand still.
 * **`--calls` and `--send`** go by Amsterdam's rules from the first header on that has an access list.
 * **What was tried of these three.** The proposer check: with made-up states from before the fork of both networks, and blocks signed
   after it; and with a real state, key and block of Hoodi's from after it. Calls: on Hoodi, against a public JSON-RPC. Sending: on
