@@ -431,19 +431,23 @@ impl Book {
         all
     }
 
-    /// The number of a sender's next transaction, where the head says `next`: those that went from here come before it, one after
-    /// the other, each with as many numbers as it uses. (Also one of which it is known that a block has it, or another with its number: that is one
-    /// after that head, or the number would not be free there: [`Out::free`].)
-    fn next(&self, a: &Address, next: u64) -> u64 {
-        let uses = |s: &Sent| match (s.is, &s.goods) {
-            (Where::Out, Some(g)) if s.counts() => Some((0, g.uses)),
-            (Where::In { .. }, Some(g)) => Some((0, g.uses)),
-            (Where::Passed { .. }, Some(_)) => Some((1, 1)),
+    /// The first number of a sender's that no block has used, where the head says `next`. (One that went from here with a later number may be known to be
+    /// in a block, or to be passed by another: that is a block after that head, or the number would not be free there: [`Out::free`].)
+    fn unused(&self, a: &Address, next: u64) -> u64 {
+        let after = |s: &Sent| match (s.is, &s.goods) {
+            (Where::In { .. }, Some(g)) => Some(s.nonce.saturating_add(g.uses)),
+            (Where::Passed { .. }, Some(_)) => Some(s.nonce.saturating_add(1)),
             _ => None,
         };
-        let mut all: Vec<(u64, (u8, u64))> = self.all.values().filter(|s| s.from == *a && s.nonce >= next).filter_map(|s| Some((s.nonce, uses(s)?))).collect();
-        all.sort_unstable();
-        all.iter().fold(next, |n, x| if x.0 == n { n.saturating_add(x.1 .1) } else { n })
+        self.all.values().filter(|s| s.from == *a && s.nonce >= next).filter_map(after).max().unwrap_or(next)
+    }
+
+    /// The number of a sender's next transaction, where the head says `next`: those that went from here come before it, one after
+    /// the other, each with as many numbers as it uses.
+    fn next(&self, a: &Address, next: u64) -> u64 {
+        let next = self.unused(a, next);
+        let uses = |h: &Word| self.all[h].goods.as_ref().map_or(1, |g| g.uses);
+        self.of(a, next).iter().fold(next, |n, x| if x.0 == n { n.saturating_add(uses(&x.1)) } else { n })
     }
 
     /// Of several with one number a block can have one, and the nodes keep the one that pays the most. So of those that are given to
@@ -522,7 +526,7 @@ impl Book {
     /// Another one with this number, for whoever is refused: the one that used it, or one that is out and may come into a block yet. If that was for the
     /// same payment, one with a later number would pay twice.
     fn beside(&self, hash: &Word, from: &Address, nonce: u64, next: u64, head: &Block) -> Option<(&'static str, Word)> {
-        match nonce < next {
+        match nonce < self.unused(from, next) {
             true => self.used_by(hash, from, nonce, head).map(|h| ("used_by", h)),
             false => self.rivals(hash, from, nonce).first().map(|h| ("out", *h)),
         }
@@ -553,9 +557,10 @@ impl Book {
 
     fn enters(&mut self, hash: Word, goods: Goods, head: &Block, rules: &Rules, who: &Acct, came: Instant) -> Result<(u64, bool), Refusal> {
         let (o, from, nonce) = (&goods.offer, goods.offer.tx.from, goods.offer.tx.nonce);
-        // (looked at first: whatever else speaks against it, a block may have it)
-        if nonce < who.nonce {
-            return Err(self.used(&hash, &from, nonce, who.nonce, head));
+        // (looked at first: whatever else speaks against it, a block may have it. That may be one after the head that he is judged by)
+        let unused = self.unused(&from, who.nonce);
+        if nonce < unused {
+            return Err(self.used(&hash, &from, nonce, unused, head));
         }
         // what speaks against it now is no word on what came of it when it went from here before; nor on what will, if it is out still
         let may_come = self.all.get(&hash).is_some_and(Sent::may_come);
@@ -627,16 +632,11 @@ impl Book {
         Ok((at, true))
     }
 
-    /// Nobody took it: it is as if it had not gone. (But the blocks since were looked at for it alone: where the one is that it took the place of, that is
-    /// looked for again.)
+    /// Nobody took it: it is as if it had not gone. (But the blocks since were looked at for it alone: they have not what it was before either.)
     fn undo(&mut self, hash: &Word) {
         let Some(s) = self.all.remove(hash) else { return };
-        if let Some(mut b) = s.before {
-            match b.is {
-                Where::Out => b.clear = s.clear,
-                Where::In { block, .. } | Where::Passed { block, .. } => _ = b.left(block, s.clear.0),
-            }
-            self.all.insert(*hash, *b);
+        if let Some(b) = s.before {
+            self.all.insert(*hash, Sent { clear: s.clear, ..*b });
         }
         self.tidy();
     }
@@ -2700,10 +2700,11 @@ mod tests {
         assert_eq!((f(&n.tx(&old), "why"), &n.pending()[..]), (&text(ENDED)[..], "\"0x9\""));
     }
 
-    /// (Found by a review: it was said to be passed still by the one of a block that the chain had left, and whoever had sent the one that the newest
-    /// block has was told that his is refused.)
+    /// (Found by reviews: it went out anew, and was counted twice as passed; or it was put back as passed by the one of a block that the chain had left
+    /// meanwhile, and whoever had sent the one that the newest block has was told that his is refused.) A thread is held up between the proof of
+    /// its sender's account and the book, and the blocks were looked at up to a later one since.
     #[test]
-    fn what_is_put_back_is_looked_for_anew() {
+    fn whoever_is_judged_by_a_block_before_the_last_that_was_looked_at_is_told_what_that_one_has() {
         let ((n, _heard, go), h, until) = (net_and_no(), mine(9), Instant::now() + Duration::from_secs(60));
         let ([x, y], me) = ([6, 7].map(|value| Draft { value, ..Draft::default() }.signed(&key(ME))), address_of(&key(ME)));
         (0..10).for_each(|_| _ = n.next(&[], &[]));
@@ -2713,23 +2714,26 @@ mod tests {
         go.store(true, Relaxed);
         n.said(&h);
         n.back();
-        // whoever sends it again is judged by this head, and by the time that it goes out a block has another of its number
         let (head, who) = n.s.calls.sender(&me, until).unwrap();
         n.next(&[(ME, 10)], &[&x]);
-        assert_eq!(f(&n.tx(&h), "replaced_by"), data(&keccak256(&x)));
-        let (hash, goods) = (keccak256(&h), Goods::new(h.clone(), offer::read(&h, 1).unwrap(), 1));
-        assert!(n.book().enter(hash, goods, &head, &Rules::after(&head).unwrap(), &who, Instant::now()).unwrap().1);
-        // the chain leaves that block for one that has a third, and nobody takes it this time
+        let enters = |raw: &[u8]| {
+            let (hash, goods) = (keccak256(raw), Goods::new(raw.to_vec(), offer::read(raw, 1).unwrap(), 1));
+            let mut g = n.book();
+            n.s.out.free(&mut g, &me, who.nonce, &head);
+            let nonce = goods.offer.tx.nonce;
+            let got = g.enter(hash, goods, &head, &Rules::after(&head).unwrap(), &who, Instant::now()).map_err(|e| (e.code, e.why));
+            (got, g.next(&me, who.nonce), g.beside(&hash, &me, nonce, who.nonce, &head))
+        };
+        let passed = |by: &[u8]| (f(&n.tx(&h), "replaced_by") == data(&keccak256(by)), n.s.say());
+        let once = "{\"out\":0,\"taken\":0,\"refused\":0,\"in_blocks\":0,\"passed_by\":1}".to_string();
+        for raw in [&h, &y] {
+            assert_eq!(enters(raw), (Err((-32000, "nonce too low: next nonce 10, tx nonce 9".into())), 10, Some(("used_by", keccak256(&x)))));
+        }
+        assert_eq!(passed(&x), (true, once.clone()));
+        // the chain leaves that block for one that has a third
         n.leave(1);
-        n.add(&[(ME, 10)], &[&y]);
-        let head = n.head();
-        n.s.calls.wake();
-        assert!(n.s.along(&mut n.line.lock().unwrap(), &head, until).is_ok());
-        n.book().undo(&hash);
-        assert_eq!(n.book().used_by(&keccak256(&y), &me, 9, &head), None);
-        assert!(n.s.pass(&mut n.line.lock().unwrap()));
-        assert_eq!(n.send(&y), Ok(data(&keccak256(&y))));
-        assert_eq!(f(&n.tx(&h), "replaced_by"), data(&keccak256(&y)));
+        n.next(&[(ME, 10)], &[&y]);
+        assert_eq!((n.send(&y), passed(&y)), (Ok(data(&keccak256(&y))), (true, once)));
     }
 
     /// (The one of an earlier time is not followed any more: put back, it would never be found in a block.)
@@ -2800,6 +2804,22 @@ mod tests {
             let known = e.data.unwrap();
             assert!(e.code == -32000 && (f(&known, "next_nonce"), f(&known, "nonce")) == ("10", "9"), "{} {known}", e.why);
         });
+    }
+
+    /// A block can have none of a sender's without those before it: whoever sent these.
+    #[test]
+    fn the_next_number_comes_after_all_that_a_block_has() {
+        let (n, me) = (net(&[69], &[]), address_of(&key(ME)));
+        for nonce in 9..13 {
+            assert!(n.send(&mine(nonce)).is_ok());
+        }
+        let mut g = n.book();
+        assert_eq!([9, 11, 14].map(|next| (g.unused(&me, next), g.next(&me, next))), [(9, 13), (11, 13), (14, 14)]);
+        let is = |by| Where::Passed { block: 1001, hash: [1; 32], by };
+        g.all.get_mut(&keccak256(&mine(10))).unwrap().is = is(None);
+        assert_eq!([9, 11].map(|next| (g.unused(&me, next), g.next(&me, next))), [(11, 13), (11, 13)]);
+        g.all.get_mut(&keccak256(&mine(12))).unwrap().is = is(None);
+        assert_eq!([9, 11, 13].map(|next| (g.unused(&me, next), g.next(&me, next))), [(13, 13); 3]);
     }
 
     /// The threads of the sessions with these nodes stand at something until `over`, and the sessions end with it.
@@ -2913,6 +2933,29 @@ mod tests {
         n.next(&[], &[]);
         let e = n.send(&at(101)).unwrap_err();
         assert!(e.0 == -32000 && e.1.starts_with(&too_little(&at(100))), "{e:?}");
+    }
+
+    /// (Found by a review: of two that nodes may both have only the one with the higher fee was looked at, and a third was told as taken though it pays less
+    /// of a tip than who has the other asks for.) The first went to nobody but the builder, who says no, so the second had not to pay more than it.
+    /// Then a block had the first all the same, and the chain has left that block.
+    #[test]
+    fn a_new_one_pays_more_than_each_that_nodes_may_have() {
+        let (n, _heard, go) = net_and_no();
+        let by = |fee: u128, tip: u128| Draft { max_fee: 20_000_000 * fee, tip: 10_000_000 * tip, ..Draft::default() }.signed(&key(ME));
+        let (first, second) = (by(200, 10), by(100, 50));
+        nobody_had(&n, &go, &first);
+        n.next(&[], &[]);
+        assert!(n.send(&second).is_ok());
+        n.given(&[1]);
+        n.next(&[(ME, 10)], &[&first]);
+        assert_eq!(f(&n.tx(&second), "replaced_by"), data(&keccak256(&first)));
+        n.leave(1);
+        (0..2).for_each(|_| _ = n.next(&[], &[]));
+        for (fee, tip, by_whom) in [(220, 11, &second), (110, 55, &first), (220, 54, &second), (219, 55, &first)] {
+            let e = n.send(&by(fee, tip)).unwrap_err();
+            assert!(e.0 == -32000 && e.1.starts_with(&too_little(by_whom)), "{fee} {tip}: {e:?}");
+        }
+        assert!(n.send(&by(220, 55)).is_ok());
     }
 
     /// (Found by a review: neither was given to anybody, and `pending` said that number 9 is free.)

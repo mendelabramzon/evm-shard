@@ -10,6 +10,7 @@ use super::*;
 use crate::hex::size;
 use crate::take::Taker;
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 /// How far from any price every tick is.
 const ALL: i32 = 2 * crate::uni::MAX_TICK;
@@ -125,7 +126,24 @@ impl Node {
 
     /// How many ticks either side of its price the views follow of a pool: all there are of one that is to be whole in the PoolManager.
     pub(super) fn width(&self, d: &Def) -> i32 {
-        if d.v4 && self.wholes.as_ref().is_some_and(|w| w.inside(&d.id)) { ALL } else { self.window }
+        if self.inside(d) && !self.by_window(d) { ALL } else { self.window }
+    }
+
+    fn inside(&self, d: &Def) -> bool {
+        d.v4 && self.wholes.as_ref().is_some_and(|w| w.inside(&d.id))
+    }
+
+    /// Whether such a pool goes by its window for now: where what is touched is known by receipts, and nobody gives them. (Each block that touched it would cost
+    /// all of its slots, thousands of them. Where nothing is known by receipts all is asked for with each view as it is.)
+    fn by_window(&self, d: &Def) -> bool {
+        self.touched.as_ref().is_some_and(|t| !t.follows(d))
+    }
+
+    /// The slots that such pools have in a view: what is not in their windows is to be let go at once.
+    pub(super) fn waiting(&self) -> HashSet<Word> {
+        let Some((t, pools)) = self.touched.as_ref().zip(self.pools()) else { return HashSet::new() };
+        let ids: BTreeSet<Word> = pools.0.defs.iter().filter(|d| self.inside(d) && self.by_window(d)).map(|d| d.id).collect();
+        if ids.is_empty() { HashSet::new() } else { t.of_pools(&ids) }
     }
 
     /// How they stand, the contracts and then the pools in the PoolManager. (`all`: with how each was taken.)
@@ -137,10 +155,16 @@ impl Node {
             let get = |k: &Word| v.pieces.get(&d.holder).and_then(|p| p.slot(k));
             let need: BTreeSet<Word> = d.window(&get, ALL).into_iter().collect();
             let has = need.iter().filter(|k| get(k).is_some()).count();
-            let is = if has == need.len() && d.known_spacing().is_some() { "whole" } else { "taking" };
+            let is = if has == need.len() && d.known_spacing().is_some() {
+                "whole"
+            } else if self.by_window(d) {
+                "waits"
+            } else {
+                "taking"
+            };
             Some(format!("{{\"pool\":{},\"name\":{},\"is\":\"{is}\",\"slots\":{has},\"lacks\":{},\"block\":{}}}", data(&d.id), rpc::text(&d.name), need.len() - has, v.number()))
         };
-        let defs = pools.iter().flat_map(|x| &x.0.defs).filter(|d| d.v4 && w.inside(&d.id));
+        let defs = pools.iter().flat_map(|x| &x.0.defs).filter(|d| self.inside(d));
         Some(format!("[{}]", w.json(all).into_iter().chain(defs.filter_map(inside)).collect::<Vec<_>>().join(",")))
     }
 

@@ -119,7 +119,7 @@ impl Piece {
     }
 
     /// The same by its key.
-    fn keyed(&self, key: &Word) -> Option<Word> {
+    pub fn keyed(&self, key: &Word) -> Option<Word> {
         match &self.loose {
             Some(l) => l.get(key).map(|x| x.0),
             None => self.storage.get(key).map(value),
@@ -608,7 +608,8 @@ pub fn bring_known<'a>(far: &mut Far, from: Option<&View>, of: impl Into<Of<'a>>
         let still = was_held && new.is_empty() && piece.code.is_some() && moves.is_some_and(|m| m.is_empty()) && !first.check.contains_key(&piece.address);
         let piece = if first.loose.contains(&piece.address) && piece.loose.is_none() { Arc::new(piece.loosened(base)) } else { piece };
         if still || piece.loose.is_some() {
-            let also = first.check.get(&piece.address).into_iter().flatten().filter(|_| !still);
+            // (what is let go with this question is not proved again: it would be held anew, and nobody would let it go any more)
+            let also = first.check.get(&piece.address).into_iter().flatten().filter(|s| !still && piece.follows(s));
             let ask: BTreeSet<Word> = if still { BTreeSet::new() } else { piece.lacks(moves, &BTreeMap::new()).chain(new.iter().chain(also).copied()).collect() };
             let ask = ask.into_iter().collect();
             jobs.push(Job { account: piece.account.clone(), done: still.then(|| piece.clone()), old: piece, still, had: BTreeMap::new(), new, ask, alone: false, made: HashSet::new(), open: Vec::new(), hot: Vec::new(), nodes: Nodes::default(), changes: Vec::new(), changed: Vec::new(), ill: None, tries: 0 });

@@ -79,6 +79,9 @@ const ROOM: usize = 48 << 20;
 /// One that nobody gave in that time is asked for again when so much more has gone by: whoever makes the views does not need it any
 /// more, but somebody may ask what was logged in it.
 const MORE: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(20), Duration::from_secs(60)];
+/// So many more blocks have to come with their receipts than without before it is relied on that somebody gives them; and so many more without them before it
+/// is not any more.
+const ROW: u32 = 5;
 /// How often a block that did not come is asked for, each time of another: after so long, and each time after twice as long. Who makes
 /// the views waits for it no longer than that; but until it is here all that is held is asked for with each of them, and the block
 /// before it, if that did not come either, is not even known by its hash. So it is asked for as often again as receipts are ([`MORE`]).
@@ -195,6 +198,17 @@ struct Inner {
     /// How long after it was heard each of the last blocks was here (ms); and each session's own, averaged, with its client.
     after: VecDeque<f64>,
     sides: HashMap<u64, Side>,
+    /// How many more blocks' receipts came than did not, of the last ones ([`ROW`]); and whether somebody gives them, by that.
+    row: u32,
+    gives: bool,
+}
+
+impl Inner {
+    /// The receipts of one more block came in time; or nobody gave them.
+    fn ends(&mut self, came: bool) {
+        self.row = if came { (self.row + 1).min(ROW) } else { self.row.saturating_sub(1) };
+        self.gives = self.row == ROW || self.gives && self.row > 0;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -260,6 +274,11 @@ impl Receipts {
         (g.told.sessions > 0).then(|| a.get(a.len() / 2).copied().unwrap_or(200.0))
     }
 
+    /// Whether somebody gives them: those of nearly all blocks that they were asked for of late.
+    pub fn gives(&self) -> bool {
+        self.inner.lock().unwrap().gives
+    }
+
     /// Whether they are asked for and may still come.
     pub fn waits(&self, hash: &Word) -> bool {
         self.inner.lock().unwrap().blocks.iter().rev().any(|b| b.of.hash == *hash && b.is == Got::Waits)
@@ -321,7 +340,10 @@ impl Receipts {
                 all -= long(b);
                 (b.is, b.of.again) = (Got::Not, MORE.len());
             }
-            g.after.extend((of.again == 0).then_some(ms));
+            if of.again == 0 {
+                g.after.push_back(ms);
+                g.ends(true);
+            }
             if g.after.len() > 500 {
                 g.after.pop_front();
             }
@@ -365,6 +387,9 @@ impl Receipts {
                 }
             }
             g.told.none += over;
+            for _ in 0..over {
+                g.ends(false);
+            }
             if over > 0 {
                 self.news.notify_all();
             }
@@ -738,7 +763,11 @@ pub mod testing {
 
         /// Nobody has them.
         pub fn none(&self, hash: &Word) {
-            self.inner.lock().unwrap().blocks.iter_mut().filter(|b| b.of.hash == *hash).for_each(|b| b.is = Got::Not);
+            let mut g = self.inner.lock().unwrap();
+            if let Some(b) = g.blocks.iter_mut().find(|b| b.of.hash == *hash && b.is == Got::Waits) {
+                b.is = Got::Not;
+                g.ends(false);
+            }
         }
     }
 }

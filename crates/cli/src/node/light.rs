@@ -277,6 +277,11 @@ mod tests {
 
         /// The same with contracts that are to be held whole beside the views. (Nobody takes them yet.)
         fn with(newest: bool, whole: &[Address]) -> Base {
+            Base::made(newest, whole, false)
+        }
+
+        /// `inside`: and so is the first pool in the manager.
+        fn made(newest: bool, whole: &[Address], inside: bool) -> Base {
             let tokens = Tokens::read_text(&format!("A 0x{} 18 USD\nB 0x{} 18 USD\n", "aa".repeat(20), "bb".repeat(20))).unwrap();
             let id = |fee: u32| hex(&v4_id(&[0xaa; 20], &[0xbb; 20], fee, 10, &[0; 20]));
             let v4 = |fee: u32| format!("v4:0x{}=v4-A-B-{fee}-10", id(fee));
@@ -290,10 +295,10 @@ mod tests {
             let receipts = Receipts::of_sessions(1);
             let touched = Touched::with(receipts.clone(), vec![likeness(&code(1, &V3)), likeness(&code(2, &MANAGER))]);
             let mut of = Node { touched: Some(touched.clone()), keep: 64, ..Arc::into_inner(node(vec![serve(chain.clone())], heads.clone(), vec![])).unwrap() };
-            of.wholes = (!whole.is_empty()).then(|| {
+            of.wholes = (!whole.is_empty() || inside).then(|| {
                 let taker = quick(heads.clone(), vec![(of.fars[0].clone(), Arc::new(Mutex::new(Manners::new(PURSE.0 * 25.0))))], 10_000);
                 let pool = |a: &Address| pools.iter().find(|m| m.d.holder == *a).map(|m| m.d.clone());
-                Arc::new(Wholes::new(heads.clone(), Some(taker), whole.iter().map(|a| (*a, String::new(), pool(a))).collect(), vec![], of.keep))
+                Arc::new(Wholes::new(heads.clone(), Some(taker), whole.iter().map(|a| (*a, String::new(), pool(a))).collect(), inside.then(|| pools[2].d.id).into_iter().collect(), of.keep))
             });
             let node = Arc::new(of);
             let mut f = follower(node.clone(), vec![V3, PANCAKE, MANAGER, QUOTER]);
@@ -613,6 +618,41 @@ mod tests {
         assert_eq!(b.touched.told().unsaid, 0);
     }
 
+    /// (Found by a review: a slot that was let go and proved again by one question was taken for one that had changed without a word in the logs. Its pool
+    /// was asked for with each view from then on, and the slot was not let go any more.) What is let go is not proved again; and if somebody wants
+    /// it at that very moment it is held anew, and that is no change.
+    #[test]
+    fn what_is_let_go_is_not_taken_for_something_that_changed() {
+        let ms = Duration::from_millis;
+        for wanted in [false, true] {
+            let mut b = Base::new(false);
+            b.f.light.as_mut().unwrap().again = Again { contracts: Duration::from_secs(3600), slots: ms(100), pace: f64::INFINITY, most: 1000, mark: ms(5) };
+            // (a word of the window of a pool, so it is asked for again later)
+            let slot = b.pools[3].d.words[1];
+            for _ in 0..3 {
+                b.block(&[], &[]);
+                b.view();
+                std::thread::sleep(ms(250));
+                b.f.less.entry(MANAGER).or_default().insert(slot);
+                if wanted {
+                    b.node.wanted.lock().unwrap().entry(MANAGER).or_default().insert(slot);
+                }
+                b.asked();
+                b.block(&[], &[]);
+                let v = b.view();
+                assert_eq!((names(&b.asked(), &MANAGER), v.pieces[&MANAGER].follows(&slot)), (true, wanted));
+                let t = Instant::now();
+                while b.lacks() {
+                    assert!(t.elapsed() < T, "{}", b.f.say());
+                    b.block(&[], &[]);
+                    b.view();
+                }
+            }
+            let t = b.touched.told();
+            assert!(t.unsaid == 0 && t.checked > 0, "{wanted}: {t:?}");
+        }
+    }
+
     /// (Found by a review: thousands of proofs were asked for, more than anybody gives in one answer, and there was no view until the block was
     /// forgotten.) Whoever likes has a v3 pool say thousands of times that somebody was paid nothing, for what he never had. Then what is
     /// held of the pool is asked for, and no more; and what a swap beside that left is told as ever.
@@ -695,6 +735,30 @@ mod tests {
         assert_eq!(b.touched.told().unsaid, 0);
     }
 
+    /// (Found by a review: after a call that named no sender every view of the next minute cost a question, for the address of noughts.) One who is named may
+    /// send something or be sent something at any time, and is asked for with each view.
+    #[test]
+    fn a_call_that_names_no_sender_makes_no_view_cost_a_question() {
+        let mut b = Base::new(false);
+        for (from, who, free) in [(String::new(), [0; 20], true), (format!("\"from\":\"0x{}\",", "66".repeat(20)), [0x66; 20], false)] {
+            let call = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{{{from}\"to\":\"0x{}\"}},\"latest\"]}}", hex(&QUOTER));
+            assert!(rpc::reply(&call, &*b.node).contains("\"result\""));
+            let t = Instant::now();
+            while !b.newest().pieces.contains_key(&who) {
+                assert!(t.elapsed() < T, "{}", b.f.say());
+                b.block(&[], &[]);
+                b.view();
+            }
+            b.asked();
+            for _ in 0..5 {
+                b.block(&[], &[]);
+                b.view();
+                let asked = b.asked();
+                assert!(asked.is_empty() == free && !names(&asked, &[0; 20]) && names(&asked, &who) != free, "{from}: {asked:?}");
+            }
+        }
+    }
+
     /// What only the door asked for goes when nobody has asked for it for a while, and what nobody gives any more goes as well. No view waits for that until a
     /// block touches something else, or until something is to be proved again.
     #[test]
@@ -729,6 +793,73 @@ mod tests {
         let of = b.asked().iter().filter(|c| c.starts_with("eth_getProof") && c.contains(&hex(&PANCAKE))).count();
         assert!(of <= 12, "{of}: {}", b.f.say());
         assert!(b.f.light.as_ref().unwrap().hold.is_none() && b.touched.told().unsaid == 0);
+    }
+
+    /// (Found by a review: while nobody gave receipts each block that touched a pool in the manager that is held whole cost all of its slots, thousands of them,
+    /// with nearly every view.) Then such a pool goes by its window, as the others do; and so does one of which something changed without a log.
+    #[test]
+    fn a_pool_in_the_manager_is_held_whole_only_while_its_logs_are_known() {
+        let mut b = Base::made(false, &[], true);
+        b.f.left = Duration::from_secs(8);
+        let is = |b: &Base, what: &str| b.node.whole_json(true).unwrap().contains(&format!("\"is\":\"{what}\""));
+        let has = |b: &Base| b.newest().pieces[&MANAGER].len();
+        // one block that does something to it: how many slots of the manager were asked for until the view of it
+        let mut does = |b: &mut Base, given: bool| {
+            b.asked();
+            let said = b.block(&[2], &[]);
+            if given {
+                assert!(b.give(&said));
+            } else {
+                b.receipts.none(&said.hash);
+            }
+            b.view();
+            let of = |c: &String| c.starts_with("eth_getProof") && c.contains(&hex(&MANAGER));
+            b.asked().iter().filter(|c| of(c)).map(|c| c.matches("\"0x").count() - 2).sum::<usize>()
+        };
+        let few = has(&b);
+        assert!(few < 100 && is(&b, "waits"), "nobody gave any yet: {few}");
+        for _ in 0..2 {
+            // somebody gives them
+            let t = Instant::now();
+            while !is(&b, "whole") {
+                assert!(t.elapsed() < T, "{}", b.f.say());
+                does(&mut b, true);
+            }
+            assert!(has(&b) > 690);
+            for _ in 0..5 {
+                assert!(does(&mut b, true) < 60);
+            }
+            // one block without them is no reason: all that may have changed is asked for, once. (What was done to it may have put a tick in use, whose
+            // words come with the next view: then it is one that is being taken for a moment)
+            let (all, next) = (does(&mut b, false), does(&mut b, true));
+            assert!(all > 690 && next < 60 && !is(&b, "waits"), "{all} and then {next}");
+            // and nobody does any more: soon it is held no more, though nothing else is let go within so short a time
+            let t = Instant::now();
+            while has(&b) > 100 {
+                assert!(t.elapsed() < Duration::from_secs(6), "{}", b.f.say());
+                does(&mut b, false);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(is(&b, "waits") && does(&mut b, false) < 100);
+        }
+        // its logs do not say all: it is found out when the slot is proved again
+        while !is(&b, "whole") {
+            does(&mut b, true);
+        }
+        b.f.light.as_mut().unwrap().again = Again { contracts: Duration::from_secs(3600), slots: Duration::from_millis(100), pace: f64::INFINITY, most: 1000, mark: Duration::from_millis(5) };
+        let slot = b.pools[2].d.tick_words(900).nth(1).unwrap();
+        assert!(b.newest().slot(&MANAGER, &slot).is_some_and(|x| x != n(5)));
+        b.pools[2].all.insert(slot, n(5));
+        let t = Instant::now();
+        while b.touched.told().unsaid == 0 || has(&b) > 100 {
+            assert!(t.elapsed() < T, "{}", b.f.say());
+            let said = b.block(&[3], &[]);
+            b.give(&said);
+            b.view_anyhow();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(b.receipts.gives() && is(&b, "waits") && b.touched.told().unsaid == 1);
+        assert!((0..10).all(|_| does(&mut b, true) < 100) && is(&b, "waits"));
     }
 
     /// Money that is sent to a contract is in no log. So of each contract it is asked again what it has when a while has passed, also of the one

@@ -444,6 +444,17 @@ impl Touched {
         self.inner.lock().unwrap().whose.extend(slots.iter().map(|s| (*s, d.id)));
     }
 
+    /// Whether each slot of this pool can be held: not while nobody gives receipts, nor where its logs do not say all. Each block that touches it would cost
+    /// all of them.
+    pub fn follows(&self, d: &Def) -> bool {
+        self.receipts.gives() && !self.inner.lock().unwrap().odd.contains(&(d.holder, d.id))
+    }
+
+    /// The slots of the one contract that are of the pools with these ids.
+    pub fn of_pools(&self, ids: &BTreeSet<Word>) -> HashSet<Word> {
+        self.inner.lock().unwrap().whose.iter().filter(|x| ids.contains(x.1)).map(|x| *x.0).collect()
+    }
+
     /// Of these no more is to be remembered than those that `held` says.
     pub fn forget(&self, held: impl Fn(&Word) -> bool) {
         self.inner.lock().unwrap().whose.retain(|s, _| held(s));
@@ -457,8 +468,9 @@ impl Touched {
             let bloom: [u8; 256] = h.fields.get(6)?.bytes()?.try_into().ok()?;
             Some((word(0)?, word(5)?, Box::new(bloom)))
         });
-        // (a block whose header is not known here is one of which nothing is known)
-        let Some((parent, root, bloom)) = head else { return };
+        // (a block whose header is not known here is one of which nothing is known. And without its transactions, which it has always, it is not known how many
+        // receipts it has)
+        let Some((parent, root, bloom)) = head.filter(|_| !b.txs.is_empty()) else { return };
         let mut guard = self.inner.lock().unwrap();
         let g = &mut *guard;
         if g.blocks.contains_key(&b.hash) {
@@ -596,6 +608,8 @@ impl Touched {
                 _ if g.sure.contains(a) && *a == pools.manager => Some(of_all(p, &g.whose, pools, &of)),
                 Some(i) if g.sure.contains(a) => of(*i),
                 Some(_) => None,
+                // (nobody has a key to the address of noughts, from which calls come that name no sender: only what it has can change)
+                None if *a == [0; 20] => Some(BTreeSet::new()),
                 None => p.code.as_ref().filter(|c| *g.fixed.entry(p.account.code_hash).or_insert_with(|| never_writes(c))).map(|_| BTreeSet::new()),
             };
             known.moves.extend(moves.map(|m| (*a, m)));
@@ -615,7 +629,9 @@ impl Touched {
         for m in moved {
             let (Some(moves), Some(p)) = (was.moves.get(&m.address), before.pieces.get(&m.address)) else { continue };
             let said: HashSet<Word> = moves.iter().map(|s| keccak256(s)).collect();
-            let mut unsaid = m.slots.iter().filter(|(k, _)| !said.contains(k)).filter_map(|(k, _)| p.number_of(k));
+            // (one that was let go and is held anew at the same moment is among them too, and has what it had)
+            let other = |k: &Word, is: &Word| !said.contains(k) && p.keyed(k).is_some_and(|was| was != *is);
+            let mut unsaid = m.slots.iter().filter(|(k, is)| other(k, is)).filter_map(|(k, _)| p.number_of(k));
             if m.address == pools.0.manager {
                 odd.extend(unsaid.filter_map(|s| g.whose.get(&s)).map(|id| (m.address, *id)));
             } else if moves.is_empty() && unsaid.next().is_some() {

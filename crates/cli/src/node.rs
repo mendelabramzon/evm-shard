@@ -1818,10 +1818,12 @@ impl Follower {
         if let Some(l) = &self.light {
             l.touched.forget(|s| v.slot(&self.manager, s).is_some());
         }
-        let (left, less, mut uses) = (self.left, &mut self.less, self.node.uses.lock().unwrap());
+        let waiting = self.node.waiting();
+        let (left, less, mut uses, manager) = (self.left, &mut self.less, self.node.uses.lock().unwrap(), self.manager);
         uses.retain(|_, t| now - *t < self.forget);
         self.brought.retain(|(a, k), t| {
-            let stays = now - *t < left || uses.contains_key(&(*a, *k));
+            let left = if *a == manager && waiting.contains(k) { Duration::ZERO } else { left };
+            let stays = *t == now || now - *t < left || uses.contains_key(&(*a, *k));
             if !stays && v.pieces.contains_key(a) {
                 less.entry(*a).or_default().insert(*k);
             }

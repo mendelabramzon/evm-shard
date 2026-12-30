@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 /// How many blocks are remembered (a minute and a half of ten a second), and transactions told by their hash.
 const BLOCKS: usize = 1024;
 const TXS: usize = 1 << 16;
+/// The transactions of all of them together have no more bytes than these: past that those of the oldest are let go, and what else is known of these
+/// blocks stays. (A thousand of Base's have some 17 MB. But whoever pays for the gas fills one with four million noughts, and the next one too.)
+const ROOM: usize = 48 << 20;
 /// How far a signed block's own time may be from this machine's clock, in seconds: behind it, before it. (One signed
 /// long ago is as well signed as the newest: whoever passes blocks on could pass that one on again.)
 const BEHIND: u64 = 60;
@@ -77,8 +80,9 @@ pub struct Place {
 
 #[derive(Default)]
 struct Inner {
-    /// In the order of their numbers.
+    /// In the order of their numbers; and what the transactions of all of them take ([`size`]).
     recent: VecDeque<Said>,
+    bytes: usize,
     places: HashMap<[u8; 32], Place>,
     order: VecDeque<([u8; 32], u64)>,
     tally: Tally,
@@ -97,7 +101,24 @@ struct Inner {
     longest: usize,
 }
 
+/// What a block's transactions take of the memory: their bytes, and that each lies by itself.
+fn size(b: &Said) -> usize {
+    b.txs.iter().map(|t| t.len() + 64).sum()
+}
+
 impl Inner {
+    /// The transactions of the oldest blocks are let go until the rest is not too much; those of the newest stay in any case.
+    fn fits(&mut self) {
+        let older = self.recent.len().saturating_sub(1);
+        for b in self.recent.iter_mut().take(older) {
+            if self.bytes <= ROOM {
+                break;
+            }
+            self.bytes -= size(b);
+            b.txs = Vec::new();
+        }
+    }
+
     /// Where the block `number` is or would be.
     fn at(&self, number: u64) -> usize {
         self.recent.partition_point(|b| b.number < number)
@@ -120,7 +141,13 @@ impl Inner {
 
     /// The blocks from the place `i` on are no more, nor are their transactions.
     fn leave(&mut self, i: usize) {
+        // (whose transactions are not here any more: these are found by where they were)
+        let without: BTreeSet<u64> = self.recent.range(i..).filter(|b| b.txs.is_empty()).map(|b| b.number).collect();
+        if !without.is_empty() {
+            self.places.retain(|_, p| !without.contains(&p.block));
+        }
         for b in self.recent.drain(i..) {
+            self.bytes -= size(&b);
             self.bare.remove(&b.number);
             for t in &b.txs {
                 let h = shard_base::keccak::keccak256(t);
@@ -251,11 +278,14 @@ impl Inner {
         }
         self.hold(&b);
         self.place(&b);
+        self.bytes += size(&b);
         self.recent.insert(i, b);
         if self.recent.len() > BLOCKS {
             let old = self.recent.pop_front().unwrap();
+            self.bytes -= size(&old);
             self.bare.remove(&old.number);
         }
+        self.fits();
         true
     }
 }
@@ -308,7 +338,9 @@ impl Heads {
             Some((hash, time, l1_block, heard)) if hash == b.hash => {
                 if whole && g.bare.remove(&number) {
                     g.place(&b);
+                    g.bytes += size(&b);
                     g.recent[i] = Said { time: b.time.max(time), l1_block: b.l1_block.max(l1_block), heard, ..b };
+                    g.fits();
                     drop(guard);
                     self.news.notify_all();
                 }
@@ -553,7 +585,7 @@ impl Heads {
         }
     }
 
-    /// A transaction's bytes by its hash, while its block is remembered.
+    /// A transaction's bytes by its hash, while its block is remembered with them.
     pub fn tx(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
         let g = self.inner.lock().unwrap();
         let p = g.places.get(hash)?;
@@ -621,6 +653,42 @@ mod tests {
 
     fn numbers(h: &Heads) -> Vec<(u64, u8)> {
         h.since(0).iter().map(|b| (b.number, b.hash[0])).collect()
+    }
+
+    /// (Found by a review: a thousand blocks were remembered with all that is in them, and eighty that somebody had filled with noughts took all the memory
+    /// there is.) Of the oldest the transactions are let go, and nothing else that is known of them.
+    #[test]
+    fn blocks_that_somebody_filled_take_no_more_than_there_is_room_for() {
+        let h = Heads::default();
+        let big = |number: u64, branch: u8| Said { hash: [number as u8 ^ branch; 32], txs: (0..32).map(|i| [&[branch, number as u8, i][..], &vec![0; 128 << 10]].concat()).collect(), ..said(number, 0, 0) };
+        let hash = |number: u64, branch: u8| shard_base::keccak::keccak256(&big(number, branch).txs[31]);
+        for n in 1..=60 {
+            h.say(big(n, 0));
+        }
+        let with = |h: &Heads| h.since(0).iter().filter(|b| !b.txs.is_empty()).map(|b| b.number).collect::<Vec<_>>();
+        let (all, kept) = (h.since(0), with(&h));
+        // (whether what is counted is what is there)
+        let sum = |h: &Heads| {
+            let (is, counted) = (h.since(0).iter().map(size).sum::<usize>(), h.inner.lock().unwrap().bytes);
+            assert_eq!(is, counted);
+            is
+        };
+        assert!(all.len() == 60 && kept == (60 - kept.len() as u64 + 1..=60).collect::<Vec<_>>() && (9..=12).contains(&kept.len()), "{kept:?}");
+        assert!(sum(&h) <= ROOM);
+        // where one is, is known on; its bytes are not
+        let soon = || Instant::now() + Duration::from_millis(5);
+        assert_eq!((h.wait_for(&hash(3, 0), soon()).map(|p| (p.block, p.index)), h.tx(&hash(3, 0))), (Some((3, 31)), None));
+        assert!(h.tx(&hash(60, 0)).is_some() && h.hash_of(3) == Some([3; 32]));
+        // the chain turns: what was in those blocks is in none now, whether it was still here or not
+        h.say(big(2, 0x80));
+        assert_eq!((h.newest().unwrap().0, with(&h)), (2, vec![2]));
+        assert!([3, 60].iter().all(|n| h.wait_for(&hash(*n, 0), soon()).is_none()) && h.wait_for(&hash(1, 0), soon()).is_some() && h.wait_for(&hash(2, 0x80), soon()).is_some());
+        assert!(h.wait_for(&hash(2, 0), soon()).is_none() && sum(&h) < ROOM);
+        // and one block is remembered with all that is in it, however large it is
+        h.say(Said { txs: vec![vec![7; ROOM + 1]], ..said(3, 0xee, 0) });
+        assert_eq!((with(&h), h.of(3).map(|b| b.txs.len()), sum(&h)), (vec![3], Some(1), ROOM + 65));
+        h.say(big(4, 0x80));
+        assert!(with(&h) == [4] && sum(&h) < ROOM);
     }
 
     /// Whoever proves the newest state may have it before the word of its block comes here: that is waited for, and not for ever.

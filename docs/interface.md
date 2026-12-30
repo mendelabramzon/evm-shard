@@ -348,7 +348,9 @@ bytes is an older writer's, with no base fee.
 
 * **A block's records come BEFORE its BLOCK record**, each with the block's number: who reads a BLOCK record has
   read everything that block changed in what is held. `changed` is how many ACCOUNT records it has; a SLOT or CODE
-  record has its contract's ACCOUNT record in the same block.
+  record has its contract's ACCOUNT record in the same block. (But for one thing, on Base alone, where most blocks are
+  known by their logs: that a contract was sent ETH is in none, so its balance, and the storage root of v4's manager,
+  are told a minute or two later: `docs/part.md`, "The ring and the status".)
 * **`base_number`, `base_hash`: the state the block's records start from** -- the block before it on the ring, or
   (after a start) the state the node started from. A reader whose state is that block applies the records; one
   whose state is another asks the door again. This is the rule that keeps a reader true across gaps, restarts and
