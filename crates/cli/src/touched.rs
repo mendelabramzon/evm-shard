@@ -49,9 +49,12 @@ const FAR: i32 = 2000;
 /// that is five words of which none is held: so many proofs no far side gives, and there would be no view until the block is forgotten.)
 const MANY: usize = 1000;
 /// Receipts that are on their way are waited for as long after their block was heard as half of them took of late, and so many ms
-/// more; and no longer than so.
-const MOST: Duration = Duration::from_millis(300);
+/// more; and no longer than so. (In the tests who gives them may be slow to wake.)
+const MOST: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 300 });
 const MORE: f64 = 40.0;
+/// Where a view stands behind blocks whose receipts nobody gave in time they are asked for once more, if it is no more than so many. (More would not all come in the
+/// time there is, and those of newer blocks would wait behind them. Then it is only the one right after the view, if that is one of them.)
+pub const ONCE_MORE: usize = 5;
 /// The receipts of a block that was heard longer ago are not asked for any more.
 const LATE: Duration = Duration::from_secs(2);
 /// Among so many of the newest blocks it is looked for ones that came after those that follow them.
@@ -390,8 +393,8 @@ struct Span {
     /// touched, for all that their blooms say.
     did: BTreeMap<usize, Vec<(u64, Event)>>,
     may: BTreeSet<usize>,
-    /// Blocks whose receipts say more, each with when it was heard.
-    open: Vec<(Word, u64)>,
+    /// Blocks whose receipts say more, if they come.
+    open: Vec<Word>,
 }
 
 impl Touched {
@@ -539,6 +542,27 @@ impl Touched {
         self.inner.lock().unwrap().blocks.contains_key(hash)
     }
 
+    /// Whether all of it is known that there is to know: its receipts are here, or it needs none.
+    pub fn knows_all(&self, hash: &Word) -> bool {
+        self.inner.lock().unwrap().blocks.get(hash).is_some_and(|b| b.did.values().all(|d| d.is_some()))
+    }
+
+    /// The blocks after `from` up to `to` of which receipts say more, if they come, the first of them first. (None of them, if not all of these blocks are known, or
+    /// `from` is not one that `to` follows.)
+    fn open(&self, from: &Word, to: &Word) -> Vec<Word> {
+        let g = self.inner.lock().unwrap();
+        let (mut open, mut at) = (Vec::new(), *to);
+        while at != *from {
+            let Some(b) = g.blocks.get(&at) else { return Vec::new() };
+            if b.did.values().any(|d| d.is_none()) {
+                open.push(at);
+            }
+            at = b.parent;
+        }
+        open.reverse();
+        open
+    }
+
     /// What the blocks after `from` up to `to` did. None: not all of them are known, or `from` is not one that `to` follows.
     fn span(&self, from: &Word, to: &Word) -> Option<Span> {
         let g = self.inner.lock().unwrap();
@@ -557,31 +581,38 @@ impl Touched {
                 }
             }
             if b.did.values().any(|d| d.is_none()) {
-                s.open.push((hash, b.heard));
+                s.open.push(hash);
             }
         }
         Some(s)
     }
 
     /// Waits for receipts that are on their way, of the blocks after `from` up to `to`: for `most` at the most, and not longer than
-    /// they usually take. Returns whether there was anything to wait for: then more may be known now.
-    pub fn wait(&self, from: &Word, to: &Word, most: Duration) -> bool {
+    /// they usually take. `again`: what nobody gave of them is asked for once more ([`ONCE_MORE`]), for a view stands behind these blocks. Returns whether there was
+    /// anything to wait for: then more may be known now.
+    pub fn wait(&self, from: &Word, to: &Word, most: Duration, again: bool) -> bool {
         let Some(usual) = self.receipts.usual() else { return false };
         let long = Duration::from_secs_f64((usual + MORE) / 1e3).min(MOST);
-        let open = self.span(from, to).unwrap_or_default().open;
-        let left = |heard: u64| long.checked_sub(Duration::from_nanos(shard_base::now_ns().saturating_sub(heard))).filter(|d| !d.is_zero());
-        let Some((hash, left)) = open.iter().filter(|(h, _)| self.receipts.waits(h)).find_map(|(h, heard)| Some((*h, left(*heard)?))) else { return false };
+        let left = |since: u64| long.checked_sub(Duration::from_nanos(shard_base::now_ns().saturating_sub(since))).filter(|d| !d.is_zero());
+        let open = self.open(from, to);
+        let again = again && open.iter().filter(|h| !self.receipts.waits(h)).count() <= ONCE_MORE;
+        // (all of them are looked at: each may have to be asked for again)
+        let waits: Vec<(Word, u64)> = open.into_iter().filter_map(|h| Some((h, self.receipts.needs(&h, again)?))).collect();
+        let Some((hash, left)) = waits.into_iter().find_map(|(h, since)| Some((h, left(since)?))) else { return false };
         self.receipts.wait(&hash, Instant::now() + left.min(most));
         true
     }
 
     /// What is known of what a view holds after the block `to`. `ahead`: this is for a question that is asked before that is known for
-    /// sure, and it is looked at again before the answer is relied on: a pool that a block may have touched whose receipts are still
-    /// on their way is taken to have had a swap.
+    /// sure, and it is looked at again before the answer is relied on: a pool that a block may have touched whose receipts are on their way for
+    /// the first time is taken to have had a swap. (Where nobody gave those of one of these blocks in time nothing is guessed, also while they are
+    /// asked for again: any slot of a pool that may have been touched may have changed. What was guessed wrong needs a second round, and that is often
+    /// too late.)
     pub fn known(&self, v: &View, to: &Word, ahead: bool) -> Known {
         let mut known = Known::default();
         let span = self.span(&v.hash(), to);
-        let ahead = ahead && span.iter().flat_map(|s| &s.open).all(|(h, _)| self.receipts.waits(h));
+        let ahead = ahead && span.iter().flat_map(|s| &s.open).all(|h| self.receipts.waits(h));
+        known.guess = ahead && span.iter().any(|s| !s.open.is_empty());
         let mut guard = self.inner.lock().unwrap();
         let g = &mut *guard;
         let Some(pools) = g.pools.clone() else { return known };
@@ -723,7 +754,8 @@ fn of_all(p: &Piece, whose: &HashMap<Word, Word>, pools: &Pools, of: &dyn Fn(usi
         Some((_, Some(wrote))) => wrote.contains(s),
         _ => true,
     };
-    p.slots().map(|x| x.0).filter(may).collect()
+    // (this is asked for with each block, and there may be thousands)
+    p.numbers().filter(|s| may(s)).copied().collect()
 }
 
 /// Hears each block as it comes, for as long as the process runs: whoever makes the views may be waiting for a proof meanwhile, and
@@ -1127,7 +1159,7 @@ mod tests {
             t.hear(&b);
             let (from, to) = (b.parent.unwrap(), b.hash);
             assert!(t.knows(&to) && t.span(&from, &to).unwrap().may.contains(&i) && t.since(&from, &to).is_none(), "the bloom says that it may have been");
-            assert!(t.wait(&from, &to, Duration::from_millis(1)), "and there is something to wait for");
+            assert!(t.wait(&from, &to, Duration::from_millis(1), true), "and there is something to wait for");
             assert!(rec.give(&to, list));
             assert_eq!(t.since(&from, &to), Some((number, BTreeMap::from([(i, vec![(number, event.clone())])]))));
             let s = t.span(&from, &to).unwrap();

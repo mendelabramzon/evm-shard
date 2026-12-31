@@ -521,7 +521,8 @@ impl Heads {
 
     /// When the first block above this one was heard.
     pub fn first_above(&self, above: u64) -> Option<u64> {
-        self.inner.lock().unwrap().recent.iter().find(|b| b.number > above).map(|b| b.heard)
+        let g = self.inner.lock().unwrap();
+        g.recent.get(g.at(above + 1)).map(|b| b.heard)
     }
 
     /// The newest block heard at least so long ago, for each of these ages (the oldest first): how long ago it was, and its

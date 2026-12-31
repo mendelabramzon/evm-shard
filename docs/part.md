@@ -280,7 +280,9 @@ the slots come by proofs. These are ten to thirty times the bytes, and minutes i
 because no slot's number is found whose hash leads there. What lies in these is told as not known. (Who does not pack away what
 proofs have in common is asked for them only while nobody can be who does. And the numbers are looked for by one thread of the lowest
 priority: for each place with two thirds of a processor for five to eight minutes, then with a quarter of one, and for none longer than
-an hour or so. For two contracts with some 300 such places each it had hurried enough after 435 seconds of a processor's time.)
+an hour or so. For two contracts with some 300 such places each it had hurried enough after 435 seconds of a processor's time. But where
+others want the processors too it takes a twentieth of one, and the last places may take hours: a low priority counts only among the
+threads of one service, and beside other services this one had as much of a busy machine as the thread that makes the views.)
 
 Three contracts are taken at a time, however many are named; the others wait for their turn. What all of them together may take of
 the memory is told at the start: each as many slots as `--whole-most` allows, of 290 bytes. Nothing else holds them to less.
@@ -318,15 +320,18 @@ here); one that does not say it either is refused, and not told as a pool withou
 What a call reads of such a contract is not followed slot by slot afterwards: it is held anyway. The ring, `shard_held` and
 `shard_slots` tell of the slots that are followed, as before, and not of all.
 
-**A v4 pool** is no contract, but some slots of the PoolManager. With `--whole v4:0xPOOLID` (one of the list, or one more with
-its name after it, `v4:0xPOOLID=v4-A-B-FEE-SPACING`; and with `--manager`) the views themselves hold all of its bitmap and every
-tick in use, however far from the price: that is all that a swap reads and `shard_pool` tells. They are held and proved as the
-slots around the price are. (The pool's positions are not among them.) Its line in the list must say how far apart the ticks are
+**A v4 pool** is no contract, but some slots of the PoolManager. With `--whole v4:0xPOOLID` (one of the list, or one more with its
+name after it, `v4:0xPOOLID=v4-A-B-FEE-SPACING`; and with `--manager`) the views themselves hold all of its bitmap and every tick
+in use, however far from the price: that is all that a swap reads and `shard_pool` tells. They are held and proved as the slots
+around the price are. (The pool's positions are not among them.) Its line in the list must say how far apart the ticks are
 (`v4-A-B-FEE-SPACING`): with `-kXXXXXXXX` there the program ends and says so. The bitmap has 694 words where the ticks are 10
 apart, and 6,932 where they are 1 apart; what that costs is below. On Base, where only what a block touched is asked for, such a
-pool is held so while its logs are known: until a few blocks have come with their receipts, and again when nobody gives these
-any more or something of it changed without a log, it goes by its window like every other pool (each block that touched it would
-cost all of its slots), and is told as one that `waits`.
+pool is held so while its logs are known: until a few blocks have come with their receipts, and again when nobody gives these any
+more or something of it changed without a log, it goes by its window like every other pool (each block that touched it would cost
+all of its slots), and is told as one that `waits`. It does so, too, when no view has come for two seconds and a question would be
+for more than 300 of its slots far from the price: then it is for the window alone (and for what the door was asked for of late),
+so that the answer comes in time. The ring says GONE of the others. Once no view was late for ten seconds the next ones bring them
+back, some with each.
 
 `shard_whole` tells how each stands, and the status the same in short. `is`: `taking`, `whole`, `open` (something is to be
 walked) or `too large`; its `slots`; the `block` that the copy stands at, how many places are `open` there, and the last block
@@ -404,7 +409,10 @@ is asked for with each view, as on the other chains.)
    asked. For any other block the question is for what was touched alone: the words of one pool that a swap wrote, and not every
    word of every pool. (Where a pool logged so much in one block that this would be more than a thousand words, it is asked for by
    what is held of it.) A block whose receipts are on their way is waited for as long as they usually take (300 ms after it was
-   heard at the most).
+   heard at the most). If nobody gave them within 2.5 seconds, they are asked for again of every session, at once and as often as
+   a view stands behind that block, and waited for in the same way: all that it may have touched can be thousands of slots. (Where
+   more than five such blocks lie before the one that is asked for, only the one right after the view is, if it is one of them:
+   the others would not all come in the time there is, and those of newer blocks would wait behind them.)
 4. **Nothing is taken for granted for long.** What is known to be as it was is proved again all the same, a few with each question:
    each contract within a minute or two, each slot in v4's manager within five to ten (of more than 600 two a second), while a
    JSON-RPC answers. If a word is found to have changed though no log said so, the program's log names the pool, the status counts
@@ -445,7 +453,7 @@ has none, whatever fee and spacing the list's name for it says.
   blocks lacks its receipts (nobody gave them; it was heard before there was a session; all that are kept had more than 48 MB
   together, and it was among the oldest), the question goes on to `--pass`, and nothing in the answer says that it is unproved:
   whoever wants only what is proved starts the node without `--pass`, and is refused then (`-32601`). Such a block's are asked
-  for again after 5 seconds, after 20 more, and after another 60.
+  for again after 5 seconds, after 20 more, and after another 60; and at once if the next view stands behind it.
 * `eth_getBalance` of a contract that nobody was asked for in the newest view is fetched each time: money can be sent to a contract
   without a word.
 
@@ -453,22 +461,24 @@ has none, whatever fee and spacing the list's name for it says.
 within a second and a half, each time another node, and once more after 5, after 20 and after 60 seconds. What such a block did is not
 known without it: so it is waited for for 200 ms, and only then all that is held is asked for.
 
-**What those nodes can cost.** They are strangers whom the discovery names, and anybody can have himself named there. So each has four
-seconds for its first word and eight until the greeting is over. A message of its has 4 MB at the most, packed and unpacked, and so
-have all those together that a block's receipts come in. As many receipts are taken as the block has transactions, which the sequencer
-signed, and a block's body is asked only of a node that gave the header with the right hash. (Whoever pays for the gas can make a
-block's receipts longer than 4 MB. Such an answer is read past, and the node is left for it only if another gives receipts that are
-not so long. What the block did is then asked of the JSON-RPCs, like that of any block whose receipts nobody gives. The blocks
-themselves can be filled as well: of the last thousand the transactions are kept as long as all of them have no more than 48 MB, and
-of the older ones only what else is known of them. `eth_getBlockByNumber` says `transactionsWhole` `false` of such a one. `shard_tips`
-counts it among its `blocks` and knows nothing of what was in it; `first.blocks` says of how many it does. And while the newest view is
-older than it, which is a dozen such blocks or more, the count at `pending` does not know what was in it either.) A node may send 8 MB
-that nobody asked for, and 128 KB more each second (they tell each other of transactions); beyond that it is left. (Looked at every ten
-seconds in two trials of ten minutes on Base, 2026-12-25, none had sent more than 0.06 MB unasked.) One whose session ended rests for
-five minutes, twice as long each time that it did not last. Only while there is no session at all, and blocks are heard, nobody rests
-longer than a tenth of the time since there was one: not less than half a minute, a quarter of an hour at the most. The discovery is
-walked a minute after the last time while sessions lack, and twice as late each time that it finds fewer than ten new nodes, up to half
-an hour; and while no blocks are heard not at all.
+**What those nodes can cost.** They are strangers whom the discovery names, and anybody can have himself named there. So each has
+four seconds for its first word and eight until the greeting is over. A message of its has 4 MB at the most, packed and unpacked,
+and so have all those together that a block's receipts come in. As many receipts are taken as the block has transactions, which
+the sequencer signed, and a block's body is asked only of a node that gave the header with the right hash. A node that is late has
+one block after the other waiting for it: those whose 2.5 seconds are over when it is their turn are passed over. (One that is
+asked for again has 2.5 seconds anew.) (Whoever pays for the gas can make a block's receipts longer than 4 MB. Such an answer is
+read past, and the node is left for it only if another gives receipts that are not so long. What the block did is then asked of
+the JSON-RPCs, like that of any block whose receipts nobody gives. The blocks themselves can be filled as well: of the last
+thousand the transactions are kept as long as all of them have no more than 48 MB, and of the older ones only what else is known
+of them. `eth_getBlockByNumber` says `transactionsWhole` `false` of such a one. `shard_tips` counts it among its `blocks` and
+knows nothing of what was in it; `first.blocks` says of how many it does. And while the newest view is older than it, which is a
+dozen such blocks or more, the count at `pending` does not know what was in it either.) A node may send 8 MB that nobody asked
+for, and 128 KB more each second (they tell each other of transactions); beyond that it is left. (Looked at every ten seconds in
+two trials of ten minutes on Base, 2026-12-25, none had sent more than 0.06 MB unasked.) One whose session ended rests for five
+minutes, twice as long each time that it did not last. Only while there is no session at all, and blocks are heard, nobody rests
+longer than a tenth of the time since there was one: not less than half a minute, a quarter of an hour at the most. The discovery
+is walked a minute after the last time while sessions lack, and twice as late each time that it finds fewer than ten new nodes, up
+to half an hour; and while no blocks are heard not at all.
 
 **A pool held whole** (`--whole`, the section before this) goes with these views in the same way. A block that did not touch it costs
 nothing. Of one that did, the question names every slot that the pool's logs say was written, near the price or far from it, a
@@ -686,7 +696,8 @@ tools/box.sh status                                # what each says of itself
 * It has 500 MB of memory at the most and one processor (a node takes 70 to 230 MB, and 4 to 14% of one; `base`, with pools held
   whole, took 22% over five days). `base` holds four of its five pools whole, two of them by proofs alone: for these it wants
   two thirds of the processor for some ten minutes after a start, and a quarter of it until the last places are found or given
-  up, which by the pace measured is within an hour or so.
+  up, which by the pace measured is within an hour or so. Where the machine has no processor to spare it takes a twentieth of one,
+  and needs some hours.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
   chain's, and how long ago it was asked).

@@ -14,10 +14,11 @@
 //!   server of today, [`shard_base::lanes`]; 1.4 million with [`shard_base::keccak`]) one of six nibbles takes 2 seconds, one of seven half a minute, one of
 //!   eight nine minutes.
 //!
-//! One thread does it, of the lowest priority there is: beside a service it takes what is left. That counts among the service's own threads. But a service that is
-//! given the time of one processor for all of its threads stands still as soon as that is used up, whoever used it: so this one takes two thirds of its time at the
-//! most; and after [`EAGER`] a quarter, for others on the same machine have something to do too. It rests when nothing is wanted, and no place is worth more than
-//! [`TRIES`]: whoever wants two slots of a contract to part as deep as he likes can have that made for little.
+//! One thread does it, of the lowest priority there is. But that counts among the threads of its own service alone: between two services a machine shares its
+//! processors out by what each service is given, whatever its threads are, and a service that is given the time of one processor for all of its threads stands
+//! still as soon as that is used up, whoever used it. So this one takes two thirds of its time at the most, and after [`EAGER`] a quarter; and where it has to wait
+//! for a processor, which says that others want one too, hardly any ([`SHARE`]). It rests when nothing is wanted, and no place is worth more than [`TRIES`]:
+//! whoever wants two slots of a contract to part as deep as he likes can have that made for little.
 
 use crate::part::Word;
 use shard_base::lanes::{begins, LANES};
@@ -37,6 +38,10 @@ const WANTED: Duration = Duration::from_secs(10);
 const EAGER: u64 = 1 << 31;
 /// For how long it rests, of the time that it tried: until then, and from then on. (Not while the table is made, which takes some seconds.)
 const REST: [f64; 2] = [0.5, 3.0];
+/// A go that took so many times as long as it had a processor has waited for one: then no more is taken of one than this share. (Found on a machine with much to do:
+/// it had a seventh of a processor there, as much as the thread that makes the views, and that one waited too. In the tests somebody waits for what is looked for.)
+const CROWDED: f64 = 1.25;
+const SHARE: f64 = if cfg!(test) { 1.0 } else { 0.05 };
 /// So many hashes are made for one at the most: 8.6 billion, which finds six of seven that have eight nibbles, in 40 minutes to an hour. One that none was
 /// found for then is given up.
 const TRIES: u64 = 1 << 33;
@@ -199,6 +204,21 @@ impl Ground {
     }
 }
 
+/// For how long this thread has had a processor. (If the machine does not say so: for as long as it is there.)
+fn ran() -> Option<Duration> {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: it writes the time to where it is told, which is there until it has returned
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0;
+    ok.then(|| Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+}
+
+/// How long is rested after a go that took so long and had a processor for so much of that: this share of the time; or, where others wait for one, so much that no
+/// more of a processor is taken than `share`.
+fn rest(took: Duration, had: Duration, usual: f64, share: f64) -> Duration {
+    let usual = took.mul_f64(usual);
+    if took > had.mul_f64(CROWDED) { usual.max(had.div_f64(share).saturating_sub(took)) } else { usual }
+}
+
 /// Number after number (from 1 on: slots that contracts do have are among the first), for as long as somebody has the keys.
 fn grind(ground: &Weak<Ground>) {
     let mut from = 1;
@@ -212,16 +232,17 @@ fn grind(ground: &Weak<Ground>) {
             continue;
         }
         drop(deep);
-        let t = Instant::now();
+        let (t, before) = (Instant::now(), ran());
         g.go(from);
         from += GO;
         let took = t.elapsed();
+        let had = ran().zip(before).map_or(took, |(now, before)| now.saturating_sub(before));
         g.hashes.fetch_add(GO, Relaxed);
         g.spent.fetch_add(took.as_nanos() as u64, Relaxed);
         if let Some(n) = fewest.filter(|_| full) {
-            let rest = REST[(n >= g.eager) as usize];
+            let long = rest(took, had, REST[(n >= g.eager) as usize], SHARE);
             drop(g);
-            std::thread::sleep(took.mul_f64(rest));
+            std::thread::sleep(long);
         }
     }
 }
@@ -305,6 +326,24 @@ mod tests {
         assert_eq!(g.key(&[8; 16]), None);
         let had = |place: &[u8]| g.deep.lock().unwrap().wanted[&start(place)].1;
         assert!(fewest(&g).unwrap() <= had(&[9; 16]) - GO * 20 && had(&[8; 16]) + GO * 20 <= had(&[9; 16]));
+    }
+
+    /// Where others want the processors too it leaves them to these, however little it was tried until then.
+    #[test]
+    fn where_it_has_to_wait_for_a_processor_it_takes_hardly_any() {
+        let ms = Duration::from_millis;
+        // (alone on its processor: the shares of its time that it always rests)
+        assert_eq!([0.5, 3.0].map(|usual| rest(ms(20), ms(19), usual, 0.05)), [ms(10), ms(60)]);
+        // 20 ms of a processor, and that took 30, 100, or 2000
+        for (took, usual) in [(30, 0.5), (100, 0.5), (100, 3.0)] {
+            assert_eq!(rest(ms(took), ms(20), usual, 0.05), ms(400 - took), "a twentieth of the time");
+        }
+        assert_eq!([0.5, 3.0].map(|usual| rest(ms(2000), ms(20), usual, 0.05)), [ms(1000), ms(6000)], "never less than it does alone");
+        // it is known how long a thread had a processor: not while it sleeps
+        let (t, before) = (Instant::now(), ran().unwrap());
+        std::thread::sleep(ms(50));
+        assert!(ran().unwrap() - before < ms(40) && t.elapsed() >= ms(50));
+        while ran().unwrap() - before < ms(20) {}
     }
 
     #[test]

@@ -166,6 +166,11 @@ impl Piece {
         self.numbers.iter().filter_map(|(k, n)| Some((*n, self.keyed(k)?)))
     }
 
+    /// Their numbers alone.
+    pub fn numbers(&self) -> impl Iterator<Item = &Word> {
+        self.numbers.values()
+    }
+
     pub fn len(&self) -> usize {
         self.numbers.len()
     }
@@ -289,6 +294,8 @@ pub struct Known {
     pub check: BTreeMap<Address, Vec<Word>>,
     /// Contracts that are held slot by slot.
     pub loose: BTreeSet<Address>,
+    /// Some of it is guessed: it is looked at again before an answer is relied on.
+    pub guess: bool,
 }
 
 /// The same up to this block; or, where it is not known yet which one the next view is of, up to the newest that was heard.
@@ -1392,7 +1399,7 @@ mod tests {
                     let all = |a: u8| (above + 1..=to).filter_map(|b| wrote[&b].get(&of(a))).flatten().filter(|s| a != l || s[31] < 60).copied().collect::<BTreeSet<Word>>();
                     let moves = if above == 0 { BTreeMap::new() } else { known.iter().map(|a| (of(*a), all(*a))).collect() };
                     let check = if block % 10 == 0 { [(of(5), vec![]), (loose, vec![n(1), n(2)])].into() } else { BTreeMap::new() };
-                    Known { moves, check, loose: [loose].into() }
+                    Known { moves, check, loose: [loose].into(), guess: false }
                 };
                 let which = |roots: &[Word], _: Option<u64>, _: Instant| told(&chain, roots, above, u64::MAX);
                 let last = said(heard, chain.lock().unwrap().blocks.last().unwrap().1);

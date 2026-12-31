@@ -39,6 +39,8 @@ const NEWS: Duration = Duration::from_millis(5);
 /// A block that did not come is asked for as soon as one after it did ([`crate::receipts`]), and waited for so long: what it did is not
 /// known without it, and all would have to be asked for.
 const LOST: Duration = Duration::from_millis(200);
+/// Receipts are waited for no longer than this before a question goes out, however many blocks lack theirs.
+const WAITS: Duration = Duration::from_secs(1);
 
 impl Again {
     /// The time of the slots that a view holds one by one.
@@ -52,9 +54,17 @@ pub(super) struct Light {
     pub touched: Arc<Touched>,
     again: Again,
     marks: VecDeque<(Instant, u64)>,
-    /// Whether the pools' windows lack slots, as of which view that somebody was asked for, and when that was looked at.
-    short: (u64, bool, Instant),
+    /// Whether the pools' windows lack slots, as of which view that somebody was asked for (and whether they were narrow ones: [`Node::narrow`]), and when that was
+    /// looked at.
+    short: ((u64, bool), bool, Instant),
     hold: Option<Instant>,
+    /// Whether something was not proved for so long that somebody is asked for it alone: as of which view, and after which mark.
+    due: (u64, Option<Instant>, bool),
+    /// The view, the block after it, and whether all is known of that: it touched something that is held, or may have. (That is looked at once, and not every few
+    /// milliseconds until somebody has his turn to be asked; and once more when its receipts have come.)
+    moves: Option<(u64, Word, bool)>,
+    /// The view, the block after it, and since when that one's receipts are waited for. (Anew after each question.)
+    pub(super) waits: Option<(u64, Word, Instant)>,
 }
 
 /// What is known before a question goes out for the view after `view`.
@@ -68,25 +78,29 @@ pub(super) struct Plan<'a> {
     /// made of that.
     first: RefCell<Option<Known>>,
     of: Option<Word>,
+    /// Whether some of that was guessed.
+    guess: bool,
 }
 
 impl Plan<'_> {
     /// For whoever makes the view: at first what was known when it was planned, then what is known now.
     pub fn knows(&self, to: Option<&Said>) -> Known {
         let first = self.first.take().filter(|_| to.map(|b| b.hash) == self.of);
-        first.unwrap_or_else(|| self.upto(to))
+        // (what a question was for that guessed nothing is all that these blocks may have done: nobody's receipts are asked for once more for it)
+        first.unwrap_or_else(|| self.upto(to, self.guess))
     }
 
     /// What the blocks after the view did, up to this one: receipts of these that are on their way are waited for. Or up to the
     /// newest that was heard, for one who is asked for his newest block, whichever that is: it is asked again when he has
     /// answered, and nothing is waited for before.
-    fn upto(&self, to: Option<&Said>) -> Known {
+    fn upto(&self, to: Option<&Said>, again: bool) -> Known {
         let touched = &self.light.touched;
         let mut known = match to {
             Some(b) => {
                 touched.hear(b);
                 touched.catch_up(self.heads, self.view.number(), b.number);
-                while touched.wait(&self.view.hash(), &b.hash, Duration::from_secs(1)) {}
+                let t = Instant::now();
+                while t.elapsed() < WAITS && touched.wait(&self.view.hash(), &b.hash, WAITS, again) {}
                 touched.known(self.view, &b.hash, false)
             }
             None => self.heads.newest().and_then(|(n, _)| Some((n, self.heads.hash_of(n)?))).map_or_else(Known::default, |(n, hash)| {
@@ -116,7 +130,7 @@ impl Plan<'_> {
 
 impl Light {
     pub fn new(touched: Arc<Touched>) -> Light {
-        Light { touched, again: AGAIN, marks: VecDeque::new(), short: (0, false, Instant::now()), hold: None }
+        Light { touched, again: AGAIN, marks: VecDeque::new(), short: ((0, false), false, Instant::now()), hold: None, due: (0, None, true), moves: None, waits: None }
     }
 
     /// The number of the view that there was so long ago, if there was one.
@@ -140,15 +154,16 @@ impl Light {
 
     /// For a question that goes out now, for a block `to`, or (None) for the newest there is where it is asked.
     pub fn plan<'a>(&'a self, heads: &'a Heads, view: &'a View, to: Option<&Said>) -> Plan<'a> {
-        let p = Plan { light: self, heads, view, check: self.old(view, 1), first: RefCell::default(), of: to.map(|b| b.hash) };
-        let first = p.upto(to);
+        let mut p = Plan { light: self, heads, view, check: self.old(view, 1), first: RefCell::default(), of: to.map(|b| b.hash), guess: false };
+        let first = p.upto(to, true);
+        p.guess = first.guess;
         p.first.replace(Some(first));
         p
     }
 
     /// Nothing came of what is wanted beside what is held.
     pub fn nothing(&mut self) {
-        self.hold = Some(Instant::now() + HOLD);
+        (self.hold, self.moves) = (Some(Instant::now() + HOLD), None);
     }
 }
 
@@ -166,14 +181,19 @@ impl Follower {
         if l.hold.is_some_and(|t| now < t) {
             return false;
         }
-        if !l.old(v, 2).is_empty() || !self.node.wanted.lock().unwrap().is_empty() || (0..self.fars.len()).any(|i| !self.turns.lacking(i, now).0.is_empty()) {
+        // (thousands of slots may have to be looked at for this)
+        let mark = l.marks.back().map(|m| m.0);
+        if (l.due.0, l.due.1) != (v.round, mark) {
+            l.due = (v.round, mark, !l.old(v, 2).is_empty());
+        }
+        if l.due.2 || !self.node.wanted.lock().unwrap().is_empty() || (0..self.fars.len()).any(|i| !self.turns.lacking(i, now).0.is_empty()) {
             return true;
         }
         // (the windows move only where a price does)
-        let (of, short, at) = l.short;
-        if of != v.asked || short && at.elapsed() > LACKING {
+        let ((of, short, at), is) = (l.short, (v.asked, self.node.narrow()));
+        if of != is || short && at.elapsed() > LACKING {
             let short = !self.windows(v, 1, &|a| self.turns.somewhere(a, now)).is_empty();
-            self.light.as_mut().unwrap().short = (v.asked, short, now);
+            self.light.as_mut().unwrap().short = (is, short, now);
             return short;
         }
         short
@@ -202,9 +222,23 @@ impl Follower {
         if !touched.knows(&hash) {
             touched.hear(&next()?);
         }
+        let l = self.light.as_mut()?;
+        let since = l.waits.filter(|w| (w.0, w.1) == (v.round, hash)).map_or_else(Instant::now, |w| w.2);
+        l.waits = Some((v.round, hash, since));
+        // (each time that they are asked for again they are waited for again, but not for ever: then somebody is asked for what they would have said, and they are asked for
+        // beside that)
+        let waits = since.elapsed() < WAITS;
+        if touched.wait(&v.hash(), &hash, if waits { NEWS } else { Duration::ZERO }, true) && waits {
+            return Some(false);
+        }
+        let moves = Some((v.round, hash, touched.knows_all(&hash)));
+        if l.moves == moves {
+            return None;
+        }
         let known = touched.known(v, &hash, false);
         if !v.pieces.keys().all(|a| known.moves.get(a).is_some_and(|m| m.is_empty())) {
-            return touched.wait(&v.hash(), &hash, NEWS).then_some(false);
+            self.light.as_mut()?.moves = moves;
+            return None;
         }
         let said = next()?;
         let new = Arc::new(v.carried(Head::of(&said)?, said.heard));
@@ -234,9 +268,9 @@ mod tests {
     use super::*;
     use crate::far::testing::{serve, Chain, World};
     use crate::pools::v4_id;
-    use crate::receipts::Receipts;
+    use crate::receipts::{Got, Receipts};
     use crate::take::{quick, End};
-    use crate::touched::likeness;
+    use crate::touched::{likeness, ONCE_MORE};
     use crate::touched::testing::{receipts, Dice, Made, Says};
     use shard_net::receipts::Mark;
     use shard_state::Account;
@@ -549,6 +583,13 @@ mod tests {
             assert_eq!(names(&asked, &a), Mark::of(&a).is_in(&bloom), "{asked:?}");
         }
         assert!(!names(&asked, &QUOTER) && (Duration::from_millis(200)..Duration::from_millis(1500)).contains(&waited), "{waited:?}: {asked:?}");
+        // (they come when they are not waited for any more, and before somebody has his turn to be asked: what was found without them does not stand)
+        let said = Said { heard: shard_base::now_ns() - 1_000_000_000, ..b.unheard(&[], &beside) };
+        b.hears(&said);
+        let v = b.newest();
+        assert!((0..3).all(|_| b.f.carry(&v).is_none() && b.f.light.as_ref().unwrap().moves == Some((v.round, said.hash, false))));
+        assert!(b.give(&said));
+        assert_eq!((b.f.carry(&v), b.newest().number(), b.asked()), (Some(true), said.number, vec![]));
     }
 
     /// A slot that changed though no log said so: the views have it as it was until it is proved again, which each is after a while.
@@ -869,6 +910,144 @@ mod tests {
         }
         assert!(b.receipts.gives() && is(&b, "waits") && b.touched.told().unsaid == 1);
         assert!((0..10).all(|_| does(&mut b, true) < 100) && is(&b, "waits"));
+    }
+
+    /// Nobody gave a block's receipts in time, and a view stands behind it: they are asked for again at once, and the far side is asked for what they say, and not
+    /// for all that the block may have touched, which is thousands of slots where a pool is held whole. (If they do not come then either, it is.)
+    #[test]
+    fn what_a_view_stands_behind_is_waited_for_once_more_before_all_is_asked_for() {
+        let mut b = Base::made(false, &[], true);
+        let t = Instant::now();
+        while !b.node.whole_json(true).unwrap().contains("\"is\":\"whole\"") {
+            assert!(t.elapsed() < T, "{}", b.f.say());
+            let said = b.block(&[2], &[]);
+            b.give(&said);
+            b.view();
+        }
+        for comes in [true, false, true] {
+            // (what is done to the pool may be nothing at all: such a block has no logs, and nobody's receipts are wanted)
+            let said = loop {
+                b.asked();
+                let said = b.block(&[2], &[]);
+                if !b.said[1].is_empty() {
+                    break said;
+                }
+                b.view();
+            };
+            // (who gives them may be slow to wake)
+            b.receipts.usually(if comes { 5000.0 } else { 300.0 });
+            b.receipts.none(&said.hash);
+            assert!(!b.receipts.waits(&said.hash));
+            let (receipts, list) = (b.receipts.clone(), b.w.receipts.clone());
+            // (nobody takes them who does not want them, and only one who stands behind the block does)
+            let given = comes.then(|| {
+                std::thread::spawn(move || {
+                    let t = Instant::now();
+                    while !receipts.give(&said.hash, &list) {
+                        assert!(t.elapsed() < T, "nobody wants them");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            });
+            b.view();
+            given.into_iter().for_each(|t| t.join().unwrap());
+            let of = |c: &String| c.starts_with("eth_getProof") && c.contains(&hex(&MANAGER));
+            let all = b.asked().iter().filter(|c| of(c)).map(|c| c.matches("\"0x").count() - 2).sum::<usize>();
+            assert!(if comes { all < 60 } else { all > 690 }, "{comes}: {all} slots were asked for");
+        }
+        // (asked for again and again, and in vain each time: that is not waited for for ever)
+        let said = loop {
+            let said = b.block(&[2], &[]);
+            if !b.said[1].is_empty() {
+                break said;
+            }
+            b.view();
+        };
+        b.receipts.none(&said.hash);
+        let (v, t) = (b.newest(), Instant::now());
+        while b.f.carry(&v) == Some(false) {
+            b.receipts.none(&said.hash);
+        }
+        assert!(b.newest().number() < said.number && (WAITS..WAITS * 5).contains(&t.elapsed()), "{:?}", t.elapsed());
+        // (but asked for all the same; and waited for again when a question has ended)
+        assert!(b.f.carry(&v).is_none() && b.receipts.of(&said.hash) == Got::Waits);
+        b.receipts.none(&said.hash);
+        b.f.light.as_mut().unwrap().waits = None;
+        assert_eq!(b.f.carry(&v), Some(false));
+        // (and where many blocks lack theirs none of these is asked for again)
+        for (many, again) in [(ONCE_MORE, true), (ONCE_MORE + 1, false)] {
+            b.view();
+            let (v, mut blocks) = (b.newest(), Vec::new());
+            while blocks.len() < many {
+                let said = b.block(&[2], &[]);
+                if !b.said[1].is_empty() {
+                    b.receipts.none(&said.hash);
+                    blocks.push(said.hash);
+                }
+            }
+            assert_eq!(b.touched.wait(&v.hash(), &blocks[many - 1], Duration::from_millis(1), true), again);
+            assert!(blocks.iter().all(|h| (b.receipts.of(h) == Got::Waits) == again && !b.receipts.waits(h)), "{many}");
+            assert!(!b.touched.wait(&v.hash(), &blocks[many - 1], Duration::from_millis(1), false), "nobody is asked for the first time");
+        }
+        assert_eq!(b.touched.told().unsaid, 0);
+    }
+
+    /// The views are late, and each slot of a pool that is held whole in the manager would have to be asked for: a block between may have touched it and nobody gives
+    /// the receipts, or it logged more than is followed. Then the far side is asked for its window alone; and for the rest, some of it with each view, when they have
+    /// been on time for a while. Where no more than a few of its slots would be asked for nothing goes.
+    #[test]
+    fn a_view_that_is_late_is_made_without_the_far_ticks_of_a_pool_that_is_held_whole() {
+        let mut b = Base::made(false, &[], true);
+        let is = |b: &Base, what: &str| b.node.whole_json(true).unwrap().contains(&format!("\"is\":\"{what}\""));
+        let has = |b: &Base| b.newest().pieces[&MANAGER].len();
+        // (how many slots far from its price would be asked for beside what the next view needs)
+        let far = |b: &Base| {
+            let v = b.newest();
+            let near = b.pools[2].d.window(&|k| v.slot(&MANAGER, k), b.node.window);
+            b.f.more(0, Some(&v)).remove(&MANAGER).map_or(0, |s| s.iter().filter(|k| !near.contains(k)).count())
+        };
+        let gift: Says = (MANAGER, vec![keccak256(b"Donate(bytes32,address,uint256,uint256)"), b.pools[2].d.id, [0x66; 32]], vec![0; 64]);
+        // to which pool something is done, whether the receipts come, how many gifts of nothing are beside it; and whether the far ticks go
+        for (pool, known, gifts, goes) in [(2, true, 0, false), (0, false, 0, false), (2, false, 0, true), (2, true, 1001, true), (2, false, 0, true)] {
+            let (case, t) = (format!("{pool} {known} {gifts}"), Instant::now());
+            while !is(&b, "whole") {
+                assert!(t.elapsed() < T, "{case}: {}", b.f.say());
+                let said = b.block(&[2], &[]);
+                b.give(&said);
+                b.view();
+            }
+            assert!(has(&b) > 690);
+            // (what is done to a pool may be nothing at all: such a block has no logs)
+            let said = loop {
+                let said = Said { heard: shard_base::now_ns() - 2 * whole::STUCK.as_nanos() as u64, ..b.unheard(&[pool], &vec![gift.clone(); gifts]) };
+                if gifts > 0 || !b.said[1].is_empty() {
+                    break said;
+                }
+                b.hears(&said);
+                b.view();
+            };
+            b.asked();
+            b.hears(&said);
+            if known {
+                assert!(b.give(&said));
+            } else {
+                b.receipts.none(&said.hash);
+            }
+            b.view();
+            let of = |c: &String| c.starts_with("eth_getProof") && c.contains(&hex(&MANAGER));
+            let all = b.asked().iter().filter(|c| of(c)).map(|c| c.matches("\"0x").count() - 2).sum::<usize>();
+            assert!((all > 0) == (pool == 2) && all < 100, "{case}: {all} slots were asked for");
+            assert!(if goes { has(&b) < 100 } else { has(&b) > 690 }, "{case}: {} are held", has(&b));
+            assert!(b.f.brought.keys().all(|(a, k)| b.newest().pieces[a].follows(k)), "{case}: what went is not let go again");
+            if goes {
+                // (late until something else is said, however slow the machine is)
+                b.node.late.store(u64::MAX, Relaxed);
+                assert!(is(&b, "waits") && far(&b) == 0, "{case}: {}", far(&b));
+                b.node.late.store(0, Relaxed);
+                assert!(is(&b, "taking") && far(&b) >= 50, "{case}: {}", far(&b));
+            }
+        }
+        assert_eq!(b.touched.told().unsaid, 0);
     }
 
     /// Money that is sent to a contract is in no log. So of each contract it is asked again what it has when a while has passed, also of the one

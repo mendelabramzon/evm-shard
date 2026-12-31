@@ -16,8 +16,8 @@
 --whole 0x7aea2e8a3843516afa07293a10ac8e49906dabd1      # WETH/cbBTC 0.05%: 72,000, by proofs at each start: 33 MB, and a minute for nearly all
 --whole 0xfbb6eed8e7aa03b138556eedaf5d271a5e1e43ef      # USDC/cbBTC 0.05%: 117,000: 62 MB, two minutes. (Where the gossip is silent meanwhile
                                                         # it was 99 MB and 209, two minutes and three. The last places of these two want a
-                                                        # thread of low priority: two thirds of a processor for some ten minutes, then a quarter
-                                                        # for up to an hour)
+                                                        # thread of low priority: two thirds of a processor for some ten minutes, then a
+                                                        # quarter for up to an hour; or a twentieth, for hours, where others want one too)
 --no-ahead                                              # no forecast: on Base it says one change in twenty beforehand, and costs questions
 --pass https://mainnet.base.org                         # receipts: handed on as they come, unproved
 --ethereum https://ethereum-rpc.publicnode.com          # whether the key that signs is the chain's, proved from the state

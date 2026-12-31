@@ -76,8 +76,9 @@ const KEPT: (usize, Duration) = (256, Duration::from_secs(240));
 /// And all of them together have no more bytes than these: past that the oldest are let go. (They have some 5 MB. But whoever pays for the gas
 /// makes a block log four million noughts, and the next one too.)
 const ROOM: usize = 48 << 20;
-/// One that nobody gave in that time is asked for again when so much more has gone by: whoever makes the views does not need it any
-/// more, but somebody may ask what was logged in it.
+/// One that nobody gave in that time is asked for again when so much more has gone by: somebody may ask what was logged in it. (Where a view stands behind
+/// it, it is not left for so long: [`Receipts::needs`].) Then all sessions are asked, and each of them once: whoever has the block at all has it by then, and one that
+/// has it not is free for newer ones at once.
 const MORE: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(20), Duration::from_secs(60)];
 /// So many more blocks have to come with their receipts than without before it is relied on that somebody gives them; and so many more without them before it
 /// is not any more.
@@ -161,6 +162,7 @@ struct Block {
     /// How many transactions it has: so many receipts it has too.
     many: u64,
     heard: u64,
+    /// How often it was asked for again: by itself, or because a view stands behind it.
     again: usize,
 }
 
@@ -174,6 +176,8 @@ struct Asked {
     open: usize,
     /// Somebody says that they are longer than is taken ([`LARGEST`]).
     long: bool,
+    /// How often it was asked for again by itself ([`MORE`]).
+    more: usize,
 }
 
 /// What came of the asking.
@@ -254,7 +258,7 @@ impl Receipts {
             return;
         }
         g.told.asked += 1;
-        g.blocks.push_back(Asked { of: Block { hash, root, many, heard, again: 0 }, at: heard, is: Got::Waits, who: HashSet::new(), open: 0, long: false });
+        g.blocks.push_back(Asked { of: Block { hash, root, many, heard, again: 0 }, at: heard, is: Got::Waits, who: HashSet::new(), open: 0, long: false, more: 0 });
         while g.blocks.len() > KEPT.0 || g.blocks.front().is_some_and(|b| heard.saturating_sub(b.at) > KEPT.1.as_nanos() as u64) {
             g.blocks.pop_front();
         }
@@ -279,12 +283,27 @@ impl Receipts {
         self.inner.lock().unwrap().gives
     }
 
-    /// Whether they are asked for and may still come.
+    /// Whether they are asked for, for the first time, and may still come.
     pub fn waits(&self, hash: &Word) -> bool {
-        self.inner.lock().unwrap().blocks.iter().rev().any(|b| b.of.hash == *hash && b.is == Got::Waits)
+        self.inner.lock().unwrap().blocks.iter().rev().any(|b| b.of.hash == *hash && b.is == Got::Waits && b.of.again == 0)
     }
 
-    /// The same, waited for until `until`.
+    /// A view stands behind this block: if nobody gave its receipts they are asked for `again`, at once. (Without them all that it may have touched has to be asked for,
+    /// which can be thousands of slots.) Since when they are asked for; None: they are here, or nobody is asked, or they are longer than is taken; or, if not `again`,
+    /// nobody gave them the first time.
+    pub fn needs(&self, hash: &Word, again: bool) -> Option<u64> {
+        let mut g = self.inner.lock().unwrap();
+        let b = g.blocks.iter_mut().rev().find(|b| b.of.hash == *hash)?;
+        if again && b.is == Got::Not && !b.long {
+            // (what came of it is told already: this counts for none of that)
+            (b.is, b.of.heard, b.of.again) = (Got::Waits, shard_base::now_ns(), b.of.again + 1);
+            b.who.clear();
+            self.news.notify_all();
+        }
+        (b.is == Got::Waits && (again || b.of.again == 0)).then_some(b.of.heard)
+    }
+
+    /// How it is with them as soon as they are not waited for any more, or else at `until`.
     pub fn wait(&self, hash: &Word, until: Instant) -> Got {
         let mut g = self.inner.lock().unwrap();
         loop {
@@ -314,8 +333,10 @@ impl Receipts {
             return false;
         }
         let ms = shard_base::now_ns().saturating_sub(of.heard) as f64 / 1e6;
-        if let Some(s) = g.sides.get_mut(&id).filter(|_| of.again == 0) {
-            (s.after, s.dry) = (Some(s.after.map_or(ms, |a| 0.9 * a + 0.1 * ms)), 0);
+        if let Some(s) = g.sides.get_mut(&id) {
+            s.dry = 0;
+            // (how soon it has a block is seen by those that are asked for the first time)
+            s.after = if of.again == 0 { Some(s.after.map_or(ms, |a| 0.9 * a + 0.1 * ms)) } else { s.after };
         }
         let waits = |g: &mut Inner| g.blocks.iter_mut().position(|b| b.of.hash == of.hash && b.is == Got::Waits);
         if waits(&mut g).is_none() {
@@ -338,7 +359,7 @@ impl Receipts {
                     break;
                 }
                 all -= long(b);
-                (b.is, b.of.again) = (Got::Not, MORE.len());
+                (b.is, b.more) = (Got::Not, MORE.len());
             }
             if of.again == 0 {
                 g.after.push_back(ms);
@@ -374,14 +395,14 @@ impl Receipts {
             for b in g.blocks.iter_mut().filter(|b| !matches!(b.is, Got::Here(_))) {
                 let old = Duration::from_nanos(now.saturating_sub(b.of.heard));
                 if b.is == Got::Not {
-                    if MORE.get(b.of.again).is_some_and(|t| old > *t) {
-                        (b.is, b.of.heard, b.of.again) = (Got::Waits, now, b.of.again + 1);
+                    if MORE.get(b.more).is_some_and(|t| old > *t) {
+                        (b.is, b.of.heard, b.of.again, b.more) = (Got::Waits, now, b.of.again + 1, b.more + 1);
                         b.who.clear();
                     }
-                } else if old > PATIENCE && b.open == 0 {
+                } else if (old > PATIENCE || b.of.again > 0 && old > OTHERS && !b.who.is_empty()) && b.open == 0 {
                     (b.is, over) = (Got::Not, over + (b.of.again == 0) as u64);
                     // (they will be as long the next time)
-                    b.of.again = if b.long { MORE.len() } else { b.of.again };
+                    b.more = if b.long { MORE.len() } else { b.more };
                 } else if next.is_none() && old <= PATIENCE && (b.who.is_empty() || old > OTHERS && b.who.len() < all) {
                     next = Some((b.of, b.who.clone()));
                 }
@@ -433,6 +454,11 @@ impl Receipts {
     /// still good.
     fn turn<S: Gives>(&self, s: &mut S, id: u64, of: &Block, own: bool) -> bool {
         let heard_ago = || Duration::from_nanos(shard_base::now_ns().saturating_sub(of.heard));
+        // (its time was over before its turn came. Found on the running node, in a minute in which every block touched a pool and all of the machine had too much to do:
+        // the sessions were asked for one old block after the other, and each block's receipts were here 23 s after it)
+        if heard_ago() > PATIENCE {
+            return true;
+        }
         let mut again = AGAIN;
         let good = loop {
             if !own && self.of(&of.hash) != Got::Waits {
@@ -440,6 +466,7 @@ impl Receipts {
             }
             match s.receipts(&of.hash, of.many, ANSWER) {
                 Ok(Some(list)) => break self.came(of, id, list),
+                Ok(None) if of.again > 0 => break true,
                 Ok(None) if heard_ago() > PATIENCE => {
                     let mut g = self.inner.lock().unwrap();
                     let Some(x) = g.sides.get_mut(&id).filter(|_| of.again == 0) else { break true };
@@ -577,7 +604,8 @@ fn ask<S: Gives>(rec: &Arc<Receipts>, heads: &Arc<Heads>, crew: &Crew<S>, stop: 
             });
         }
         let Some((of, who)) = rec.next(sides.len(), LOOK) else { continue };
-        let all = !who.is_empty() || n % ALL == 0;
+        // (one that was asked for in vain before is asked of everybody at once; how soon each has a block is seen by those that are asked for the first time)
+        let (all, own) = (!who.is_empty() || of.again > 0 || n % ALL == 0, of.again == 0);
         let whom: Vec<u64> = choose(&sides, all).into_iter().filter(|id| !who.contains(id)).collect();
         n += who.is_empty() as u64;
         if whom.is_empty() {
@@ -591,7 +619,7 @@ fn ask<S: Gives>(rec: &Arc<Receipts>, heads: &Arc<Heads>, crew: &Crew<S>, stop: 
         }
         for id in whom {
             let done = Done(rec.clone(), of.hash);
-            crew.hand(id, move |s| done.0.turn(s, id, &of, all));
+            crew.hand(id, move |s| done.0.turn(s, id, &of, all && own));
         }
     }
 }
@@ -791,6 +819,8 @@ mod tests {
         /// A block of which it says that they are longer than is taken.
         long: Option<Word>,
         asked: Arc<AtomicUsize>,
+        /// The blocks whose receipts it was asked for.
+        of: Arc<Mutex<HashSet<Word>>>,
     }
 
     impl Session for Fake {
@@ -807,6 +837,7 @@ mod tests {
     impl Gives for Fake {
         fn receipts(&mut self, block: &Word, _: u64, _: Duration) -> Result<Option<Vec<u8>>, Fail> {
             self.asked.fetch_add(1, Relaxed);
+            self.of.lock().unwrap().insert(*block);
             std::thread::sleep(Duration::from_millis(2));
             if self.long == Some(*block) {
                 return Err(Fail::Large);
@@ -927,6 +958,70 @@ mod tests {
         assert_eq!((rec.usual(), rec.told().asked, rec.told().came), (usual, 4, 3));
     }
 
+    /// What nobody gave in time is asked for again at once if a view stands behind it, and of everybody: not only when some seconds have gone by.
+    #[test]
+    fn what_a_view_stands_behind_is_asked_for_again_at_once() {
+        let (a, list) = base(74_720_634);
+        let fakes = ["one", "two", "three", "four"].map(|name| Fake { name, ..Fake::default() });
+        let rec = asks(fakes.to_vec(), &Arc::default());
+        while rec.told().sessions < 4 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rec.needs(&a.hash, true), None, "nobody wanted them");
+        // (heard some time ago, so that its time is over soon)
+        let heard = shard_base::now_ns() - 2_000_000_000;
+        rec.want(a.hash, root(&a), many(&a), heard);
+        assert_eq!((rec.needs(&a.hash, true), rec.wait(&a.hash, soon(10_000))), (Some(heard), Got::Not));
+        let asked = || fakes.each_ref().map(|f| f.asked.load(Relaxed));
+        let (before, t) = (asked(), Instant::now());
+        fakes[3].more.lock().unwrap().insert(a.hash, list.to_vec());
+        let since = rec.needs(&a.hash, true).unwrap();
+        assert!(since > heard + 2_000_000_000 && rec.needs(&a.hash, true).is_none_or(|s| s == since), "it is asked for already");
+        assert_eq!(rec.wait(&a.hash, soon(10_000)), Got::Here(Arc::new(list.to_vec())));
+        assert!(t.elapsed() < MORE[0] && asked()[3] > before[3], "{before:?} {:?} {:?}", asked(), t.elapsed());
+        assert_eq!((rec.needs(&a.hash, true), rec.usual()), (None, Some(200.0)), "how long that took says nothing of how long they take");
+        assert_eq!((rec.told().asked, rec.told().came, rec.told().none), (1, 1, 1));
+        // one that nobody has: each says so once, and is free for the next at once. It is asked for again as long as it is needed, and not all the time
+        rec.want([9; 32], [9; 32], 9, shard_base::now_ns() - 2_000_000_000);
+        assert_eq!(rec.wait(&[9; 32], soon(10_000)), Got::Not);
+        let (before, t, mut times) = (asked(), Instant::now(), 0);
+        while times < 4 {
+            assert!(t.elapsed() < Duration::from_secs(30));
+            times += (rec.of(&[9; 32]) == Got::Not && rec.needs(&[9; 32], true).is_some()) as usize;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(t.elapsed() > OTHERS * 3 && asked().iter().zip(before).all(|(n, b)| *n <= b + times), "{before:?} {:?} {:?}", asked(), t.elapsed());
+        // (and when no view needs it any more it is asked for again as soon as one that none ever needed)
+        while rec.of(&[9; 32]) == Got::Waits {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let t = Instant::now();
+        while rec.of(&[9; 32]) == Got::Not {
+            assert!(t.elapsed() < MORE[1] / 2);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A node that is asked for a block that it has not yet has the next ones in its line meanwhile. Those whose time is over before it is their turn are passed over, and
+    /// so the newest have theirs in time.
+    #[test]
+    fn who_is_late_is_not_asked_for_one_old_block_after_the_other() {
+        let (a, list) = base(74_720_634);
+        let late = Fake { name: "late", receipts: HashMap::from([([99; 32], (None, list.to_vec()))]), ..Fake::default() };
+        let rec = asks(vec![late.clone()], &Arc::default());
+        while rec.told().sessions < 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (0..20).for_each(|i| rec.want([i; 32], root(&a), many(&a), shard_base::now_ns()));
+        // (the first of them has all of the time there is)
+        assert_eq!(rec.wait(&[19; 32], soon(20_000)), Got::Not);
+        let t = Instant::now();
+        rec.want([99; 32], root(&a), many(&a), shard_base::now_ns());
+        assert_eq!(rec.wait(&[99; 32], soon(20_000)), Got::Here(Arc::new(list.to_vec())));
+        assert!(t.elapsed() < PATIENCE && late.of.lock().unwrap().len() < 5, "{:?} {:?}", t.elapsed(), late.of.lock().unwrap());
+        assert_eq!((rec.told().asked, rec.told().came, rec.told().none, rec.told().sessions), (21, 1, 20, 1));
+    }
+
     /// (Found by a review: for 0.0002 ETH of gas a block has receipts that are longer than is taken, and it cost every session there was, four
     /// times over.) Who says so of a block is not left, and nobody is asked for it again: if another gives them it was not so, and he is.
     #[test]
@@ -957,6 +1052,8 @@ mod tests {
                 // nor after five seconds; and they give what is not too long as ever
                 std::thread::sleep(MORE[0] + Duration::from_millis(300));
                 assert_eq!((asked(), rec.of(&a.hash)), (before + 2, Got::Not));
+                // nor if a view stands behind it: that is made without them
+                assert_eq!((rec.needs(&a.hash, true), rec.of(&a.hash)), (None, Got::Not));
             }
             rec.want(b.hash, root(&b), many(&b), shard_base::now_ns());
             assert_eq!(rec.wait(&b.hash, soon(5000)), Got::Here(Arc::new(list_b.to_vec())));

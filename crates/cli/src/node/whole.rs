@@ -20,6 +20,12 @@ const ALL: i32 = 2 * crate::uni::MAX_TICK;
 const OLDER: Duration = Duration::from_secs(5);
 /// How often what lacks is asked for, for one answer: the price says where to look in the bitmap, and that which ticks there are.
 const TIMES: usize = 4;
+/// Where a block waits for its view for so long the views are late: no question is then for more than so many slots of the pools that are held whole in the PoolManager
+/// beside those in their windows ([`Follower::thin`]). And until they have not been late for a while, these pools go by their windows: what is far from the price is not
+/// asked for beside what the views need. (In the tests a block is that late only if it is said to be, however slow the machine is.)
+pub(super) const STUCK: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
+const MUCH: usize = 300;
+const CALM: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
 /// What a slot of a contract that is held whole takes of the memory, in bytes (as it was measured).
 const A_SLOT: u64 = 290;
 
@@ -126,23 +132,33 @@ impl Node {
 
     /// How many ticks either side of its price the views follow of a pool: all there are of one that is to be whole in the PoolManager.
     pub(super) fn width(&self, d: &Def) -> i32 {
-        if self.inside(d) && !self.by_window(d) { ALL } else { self.window }
+        if self.by_window(d) { self.window } else { self.stays(d) }
+    }
+
+    /// And how many are not let go, though its window may be a narrow one for now ([`Node::narrow`]).
+    pub(super) fn stays(&self, d: &Def) -> i32 {
+        if self.inside(d) && self.touched.as_ref().is_none_or(|t| t.follows(d)) { ALL } else { self.window }
     }
 
     fn inside(&self, d: &Def) -> bool {
         d.v4 && self.wholes.as_ref().is_some_and(|w| w.inside(&d.id))
     }
 
-    /// Whether such a pool goes by its window for now: where what is touched is known by receipts, and nobody gives them. (Each block that touched it would cost
-    /// all of its slots, thousands of them. Where nothing is known by receipts all is asked for with each view as it is.)
+    /// Whether such a pool goes by its window for now: where what is touched is known by receipts, and nobody gives them (each block that touched it would cost
+    /// all of its slots, thousands of them), or the views are late, or were just now. (Where nothing is known by receipts all is asked for with each view as it is.)
     fn by_window(&self, d: &Def) -> bool {
-        self.touched.as_ref().is_some_and(|t| !t.follows(d))
+        self.touched.as_ref().is_some_and(|t| !t.follows(d) || self.narrow())
     }
 
-    /// The slots that such pools have in a view: what is not in their windows is to be let go at once.
+    /// Whether the views are late, or were just now.
+    pub(super) fn narrow(&self) -> bool {
+        Duration::from_nanos(shard_base::now_ns().saturating_sub(self.late.load(Relaxed))) < CALM
+    }
+
+    /// The slots that such pools have in a view of which nobody says what is done to them: what is not in their windows is to be let go at once.
     pub(super) fn waiting(&self) -> HashSet<Word> {
         let Some((t, pools)) = self.touched.as_ref().zip(self.pools()) else { return HashSet::new() };
-        let ids: BTreeSet<Word> = pools.0.defs.iter().filter(|d| self.inside(d) && self.by_window(d)).map(|d| d.id).collect();
+        let ids: BTreeSet<Word> = pools.0.defs.iter().filter(|d| self.inside(d) && !t.follows(d)).map(|d| d.id).collect();
         if ids.is_empty() { HashSet::new() } else { t.of_pools(&ids) }
     }
 
@@ -235,6 +251,38 @@ impl Node {
         }
         let lacks = lacks.into_inner();
         if lacks.is_empty() { Ok(c) } else { Err(lacks) }
+    }
+}
+
+impl Follower {
+    /// Whether the views are late: a block after the newest one waits for so long already. (That is remembered for a while: [`Node::narrow`].)
+    pub(super) fn late(&self, above: u64) -> bool {
+        let late = self.waits(above).is_some_and(|since| since.elapsed() >= STUCK);
+        if late {
+            self.node.late.store(shard_base::now_ns(), Relaxed);
+        }
+        late
+    }
+
+    /// What the next view, of the block `to` or of the `newest` one, is to be without so that it comes soon, where the views are late: of the pools held whole in the
+    /// PoolManager what is not in their windows, as far as it would have to be asked for, if that is much. (All of a pool has to be where a block may have touched it
+    /// and nobody gives the receipts, and where it logged more than is followed.) What the door was asked for of late stays. Found on the running node, in a minute
+    /// in which the market moved as seldom and the machine had too much to do: 5,000 slots with every question, no answer to that in the time there is, and no view
+    /// for 50 s.
+    pub(super) fn thin(&self, v: &View, to: &Said, newest: bool) -> Wanted {
+        let Some((t, pools)) = self.node.touched.as_ref().zip(self.node.pools()) else { return Wanted::new() };
+        let inside: Vec<&Def> = pools.0.defs.iter().filter(|d| self.node.inside(d)).collect();
+        let Some(p) = v.pieces.get(&self.manager).filter(|_| !inside.is_empty()) else { return Wanted::new() };
+        let last = self.node.heads.newest().filter(|_| newest).and_then(|(n, _)| Some((n, self.node.heads.hash_of(n)?))).unwrap_or((to.number, to.hash));
+        t.catch_up(&self.node.heads, v.number(), last.0);
+        let known = t.known(v, &last.1, false);
+        let asked = known.moves.get(&self.manager);
+        let get = |k: &Word| p.slot(k);
+        let near: HashSet<Word> = inside.iter().flat_map(|d| d.window(&get, self.node.window)).collect();
+        let uses = self.node.uses.lock().unwrap();
+        let goes = |k: &Word| p.follows(k) && asked.is_none_or(|m| m.contains(k)) && !near.contains(k) && !uses.contains_key(&(self.manager, *k));
+        let far: BTreeSet<Word> = t.of_pools(&inside.iter().map(|d| d.id).collect()).into_iter().filter(goes).collect();
+        if far.len() > MUCH { [(self.manager, far)].into() } else { Wanted::new() }
     }
 }
 

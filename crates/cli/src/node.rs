@@ -115,6 +115,8 @@ pub struct Node {
     ladder: Option<Arc<Ladder>>,
     /// What the blocks did to the pools, by their logs, where that is looked at.
     touched: Option<Arc<Touched>>,
+    /// When the views were late the last time (ns since 1970; [`Follower::late`]).
+    late: AtomicU64,
     /// The contracts that are held whole beside the views (`--whole`), if any are.
     wholes: Option<Arc<Wholes>>,
 }
@@ -1684,6 +1686,7 @@ impl Follower {
             self.turns.lack(self.short.1.iter().chain(wanted.keys().filter(|a| v.pieces.contains_key(*a))).copied().collect());
         }
         let above = view.as_ref().map_or(0, |v| self.node.above(v));
+        let late = self.late(above);
         // (what is wanted beside what is held has its turn before the views that need none)
         let mut turn = None;
         if let Some(v) = view.as_ref().filter(|_| self.light.is_some()) {
@@ -1750,7 +1753,11 @@ impl Follower {
         // where there is nothing to prove, no list and nothing asked for yet, the last block heard is asked for by its hash)
         let newest = newest && jobs > 0;
         let told = view.as_ref().filter(|_| !newest).and_then(|v| self.node.beliefs.lock().unwrap().iter().rev().find(|(r, b, _)| (*r, *b) == (v.round, said.number)).map(|x| x.2.clone()));
-        let thinner = view.as_ref().filter(|_| !self.less.is_empty()).map(|v| v.without(&self.less));
+        let mut less = self.less.clone();
+        for (a, s) in view.iter().filter(|_| late).flat_map(|v| self.thin(v, &said, newest)) {
+            less.entry(a).or_default().extend(s);
+        }
+        let thinner = view.as_ref().filter(|_| !less.is_empty()).map(|v| v.without(&less));
         let wait = self.turns.patience(turn, more.values().map(|s| s.len()).sum(), t);
         let grown = more.iter().filter(|x| held(x.0) && !x.1.is_empty()).map(|x| (*x.0, x.1.len())).collect();
         let mut q = self.turns.asks(turn, age(&said), jobs, &new, grown, beside, wants, t);
@@ -1779,7 +1786,7 @@ impl Follower {
         match got {
             Ok((v, ..)) if self.node.heads.dead(v.number(), &v.hash()) => self.turns.turned(&q, now),
             Ok((mut v, moved, cost)) => {
-                v.whole = self.node.wholes.clone();
+                (self.less, v.whole) = (less, self.node.wholes.clone());
                 self.turns.came(&q, v.pieces.keys().filter(|a| !v.since.contains_key(*a)).copied().collect(), &out, took, now);
                 self.turns.beside(v.since.keys().copied());
                 let s = &self.turns.sides[i];
@@ -1798,6 +1805,9 @@ impl Follower {
                 }
             }
         }
+        if let Some(l) = &mut self.light {
+            l.waits = None;
+        }
         self.node.most.store(self.list.len() + self.turns.room(), Relaxed);
         true
     }
@@ -1809,7 +1819,7 @@ impl Follower {
         let now = Instant::now();
         self.swept = now;
         for d in self.node.pools().iter().flat_map(|x| &x.0.defs) {
-            for k in d.window(&|k| v.pieces.get(&d.holder).and_then(|p| p.slot(k)), self.node.width(d)) {
+            for k in d.window(&|k| v.pieces.get(&d.holder).and_then(|p| p.slot(k)), self.node.stays(d)) {
                 if let Some(t) = self.brought.get_mut(&(d.holder, k)) {
                     *t = now;
                 }
@@ -1833,6 +1843,9 @@ impl Follower {
 
     fn made(&mut self, before: Option<Arc<View>>, v: Arc<View>, moved: Vec<Moved>, cost: Cost, more: &Wanted) {
         let less = std::mem::take(&mut self.less);
+        for (a, k) in less.iter().flat_map(|(a, s)| s.iter().map(move |k| (*a, *k))) {
+            self.brought.remove(&(a, k));
+        }
         // what was wanted and is held now is wanted no more
         {
             let mut w = self.node.wanted.lock().unwrap();
@@ -2347,6 +2360,7 @@ pub fn run(a: &Args) {
         gossip: net,
         ladder: ladder.clone(),
         touched: touched.clone(),
+        late: AtomicU64::new(0),
         reached: AtomicU64::new(if ahead { 0 } else { u64::MAX }),
     });
     if feed.is_none() && op.is_none() {
@@ -2449,7 +2463,7 @@ mod tests {
     use shard_state::Account;
 
     pub(super) fn node(fars: Vec<String>, heads: Arc<Heads>, send: Vec<String>) -> Arc<Node> {
-        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), runs: Few::new(RUNS), size: Default::default(), ladder: None, touched: None, wholes: None })
+        Arc::new(Node { chain: 4663, nitro: true, heads, views: RwLock::default(), keep: 8, late: AtomicU64::new(0), wanted: Mutex::default(), used: Mutex::default(), uses: Mutex::default(), most: AtomicUsize::new(CONTRACTS), lacks: AtomicUsize::new(0), manners: fars.iter().map(|_| Arc::new(Mutex::new(Manners::new(PURSE.0)))).collect(), soon: Mutex::default(), aside: Default::default(), feeds: Vec::new(), gossip: None, fars, lines: Mutex::default(), out: crate::sent::Out::new(&send), seen: Default::default(), status: RwLock::default(), pools: RwLock::default(), window: 100, next: RwLock::default(), forecast: Mutex::default(), beliefs: Mutex::default(), pass: None, reached: AtomicU64::new(u64::MAX), turn: AtomicUsize::new(0), failed: Mutex::default(), floor: AtomicBool::new(true), tips: AtomicBool::new(true), waiting: AtomicUsize::new(0), runs: Few::new(RUNS), size: Default::default(), ladder: None, touched: None, wholes: None })
     }
 
     /// Each far side was seen to have the blocks as soon as they are heard; `floor`: how far apart the views are at the least.
