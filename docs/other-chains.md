@@ -252,37 +252,40 @@ own.
 
 ## How soon
 
-Measured on 2026-12-30 on the machine that the services run on, while other programs there wanted more than all of its processors: the
-time from when a public node (PublicNode's, `newHeads` over a WebSocket) told of a block until `latest` at the door here was that block or
-a later one. The door was asked every 25 ms (**checked**, by scripts beside the services; those were of the release of 2026-12-25).
+Measured three times on the morning of 2026-12-31 (06:18, 06:58 and 07:38 UTC, a minute and a half each, ten minutes for Ethereum) on the
+machine that the services run on, whose processors other programs kept busy but for 1 to 4 in a hundred of their time: the time from when
+a public node (PublicNode's, `newHeads` over a WebSocket) told of a block until `latest` at the door here was that block or a later one.
+The door was asked every 25 ms (**checked**, by scripts beside the services). Of the three measurements the middle one is given. The last
+column is the same a day before, when the services were those of the release of 2026-12-25.
 
-| | median | nine in ten within | blocks | from when a block was known here until its state was held |
+| | median | nine in ten within | blocks | the day before: median and nine in ten |
 |---|---|---|---|---|
-| Ethereum, 372 contracts whole | 128 ms | 391 ms | 21 | 102 ms |
-| BSC, ten pools whole | 191 ms | 328 ms | 132 | 118 ms |
-| Polygon, eight pools and all of v4 whole | 192 ms | 236 ms | 38 | 10 ms |
-| Arbitrum One, some 1,300 slots | 393 ms | 740 ms | 154 | 221 ms |
-| Base, some 900 slots, asked for with every view | 493 ms | 887 ms | 223 | 290 ms |
-| Robinhood, some 1,100 slots, its feed half a second late | 784 ms | 1,034 ms | 384 | 198 ms |
+| Base, some 900 slots around the price and two v4 pools whole | 10 ms | 173 ms | 1,266 | 493 and 887 ms |
+| Polygon, eight pools and all of v4 whole | 39 ms | 134 ms | 167 | 192 and 236 ms |
+| BSC, ten pools whole | 175 ms | 273 ms | 558 | 191 and 328 ms |
+| Ethereum, 372 contracts whole | 238 ms | 410 ms | 102 | 128 and 391 ms |
+| Arbitrum One, some 1,300 slots | 325 ms | 659 ms | 869 | 393 and 740 ms |
+| Robinhood, some 1,000 slots | 385 ms | 666 ms | 1,899 | 784 and 1,034 ms |
 
-(The last column is a median that each program keeps itself, and no part of the first. For the first three chains it is the time from when
-the node took a block up until its state was held, the peers' answers in it. For the rollups it is the age of a view, and that is mostly the
-JSON-RPC's time: how soon it has the block and answers for it. A block that gets no view of its own waits for the next one.)
+(From when a block was known here until its state was held it was 6 ms on Base, 92 on Ethereum, 188 on Robinhood and 231 on Arbitrum One,
+the median of these two hours. On the last two that is mostly the JSON-RPC's time: how soon it has the block and answers for it. On Base
+nobody has to be asked for nine blocks in ten. On Ethereum the numbers are of a few dozen blocks each time, and were 96 to 251 ms; the day
+before it was of 21. A block that gets no view of its own waits for the next one.)
 
-* **So this is no way to know of a block first.** A public node says that there is a block some tenths of a second before what that block
-  did to the contracts held here is proved. What one has for the wait: the values are proved, all are of one block, and they are here. An
-  answer at the door took 1 ms in the median (nine in ten within 3), the same question to the same public node 14 to 19 ms, and seconds on
-  BSC (`eth_getStorageAt`, 25 times each, over one kept connection).
-* **The forecast is as early as the public node.** On Arbitrum One `pending` answered for a block 5 ms before the public node told of
-  it, in the median (nine in ten within 22 ms after). The feed itself, read by a script on the same machine, was 25 ms before the public
-  node there; on Robinhood it was 29 ms after it, by a new connection from another machine.
-* **Robinhood's was late for a reason of its own**: the service's connection to its feed, eight hours old, brought every block half a
-  second later than that new one, as late as the feed that is meant to be behind; and so had those before it, for days. So `pending`
-  came 487 ms after the public node. Such a connection is found out now and given up for a new one (`docs/part.md`, "What it does,
-  block by block").
-* **Base's row is of the program as it was.** That service asks for all that is held with every view. By now the program asks only where
-  something moved: run beside that service for five days, its views were 12 ms old in the median on the last morning, and not 217
-  (`docs/part.md`, "Asked only where something moved").
+* **So this is no way to know of a block first.** A public node says that there is a block before what that block did to the contracts
+  held here is proved: some hundredths of a second before on Base and Polygon, some tenths on the others. What one has for the wait: the
+  values are proved, all are of one block, and they are here. An answer at the door took 1 ms in the median (nine in ten within 3;
+  2026-12-30), the same question to the same public node 14 to 19 ms, and seconds on BSC (`eth_getStorageAt`, 25 times each, over one kept
+  connection).
+* **The forecast is as early as the public node.** On Arbitrum One `pending` answered for a block 3 ms before the public node told of it,
+  in the median (nine in ten within 48 ms after); on Robinhood 41 ms after (within 138). It cannot be earlier than the feed that it is
+  made from: read by a script of its own the day before, that came 25 ms before the public node on Arbitrum One, and 29 ms after it on
+  Robinhood.
+* **What made the difference to the day before.** On Base the program asks only where something moved, and not for all that is held with
+  every view (`docs/part.md`, "Asked only where something moved"). On Robinhood the service's connection to its feed, eight hours old, had
+  brought every block half a second late, as late as the feed that is meant to be behind; and so had those before it, for days: `pending`
+  came 487 ms after the public node. Such a connection is found out now and given up for a new one (`docs/part.md`, "What it does, block
+  by block").
 
 ## What it costs
 

@@ -550,6 +550,24 @@ end 10,878 slots and eight accounts of the views were as mainnet.base.org gave t
 pools held whole and the roots of all four. (The two large ones still had 5 and 7 places open, of 72,342 slots and 117,458: the hashes
 of what is there are known, and its numbers are not. A walk had looked for them 1,267 times.)
 
+**With hardly a processor.** In the night to 2026-12-31 the service, then of the release of 2026-12-30, had no new view for 12 to
+59 seconds four times, each time while the programs on its machine together wanted more than all six processors. The receipts came
+seconds late; so each question was for all that a block may have touched, 5,000 slots; and no JSON-RPC answered that in the time
+there is. The release of 2026-12-31 asks for such receipts again at once, and does without what is far from the price while it is
+late ("The view of a block that touched nothing", above; `--whole v4:`). The two were tried side by side that morning, with the
+list and the switches of `deploy/part-base.args` but no port and one of the two large copies, each with 0.15 of a processor for
+four minutes, their doors asked twice a second:
+
+| | release of 2026-12-30 | release of 2026-12-31 |
+|---|---|---|
+| behind the newest block: half of the looks, nine in ten, the most | 0.2 to 0.4, 3.4 to 17.4 and 24.4 s | 0, 0.2 to 0.4 and 1.6 s |
+| more than 3 s behind | in 24 of a hundred looks, for 36 s at a stretch | never |
+| of a processor, right after with a whole one each | 17 in a hundred | 13 |
+| views, and blocks passed over, in the nine and a half minutes since their start | 1,049 and 1,765 | 2,482 and 346 |
+
+(Where half and nine in ten are given twice it is for each two minutes. The search for the last places of the large copy takes a
+third of what the new one uses, and has a twentieth of a processor at the most where others wait for one.)
+
 ## Called by others (`--listen 0.0.0.0:PORT`)
 
 Most peers of an OP Stack chain have no place for a stranger who calls. But they call others themselves, whom they find by
