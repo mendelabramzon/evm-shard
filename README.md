@@ -161,6 +161,28 @@ the stablecoins' and the ETH and BTC coins' -- and the v4 PoolManager):
 | killed, started | it brought its snapshot onto its own ring (8 blocks) and went on from exactly the state it had told; its next block says so (its base) |
 | restarted | a session 3.4-7.2 s after the start in seven of ten tries, 31-46 s in three (the near nodes full: hundreds knocked at, nine in ten full); the door answers a moment after the session; the next block applied 4.7-12.9 s after the start in the quick ones (it waits for the chain's next block) |
 | costs | 619 MB resident (656 MB at the most); six threads; 3 sessions, the nearest asked first |
+| five days with calls, sending and the validators' word (`--attest --calls --send`; 2026-12-25 to 30) | 653 MB resident (830 at the most), 16 threads, 3.1% of one processor; 41,274 blocks followed, 8 passed over, none taken back; held (until the morning of the 30th) 2.30 s after the block's time in the median, 3.76 at the 90th percentile, 7.12 at the 99th |
+
+**Other chains beside it** (services on the same machine since 2026-12-25; the first three `evm-shard part`, `docs/part.md`; the last two
+`evm-shard run` by their peers alone, `docs/peers-only.md`). Every value is proved against the state root of a block that the chain's
+sequencer or producer signed:
+
+| | door | held | how old the newest state is: median, 9 in 10 | measured over | memory | of one processor |
+|---|---|---|---|---|---:|---:|
+| Arbitrum One | 127.0.0.1:8557 | 1,266 slots, and three pools whole | 240, 450 ms after the block was heard | 30,745 views, 4 hours | 181 MB | 5.6% |
+| Robinhood Chain | :8558 | 1,084 slots, and three pools whole | 189, 395 ms | 36,399 views, 4 hours | 152 MB | 9.4% |
+| Base | :8559 | 5,125 slots, among them two v4 pools whole; two v3 pools of 190,140 slots but for 17 places | 6, 68 ms | 72,325 views, 4 hours | 162 MB | 14.2% |
+| Polygon PoS | :8561 | 861,638 slots, nine contracts whole | 0.55, 0.82 s after the block's time | 334,403 blocks, 151 passed over; five days | 250 MB | 3.5% |
+| BNB Smart Chain | :8562 | 863,760 slots, ten contracts whole | 0.26, 0.38 s | 1,113,477 blocks, 845 passed over; five days | 281 MB | 6.3% |
+
+(Ethereum's door is 127.0.0.1:8547.) A pool is added by a line in `data/pools-NAME.txt`: `tools/box.sh part-unit NAME`, or
+`peers-unit NAME`, puts the list in place, and `tools/box.sh svc restart NAME` has it read.
+
+The rollups' numbers are of the release of 2026-12-31, on a machine whose processors other programs kept busy; the ages are
+what each program said of its last 600 views, looked at once a minute, and the median of these looks. The ages of the last
+two rows are of the five days until the morning of the 30th. Memory is of 2026-12-31 in every row: what was resident and what
+the machine had swapped out, together. The first release, with no pool whole, had 768,233 views of Arbitrum One in five days,
+1,530,093 of Robinhood Chain and 911,586 of Base.
 
 **Every stablecoin pool** (mainnet, blocks 26,643,443-26,643,642; `evm-shard pools`, then `watch --contracts`):
 
@@ -449,7 +471,8 @@ changed proved, gaps filled and turns taken back by lists, the consensus layer's
 4. **More behind the door**: calls, any account's state and sending are built (`--calls`, `--send`). Next: a first real transaction,
    to know what an order sent this way is worth beside a provider's (its owner decides: it takes money); `eth_getProof` (the
    storage half is ready); receipts and logs.
-5. **Rollups**: `evm-shard part` is a service (`docs/part.md`); next is the rest of `docs/other-chains.md`.
+5. **Other chains**: all that `docs/other-chains.md` proposed is built, and runs beside the Ethereum node. Next: a JSON-RPC that does
+   not tire, or a node of one's own, for the rollups' proofs; and Robinhood's word on its terms.
 
 ## Sources
 

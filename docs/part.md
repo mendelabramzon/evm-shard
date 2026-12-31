@@ -712,10 +712,13 @@ tools/box.sh status                                # what each says of itself
   that is open to the world. "Called by others" says what a stranger can cost.
 * `tools/box.sh install REV` restarts it on a new binary if it runs, and leaves it as it is if it was stopped.
 * It has 500 MB of memory at the most and one processor (a node takes 70 to 230 MB, and 4 to 14% of one; `base`, with pools held
-  whole, took 22% over five days). `base` holds four of its five pools whole, two of them by proofs alone: for these it wants
-  two thirds of the processor for some ten minutes after a start, and a quarter of it until the last places are found or given
-  up, which by the pace measured is within an hour or so. Where the machine has no processor to spare it takes a twentieth of one,
-  and needs some hours.
+  whole, took 22% over five days before the release of 2026-12-31, and 14.2% in the first 4 hours of that). `base` holds four of
+  its five pools whole, two of them by proofs alone: for these it wants two thirds of the processor for some ten minutes after a
+  start, and a quarter of it until the last places are found or given up, which by the pace measured is within an hour or so.
+  Where the machine has no processor to spare it takes a twentieth of one, and needs some hours. A few places stay open for long:
+  17 of these two pools' 190,140 slots after 4 hours on 2026-12-31, and 11 after almost eight the night before, with the release
+  whose search took its quarter whether others wanted it or not. What lies in them is not told but fetched, with its proof, when a
+  call comes to it.
 * **What to watch**: `old_s` in the status (seconds since the time of the newest proved block; above ten for longer than a
   minute something is wrong), `far` (which JSON-RPC still gives), `signer` (whether Ethereum still says that the key is the
   chain's, and how long ago it was asked).

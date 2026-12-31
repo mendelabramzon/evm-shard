@@ -559,14 +559,16 @@ whoever says so.
 
 ## What it costs (mainnet, 372 contracts: 371 Uniswap v3 pools and the v4 PoolManager)
 
-2.49 million slots; 619 MB resident as a service (656 MB at the most); six threads; taken whole in 15 s from a near
-node; a block applied a median 172 ms after it is gossiped with a near node (1.2 s at the 90th percentile; 3-4 s
-with one a quarter of a second away: a block is some fourteen round trips); 180-360 KB a block from the network; a
-snapshot of 140 MB, written in 1.4-1.7 s and read in 3.6-4.4 s.
+2.59 million slots. As a service with `--attest --calls --send`, five days (2026-12-25 to 30): 653 MB resident (830 at
+the most), 16 threads, 3.1% of one processor; 41,274 blocks followed and 8 passed over, each held (until the morning
+of the 30th) 2.30 s after its time in the median, 3.76 at the 90th percentile and 7.12 at the 99th, for 215 KB. Before
+that, without the three: 2.49 million slots, 619 MB (656 at the most), six threads; taken whole in 15 s from a near
+node; a block applied a median 172 ms after it is gossiped with a near node (1.2 s at the 90th percentile; 3-4 s with
+one a quarter of a second away: a block is some fourteen round trips); 180-360 KB a block from the network; a snapshot
+of 140 MB, written in 1.4-1.7 s and read in 3.6-4.4 s.
 
-What the three switches add (`--attest --calls --send`; two pools on a machine of two small processors, 2026-12-24): 5 MB of memory
-of its own after 755 calls (53 against 48; the listener's ring, which is mapped, is counted beside that: 16 MB there at the most),
-five threads (18 against 13), 2.6% of one processor against 1.7. The blocks took what they took
-without them: 127 ms in the median while the door was asked five times a second, 135 while it was not. What calls remember is
-bounded (above). It was not tried with the 372 contracts; there the service, with `--attest`, stands at 655 MB and 14 threads after
-five and a half hours, and has room to 1,500.
+What the three switches add (`--attest --calls --send`; two pools on a machine of two small processors, 2026-12-24): 5 MB of
+memory of its own after 755 calls (53 against 48; the listener's ring, which is mapped, is counted beside that: 16 MB there
+at the most), five threads (18 against 13), 2.6% of one processor against 1.7. The blocks took what they took without them:
+127 ms in the median while the door was asked five times a second, 135 while it was not. What calls remember is bounded
+(above). The service has room to 1,500 MB.

@@ -3,6 +3,12 @@
 2026-12-22. The question: *hear all that a chain's network says, keep the state of a few contracts true, answer JSON-RPC
 from it, and send transactions -- without a full node -- on Ethereum, Arbitrum, Robinhood Chain and others.*
 
+**All seven proposals are built, and six nodes run as services on one machine since 2026-12-25** (what was built after that runs
+there since 2026-12-30 and 31): Ethereum (`evm-shard run`, with calls, sending and the validators' word), Arbitrum One, Robinhood
+Chain and Base (`evm-shard part`), Polygon PoS and BNB Smart Chain (`evm-shard run --network 137` and `56`). Together they take
+1.7 GB of memory and 42% of one processor. What each gave stands in `README.md`. Not done, for each takes somebody's word: a first
+real transaction (money), a paid JSON-RPC (money), Robinhood's terms (below).
+
 How each thing here is known is said beside it: **run** -- done with this repo's own program on the live chain;
 **checked** -- read on the chain or in the source by hand, outside the program; **found** -- one of the research reports
 says so (`docs/research/2026-12-22/`, with their own marks and links). Two others then tried to refute the 80 heaviest
@@ -61,7 +67,9 @@ Two things follow, and the design rests on them.
 **Why first**: it is what was asked for, nobody else was found to do it (Colibri checks single answers on Arbitrum One;
 Tycho indexes pools of both chains without proofs; Helios does neither: found), and it is built.
 
-**What is missing for a service that is relied on**
+**It is one** (`deploy/evm-shard-part@.service`): in its first five days 768,233 views of Arbitrum One and 1,530,093 of Robinhood,
+with free JSON-RPCs alone; by now half of them are here within 240 and 189 ms of the block. **What is missing before it is relied
+on**
 
 * **A source of proofs that does not tire.** Free JSON-RPCs answer 429 after minutes at two views a second (run). Three ways: a
   paid plan of one provider beside the free ones (the program needs only `eth_getProof`, `eth_getCode` and `eth_getBlockByHash`;
@@ -71,7 +79,7 @@ Tycho indexes pools of both chains without proofs; Helios does neither: found), 
 * **Gaps in the feed: built** (2026-12-24). Two feeds are listened to at once, and what neither brought comes from the archive of
   signed messages (`GET /feed/v1/chunk/N`: at least 800 messages back on both). A longer gap needs no filling for
   the state: the next signed head is proved by itself.
-* **Units: built** (`deploy/evm-shard-part@.service`, an instance a chain; `docs/part.md`, "As a service").
+* **Units: built** (an instance a chain; `docs/part.md`, "As a service").
 * **Robinhood's terms** give its services for testing and development (2.4), call its RPC not meant for production (2.1) and
   forbid making the services available to others (5.2); the public feed is not named in them
   (https://docs.robinhood.com/chain/terms-of-service/, read 2026-12-23). To be settled with Robinhood before anything rests on it.
@@ -293,10 +301,11 @@ before it was of 21. A block that gets no view of its own waits for the next one
 |---|---|---|---|
 | `part`, 4 to 6 pools of Arbitrum One or Robinhood | 30-105 MB after five minutes, 80-140 MB after half an hour | 125-505 KB/s of proofs, a third to a half of it for the forecast; the feed beside | none |
 | the same, some of them whole | 29 MB more for 100,000 slots | 7 to 12 MB once for 100,000 slots where a JSON-RPC gives pages (dRPC's does), then next to nothing more | none |
-| `part`, five pools of Base, four of them whole | 205 MB | 1.5 GB a day from JSON-RPCs (17 KB/s), 0.7 of receipts, the gossip beside; and at each start 40 to 54 MB for 100,000 slots held whole, which come by proofs | none |
-| `run`, Ethereum, 372 contracts whole | 0.6 GB | 260 KB a block | a snapshot file |
-| `run`, Polygon, eight v3 pools and all of v4 whole | 0.23 GB | 40 KB a block; 85 KB/s with the gossip | a snapshot file |
-| `run`, BSC, ten v3 pools whole | 0.24 GB | 50 KB a block; 280 KB/s with the gossip | a snapshot file |
+| `part`, five pools of Base, two of them whole and two but for a few places | 205 MB | 1.5 GB a day from JSON-RPCs (17 KB/s), 0.7 of receipts, the gossip beside; and at each start 40 to 54 MB for 100,000 slots held whole, which come by proofs | none |
+| the three as services, 4 hours, with what is whole | Arbitrum One 181 MB, Robinhood 152, Base 162 | from the JSON-RPCs 82, 196 and 17 KB/s, which is 7.3, 17.4 and 1.5 GB a day; Base's gossip 137 KB/s | none |
+| `run`, Ethereum, 372 contracts whole | 0.69 GB | 215 KB a block | a snapshot file |
+| `run`, Polygon, eight v3 pools and all of v4 whole | 0.24 GB | 34 KB a block; 85 KB/s with the gossip | a snapshot file |
+| `run`, BSC, ten v3 pools whole | 0.27 GB | 37 KB a block; 280 KB/s with the gossip | a snapshot file |
 | a full node: Ethereum | 16-32 GB | | about 1 TB |
 | a full node: Arbitrum / Robinhood / Base | 64 GB | | 2.9 / 1.3 / 1.5 TB |
 

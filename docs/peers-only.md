@@ -327,7 +327,11 @@ it is now, begun from a snapshot.
 * A take that outlives its state, forced by a build made for it: v4's 439,000 slots from the states of eight blocks; ten
   slots set and six cleared at the end, and the root was the account's.
 * The snapshot (46 MB) is written in 0.3 s; once it took 16, when the machine had swapped the process out.
-* Not seen live: a turn of the chain, a producer that fails, a run of days.
+* **As a service** (`evm-shard-peers@polygon`), its first five days (2026-12-25 to 30): 334,403 blocks followed and 151 passed
+  over (all but 3 of these in the last twelve hours, when the machine was short of memory and of processors), none taken back; a
+  block's state held, until the morning of the last day, 0.55 s after its time (median; nine in ten within 0.82, 99 in 100
+  within 1.06, the slowest 2.71); 208 MB resident, 3.5% of one processor, 34 KB a block.
+* Not seen live: a turn of the chain. Whether a producer failed in those days was not looked at.
 
 ## Measured on BNB Smart Chain
 
@@ -368,7 +372,12 @@ Live on 2026-12-24, on the same machine. A block's time is the one in its header
 * The same with the far nodes only, the nearest 136 ms away, begun from a snapshot of 30,000 blocks before (3.8 hours): what
   had changed since (12,212 slots of all ten contracts, 7.7 MB) had by one walk of 14 s, then 632 of 632 blocks, held 0.45 s
   after their time (median; the slowest 1.05). 3 blocks compared, 120 words and 240 slots: no difference.
-* Not seen live: a turn of the chain, a validator who does not come (all 1,241 blocks were made in turn), a run of days.
+* **As a service** (`evm-shard-peers@bsc`), its first five days (2026-12-25 to 30): 1,113,477 blocks followed and 845 passed
+  over (all but 258 of these in the last twelve hours, when the machine was short of memory and of processors), none taken back;
+  a block's state held, until the morning of the last day, 0.26 s after its time (median; nine in ten within 0.38, 99 in 100
+  within 0.54, the slowest 2.49); 185 MB resident, 6.3% of one processor, 37 KB a block.
+* Not seen live: a turn of the chain. Whether a validator did not come in those days was not looked at (in the trial all 1,241
+  blocks were made in turn).
 
 ## Limits
 
